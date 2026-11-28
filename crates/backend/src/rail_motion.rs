@@ -90,6 +90,9 @@ const CATCH_LAG_S: f64 = 3.0;
 const CATCH_ACCEL: f64 = 3.0;
 /// Further behind than this it is put where the predicted train is, metres.
 const RESET_M: f64 = 3_000.0;
+/// Drawn standing this far from the real train with no way between them, it has lost it: it is
+/// worked out anew from the report instead of waiting where it is drawn, metres.
+const LOST_M: f64 = 500.0;
 
 /// Close enough to the station to have arrived, metres.
 const ARRIVED_M: f64 = 3.0;
@@ -1325,13 +1328,20 @@ pub fn simulate(
     let seen = real.speed.unwrap_or(0.0);
     let top = track.top().unwrap_or((seen * 1.1).max(UNKNOWN_TOP)).min(TOP);
     let reach = (top * (until - real.t_ms.min(now_ms)) as f64 / 1000.0 + 1_000.0).min(MAX_REACH_M);
-    let Some(mut layout) = layout(track, d.as_ref(), &real, stops, now_ms, reach) else {
-        // the track here isn't known (yet): on as it was drawn while it lasts, else it waits
+    // standing far from the real train: lost, if no way leads from it to the real train
+    let lost = d.as_ref().is_some_and(|d| d.v <= 0.5 && distance(d.at, real.at) > LOST_M);
+    let laid = layout(track, d.as_ref(), &real, stops, now_ms, reach)
+        // (else it would wait there for good: at a station, say, the real train long gone)
+        .or_else(|| lost.then(|| layout(track, None, &real, stops, now_ms, reach)).flatten());
+    let Some(mut layout) = laid else {
+        // the track here isn't known (yet): on as it was drawn while it lasts, else it waits,
+        // where the real train is once it has lost it
         return match (drawn, d.as_ref()) {
             (Some(f), Some(d)) if d.v > 0.5 && f.last().is_some_and(|l| l.2 > now_ms) => {
                 let from = f.partition_point(|x| x.2 <= now_ms).saturating_sub(1);
                 Sim { frames: f[from..].to_vec(), predicted: Vec::new() }
             }
+            _ if lost => wait(None, Some(real.at)),
             _ => wait(d.as_ref(), Some(report)),
         };
     };
@@ -2182,5 +2192,25 @@ mod tests {
         let stops = [s(0.0), s(6_000.0), s(14_000.0)];
         assert_eq!(plan(at(12_400.0), None, None, &stops, NOW), Plan::Moving { next: 2 });
         assert_eq!(plan(at(3_000.0), None, None, &stops, NOW), Plan::Moving { next: 1 });
+    }
+
+    /// Drawn standing at a station while the real train has gone, with no way found between
+    /// them, it is put where the real train is instead of waiting at the station for good.
+    #[test]
+    fn standing_where_the_real_train_has_long_gone_it_doesnt_wait_there_for_good() {
+        let track = rails(120.0);
+        let stops = [call(6_000.0, NOW - 300_000), call(14_000.0, NOW + 600_000)];
+        let standing = sim(None, &fix(6_000.0, NOW, Some(0.0)), None, &stops, NOW, &track);
+        let none = Rails { loaded: false, ..rails(120.0) };
+        let now = NOW + 120_000;
+        // a little way off: it waits where it is drawn (the track there not known yet)
+        let near = sim(Some(&standing[..]), &fix(6_300.0, now, Some(20.0)), None, &stops, now, &none);
+        assert!(trace(&near, now).iter().all(|(_, x)| (x - 6_000.0).abs() < 0.5), "waits");
+        // far off: where the real train is, not at the station
+        let far = sim(Some(&standing[..]), &fix(9_000.0, now, Some(20.0)), None, &stops, now, &none);
+        assert!(trace(&far, now).iter().all(|(_, x)| (x - 9_000.0).abs() < 0.5), "{:?}", trace(&far, now)[0]);
+        // and with the track known there, on after the real train along it
+        let found = sim(Some(&standing[..]), &fix(9_000.0, now, Some(20.0)), None, &stops, now, &track);
+        assert!(trace(&found, now).last().unwrap().1 > 9_500.0, "goes on");
     }
 }

@@ -201,7 +201,18 @@ impl Engine {
     /// egui wants the pointer. Returns whether to draw a frame.
     pub fn window_event(&mut self, event: &WindowEvent, scale_factor: f64, local_ms: f64) -> bool {
         let Some(event) = input::map_event(event, scale_factor) else { return false };
-        let egui_wants_pointer = self.egui.egui_wants_pointer_input();
+        let egui_wants_pointer = match event {
+            // a finger coming down: egui's if it lands on one of egui's areas (or egui is dragging
+            // something already). egui's verdict from its last pass is where the last finger was:
+            // a touch has no hover to bring it up to date, so a finger on the sheet or a list would
+            // move the map too, and one on the map just after the sheet would not.
+            input::MapEvent::Touch { phase: input::Phase::Started, at, .. } => {
+                // (not egui's root background, which spans the whole window under the map's UI)
+                let over = self.egui.layer_id_at(egui::pos2(at[0] as f32, at[1] as f32));
+                self.egui.egui_is_using_pointer() || over.is_some_and(|layer| layer.order != egui::Order::Background)
+            }
+            _ => self.egui.egui_wants_pointer_input(),
+        };
         let held = self.input.dragging();
         let draw = self.input.handle(event, egui_wants_pointer, &mut self.state.controller, local_ms);
         // a press the map took: what it is on, for the click that may follow (A9, `_onPointerDown`)

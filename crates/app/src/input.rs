@@ -15,7 +15,7 @@
 //! | trackpad two-finger scroll (pixel deltas) | pan; with Ctrl, zoom |
 //! | trackpad pinch and twist (macOS) | zoom about the pointer; the map turns with the fingers |
 //! | one finger | pan |
-//! | two fingers | pinch: zoom about them, the place first pinched following them; no twist, no tilt |
+//! | two fingers | pinch: zoom about them, the place first pinched following them; twisted past 10°, the map turns with them; no tilt |
 //! | two fingers dragged together at once | pan |
 //! | arrows | pan 100 px; with a modifier, turn 15° (left, right) or tilt 10° (up, down) |
 //! | `+` `=` / `-` | `zoom_by(±1)` (one binding: plan section 6, item 10) |
@@ -476,7 +476,7 @@ impl MapInput {
                 }
                 took
             }
-            Gesture::PinchMove { at, scale } => controller.pinch_move(at, scale),
+            Gesture::PinchMove { at, scale, rotation } => controller.pinch_move(at, scale, rotation),
             Gesture::PinchEnd => controller.pinch_end(),
             Gesture::MultiPanStart { at, delta } => {
                 let took = controller.multi_pan_start(at, delta, now_ms);
@@ -728,6 +728,9 @@ struct Input {
     delta: [f64; 2],
     /// The first two fingers' distance now over their distance when they came down.
     scale: f64,
+    /// How far the line between the first two fingers has turned since they came down, degrees,
+    /// clockwise on the screen.
+    rotation: f64,
     /// The direction over the last 25 ms or more (`computeIntervalInputData`).
     direction: u8,
     modifiers: Modifiers,
@@ -909,7 +912,7 @@ enum Gesture {
     PanEnd,
     PanCancel,
     PinchStart { at: [f64; 2] },
-    PinchMove { at: [f64; 2], scale: f64 },
+    PinchMove { at: [f64; 2], scale: f64, rotation: f64 },
     PinchEnd,
     PinchCancel,
     MultiPanStart { at: [f64; 2], delta: [f64; 2] },
@@ -1041,6 +1044,14 @@ impl Hammer {
             Some(m) => point_distance(pointers[0], pointers[1]) / point_distance(m.pointers[0], m.pointers[1]),
             None => 1.0,
         };
+        let rotation = match &s.first_multiple {
+            Some(m) if pointers.len() >= 2 => {
+                let angle = |a: [f64; 2], b: [f64; 2]| (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
+                let d = angle(pointers[0], pointers[1]) - angle(m.pointers[0], m.pointers[1]);
+                (d + 540.0).rem_euclid(360.0) - 180.0
+            }
+            _ => 0.0,
+        };
         // `computeIntervalInputData`: the first input is its own last sample (no velocity yet)
         let direction = match s.last_interval {
             Some((t, _, dir)) if kind == InputKind::Cancel || time - t <= COMPUTE_INTERVAL_MS => dir,
@@ -1061,6 +1072,7 @@ impl Hammer {
             distance,
             delta,
             scale,
+            rotation,
             direction,
             modifiers: cx.modifiers,
             right_button: cx.right_button,
@@ -1139,7 +1151,7 @@ impl Hammer {
             Rec::MultiPan => attr_process(self.multipan.state, input.kind, self.multipan.valid(input)),
             Rec::Pan => attr_process(self.pan.state, input.kind, self.pan.valid(input)),
             Rec::Pinch => {
-                let valid = input.pointers.len() == 2 && (self.pinch & BEGAN != 0 || (input.scale - 1.0).abs() > PINCH_THRESHOLD);
+                let valid = input.pointers.len() == 2 && (self.pinch & BEGAN != 0 || (input.scale - 1.0).abs() > PINCH_THRESHOLD || input.rotation.abs() > PINCH_THRESHOLD);
                 attr_process(self.pinch, input.kind, valid)
             }
             Rec::DoubleClick | Rec::Click => {
@@ -1202,7 +1214,7 @@ impl Hammer {
             (Rec::Pan, Phase::Ended) => Gesture::PanEnd,
             (Rec::Pan, Phase::Cancelled) => Gesture::PanCancel,
             (Rec::Pinch, Phase::Started) => Gesture::PinchStart { at },
-            (Rec::Pinch, Phase::Moved) => Gesture::PinchMove { at, scale: input.scale },
+            (Rec::Pinch, Phase::Moved) => Gesture::PinchMove { at, scale: input.scale, rotation: input.rotation },
             (Rec::Pinch, Phase::Ended) => Gesture::PinchEnd,
             (Rec::Pinch, Phase::Cancelled) => Gesture::PinchCancel,
             (Rec::MultiPan, Phase::Started) => Gesture::MultiPanStart { at, delta: input.delta },
@@ -1870,7 +1882,7 @@ mod tests {
     }
 
     #[test]
-    fn two_fingers_pinch_zoom_about_them_without_twist_or_tilt() {
+    fn two_fingers_pinch_zoom_about_them_and_twist_turns_the_map_without_tilt() {
         let mut c = controller();
         let mut input = MapInput::default();
         send(&mut input, &mut c, touch(1, Phase::Started, [450.0, 360.0]), T0);
@@ -1885,7 +1897,11 @@ mod tests {
         }
         let v = c.view();
         assert!(close(v.zoom, 5.0, 0.02), "twice as far apart: a level closer: {v:?}");
-        assert_eq!((v.bearing, v.pitch), (0.0, 0.0), "no twist, no tilt");
+        // a quarter turn clockwise turns the map with the fingers, from where the turn first passed
+        // the 10° dead zone (here the sample at 11.25°)
+        assert!(close(v.bearing, -(90.0 - 11.25), 0.5), "turned: {v:?}");
+        const { assert!(rustradar_scene::controller::TWIST_START_DEG < 11.25) };
+        assert_eq!(v.pitch, 0.0, "no tilt");
         send(&mut input, &mut c, touch(1, Phase::Ended, [550.0, 160.0]), T0 + 200.0);
         send(&mut input, &mut c, touch(2, Phase::Ended, [550.0, 560.0]), T0 + 216.0);
         assert!(!c.is_dragging() && !input.dragging());

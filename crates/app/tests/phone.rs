@@ -361,12 +361,14 @@ fn a_train_in_the_sheet() {
     save(&image, "u19-train-peek.png");
     let top = sheet_top(&image);
     assert!(top > 400 && top < 750, "a peek: {top}");
-    // the footer's buttons: Follow alone at the right (with the source's button they would reach
-    // past the middle)
+    // the footer's buttons: the compact Reload, then Follow at the right (the source is credited
+    // in the facts and along the bottom of the map on a phone)
     // (a button's side: a column of --line-control down most of its 32 px)
     let sides: Vec<u32> = (0..390).filter(|&x| (844 - 34 - 56..844 - 34).filter(|&y| near(pixel(&image, x, y), theme::LINE_CONTROL, 3)).count() >= 20).collect();
-    assert_eq!(sides.len(), 2, "one button's two sides: {sides:?}");
-    assert!(sides[0] > 240 && sides[1] == 390 - 16 - 1, "Follow at the right: {sides:?}");
+    assert_eq!(sides.len(), 4, "two buttons' sides: {sides:?}");
+    assert_eq!(sides[1] - sides[0], 31, "Reload, 32 wide: {sides:?}");
+    assert!(sides[2] - sides[1] >= 8 && sides[0] > 200, "then 8 or so to Follow: {sides:?}");
+    assert_eq!(sides[3], 390 - 16 - 1, "Follow at the right: {sides:?}");
 }
 
 /// A phone on its side: the bar and the sheet down the left, 320 wide, clear of the side notch;

@@ -49,6 +49,8 @@
 //!   11 px radius, where CSS's inner border edge is an ellipse (12 × 11): the two differ by a
 //!   fraction of a pixel.
 //! - Keyboard focus is egui's: only the keyboard moves it, so it stands for `:focus-visible`.
+//! - A drag can start on the handle or anywhere on the sheet that nothing above takes it (a list
+//!   scrolls, a button takes its tap): the handle alone was too small a target for a finger.
 //! - A drag ends when the primary button or the finger comes up wherever it is (the handle's
 //!   pointer capture); a press and release within one frame count as a tap.
 
@@ -372,6 +374,7 @@ pub fn show(ctx: &Context, props: &Props<'_>, head: Option<&mut dyn FnMut(&mut U
     let mut rect = wanted;
     let mut body_rect = Rect::NOTHING;
     let mut grab_response = None;
+    let mut surface_response = None;
 
     // (clipped to the whole window, not egui's safe area: the home bar's padding is the sheet's)
     Area::new(id).order(Order::Middle).fixed_pos(wanted.min).fade_in(false).constrain_to(viewport).constrain(false).show(ctx, |ui| {
@@ -382,6 +385,11 @@ pub fn show(ctx: &Context, props: &Props<'_>, head: Option<&mut dyn FnMut(&mut U
         paint_box(ui.painter(), rect);
         let clip = ui.clip_rect().intersect(rect);
         ui.set_clip_rect(clip);
+
+        // the whole sheet drags it too, under everything on it: egui gives a drag to the topmost
+        // widget that senses drags, so lists still scroll and buttons still take their taps, and
+        // a drag anywhere else on the sheet (its head, a row, a gap) moves the sheet, not the map
+        surface_response = Some(ui.interact(inner, id.with("surface"), Sense::drag()));
 
         // the grab handle
         let grab = Rect::from_min_size(inner.min, Vec2::new(inner.width(), GRAB_HEIGHT));
@@ -422,6 +430,16 @@ pub fn show(ctx: &Context, props: &Props<'_>, head: Option<&mut dyn FnMut(&mut U
     // above the top bar where the two meet (z 4 over z 3)
     ctx.memory_mut(|m| m.areas_mut().move_to_top(layer()));
 
+    // the sheet's surface: a drag that starts on it (past egui's drag threshold) moves it
+    if let Some(response) = surface_response
+        && kept.drag.is_none()
+        && ask.is_none()
+        && response.drag_started()
+    {
+        let y = ctx.input(|i| i.pointer.press_origin()).map_or(rect.top(), |p| p.y);
+        let from = heights.of(props.detent);
+        kept.drag = Some(Drag { y, from, now: from, moved: true });
+    }
     // the handle: a press starts a drag, a tap steps, Up and Down with the keyboard on it
     if let Some(response) = grab_response {
         if kept.drag.is_none() && ask.is_none() && response.is_pointer_button_down_on() {
@@ -640,6 +658,30 @@ mod tests {
         assert_eq!(s.content, 50.0);
         let s = pass(&ctx, 4.2, Detent::Half, 0.0, true, release(grab + Vec2::new(0.0, 600.0)), none);
         assert_eq!(s.ask, Some(Detent::Peek));
+    }
+
+    /// Not only the 22 px handle: a drag anywhere on the sheet moves it; a tap there leaves it be.
+    #[test]
+    fn a_drag_anywhere_on_the_sheet_moves_it() {
+        let ctx = Context::default();
+        theme::apply(&ctx);
+        let none = insets(0.0, 0.0);
+        pass(&ctx, 0.0, Detent::Half, 0.0, true, vec![], none);
+        let top = pass(&ctx, 0.5, Detent::Half, 0.0, true, vec![], none).rect.top();
+        // on the head, under the handle
+        let head = Pos2::new(195.0, top + GRAB_HEIGHT + 20.0);
+        pass(&ctx, 1.0, Detent::Half, 0.0, true, press(head), none);
+        let s = pass(&ctx, 1.1, Detent::Half, 0.0, true, release(head), none);
+        assert_eq!(s.ask, None, "a tap off the handle doesn't step");
+        // pressed on the head and moved up: the sheet follows, then snaps to full
+        pass(&ctx, 2.0, Detent::Half, 0.0, true, press(head), none);
+        let s = pass(&ctx, 2.1, Detent::Half, 0.0, true, vec![Event::PointerMoved(head + Vec2::new(0.0, -20.0))], none);
+        assert!(s.dragging);
+        let half = s.heights.half;
+        let s = pass(&ctx, 2.2, Detent::Half, 0.0, true, vec![Event::PointerMoved(head + Vec2::new(0.0, -300.0))], none);
+        assert_eq!(s.content, half + 300.0);
+        let s = pass(&ctx, 2.3, Detent::Half, 0.0, true, release(head + Vec2::new(0.0, -300.0)), none);
+        assert_eq!(s.ask, Some(Detent::Full));
     }
 
     #[test]

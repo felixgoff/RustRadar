@@ -1001,7 +1001,14 @@ pub struct Controller {
     /// `transitionUntil`: the end of the app's latest own move.
     transition_until: f64,
     pinch: Option<WebKitPinch>,
+    /// A two-finger touch pinch's twist: the bearing it started at, and the fingers' turn when
+    /// it began to turn the map (none until it passes [`TWIST_START_DEG`]).
+    twist: Option<(f64, Option<f64>)>,
 }
+
+/// A two-finger twist turns the map once the fingers have turned this far, degrees: a pinch to
+/// zoom doesn't turn it by the way.
+pub const TWIST_START_DEG: f64 = 10.0;
 
 impl Controller {
     /// A free camera at `view` on a canvas of `size` CSS pixels, with the dark map's limits
@@ -1019,6 +1026,7 @@ impl Controller {
             max_zoom_now: LIMITS.max_zoom,
             transition_until: 0.0,
             pinch: None,
+            twist: None,
         }
     }
 
@@ -1267,30 +1275,44 @@ impl Controller {
         }
         let zoom_position = self.zoom_position(center);
         let new_state = self.controller_state().zoom_start(zoom_position).rotate_start(center);
+        self.twist = Some((self.props.view.bearing, None));
         self.update_viewport(Some(new_state), None, now_ms, |s| s.is_dragging = true);
         true
     }
 
-    /// The pinch moves: `scale` is cumulative since it began (hammer's `scale`). It zooms about the
-    /// fingers' centre (the screen centre when locked), the place first pinched following them; the
-    /// twist does not rotate (`touchRotate: false`).
-    pub fn pinch_move(&mut self, center: [f64; 2], scale: f64) -> bool {
+    /// The pinch moves: `scale` is cumulative since it began (hammer's `scale`), `rotation` how far
+    /// the fingers have turned since, degrees clockwise. It zooms about the fingers' centre (the
+    /// screen centre when locked), the place first pinched following them; once the fingers have
+    /// turned [`TWIST_START_DEG`], the map turns with them about that same point, from there.
+    pub fn pinch_move(&mut self, center: [f64; 2], scale: f64, rotation: f64) -> bool {
         if !self.interaction.is_dragging {
             return false;
         }
         let zoom_position = self.zoom_position(center);
-        let new_state = self.controller_state().zoom(zoom_position, None, scale);
+        let mut new_state = self.controller_state().zoom(zoom_position, None, scale);
+        if let Some((start, turning)) = self.twist {
+            let from = turning.or((rotation.abs() > TWIST_START_DEG).then_some(rotation));
+            self.twist = Some((start, from));
+            if let (Some(from), Some(state)) = (from, new_state.as_ref()) {
+                let position = state.unproject(zoom_position);
+                let bearing = wrap_bearing(start - (rotation - from));
+                let around = ConstraintAround { position, screen_position: zoom_position };
+                new_state = Some(state.updated_around(Some(around), |p, _| p.view.bearing = bearing));
+            }
+        }
+        let turning = self.twist.is_some_and(|(_, from)| from.is_some());
         self.update_viewport(new_state, None, 0.0, |s| {
             s.is_dragging = true;
             s.is_panning = true;
             s.is_zooming = true;
-            s.is_rotating = false;
+            s.is_rotating = turning;
         });
         true
     }
 
     /// The pinch ends (no inertia).
     pub fn pinch_end(&mut self) -> bool {
+        self.twist = None;
         if !self.interaction.is_dragging {
             return false;
         }
@@ -1768,7 +1790,7 @@ mod tests {
                 Step::Wheel(x, y, delta) => _ = c.wheel_zoom([x, y], delta),
                 Step::DoubleClick(x, y, func_key) => _ = c.double_click([x, y], func_key, now),
                 Step::PinchStart(x, y) => _ = c.pinch_start([x, y], now),
-                Step::Pinch(x, y, scale) => _ = c.pinch_move([x, y], scale),
+                Step::Pinch(x, y, scale) => _ = c.pinch_move([x, y], scale, 0.0),
                 Step::PinchEnd => _ = c.pinch_end(),
                 Step::TwoFingers(x, y, dx, dy) => _ = c.multi_pan_start([x, y], [dx, dy], now),
                 Step::TwoFingersMove(dx, dy) => _ = c.multi_pan_move([dx, dy]),
@@ -2062,6 +2084,36 @@ mod tests {
         assert_close!(pinched(start, 0.5, 0.0).zoom, 9.0);
         assert_close!(pinched(start, 1.0, 30.0).bearing, -10.0);
         assert_eq!(wrap_bearing(190.0), -170.0);
+    }
+
+    /// Two fingers twisted on a touch screen turn the map once past the dead zone, from there and
+    /// with the fingers (clockwise fingers, the bearing down), about the point between them; a
+    /// twist under it only zooms.
+    #[test]
+    fn a_two_finger_twist_turns_the_map_past_its_dead_zone() {
+        let view = ViewState { longitude: 18.0, latitude: 59.3, zoom: 12.0, bearing: 20.0, pitch: 0.0, position: None };
+        let mut c = Controller::new(view, [800.0, 600.0]);
+        let at = [300.0, 250.0];
+        let under = map_at(&c.view(), c.size(), at).expect("on the map");
+        assert!(c.pinch_start(at, 0.0));
+        assert!(c.pinch_move(at, 1.0, 8.0));
+        assert_close!(c.view().bearing, 20.0);
+        // past 10°: turning starts there, so 25° is 15° on
+        assert!(c.pinch_move(at, 1.0, 12.0));
+        assert_close!(c.view().bearing, 20.0);
+        assert!(c.pinch_move(at, 1.0, 27.0));
+        assert_close!(c.view().bearing, 5.0);
+        // and back the other way, past where it started
+        assert!(c.pinch_move(at, 1.0, -8.0));
+        assert_close!(c.view().bearing, 40.0);
+        // the point between the fingers stays under them
+        let [x, y, _] = c.viewport().project([under[0], under[1], 0.0]);
+        assert!((x - at[0]).abs() < 1.0 && (y - at[1]).abs() < 1.0, "{x} {y}");
+        assert!(c.pinch_end());
+        // a new pinch has its own dead zone
+        assert!(c.pinch_start(at, 0.0));
+        assert!(c.pinch_move(at, 1.0, 9.0));
+        assert_close!(c.view().bearing, 40.0);
     }
 
     // -----------------------------------------------------------------------------------------

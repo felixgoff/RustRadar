@@ -569,6 +569,33 @@ fn nsis_plugin(cache: &Path, dir: &Path) -> Result<(), String> {
     fs::write(&to, bytes).map_err(|e| format!("{}: {e}", to.display()))
 }
 
+/// cargo-packager's AppRun for `arch` (`x86_64`, `aarch64`) in its tools folder, downloaded from
+/// where it downloads it when not there yet, made `0755`. cargo-packager 0.11.8 writes it `0764`
+/// and copies it into the AppDir as it is (`0744` there), and appimagetool's continuous builds since
+/// November 2026 refuse an AppRun that not everyone can run; with the file there, it is not
+/// downloaded again.
+fn apprun_for_all(arch: &str) -> Result<(), String> {
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .ok_or("no cache folder for cargo-packager's tools: neither XDG_CACHE_HOME nor HOME is set")?;
+    let tools = cache.join(".cargo-packager").join("AppImage");
+    let apprun = tools.join(format!("AppRun-{arch}"));
+    if !apprun.is_file() {
+        let url = format!("https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-{arch}");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| format!("a runtime: {e}"))?;
+        let bytes = runtime.block_on(async {
+            let http = reqwest::Client::builder().build().map_err(|e| format!("an HTTP client: {e}"))?;
+            let response = http.get(&url).send().await.and_then(|r| r.error_for_status()).map_err(|e| format!("{url}: {e}"))?;
+            response.bytes().await.map(|b| b.to_vec()).map_err(|e| format!("{url}: {e}"))
+        })?;
+        fs::create_dir_all(&tools).map_err(|e| format!("{}: {e}", tools.display()))?;
+        fs::write(&apprun, bytes).map_err(|e| format!("{}: {e}", apprun.display()))?;
+    }
+    set_executable(&apprun)
+}
+
 /// `platform/macos/Info.plist` (its text) at `version`: the bundle's two version strings
 /// (`CFBundleShortVersionString` and `CFBundleVersion`, both the release version as in today's bundle).
 pub fn info_plist(text: &str, version: &str) -> Result<String, String> {
@@ -983,6 +1010,7 @@ fn pack(root: &Path, work: &Path, format: Format, binary: &[u8], version: &str, 
                         missing.join(", ")
                     ));
                 }
+                apprun_for_all(&arch)?;
             }
             let mut command = cargo();
             command.current_dir(root).arg("packager").arg("--config").arg(config.to_string());

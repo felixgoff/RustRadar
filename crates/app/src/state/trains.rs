@@ -126,6 +126,8 @@ pub const ROUTE_REFRESH_MS: f64 = 30_000.0;
 pub const ROUTE_OFF_MS: f64 = 3_000.0;
 /// The key check is tried again this long after it failed (Trafikverket out of reach), ms.
 pub const KEY_RETRY_MS: f64 = 30_000.0;
+/// The panel's Reload shows it is at work until the train's newest report is in, or this long, ms.
+pub const RELOAD_SHOWN_MS: f64 = 8_000.0;
 /// The area asked for when most of the globe is in sight.
 pub const WORLD: Area = Area { south: -90.0, north: 90.0, west: -180.0, east: 180.0 };
 
@@ -175,6 +177,8 @@ pub trait TrainFeeds: Send {
     fn follow_train(&mut self, id: &str) -> Result<TrainStream, String>;
     /// `unfollowTrain()`.
     fn unfollow_train(&mut self);
+    /// Forgets how the train is drawn, so its next report works it out anew (the panel's Reload).
+    fn redraw_train(&mut self, _id: &str) {}
     /// `trainRoute(id)`.
     fn train_route(&mut self, id: &str) -> Answer<Result<TrainRoute, String>>;
 }
@@ -208,6 +212,10 @@ impl TrainFeeds for BackendFeeds {
 
     fn unfollow_train(&mut self) {
         backend_trains::unfollow();
+    }
+
+    fn redraw_train(&mut self, id: &str) {
+        backend_trains::redraw(id);
     }
 
     fn train_route(&mut self, id: &str) -> Answer<Result<TrainRoute, String>> {
@@ -423,6 +431,10 @@ pub struct Trains {
     live_train: Option<Train>,
     live_generation: u64,
     live_stops: Option<Vec<TrainStop>>,
+    /// The panel's Reloads so far (the panel asks its stops again on a new one), and until when
+    /// it shows one at work.
+    reload_generation: u64,
+    reloading_until: Option<f64>,
     /// The generations `picked` was last brought up to date with.
     selected_for: (u64, u64, u64),
     /// `followingVehicle` for the train: the camera follows it.
@@ -500,6 +512,8 @@ impl Trains {
             live_stops: None,
             selected_for: (0, 0, 0),
             following: false,
+            reload_generation: 0,
+            reloading_until: None,
             route: None,
             route_generation: 0,
             route_live: false,
@@ -644,6 +658,47 @@ impl Trains {
     /// !followingVehicle`).
     pub fn toggle_following(&mut self) {
         self.following = !self.following;
+    }
+
+    /// The panel's Reload: the selected train's newest report, stops and route asked for again
+    /// at once (its stream opened anew, which starts with the newest report), the trains in view
+    /// too, and the train worked out anew from where its report puts it. False without one.
+    pub fn reload_selected(&mut self, now: f64) -> bool {
+        let Some(id) = self.followed_id.clone() else { return false };
+        if let Source::On(feeds) = &mut self.source {
+            feeds.redraw_train(&id);
+            if self.stream_asked {
+                feeds.unfollow_train();
+            }
+            self.stream = match feeds.follow_train(&id) {
+                Ok(stream) => Some(stream),
+                Err(e) => {
+                    log::debug!("following train {id}: {e}");
+                    None
+                }
+            };
+            self.stream_asked = true;
+            if self.route_live {
+                self.load_route(now);
+            }
+            // (while the trains in view are being refreshed: not with trains off the map)
+            if self.refresh_due.is_some() {
+                self.refresh_due = Some(now);
+            }
+        }
+        self.reload_generation += 1;
+        self.reloading_until = Some(now + RELOAD_SHOWN_MS);
+        true
+    }
+
+    /// How many Reloads there have been (the panel asks its stops again on a new one).
+    pub fn reload_generation(&self) -> u64 {
+        self.reload_generation
+    }
+
+    /// Whether a Reload is still at work at `now`: no newer report yet, and not for long.
+    pub fn reloading(&self, now: f64) -> bool {
+        self.reloading_until.is_some_and(|until| now < until)
     }
 
     /// Locks or lets go of the camera on the selected train.
@@ -809,6 +864,7 @@ impl Trains {
         self.live_train = None;
         self.live_generation += 1;
         self.live_stops = None;
+        self.reloading_until = None;
         self.stream = None;
         if std::mem::take(&mut self.stream_asked)
             && let Source::On(feeds) = &mut self.source
@@ -871,6 +927,7 @@ impl Trains {
                     if self.followed_id.as_deref() == Some(train.id.as_str()) {
                         self.live_train = Some(*train);
                         self.live_generation += 1;
+                        self.reloading_until = None;
                         any = true;
                     }
                 }
@@ -1023,7 +1080,11 @@ impl Trains {
         if changed {
             cx.wants.scene = true;
         }
-        for due in [self.settle_due, self.refresh_due, self.live_due, self.route_due, self.key_retry_at].into_iter().flatten() {
+        // the Reload shown at work no longer (the wake below repaints the panel)
+        if self.reloading_until.is_some_and(|until| now >= until) {
+            self.reloading_until = None;
+        }
+        for due in [self.settle_due, self.refresh_due, self.live_due, self.route_due, self.key_retry_at, self.reloading_until].into_iter().flatten() {
             cx.wants.wake_at(due);
         }
     }
@@ -1125,6 +1186,7 @@ mod tests {
         hidden: Vec<Vec<String>>,
         follows: Vec<(String, Sender<TrainEvent>)>,
         unfollows: usize,
+        redraws: Vec<String>,
         routes: Vec<(String, Sender<Routed>)>,
     }
 
@@ -1161,6 +1223,10 @@ mod tests {
 
         fn unfollow_train(&mut self) {
             self.0.lock().unwrap().unfollows += 1;
+        }
+
+        fn redraw_train(&mut self, id: &str) {
+            self.0.lock().unwrap().redraws.push(id.to_owned());
         }
 
         fn train_route(&mut self, id: &str) -> Answer<Routed> {
@@ -1714,6 +1780,49 @@ mod tests {
         assert_eq!(canned.log().unfollows, 2);
         assert_eq!(canned.log().follows.len(), 2);
         assert_eq!(s.trains.selected(), None);
+    }
+
+    /// The panel's Reload: the train worked out anew, its stream opened again (which starts with
+    /// its newest report), its route and the trains in view asked for at once; shown at work
+    /// until the newest report is in.
+    #[test]
+    fn reload_asks_again_for_the_selected_trains_newest_report_stops_and_route() {
+        let canned = Canned::default();
+        let (mut s, _tx) = started(&canned);
+        assert!(!s.trains.reload_selected(T0), "nothing selected");
+        s.poll(T0 + 600.0);
+        let listed = train(7, 59.33, 18.07);
+        canned.answer(Ok(vec![listed.clone()]));
+        s.poll(T0 + 700.0);
+        s.select_train(Some(listed.clone()), T0 + 800.0);
+        assert_eq!(canned.log().follows.len(), 1);
+        assert_eq!(canned.routes(), 1);
+        let asked = canned.log().asked.len();
+        let generation = s.trains.reload_generation();
+        assert!(s.apply(crate::state::Action::ReloadTrain, T0 + 2_000.0));
+        assert_eq!(canned.log().redraws, std::slice::from_ref(&listed.id));
+        assert_eq!(canned.log().unfollows, 1);
+        assert_eq!(canned.log().follows.len(), 2);
+        assert_eq!(canned.log().follows[1].0, listed.id);
+        assert_eq!(canned.routes(), 2);
+        assert_eq!(s.trains.reload_generation(), generation + 1);
+        assert!(s.trains.reloading(T0 + 2_000.0));
+        // the trains in view at the next poll, not in 10 s
+        s.poll(T0 + 2_001.0);
+        assert_eq!(canned.log().asked.len(), asked + 1);
+        // the newest report on the new stream: no longer at work, and shown
+        let mut live = listed.clone();
+        live.lat = 59.34;
+        live.position_unix += 30;
+        canned.send(TrainEvent::Train { train: Box::new(live.clone()) });
+        s.poll(T0 + 2_500.0);
+        assert!(!s.trains.reloading(T0 + 2_500.0));
+        assert_eq!(s.trains.selected(), Some(&live));
+        // without an answer it shows at work only so long
+        assert!(s.apply(crate::state::Action::ReloadTrain, T0 + 3_000.0));
+        assert!(s.trains.reloading(T0 + 3_000.0 + RELOAD_SHOWN_MS - 1.0));
+        s.poll(T0 + 3_000.0 + RELOAD_SHOWN_MS);
+        assert!(!s.trains.reloading(T0 + 3_000.0 + RELOAD_SHOWN_MS));
     }
 
     #[test]

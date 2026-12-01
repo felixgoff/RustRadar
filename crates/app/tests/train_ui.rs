@@ -510,7 +510,9 @@ fn the_panel_with_its_stops() {
     let footer = Rect::new(panel.left() as u32 + 100, panel.bottom() as u32 - 50, 260, 40);
     let follow = painted(&image, footer, theme::AMBER).expect("Follow pressed");
     near(follow.width() as f32, 85.58, 1.5, "Follow's width");
-    near(follow.x0 as f32, panel.right() - 1.0 - 16.0 - 119.67 - 8.0 - 85.58, 1.5, "Follow's left");
+    // (past the source's compact button, 32 wide, where today's has `Trafikverket` 119.67 wide;
+    // Reload, compact too, before it)
+    near(follow.x0 as f32, panel.right() - 1.0 - 16.0 - 32.0 - 8.0 - 85.58, 1.5, "Follow's left");
 }
 
 #[test]

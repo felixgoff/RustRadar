@@ -1737,9 +1737,19 @@ pub async fn follow(http: reqwest::Client, key: String, id: String, channel: Fol
     };
     let streams = futures_util::future::join(stream(0, positions), stream(1, announcements));
     let handle = async {
-        let mut delay = None;
         let mut last = 0;
-        delay = push_stops(&http, &key, &id, &channel).await.or(delay);
+        let mut delay = push_stops(&http, &key, &id, &channel).await;
+        // the newest report there is, at once: the stream only tells of the ones after it
+        match post(&http, &key, &latest_position_query(&number)).await.and_then(|body| parse_positions(&body)) {
+            Ok(reports) => {
+                if let Some(train) = followed_train(reports, &mut last, delay, &key)
+                    && channel.send(TrainEvent::Train { train: Box::new(train) }).is_err()
+                {
+                    return;
+                }
+            }
+            Err(e) => eprintln!("trafikverket: train position: {e}"),
+        }
         while let Some((kind, data)) = rx.recv().await {
             if kind == 1 {
                 // the timetable changed: the stops as they now stand
@@ -1747,29 +1757,67 @@ pub async fn follow(http: reqwest::Client, key: String, id: String, channel: Fol
                 delay = push_stops(&http, &key, &id, &channel).await.or(delay);
                 continue;
             }
-            let now = crate::now_ms();
             let Ok(reports) = parse_positions(&data) else { continue };
-            let Some(report) = reports.into_iter().max_by_key(|r| r.at_ms) else { continue };
-            if report.at_ms <= last || now - report.at_ms > STALE_REPORT_MS {
-                continue;
-            }
-            last = report.at_ms;
-            let services = known_services(&key);
-            let stations = station_cache().lock().unwrap().clone().map(|(_, _, s)| s).unwrap_or_default();
-            let mut delays: HashMap<String, i32> = HashMap::new();
-            if let Some(d) = delay {
-                delays.insert(report.lookup().to_owned(), d);
-            }
-            let prev = previous(&report);
-            let train = train(&report, prev.as_ref(), &services, &delays, &stations, now);
-            last_places().lock().unwrap().insert(train.id.clone(), Seen { latest: report.fix() });
-            if channel.send(TrainEvent::Train { train: Box::new(train) }).is_err() {
+            if let Some(train) = followed_train(reports, &mut last, delay, &key)
+                && channel.send(TrainEvent::Train { train: Box::new(train) }).is_err()
+            {
                 return;
             }
         }
     };
     // the streams run until the handler stops (the panel closed, or another train followed)
     futures_util::future::select(Box::pin(streams), Box::pin(handle)).await;
+}
+
+/// The followed train as the newest of `reports` puts it, if that is newer than `last` (then
+/// `last`) and not stale; `delay` how late it runs by its stops.
+fn followed_train(reports: Vec<Report>, last: &mut i64, delay: Option<i32>, key: &str) -> Option<Train> {
+    let now = crate::now_ms();
+    let report = reports.into_iter().max_by_key(|r| r.at_ms)?;
+    if report.at_ms <= *last || now - report.at_ms > STALE_REPORT_MS {
+        return None;
+    }
+    *last = report.at_ms;
+    let services = known_services(key);
+    let stations = station_cache().lock().unwrap().clone().map(|(_, _, s)| s).unwrap_or_default();
+    let mut delays: HashMap<String, i32> = HashMap::new();
+    if let Some(d) = delay {
+        delays.insert(report.lookup().to_owned(), d);
+    }
+    let prev = previous(&report);
+    let train = train(&report, prev.as_ref(), &services, &delays, &stations, now);
+    last_places().lock().unwrap().insert(train.id.clone(), Seen { latest: report.fix() });
+    Some(train)
+}
+
+/// One train's newest position reports of the last quarter of an hour, by its operational number.
+fn latest_position_query(number: &str) -> String {
+    format!(
+        "<QUERY objecttype=\"TrainPosition\" namespace=\"järnväg.trafikinfo\" schemaversion=\"1.1\">\
+         <FILTER><AND><EQ name=\"Train.OperationalTrainNumber\" value=\"{}\"/>\
+         <GT name=\"TimeStamp\" value=\"$dateadd(-0.00:15:00)\"/></AND></FILTER>{}</QUERY>",
+        xml_escape(number),
+        includes(&[
+            "Train.AdvertisedTrainNumber",
+            "Train.OperationalTrainNumber",
+            "Train.JourneyPlanDepartureDate",
+            "Position.WGS84",
+            "Bearing",
+            "Speed",
+            "TimeStamp",
+            "Status.Active",
+        ])
+    )
+}
+
+/// Forgets how the train with this id is drawn, so its next report works it out anew from
+/// where the report puts it (the panel's Reload).
+pub fn redraw(id: &str) {
+    let ident = id.strip_prefix("trafikverket:").and_then(|r| r.split_once(':')).map(|(_, i)| i.trim_start_matches('~'));
+    let number = operational_numbers().lock().unwrap().get(id).cloned().or(ident.map(str::to_owned));
+    if let Some(number) = number {
+        plans().lock().unwrap().remove(&number);
+    }
 }
 
 /// Sends the train's stops as they stand; how late it runs by them.

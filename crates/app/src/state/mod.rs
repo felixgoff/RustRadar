@@ -189,6 +189,8 @@ pub enum Action {
     /// The camera follows the selected flight, train or ship, or lets go (key `c`, the panels'
     /// Follow): [`AppState::toggle_following`].
     ToggleFollow,
+    /// The train panel's Reload: the selected train's newest report, stops and route again.
+    ReloadTrain,
     /// Shows a basemap (keys `1 2 3`, the layers menu): [`AppState::set_basemap`].
     SetBasemap(Basemap),
     /// A setting on or off (keys `l b k d w r e`, the menus): [`AppState::toggle_setting`].
@@ -497,6 +499,7 @@ impl AppState {
             Action::SetMode(mode) => self.set_mode(mode),
             Action::ToggleShown(kind) => self.toggle_shown(kind),
             Action::ToggleFollow => self.toggle_following(local_ms),
+            Action::ReloadTrain => self.trains.reload_selected(local_ms),
             Action::SetBasemap(basemap) => self.set_basemap(basemap, local_ms),
             Action::Toggle(what) => self.toggle_setting(what),
             Action::Open(what, open) => self.set_open(what, open),

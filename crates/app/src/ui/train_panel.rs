@@ -41,9 +41,12 @@
 //! 6. **Footer**, pinned to the panel's bottom (padding `12px 16px`, a rule on top): the report's
 //!    age (`Position 40 s ago`, 13 px `--text-2`, or past five minutes the warn badge `Position 12
 //!    min old` at 12 px; tooltip `Reported at {clock} {zone}`) taking what the buttons leave (an
-//!    age wider than that runs under them, as `flex: 1` lets it), then Follow ([`Action::ToggleFollow`],
-//!    pressed while the camera follows the train) and `{source}` with `ExternalLink` opening the
-//!    source's page (tooltip its address).
+//!    age wider than that runs under them, as `flex: 1` lets it), then Reload (a compact
+//!    `RefreshCw`, [`Action::ReloadTrain`]: the train's newest report, stops and route asked for
+//!    again; a spinner, and not to be pressed, until the newest report is in), Follow
+//!    ([`Action::ToggleFollow`], pressed while the camera follows the train) and a compact
+//!    `ExternalLink` named `{source}` opening the source's page (tooltip its address; the source is
+//!    named in the facts and their credit, so the age keeps its room).
 //!
 //! **The panel's own asks** ([`Loads`], the component's `$effect`s): the stops of a Trafikverket
 //! train when it is selected and every minute while the panel is open (an answer replaces the
@@ -350,6 +353,8 @@ pub struct Loads {
     stops_asks: Vec<Answer<Result<Vec<TrainStop>, String>>>,
     /// When the stops are asked for next (local Unix ms; the minute's interval).
     stops_due: Option<f64>,
+    /// The train state's Reloads seen (a new one asks the stops again at once).
+    reloads_seen: u64,
     /// The pictures: what they were asked for, the answer, the ask out.
     media_key: Option<MediaKey>,
     media: Option<TrainMedia>,
@@ -383,6 +388,14 @@ impl Loads {
             self.stops_failed = false;
             self.stops_asks.clear();
             self.stops_due = (timetabled(train) && self.feeds.is_some()).then_some(now_ms);
+            self.reloads_seen = state.trains.reload_generation();
+        }
+        // a Reload: the stops at once
+        if state.trains.reload_generation() != self.reloads_seen {
+            self.reloads_seen = state.trains.reload_generation();
+            if timetabled(train) && self.feeds.is_some() {
+                self.stops_due = Some(now_ms);
+            }
         }
         let mut answers = Vec::new();
         self.stops_asks.retain(|ask| match ask.poll() {
@@ -470,6 +483,8 @@ struct View<'a> {
     train: &'a Train,
     now: i64,
     following: bool,
+    /// A Reload at work.
+    reloading: bool,
     /// `liveStops ?? fetchedStops`.
     stops: Option<Vec<TrainStop>>,
     stops_failed: bool,
@@ -498,6 +513,7 @@ pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) {
         train,
         now: pass.now_ms as i64,
         following: state.trains.following(),
+        reloading: state.trains.reloading(pass.now_ms),
         stops: state.trains.live_stops().map(<[TrainStop]>::to_vec).or(stops),
         stops_failed,
         media,
@@ -951,15 +967,30 @@ fn status(view: &View<'_>) -> (Status, String) {
     if age.stale { (Status::Badge(Badge::new(age.label, Tone::Warn).size(theme::TEXT_SM)), tip) } else { (Status::Text(age.label), tip) }
 }
 
-/// The footer's buttons: Follow, and the source's page.
+/// The Reload button's tooltip and accessible name.
+pub const RELOAD_TOOLTIP: &str = "Reload the train's latest position and stops";
+/// ...while it is at work.
+pub const RELOADING_TOOLTIP: &str = "Getting the train's latest position…";
+
+/// The footer's buttons: Reload, Follow, and the source's page.
 fn buttons(view: &View<'_>) -> Vec<Button> {
+    let reload = if view.reloading {
+        Button::new().spinner(14.0).compact().enabled(false).label(RELOAD_TOOLTIP).tooltip(RELOADING_TOOLTIP)
+    } else {
+        Button::new().icon(Icon::RefreshCw.at(14.0, icons::STROKE_THIN)).compact().label(RELOAD_TOOLTIP).tooltip(RELOAD_TOOLTIP)
+    };
     let credit = train_credit(view.train.source);
-    let source = Button::new().text(train_source_name(view.train.source)).icon(Icon::ExternalLink.at(14.0, icons::STROKE_THIN)).tooltip(credit.url);
+    // icon only (the source is named in the facts and their credit above): room for the age
+    let source = Button::new()
+        .icon(Icon::ExternalLink.at(14.0, icons::STROKE_THIN))
+        .compact()
+        .label(train_source_name(view.train.source))
+        .tooltip(credit.url);
     // on a phone the source is credited in the facts and along the bottom of the map (U19)
     if view.phone {
-        return vec![panel::follow_button(view.following, false)];
+        return vec![reload, panel::follow_button(view.following, false)];
     }
-    vec![panel::follow_button(view.following, false), source]
+    vec![reload, panel::follow_button(view.following, false), source]
 }
 
 /// The footer's height: its rule, padding and one row (the status never wraps: `flex: 1`).
@@ -1008,7 +1039,8 @@ fn footer(ui: &mut Ui, rect: Rect, view: &View<'_>, actions: &mut Vec<Action>) {
         let r = panel::snap_rect(Rect::from_min_size(Pos2::new(x, mid - size.y / 2.0), size), ppp);
         if panel::put(ui, ("rustradar::train_panel::button", n), r, button).clicked() {
             match n {
-                0 => actions.push(Action::ToggleFollow),
+                0 => actions.push(Action::ReloadTrain),
+                1 => actions.push(Action::ToggleFollow),
                 _ => ctx.open_url(egui::OpenUrl::new_tab(credit.url)),
             }
         }
@@ -1199,9 +1231,12 @@ mod tests {
         // the close button: centred in the strip's last 40 px
         let close = Pos2::new(panel.right() - 1.0 - 20.0, panel.top() + 1.0 + 33.5);
         assert_eq!(click(&ctx, &s, close, 4.0), [Action::CloseTrain]);
-        // Follow: the footer's first button, 16 in from the right past the source's button
-        let follow = Pos2::new(panel.right() - 1.0 - 16.0 - 119.67 - 8.0 - 40.0, panel.bottom() - 1.0 - 28.0);
+        // Follow: 16 in from the right past the source's compact button (32 wide)
+        let follow = Pos2::new(panel.right() - 1.0 - 16.0 - 32.0 - 8.0 - 40.0, panel.bottom() - 1.0 - 28.0);
         assert_eq!(click(&ctx, &s, follow, 5.0), [Action::ToggleFollow]);
+        // Reload: a compact button (32 wide) 8 left of Follow (80 wide)
+        let reload = Pos2::new(follow.x - 40.0 - 8.0 - 16.0, follow.y);
+        assert_eq!(click(&ctx, &s, reload, 5.5), [Action::ReloadTrain]);
         assert!(s.apply(Action::ToggleFollow, T0 + 50.0));
         assert!(s.trains.following());
         assert!(s.apply(Action::CloseTrain, T0 + 60.0));

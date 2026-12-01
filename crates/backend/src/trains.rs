@@ -429,6 +429,14 @@ pub fn follow(id: String, wake: Wake) -> CmdResult<Following<TrainEvent>> {
     Ok(following)
 }
 
+/// Forgets how a train is drawn, so it is worked out anew from its newest report (the panel's
+/// Reload, with `follow` again for that report).
+pub fn redraw(id: &str) {
+    if id.starts_with("trafikverket:") {
+        crate::trafikverket::redraw(id);
+    }
+}
+
 pub fn unfollow() {
     if let Some(task) = followed().lock().unwrap_or_else(|e| e.into_inner()).take() {
         task.abort();

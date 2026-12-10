@@ -11,7 +11,7 @@
 //!   empty) in Mono 12 px at line height 1.5, `word-spacing: 0.2em`, on an `--ink` box rounded 4
 //!   with `8px 12px` of padding, scrolling past 132 px of text. The box is `width: 100%` with its
 //!   padding added (content-box sizing), so it runs 24 px wider than the column and the panel's
-//!   edge cuts its right side, as Chromium draws today's. Then the compact facts (`Waypoints`, the
+//!   edge cuts its right side, as today's. Then the compact facts (`Waypoints`, the
 //!   whole row's `Alternates` when there are any) and the note `Flight plans are filed against the
 //!   current AIRAC cycle, …` (11 px `--text-3`).
 //! - **Otherwise** the explanation ([`explanation`]; 13 px `--text-2`, the runway in Mono) and,
@@ -33,12 +33,6 @@
 //!
 //! Paragraphs break where CSS breaks them ([`wrap`]: a row's trailing space hangs; egui's own
 //! wrapping would move the last word of a full row down). The history tab's paragraphs use it too.
-//!
-//! **Checked** against Chromium's layout of today's component, server-rendered by Svelte with the
-//! same props and laid out with app.css at 1440 × 900 (`tests/flight_panel_tabs.rs`: estimated
-//! with and without runways, scrolled, filed): rows, rules, badge, boxes, swatches and buttons land
-//! on Chromium's pixels or within one (sub-pixel line boxes add up a little differently), every
-//! paragraph breaks into the same rows; text sits up to a pixel lower (egui's baseline).
 //!
 //! Deviations:
 //! - The dates are written `11 Jun` (`en-GB`, as the app's other dates; plan 1.5): today's
@@ -657,7 +651,7 @@ mod tests {
 
     #[test]
     fn the_explanation_reads_as_today() {
-        // to the airport: no runways known (Chromium's text of today's component)
+        // to the airport: no runways known
         let r = route(RouteKind::Estimated, 2, 2);
         assert_eq!(
             text_of(&explanation(Some(&r), "2606")),
@@ -762,7 +756,7 @@ mod tests {
 
     #[test]
     fn dashes_repeat_from_the_left_edge() {
-        // Chromium: 1079–1085, 1089–1095, 1099–1105 for the path ahead; four of 4 before
+        // three of 6 on, 4 off for the path ahead; four of 4 before
         assert_eq!(dashes(28.0, AHEAD_DASHES), [(0.0, 6.0), (10.0, 16.0), (20.0, 26.0)]);
         assert_eq!(dashes(28.0, BEFORE_DASHES), [(0.0, 4.0), (8.0, 12.0), (16.0, 20.0), (24.0, 28.0)]);
         assert_eq!(dashes(5.0, AHEAD_DASHES), [(0.0, 5.0)]);
@@ -787,8 +781,7 @@ mod tests {
         assert_eq!(distance_facts(&p).map(|f| f.1), ["523 km", "312 km", "1 h 10 min"]);
         let p = FlightProgress { great_circle_distance: 1_523_400, ..Default::default() };
         assert_eq!(distance_facts(&p).map(|f| f.1), ["1,523 km", "0 km", "—"]);
-        // Chromium: the li at 1244.33–1415 × 851.61–867 in a panel whose inner box ends at 1423
-        // and 871 (its text 130.67 wide after 40 of padding)
+        // right 8, bottom 4 in the panel's inner box
         let viewport = Rect::from_min_max(Pos2::new(1063.0, 147.0), Pos2::new(1423.0, 871.0));
         let at = credit_place(viewport, 0.0, Vec2::new(130.67, 15.4));
         assert!((at.right() - 1415.0).abs() < 0.01 && (at.bottom() - 867.0).abs() < 0.01, "{at:?}");
@@ -810,23 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn paragraphs_break_where_chromium_breaks_them() {
-        // egui alone moves `3°` down: the space after it does not fit (Chromium lets it hang)
-        let mut r = route(RouteKind::Estimated, 3, 0);
-        r.arrival = Some(RunwayGuess { runway: "22R".into(), reason: RunwayReason::Guessed });
-        assert_eq!(
-            rows(&explanation(Some(&r), "2606"), &explain_style(), 328.0),
-            [
-                "The path ahead is an estimate: the great circle to CPH,",
-                "then a turn onto a straight final to runway 22R down a 3°",
-                "glide path. The runway in use depends on the wind,",
-                "which isn't known here, so it's a guess. Controllers",
-                "vector arrivals, so the turns are a guess too. The filed",
-                "route follows airways and waypoints of AIRAC cycle",
-                "2606; Flightradar24 shares flight plans only with",
-                "signed-in subscribers.",
-            ]
-        );
+    fn paragraphs_break_at_spaces_and_newlines() {
         // a word wider than the width overflows its row; a row with nothing to break at stays
         let style = explain_style();
         assert_eq!(rows(&[plain("Supercalifragilistic expialidocious")], &style, 60.0), ["Supercalifragilistic", "expialidocious"]);

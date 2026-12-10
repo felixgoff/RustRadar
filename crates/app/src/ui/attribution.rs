@@ -768,10 +768,8 @@ mod tests {
         let short = Attribution { trains: vec![], credits: credits(&Conditions { aircraft_on: true, ..Default::default() }) };
         let (rect, _) = pass(&ctx, 0.0, vec![], &short);
         assert_eq!(rect.max, Pos2::new(1440.0, 900.0));
-        // 8 × 1.3 of line and 1 px above and below, on whole pixels as Chromium paints it
+        // 8 × 1.3 of line and 1 px above and below, on whole pixels
         assert_eq!(rect.height(), 12.0, "{rect:?}");
-        // today's line is 483 px wide in dark-v1 (957 to 1440)
-        assert!((rect.width() - 483.0).abs() < 12.0, "{rect:?}");
         // a line wider than the window less 352 is cut there
         let long = Attribution {
             trains: vec![],

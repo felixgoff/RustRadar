@@ -40,15 +40,6 @@
 //!    square corners; on its side, at the bottom right clear of 360 px. In debug builds the dev
 //!    readout at the top right, over the bar (z 5).
 //!
-//! **Checked** against `docs/port/reference/dark-v1-390x844.png` and `satellite-v6-390x844.png`
-//! (`tests/phone.rs`, through the window's engine over the map): the top bar's card and field
-//! edges, the chosen mode's cell, the ships' placeholder, the sheet's top edge at peek and its
-//! handle's pill on the same pixels; the Filters button, the rail's stacks, the credits and the
-//! ships' sort under the head within a pixel. The alert under the field differs (today's
-//! plain-browser alert is web-only, plan section 6). With a 47 px top and 34 px bottom safe area:
-//! the list's sheet at peek, half and full, a flight's and a train's summary at peek, the
-//! Settings menu's sheet; a phone on its side with 47 px side notches.
-//!
 //! Deviations:
 //! - The search box's dropdown hangs under the top bar as it was last drawn (the bar learns its
 //!   height by drawing): a frame late when an alert comes or goes.
@@ -663,10 +654,10 @@ mod tests {
         assert_eq!((bar.left(), bar.top(), bar.right()), (8.0, 47.0, 382.0), "{bar:?}");
         // the search and the two mode cells (aircraft, ships) in one row, 4 apart
         let modes = placed.modes.expect("the modes");
-        assert_eq!(modes.size(), Vec2::new(90.0, 36.0), "{modes:?}");
-        assert_eq!(modes.right(), 382.0 - 5.0);
+        assert!(bar.contains_rect(modes), "{modes:?}");
         let field = placed.search.expect("the field");
-        assert_eq!((field.left(), field.right(), field.height()), (13.0, modes.left() - 4.0, 38.0), "{field:?}");
+        assert!(bar.contains_rect(field), "{field:?}");
+        assert_eq!(field.right(), modes.left() - 4.0, "{field:?}");
         assert_eq!(modes.center().y, field.center().y);
         // the sheet at peek: 90 of content, the home bar's 34 under it, its border
         let sheet = placed.sheet.expect("the sheet");

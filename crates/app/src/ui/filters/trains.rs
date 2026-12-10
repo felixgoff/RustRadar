@@ -24,16 +24,10 @@
 //! close button is `Action::Open(Open::Filters, false)`. The train state sends the operators left
 //! out to the backend (`hideTrainOperators`) at its next poll.
 //!
-//! **Checked** against Chromium's layout of today's component, server-rendered by Svelte with the
-//! same props and laid out with app.css at 1440 × 900 (a kind and an operator left out, one no
-//! longer running, an unknown operator; `tests/train_ui.rs`): every box, rule, chip, swatch,
-//! switch and button lands on Chromium's pixels or within one; text stands on Chromium's
-//! baselines (`ui::text`'s hook, F1).
-//!
 //! The card's content ends on a whole pixel below the height the sidebar solves (at most a pixel
 //! further): egui's debug builds mark a fractional edge in orange.
 //!
-//! The count's `tabular-nums` is Overpass's tabular figures (`ui::text::tabular`, F1).
+//! The count's `tabular-nums` is Overpass's tabular figures (`ui::text::tabular`).
 
 use egui::{Color32, Frame, Id, Margin, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2};
 use rustradar_core::model::{Train, TrainKind, TrainSource};
@@ -327,7 +321,7 @@ mod tests {
             pass(&ctx, &s, time, Vec::new());
         }
         let card = ctx.memory(|m| m.area_rect(Id::unique(("rustradar::sidebar", "filters")))).expect("the filter panel");
-        // Chromium: the first chip (High-speed) at 16 + 1 in, 94.8 under the card's top
+        // the first chip (High-speed): 16 + 1 in, 94.8 under the card's top
         let chip = Pos2::new(card.left() + 17.0 + 40.0, card.top() + 94.8 + 13.0);
         let actions = click(&ctx, &s, chip, 4.0);
         assert_eq!(actions, [Action::SetTrainFilters]);

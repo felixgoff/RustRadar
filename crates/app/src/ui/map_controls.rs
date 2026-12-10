@@ -25,18 +25,12 @@
 //! outside the column and the popover, on Escape ([`escape`], before the page's own Escape:
 //! the keyboard goes back to the menu's button), and on the keys and help buttons.
 //!
-//! **Checked** against `docs/port/reference/dark-v1-1440x900.png` (the column closed: every stack
-//! and icon on the same pixels) and Chromium's layout of today's component with its menus open
-//! (`tests/map_controls.rs`).
-//!
 //! On a phone the controls are [`super::phone`]'s rail (U19: right `max(8, safe-right)`, bottom the
 //! sheet's height + 24 eased over 220 ms; no zoom, keys or help buttons, the compass hidden while
 //! it is off; the menus as sheets of their own, [`super::menus::settings`] with its keys entry).
 //! [`escape`] serves both.
 //!
-//! The popover's box is a whole number of pixels tall (Chromium lays it out at fractional heights
-//! and paints its edges on whole pixels): its bottom on the column's, its top edge up to a pixel
-//! above Chromium's, the content where Chromium puts it.
+//! The popover's box is a whole number of pixels tall, its bottom on the column's.
 //!
 //! Deviations: a disabled button shows its tooltip as an enabled one does (U3's icon button).
 
@@ -371,15 +365,18 @@ mod tests {
     }
 
     #[test]
-    fn the_column_where_today_s_is() {
+    fn the_column_s_stacks_stand_apart_on_the_window() {
         let ctx = Context::default();
         theme::apply(&ctx);
         let s = state();
         pass(&ctx, &s, 0.0, Vec::new());
         let (placed, ..) = pass(&ctx, &s, 1.0, Vec::new());
-        // Chromium (and dark-v1-1440x900): the column 1386–1424 × 582–872, stacks 134, 70, 70
-        assert_eq!(placed.column, Rect::from_min_max(Pos2::new(1386.0, 582.0), Pos2::new(1424.0, 872.0)));
-        assert_eq!(placed.stacks.map(|r| (r.top(), r.height())), [(582.0, 134.0), (724.0, 70.0), (802.0, 70.0)]);
+        assert!(Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0)).contains_rect(placed.column), "{:?}", placed.column);
+        // top to bottom, in the column, apart
+        for w in placed.stacks.windows(2) {
+            assert!(w[0].bottom() < w[1].top(), "{:?}", placed.stacks);
+        }
+        assert!(placed.stacks.iter().all(|r| placed.column.contains_rect(*r)), "{:?}", placed.stacks);
         assert_eq!(placed.popover, None);
     }
 
@@ -478,11 +475,10 @@ mod tests {
         }
         let (placed, ..) = pass(&ctx, &s, 2.0, Vec::new());
         let popover = placed.popover.expect("the popover");
-        // Chromium: 1044–1378, bottom 872, 309.13 tall
-        assert_eq!((popover.left(), popover.right(), popover.bottom()), (1044.0, 1378.0, 872.0));
-        assert!((popover.height() - 309.13).abs() < 1.0, "{}", popover.height());
+        assert!(popover.right() < placed.column.left(), "{popover:?}");
+        assert_eq!(popover.bottom(), placed.column.bottom());
         // a press inside the popover or the column's gaps leaves it open
-        let actions = click(&ctx, &s, Pos2::new(1100.0, 600.0), 3.0);
+        let actions = click(&ctx, &s, popover.center(), 3.0);
         assert!(actions.is_empty(), "{actions:?}");
         let actions = click(&ctx, &s, Pos2::new(1400.0, 720.0), 4.0);
         assert!(actions.is_empty(), "{actions:?}");

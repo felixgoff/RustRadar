@@ -43,17 +43,9 @@
 //!    `· your time` without the zone; 11 px `--text-3`) once a board has loaded, and Show on map
 //!    (`LocateFixed`; disabled until the airport is known) flying there at zoom 11.
 //!
-//! Positions follow Chromium's layout of today's markup with the app's CSS (checked against a
-//! headless Chromium render of the component with the test's fixture, `tests/airport_panel.rs`):
-//! the panel's box, the strip, the tabs, every row's rectangle (within 0.15 px), the footer and
-//! the buttons land on Chromium's pixels, and each line of text within 1 px across and down. A
-//! line can sit 1 px (once 2 px) lower or higher than Chromium's where its line box's top falls
-//! at another fraction of a pixel: egui rounds a galley's top to the pixel grid, Chromium the
-//! baseline. Overpass Mono at 11 px rasterises 1 px shorter than Chromium's hinted glyphs.
-//!
 //! Deviations: the name's tooltip covers its whole strip cell (today the name's line alone, as
 //! [`panel::strip`] gives cells their tooltip); the board's scroll bar floats over its right edge
-//! (Chromium's overlay bar in the reference pictures, as the other panels); in the phone's bottom
+//! (as the other panels'); in the phone's bottom
 //! sheet (U19) the strip, the tabs and the footer are marked for its peek detent and the board
 //! fills the rest; the panel's `aria-label` is not set (egui's panels
 //! carry no landmark).
@@ -303,8 +295,8 @@ fn extra_rows(ctx: &egui::Context, extra: &str, width: f32) -> usize {
 }
 
 /// `text` in the data face wrapped within `width`, each `·` Overpass Mono's own: `--font-data`
-/// has no Middle Dot face, so today a dot there takes a full mono advance (Chromium: 6.67 px at
-/// 11 px, as any other character), not the UI face's narrow one [`text::append`] gives.
+/// has no Middle Dot face, so today a dot there takes a full mono advance (6.67 px at 11 px,
+/// as any other character), not the UI face's narrow one [`text::append`] gives.
 pub fn data_job(text: &str, style: &Style, width: f32) -> LayoutJob {
     let mut job = LayoutJob { wrap: TextWrapping::wrap_at_width(width.max(0.0)), break_on_newline: true, ..Default::default() };
     job.append(text, 0.0, style.format());
@@ -319,8 +311,7 @@ fn status_width(ctx: &egui::Context, r: &BoardRow) -> f32 {
     dot + text
 }
 
-/// The distance from a galley's top to its first row's baseline (Chromium's, as `ui::text`'s hook
-/// draws it).
+/// The distance from a galley's top to its first row's baseline.
 fn baseline(galley: &egui::Galley) -> f32 {
     text::row_baseline(galley, 0)
 }

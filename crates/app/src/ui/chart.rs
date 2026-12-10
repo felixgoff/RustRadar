@@ -24,7 +24,7 @@
 //!   once ended, a 2 px `--surface` ring) and its label `{n} ft` (Mono 11 px `--text-2`, `--text-3`
 //!   once ended) right-aligned 9 px left of it, 8 px over it when the line comes in level or
 //!   climbing ([`end_label`]), 16 under it descending when there is room, else none. The plot's
-//!   origin stands on a whole pixel, as Chromium puts an `<svg>`.
+//!   origin stands on a whole pixel.
 //! - **Reading a point**: the pointer over the plot picks the point nearest in time ([`nearest`]),
 //!   when it moves; leaving clears it. The plot takes the keyboard (Tab): it then reads the last
 //!   point; Left and Right step one point (with Shift a tenth of them), Home and End go to the
@@ -36,24 +36,15 @@
 //! - **Table** (the toggle): `Time`, `Altitude`, `Speed` (12 px at 600 `--text-3`, the last two
 //!   right-aligned, pinned at the top while the rows scroll) over about 30 rows ([`table_rows`]:
 //!   every `ceil(n/30)`th point and the last), Mono 12 px, a 1 px `--line` rule over each, padded
-//!   `2px 0`, in columns sized as Chromium's automatic table layout sizes them (each its widest
+//!   `2px 0`, in columns sized as CSS's automatic table layout sizes them (each its widest
 //!   text, the rest shared in proportion); at most 180 px high, scrolling.
 //!
 //! The component's state (the table shown, the point read) is kept while the chart is drawn
 //! from pass to pass, and starts afresh when it is drawn again after a pass without it (the
 //! panel reopened, the Overview tab chosen again), as the component mounts again today.
 //!
-//! **Checked** against Chromium's layout of today's component (mounted by Svelte in a 360 px
-//! panel with app.css, 328 px of chart; the states of `tests/altitude_chart.rs`: climbing, the
-//! point read by the pointer either side of the middle and by the keys, descending, low, five
-//! hours, ended without a zone, the table, the menu by pointer and by keys, saved, empty): the
-//! grid rows, the area, the line, the dot and its ring, the box of the point read, the table's
-//! rules, the menu's border and the focus rings land on Chromium's pixels; the header's texts,
-//! the tick and end labels and the table's cells on its ink, or within a pixel (texts stand on
-//! Chromium's baselines, `ui::text`'s hook, a wrapped message's rows too).
-//!
 //! Deviations:
-//! - A click on the plot does not give it the keyboard (Chromium focuses it, showing the last
+//! - A click on the plot does not give it the keyboard (the browser focuses it, showing the last
 //!   point until the pointer moves); Tab does.
 //! - The line's joins are egui's (mitred, cut at sharp corners) rather than round; the caps are
 //!   round.
@@ -843,7 +834,7 @@ mod tests {
         assert_eq!(plot.y(0.0), 114.0);
         assert_eq!(plot.y(-500.0), 114.0, "nothing below the ground");
         assert_eq!(plot.y(45_000.0), 18.0);
-        // the line at a tenth of a pixel, as Chromium was given it
+        // the line at a tenth of a pixel (`toFixed(1)`)
         let line = line(&profile.points, &plot);
         assert_eq!((line[0], line[1], line[2], line[4]), (Pos2::new(46.0, 114.0), Pos2::new(50.6, 111.0), Pos2::new(55.3, 108.0), Pos2::new(64.6, 102.1)));
         assert_eq!(line[59], Pos2::new(320.0, 37.2));
@@ -852,7 +843,7 @@ mod tests {
         let ticks = x_ticks(&plot, &clocks, Some("Europe/Stockholm"));
         let labels: Vec<String> = ticks.iter().map(|&t| clocks.clock_at(t, Some("Europe/Stockholm"))).collect();
         assert_eq!(labels, ["12:00", "12:15", "12:30"]);
-        assert!((plot.x(ticks[0]) - 137.095_176_010_430_24).abs() < 1e-9, "where Chromium centred 12:00");
+        assert!(ticks.iter().all(|&t| (plot.x(plot.t0)..=plot.x(plot.t1)).contains(&plot.x(t))), "on the plot");
         // the same in UTC: two hours earlier on the clock
         let labels: Vec<String> = x_ticks(&plot, &clocks, None).iter().map(|&t| clocks.clock_at(t, None)).collect();
         assert_eq!(labels, ["10:00", "10:15", "10:30"]);

@@ -53,12 +53,6 @@
 //!    ([`Action::ToggleFollow`], pressed while the camera follows the ship) and `VesselFinder`
 //!    with `ExternalLink` after it, opening the ship's page.
 //!
-//! **Checked** against Chromium's layout of today's component, server-rendered by Svelte with the
-//! same props and laid out with app.css at 1440 × 900 (`tests/ship_ui.rs`: the full card with its
-//! photo, a free-text destination with a passed ETA, an alarming status, SAR, satellite AIS and a
-//! stale report, loading, the error): every part's box, rule, badge, skeleton and button lands on
-//! Chromium's pixels or within one; text stands on Chromium's baselines (`ui::text`'s hook, F1).
-//!
 //! Deviations:
 //! - The photo loads through egui's image loaders ([`super::panel::remote`]): `crate::images`
 //!   (U18) from the network, or from the `--fixture` folder's files (F2; a shot never asks the

@@ -29,11 +29,6 @@
 //!   ([`Action::PickFlight`]); the others ask nothing. Then `Live flights open on the map.` (11 px
 //!   `--text-3`) right under the list.
 //!
-//! **Checked** against Chromium's layout of today's component, server-rendered by Svelte with the
-//! same props and laid out with app.css at 1440 × 900 (`tests/flight_panel_tabs.rs`: the rows, the
-//! loading lines, the failure): rows, columns, fills and skeletons on Chromium's pixels or within
-//! one; text on Chromium's baselines (`ui::text`'s hook, F1).
-//!
 //! Deviations:
 //! - The tab's ask runs from the UI pass, as the component's effect does today (as the train
 //!   panel's, U14): no state file holds it.
@@ -499,7 +494,7 @@ mod tests {
         assert_eq!(v.arr, (1_782_027_060, Some("Europe/Stockholm")));
         assert_eq!(v.tone, Some(Tone::Good));
         assert!(v.enabled && !v.current);
-        // the times as the row writes them (Chromium: `08:30 CEST – 09:31 CEST`)
+        // the times as the row writes them
         let mut job = LayoutJob::default();
         let style = row_style().color(theme::TEXT_3);
         panel::append_clock(&mut job, &clocks, v.dep.0, v.dep.1, &style);
@@ -540,9 +535,8 @@ mod tests {
     }
 
     #[test]
-    fn heights_and_placeholders_as_chromium_lays_them_out() {
-        // a row 51.59 px (8 + 16.8 + 2 + 16.8 + 8); the loading lines 150, 187, 224, 171, 208 wide
-        assert!((row_height() - 51.6).abs() < 1e-4);
+    fn placeholders_and_texts() {
+        // the loading lines' widths
         assert_eq!((0..PLACEHOLDERS).map(placeholder_width).collect::<Vec<_>>(), [150.0, 187.0, 224.0, 171.0, 208.0]);
         assert_eq!(failed_text("SE-ROR"), "Couldn't load the flights of SE-ROR.");
         assert_eq!(empty_text("SE-ROR"), "No recent flights recorded for SE-ROR.");

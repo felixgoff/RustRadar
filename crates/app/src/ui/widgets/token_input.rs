@@ -8,7 +8,7 @@
 //!   focused, 150 ms), radius 4, `--ink`. CSS's `min-height: 34px` is the content box, so an
 //!   empty field is 42 px tall. The input grows into the rest of its line and wraps onto a line
 //!   of its own when fewer than 84 px are left (its `min-width: 80px` plus the 2 px side padding
-//!   Chromium gives an input); it is 28 px tall (26 and 1 px above and below), 13 px text.
+//!   a browser gives an input); it is 28 px tall (26 and 1 px above and below), 13 px text.
 //! - **Chip**: 24 px tall, padding-left 8, radius 4, `--amber-soft`, 12 px at 600 in `--amber`,
 //!   the text cut at 150 px with an ellipsis (its tooltip the whole text), then 2 px and a 22 × 22
 //!   remove button with `X` 12/2 (`--amber-soft` under the pointer).
@@ -46,7 +46,7 @@ pub const GAP: f32 = theme::SPACE_1;
 pub const PAD: Vec2 = Vec2::new(theme::SPACE_2, 3.0);
 /// The field's minimum content height.
 pub const MIN_CONTENT: f32 = 34.0;
-/// The input's outer minimum width and height (Chromium's `padding: 1px 2px` round it).
+/// The input's outer minimum width and height (a native input's `padding: 1px 2px` round it).
 pub const INPUT_MIN_WIDTH: f32 = 80.0 + 2.0 * INPUT_PAD.x;
 pub const INPUT_HEIGHT: f32 = 26.0 + 2.0 * INPUT_PAD.y;
 pub const INPUT_PAD: Vec2 = text_field::NATIVE_PADDING;
@@ -468,7 +468,7 @@ fn paint_row(ui: &Ui, row: Rect, s: &Suggestion) {
     }
 }
 
-/// A galley's first baseline from its top (Chromium's, as `ui::text`'s hook draws it).
+/// A galley's first baseline from its top.
 fn baseline(galley: &Galley) -> f32 {
     text::row_baseline(galley, 0)
 }
@@ -579,14 +579,14 @@ mod tests {
 
     #[test]
     fn chips_and_the_input_wrap_as_flexbox_does() {
-        // today's Airlines field (Chromium): 268 px of content, chips 143.98 and 182 wide
+        // an Airlines field: 268 px of content, chips 143.98 and 182 wide
         let sizes = [Vec2::new(143.98, 24.0), Vec2::new(182.0, 24.0), Vec2::new(INPUT_MIN_WIDTH, INPUT_HEIGHT)];
         let (rects, height) = flow(&sizes, 268.0, GAP, MIN_CONTENT);
         assert_eq!(rects[0].min, Pos2::new(0.0, 0.0));
         assert_eq!(rects[1].min, Pos2::new(0.0, 28.0), "the second chip does not fit beside the first");
         // 82 px left beside the second chip, less than the input's 84: a line of its own
         assert_eq!(rects[2], Rect::from_min_size(Pos2::new(0.0, 56.0), Vec2::new(268.0, 28.0)));
-        assert_eq!(height, 84.0, "Chromium: a 92 px field");
+        assert_eq!(height, 84.0, "a 92 px field with its padding");
         // an empty field: the input alone, centred in the 34 px minimum
         let (rects, height) = flow(&[Vec2::new(INPUT_MIN_WIDTH, INPUT_HEIGHT)], 268.0, GAP, MIN_CONTENT);
         assert_eq!(height, 34.0);

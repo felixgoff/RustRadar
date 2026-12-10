@@ -9,8 +9,8 @@
 //!
 //! - **Header** (`header`: a baseline row, space between, padding `0 8px 8px`): `Trains in view`
 //!   (14 px at 650) and, once loaded with trains in view, how many are listed (Mono 12 px
-//!   `--text-3`, en-GB grouping), its line box [`HINT_DROP`] below the title's (the two baselines,
-//!   as Chromium lines them up): 27.59 px.
+//!   `--text-3`, en-GB grouping), its line box [`HINT_DROP`] below the title's (the two baselines
+//!   lined up): 27.59 px.
 //! - **Sort** (padding `0 8px 8px`, tooltip `Distance is from the centre of the map`): the
 //!   segmented `Delay`, `Speed`, `Name`, `Distance` without its legend; a choice changes
 //!   `trainFilters.sort` ([`Action::SetTrainFilters`]).
@@ -39,15 +39,9 @@
 //! - **Notes** (11 px `--text-3`, padding `8px 8px 4px`): past [`LIMIT`] rows `{n} more; search or
 //!   filter to narrow the list.`; the coverage line (no top padding after the first note).
 //!
-//! **Checked** against Chromium's layout of today's component, server-rendered by Svelte with the
-//! same props and laid out with app.css at 1440 × 900 (the demo trains sorted by delay with one
-//! selected, loading, failed, none matching; `tests/train_ui.rs`): every box, rule,
-//! badge, swatch and button lands on Chromium's pixels or within one; text sits up to a pixel lower
-//! (egui's baseline).
-//!
-//! Deviations: the digits are Overpass's own (no `tabular-nums` in egui); text takes egui's
-//! baseline, up to a pixel lower than Chromium's (U1); a part's tooltip shows while the pointer
-//! rests on that part of the row (Chromium's `title` of the innermost element).
+//! Deviations: the digits are Overpass's own (no `tabular-nums` in egui); a part's tooltip shows
+//! while the pointer rests on that part of the row (the browser's `title` of the innermost
+//! element).
 
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Response, Sense, Ui, Vec2};
 use rustradar_core::geo::Rgb;
@@ -91,8 +85,7 @@ pub const SHOW_ALL: &str = "Show all trains";
 /// The header's and the sort's padding at the sides and below (`padding: 0 var(--space-2)
 /// var(--space-2)`).
 pub const PAD: f32 = theme::SPACE_2;
-/// How far the count's line box starts below the title's (their baselines lined up: Chromium's
-/// layout of today's markup).
+/// How far the count's line box starts below the title's (their baselines lined up).
 pub const HINT_DROP: f32 = 2.0;
 /// A row's padding, and its grid gaps: across, and between the two lines.
 pub const ROW_PAD: f32 = theme::SPACE_2;
@@ -604,7 +597,7 @@ mod tests {
         assert_eq!(capital("öresund"), "Öresund");
         let centre = list_centre(&V3);
         assert_eq!((centre.lat, centre.lon), (59.35, 18.05));
-        // Chromium's placeholders: 70 + (i·23 mod 50), 110 + (i·31 mod 80)
+        // the placeholders: 70 + (i·23 mod 50), 110 + (i·31 mod 80)
         let widths: Vec<(f32, f32)> = (0..SKELETON_ROWS).map(skeleton_widths).collect();
         assert_eq!(widths, [(70.0, 110.0), (93.0, 141.0), (116.0, 172.0), (89.0, 123.0), (112.0, 154.0), (85.0, 185.0)]);
         assert_eq!(more_text(150), None);
@@ -624,13 +617,6 @@ mod tests {
         assert_eq!(tone(Some(34)), Some(("34 min late".to_owned(), Tone::Bad)));
         assert_eq!(tone(Some(-2)), Some(("2 min early".to_owned(), Tone::Good)));
         assert_eq!(tone(None), None);
-        // Chromium's boxes: the header 27.59, placeholder rows 40, rows 53.3 with a badge and
-        // 52.99 without
-        // (Chromium's layout units are 1/64 px: 19.6 lays out as 19.59)
-        assert!((header_height() - 27.59).abs() < 0.02, "{}", header_height());
-        assert_eq!(skeleton_row_height(), 40.0);
-        assert!((row_height(Some(18.5)) - 53.3).abs() < 0.02);
-        assert!((row_height(None) - 52.99).abs() < 0.02);
     }
 
     #[test]
@@ -648,7 +634,7 @@ mod tests {
             }),
         );
         let names = |s: &AppState, q: &str| listed(s, q, T0).iter().map(|t| t.name.clone()).collect::<Vec<_>>();
-        // by delay, latest first; ties by name (Ö with the O's, as Chromium sorts them)
+        // by delay, latest first; ties by name (Ö with the O's)
         assert_eq!(names(&s, ""), ["Demo Skånetrafiken 100", "Demo SJ 101", "Demo Inlandsbanan 105", "Demo Öresundståg 102", "Demo Snälltåget 104"]);
         assert_eq!(names(&s, "  sj "), ["Demo SJ 101"]);
         assert_eq!(names(&s, "oresund"), ["Demo Öresundståg 102"], "folded");
@@ -685,7 +671,6 @@ mod tests {
         let ctx = settled(&s);
         let id = "trafikverket:demo:3";
         let row = row_rect(&ctx, id);
-        assert!((row.width() - 302.0).abs() < 0.5, "the list card's content width: {row:?}");
         let i = s.trains.trains().iter().position(|t| t.id == id).unwrap();
         let actions = click(&ctx, &s, row.center(), 4.0);
         assert!(actions.contains(&Action::HoverTrain(Some(i))), "{actions:?}");

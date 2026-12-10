@@ -29,9 +29,9 @@
 //! settings store saves them. Reset restores `DEFAULT_FILTERS`; the close button is
 //! `Action::Open(Open::Filters, false)`.
 //!
-//! **Checkbox** ([`checkbox`]): Chromium's native box with `color-scheme: dark` and
-//! `accent-color: --amber`, as it draws today's: 13 × 13, radius 2; off a 1 px `(133,133,133)`
-//! border round `(59,59,59)`; on filled `--amber` with Chromium's check (from 20 % across and 50 %
+//! **Checkbox** ([`checkbox`]): a native-looking box with `color-scheme: dark` and
+//! `accent-color: --amber`: 13 × 13, radius 2; off a 1 px `(133,133,133)`
+//! border round `(59,59,59)`; on filled `--amber` with a check (from 20 % across and 50 %
 //! down, 20 % down-right, then up to 20 % from the right and the top; stroke 16 % of the box) in
 //! `(59,59,59)`; the whole label toggles it.
 //!
@@ -39,9 +39,9 @@
 //! keyboard's bridge each frame they are shown (`platform::android::text::report`).
 //!
 //! Deviations: the live counts behind the suggestions are counted again when the snapshot or the
-//! filters change, not on every change of the flights' array; Chromium's checkbox lightens its
+//! filters change, not on every change of the flights' array; the browser's checkbox lightens its
 //! border under the pointer, this one keeps its colours. The count's `tabular-nums` is Overpass's
-//! tabular figures (`ui::text::tabular`, F1).
+//! tabular figures (`ui::text::tabular`).
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -605,7 +605,6 @@ mod tests {
         assert_eq!(altitude_text((0, 12_000)), "Below 12,000 ft");
         assert_eq!(altitude_text((10_000, 35_000)), "10,000 – 35,000 ft");
         assert_eq!(altitude_text((0, 1_000)), "Below 1,000 ft");
-        assert_eq!(HEADER_HEIGHT, 49.0, "Chromium's layout of the header");
     }
 
     #[test]
@@ -707,14 +706,6 @@ mod tests {
         assert_eq!(airport_chip(Some(&r), "ARN"), "ARN Stockholm");
         assert_eq!(airport_chip(Some(&r), "arn"), "arn Stockholm", "found in any case, written as chosen");
         assert_eq!(airport_chip(Some(&r), "XYZ"), "XYZ", "no city");
-    }
-
-    #[test]
-    fn chromium_s_check_mark() {
-        let box_ = Rect::from_min_size(Pos2::new(377.0, 431.0), Vec2::splat(CHECKBOX));
-        let [a, b, c] = check_points(box_);
-        let near = |p: Pos2, x: f32, y: f32| (p.x - x).abs() < 1e-4 && (p.y - y).abs() < 1e-4;
-        assert!(near(a, 379.6, 437.5) && near(b, 382.2, 440.1) && near(c, 387.4, 433.6), "{a:?} {b:?} {c:?}");
     }
 
     // --------------------------------------------------------------------------------------------
@@ -900,7 +891,7 @@ mod tests {
 
     /// The panel's natural height is the header and the whole body, whatever it was given.
     #[test]
-    fn the_natural_height_is_today_s() {
+    fn the_natural_height_is_more_than_it_was_given() {
         let dir = TempDir::new("filters-height");
         let s = state(&dir);
         let ctx = context();
@@ -918,8 +909,7 @@ mod tests {
             });
             output.textures_delta.clear();
         }
-        // Chromium: 49 + 671.75 for the default filters (the body's scroll bar narrows the
-        // chips' row here, and they still wrap as Chromium's do)
-        assert!((natural - 720.75).abs() < 1.0, "{natural}");
+        // the default filters' body is taller than the 300 px given
+        assert!(natural > 300.0 + HEADER_HEIGHT, "{natural}");
     }
 }

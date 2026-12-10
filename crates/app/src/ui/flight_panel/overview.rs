@@ -64,8 +64,8 @@ const UNDERLINE_OFFSET: f32 = 3.0;
 const MEASURED_MARGIN: f32 = theme::SPACE_2;
 const MEASURED_PAD: f32 = theme::SPACE_4;
 const MEASURED_GAP: f32 = theme::SPACE_2;
-/// The link's baseline on the heading's: its 11 px line box 1 px under the 12 px one (Chromium's
-/// layout of today's markup), its icon 3 px after the text.
+/// The link's baseline on the heading's: its 11 px line box 1 px under the 12 px one, its icon
+/// 3 px after the text.
 const LINK_DROP: f32 = 1.0;
 const LINK_GAP: f32 = 3.0;
 const LINK_ICON: f32 = 11.0;

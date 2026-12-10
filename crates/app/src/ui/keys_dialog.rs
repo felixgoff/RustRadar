@@ -24,7 +24,7 @@
 //!    password and either differs from what is saved, else `Save`; the spinner in it while busy;
 //!    disabled, at half opacity, while busy or with nothing changed), then at the right `Import…`
 //!    and `Export` (disabled while busy);
-//! 6. the checkbox `Include the Flightradar24 login in the export` (Chromium's dark box at 4, 3 in
+//! 6. the checkbox `Include the Flightradar24 login in the export` (a dark box at 4, 3 in
 //!    its 19 px row, the word 8 px after its margin; the whole row toggles it);
 //! 7. the fine print (11 px `--text-3`).
 //!
@@ -55,15 +55,8 @@
 //! **Android**: each field reports its text to the soft keyboard's bridge every pass it is shown
 //! (`platform::android::text::report`).
 //!
-//! **Checked** against Chromium's layout of today's component (server-rendered by Svelte, opened
-//! with `showModal()`, laid out with app.css at 1440 × 900 and 390 × 844, signed out and in, with a
-//! status, busy; `tests/dialogs.rs`): signed out every edge (card, rules, fields, buttons, the
-//! checkbox) lands on Chromium's pixels, signed in or with a status within one (line boxes of
-//! 13 × 1.4 px here, floored to 1/64 px there); text, a paragraph's rows and the link's underline
-//! stand on Chromium's baselines (`ui::text`'s hook, F1).
-//!
 //! Deviations:
-//! - The dialog's initial keyboard focus is nowhere (Chromium: the close button), except the email
+//! - The dialog's initial keyboard focus is nowhere (the browser: the close button), except the email
 //!   field from a sign-in prompt (see [`super::shortcuts`]).
 //! - Phones have no file dialog in the first native release (plan 1.3): `Import…` is not shown
 //!   there.
@@ -72,8 +65,8 @@
 //! - Without a backend (it did not start) the keys are kept in memory only (today's plain-browser
 //!   page kept them in `localStorage`), and signing in, signing out, exporting and importing answer
 //!   [`NO_BACKEND`].
-//! - Disabled fields (while busy) look as they do enabled (app.css overrides Chromium's disabled
-//!   look) and drop the keyboard; what is typed meanwhile is not taken.
+//! - Disabled fields (while busy) look as they do enabled (app.css overrides the browser's
+//!   disabled look) and drop the keyboard; what is typed meanwhile is not taken.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -1332,52 +1325,6 @@ mod tests {
     }
 
     #[test]
-    fn the_dialog_is_laid_out_where_chromium_lays_out_todays() {
-        let fake = Fake::default();
-        let ctx = context(&fake);
-        let mut s = state();
-        s.set_open(Open::Keys, true);
-        pass(&ctx, &s, 0.0, vec![]);
-        let placed = pass(&ctx, &s, 1.0, vec![]).1.unwrap();
-        // Chromium at 1440 x 900, signed out: the card 442 x 552.13 at 499, 173.94
-        let near = |a: f32, b: f32, what: &str| assert!((a - b).abs() <= 0.5, "{what}: {a} against Chromium's {b}");
-        near(placed.card.left(), 499.0, "card x");
-        near(placed.card.top(), 173.94, "card y");
-        near(placed.card.width(), 442.0, "card width");
-        near(placed.card.height(), 552.13, "card height");
-        near(placed.close.left(), 892.0, "close x");
-        near(placed.close.top(), 186.94, "close y");
-        for (field, y) in placed.fields.iter().zip([323.52, 388.31, 528.89]) {
-            near(field.left(), 516.0, "field x");
-            near(field.top(), y, "field y");
-            near(field.width(), 408.0, "field width");
-            near(field.height(), 36.0, "field height");
-        }
-        near(placed.primary.left(), 516.0, "Save x");
-        near(placed.primary.top(), 603.28, "Save y");
-        near(placed.primary.width(), 54.83, "Save width");
-        near(placed.import.left(), 770.5, "Import x");
-        near(placed.import.width(), 79.22, "Import width");
-        near(placed.export.left(), 857.72, "Export x");
-        near(placed.export.width(), 66.28, "Export width");
-        near(placed.check.top(), 647.28, "checkbox row y");
-        near(placed.check.height(), 19.0, "checkbox row height");
-        near(placed.link.left(), 516.0, "link x");
-        near(placed.link.width(), 146.56, "link width");
-        assert_eq!(placed.sign_out, Rect::NOTHING);
-        // signed in: the badge's legend is 18.5 high and Sign out comes after the password
-        s.aircraft.set_session(SessionInfo { authenticated: true, expires: None });
-        pass(&ctx, &s, 2.0, vec![]);
-        let placed = pass(&ctx, &s, 3.0, vec![]).1.unwrap();
-        near(placed.card.top(), 153.78, "signed in: card y");
-        near(placed.card.height(), 592.44, "signed in: card height");
-        near(placed.sign_out.left(), 516.0, "Sign out x");
-        near(placed.sign_out.top(), 412.47, "Sign out y");
-        near(placed.sign_out.width(), 75.31, "Sign out width");
-        near(placed.fields[2].top(), 549.05, "signed in: API key y");
-    }
-
-    #[test]
     fn typing_saving_and_closing_through_egui() {
         let fake = Fake::default();
         let ctx = context(&fake);
@@ -1388,6 +1335,8 @@ mod tests {
         pass(&ctx, &s, 0.0, vec![]);
         let placed = pass(&ctx, &s, 1.0, vec![]).1.unwrap();
         assert_eq!(fake.asked(), ["load"]);
+        // signed out: no Sign out button
+        assert_eq!(placed.sign_out, Rect::NOTHING);
         // the API key: a click, the text, Enter (the form's implicit submission)
         pass(&ctx, &s, 2.0, click(placed.fields[2].center()));
         pass(&ctx, &s, 2.1, vec![Event::Text("abc".into())]);

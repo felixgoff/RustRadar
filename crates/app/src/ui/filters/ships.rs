@@ -26,10 +26,6 @@
 //! `DEFAULT_SHIP_FILTERS` keeping the sort; the close button is `Action::Open(Open::Filters,
 //! false)`. The ship state filters the list the map draws again at its next poll.
 //!
-//! **Checked** against Chromium's layout of today's component with the same props
-//! (`tests/ship_ui.rs`): the header, the chips' rows, the movement group, the disabled size group
-//! and its hint, the switch land on Chromium's pixels or within one.
-//!
 //! The count's `tabular-nums` is Overpass's tabular figures (`ui::text::tabular`, F1).
 
 use egui::{Color32, Frame, Id, Margin, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2};

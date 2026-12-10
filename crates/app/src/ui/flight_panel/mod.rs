@@ -42,12 +42,6 @@
 //! report, sign-in, adsb.lol's measurements while recent, the camera's lock. What it asks goes
 //! back as [`Action`]s; links open through egui (`OpenUrl`).
 //!
-//! **Checked** against Chromium's layout of today's component, server-rendered by Svelte with the
-//! same props and laid out with app.css at 1440 × 900 (the loading, live, ended, diverted and
-//! from-board states of `tests/flight_panel.rs`): every part's box, rule, badge, button and icon
-//! lands on Chromium's pixels, or within one; text stands on Chromium's baselines (`ui::text`'s
-//! hook, F1).
-//!
 //! **For other items**: [`Parts`] is where U11 puts the Route, Aircraft and History tabs and U12
 //! the altitude chart with its export menu (each a [`Slot`] drawn from the [`View`] in the tab
 //! panel's width); [`super::panel`] holds the anatomy the train, ship and airport panels share.

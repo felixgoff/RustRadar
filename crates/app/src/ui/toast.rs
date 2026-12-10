@@ -42,12 +42,6 @@
 //! `Order::Middle` (under the dialog's backdrop, taking no input), still above the panels
 //! ([`order`]).
 //!
-//! **Checked** against Chromium's layout of today's markup (its template and scoped styles with
-//! app.css and the fonts, at 1440 × 900 and 390 × 844: the plain offer, Restarting…, a long error,
-//! Android's, the hover; `tests/toast.rs`).
-//!
-//! Deviations:
-//! - Text sits a pixel lower than Chromium's (egui's baseline, as everywhere in the app).
 //! - No `role="status"` live region: egui gives the toast's buttons to AccessKit, not the text.
 //! - With no updater installed the Restart button answers [`NO_UPDATER`]; the toast cannot show
 //!   then, as only the updater reports a version.
@@ -465,8 +459,8 @@ mod tests {
     use std::sync::mpsc;
 
     #[track_caller]
-    fn near(got: f32, chromium: f32, tolerance: f32) {
-        assert!((got - chromium).abs() <= tolerance, "{got}, Chromium {chromium}");
+    fn near(got: f32, want: f32, tolerance: f32) {
+        assert!((got - want).abs() <= tolerance, "{got}, want {want}");
     }
 
     #[test]
@@ -476,8 +470,8 @@ mod tests {
     }
 
     #[test]
-    fn an_overflowing_row_shrinks_the_text_and_the_close_button_as_chromium_does() {
-        // the long error at 1440 (max-content widths from Chromium, 368.796875 as an f32 holds it): text 292.641, close 25.391
+    fn an_overflowing_row_shrinks_the_text_and_the_close_button_as_css_does() {
+        // the long error at 1440 (max-content widths, 368.796875 as an f32 holds it): text 292.641, close 25.391
         let items = [FlexItem { base: 16.0, min: 16.0 }, FlexItem { base: 368.79688, min: 0.0 }, FlexItem { base: 69.96875, min: 69.96875 }, FlexItem { base: 32.0, min: 16.0 }];
         let w = flex_shrink(440.0, 36.0, &items);
         near(w[0], 16.0, 0.001);

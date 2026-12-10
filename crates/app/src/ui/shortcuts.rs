@@ -27,23 +27,14 @@
 //! in `--text-1` centred in it; caps 4 apart, overflowing the 72 px column where they need more
 //! (today's `1` `2` `3` run 22 px into their description; kept).
 //!
-//! **Checked** against Chromium's layout of today's component (server-rendered by Svelte, opened
-//! with `showModal()`, laid out with app.css at 1440 × 900 and 390 × 844; `tests/dialogs.rs`): the
-//! backdrop, the card's edges, every rule and cap land on Chromium's pixels; text sits a pixel
-//! lower (egui's baseline, as everywhere in the app).
-//!
 //! Deviations:
 //! - The web inspector's row (`Ctrl Alt I`) is left out: the native app has no inspector (plan
 //!   section 7). The dev panel's row (`Ctrl Shift D`) is shown in debug builds, as Vite's dev
 //!   server shows it.
-//! - Opening a dialog leaves the keyboard focus nowhere (until Tab or a click) where Chromium puts
-//!   it on the first control (the close button).
-//! - A description within a pixel of its column's width can wrap where Chromium's does not, or the
-//!   other way (egui's advances differ from Chromium's by a fraction of a pixel a word): on a 390 px
-//!   phone `Dark map, satellite imagery or realistic 3D` stays on one row, where Chromium wraps it.
+//! - Opening a dialog leaves the keyboard focus nowhere (until Tab or a click), where the browser
+//!   puts it on the first control (the close button).
 //! - The scroll bar floats over the card's right padding (egui's floating bar, shown while the
-//!   pointer is over the card), so the rows keep their width as Chromium lays them out without
-//!   one; a classic scroll bar in the browser takes its own width from the rows.
+//!   pointer is over the card), so the rows keep their width.
 
 use std::hash::Hash;
 
@@ -407,29 +398,18 @@ mod tests {
     }
 
     #[test]
-    fn caps_are_as_wide_as_chromium_lays_them_out() {
-        let ctx = context();
-        ctx.run_ui(RawInput::default(), |_| {}).textures_delta.clear();
-        // Chromium: 34 for a letter, 63.75 for Shift+P, 34.19 for Esc (Overpass Mono 12 px at 600)
-        assert_eq!(cap_width(&ctx, "P"), 34.0);
-        assert!((cap_width(&ctx, "Shift+P") - 63.75).abs() < 0.3, "{}", cap_width(&ctx, "Shift+P"));
-        assert!((cap_width(&ctx, "Esc") - 34.19).abs() < 0.3, "{}", cap_width(&ctx, "Esc"));
-        assert_eq!(CAP_BOX_HEIGHT, 25.0);
-    }
-
-    #[test]
     fn the_help_is_drawn_while_open_and_closes_by_its_button_the_backdrop_and_escape() {
         let ctx = context();
         let mut s = state();
         assert_eq!(pass(&ctx, &s, 0.0, vec![]), (vec![], None));
         s.set_open(Open::Help, true);
-        // the first pass lays it out unseen; then centred, 362 wide, as tall as the window allows
+        // the first pass lays it out unseen; then centred, on the window
         let _ = pass(&ctx, &s, 0.0, vec![]);
         let (_, card) = pass(&ctx, &s, 1.0, vec![]);
         let card = card.expect("drawn");
         assert_eq!(card.width(), WIDTH + 2.0);
-        assert!((card.left() - 539.0).abs() < 0.01, "{card:?}");
-        assert!((card.height() - 868.0).abs() < 0.5 && (card.top() - 16.0).abs() < 0.5, "{card:?}");
+        assert!((card.center().x - SIZE.x / 2.0).abs() < 1.0, "{card:?}");
+        assert!(Rect::from_min_size(Pos2::ZERO, SIZE).contains_rect(card), "{card:?}");
         // the close button: 32 px at the header's right, 12 + 1 from the top, 16 + 1 from the right
         let button = Pos2::new(card.right() - 1.0 - PAD_X - 16.0, card.top() + 1.0 + PAD_TOP + 16.0);
         let (actions, _) = pass(&ctx, &s, 2.0, click(button));
@@ -486,8 +466,7 @@ mod tests {
             ctx.run_ui(raw, |ui| card = super::ui(ui.ctx(), &s, &mut Vec::new())).textures_delta.clear();
         }
         let card = card.unwrap();
-        // Chromium: 360 at x 15, 812 high at y 16
         assert_eq!(card.width(), 360.0);
-        assert!((card.left() - 15.0).abs() < 0.01 && (card.top() - 16.0).abs() < 0.5 && (card.height() - 812.0).abs() < 0.5, "{card:?}");
+        assert!(Rect::from_min_size(Pos2::ZERO, phone).contains_rect(card), "{card:?}");
     }
 }

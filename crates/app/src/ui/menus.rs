@@ -34,11 +34,6 @@
 //!
 //! The rail map's choice shows whenever the rail map is on (`railMap && isTauri()`: the native app
 //! is the backend's own build).
-//!
-//! **Checked** against Chromium's layout of today's components, server-rendered by Svelte inside
-//! `MapControls.svelte` with the same props and laid out with app.css at 1440 × 900
-//! (`tests/map_controls.rs`): every heading, rule, segmented box, row, switch, key cap and slider
-//! lands on Chromium's pixels or within one. Text sits up to a pixel lower (egui's baseline, U1).
 
 use egui::emath::GuiRounding;
 use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Ui, Vec2};
@@ -360,8 +355,8 @@ mod tests {
         settings(ui, s, actions, true);
     }
 
-    // Chromium's layout of today's LayersMenu, relative to the popover's content (left 1061, top
-    // 414.52 at 1440 × 900): the basemap at 26.79, rows of 34.98 (32 without a hint) 6 apart from
+    // Where the clicks land: today's LayersMenu laid out relative to the popover's content (left
+    // 1061, top 414.52 at 1440 × 900): the basemap at 26.79, rows of 34.98 (32 without a hint) 6 apart from
     // 70.98; with the realistic map and the rail map on (top 205.98) the weather's last row from
     // 130.36 and the rail map's choice at 375.49.
     const LAYERS_TOP: f32 = 414.52;
@@ -372,7 +367,7 @@ mod tests {
         super::theme::apply(&ctx);
         let mut s = state();
         assert!(!s.persisted.settings.terrain && s.persisted.settings.buildings);
-        // Terrain's row (Chromium: 485.5 − 414.52), anywhere on it
+        // Terrain's row (today: 485.5 − 414.52), anywhere on it
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(40.0, 485.5 - LAYERS_TOP + 17.0), layers_menu);
         assert_eq!(actions, [Action::Toggle(Toggle::Terrain)]);
         assert!(s.persisted.settings.terrain);
@@ -384,7 +379,7 @@ mod tests {
         assert!(!s.persisted.settings.labels);
         click_and_apply(&ctx, &mut s, Pos2::new(40.0, 605.47 - LAYERS_TOP + 17.0), layers_menu);
         assert!(s.persisted.settings.rail_map);
-        // the rail map's choice shows under it, 6 + 2 below its row: Signal blocks (Chromium:
+        // the rail map's choice shows under it, 6 + 2 below its row: Signal blocks (today:
         // from 1212 − 1061 across)
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(1212.0 - 1061.0 + 40.0, 605.47 + 34.98 + 6.0 + 2.0 - LAYERS_TOP + 14.0), layers_menu);
         assert_eq!(actions, [Action::Set(Setting::RailShows(RailShows::Blocks))]);
@@ -396,18 +391,18 @@ mod tests {
         let ctx = Context::default();
         super::theme::apply(&ctx);
         let mut s = state();
-        // Satellite (Chromium: 1162.66 − 1061, 441.31 − 414.52)
+        // Satellite (today: 1162.66 − 1061, 441.31 − 414.52)
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(150.0, 441.31 - LAYERS_TOP + 17.0), layers_menu);
         assert_eq!(actions, [Action::SetBasemap(Basemap::Satellite)]);
         assert_eq!(s.persisted.settings.basemap, Basemap::Satellite);
         // Realistic: the weather and Tilt-shift come in
         click_and_apply(&ctx, &mut s, Pos2::new(250.0, 441.31 - LAYERS_TOP + 17.0), layers_menu);
         assert_eq!(s.persisted.settings.basemap, Basemap::Realistic);
-        // Snow: the weather's last option (Chromium: 1261.33 − 1061, 336.34 − 205.98)
+        // Snow: the weather's last option (today: 1261.33 − 1061, 336.34 − 205.98)
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(250.0, 336.34 - 205.98 + 14.0), layers_menu);
         assert_eq!(actions, [Action::Set(Setting::Sky(Sky::Snow))]);
         assert_eq!(s.persisted.settings.sky, Sky::Snow);
-        // Tilt-shift (Chromium: 377.53 − 205.98)
+        // Tilt-shift (today: 377.53 − 205.98)
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(40.0, 377.53 - 205.98 + 17.0), layers_menu);
         assert_eq!(actions, [Action::Set(Setting::TiltShift(true))]);
         assert!(s.persisted.settings.tilt_shift);
@@ -418,12 +413,12 @@ mod tests {
         let ctx = Context::default();
         super::theme::apply(&ctx);
         let mut s = state();
-        // Aircraft labels (Chromium: 692.25 − 414.52)
+        // Aircraft labels (today: 692.25 − 414.52)
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(40.0, 692.25 - LAYERS_TOP + 17.0), layers_menu);
         assert_eq!(actions, [Action::Toggle(Toggle::AircraftLabels)]);
         assert!(s.persisted.settings.aircraft_labels);
         // ships the focus without the aircraft: the Sky section's first row moves up into its place
-        // (Chromium: Weather radar at 692.25 there)
+        // (today: Weather radar at 692.25 there)
         s.persisted.settings.mode = Mode::Ships;
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(40.0, 692.25 - LAYERS_TOP + 17.0), layers_menu);
         assert_eq!(actions, [Action::Toggle(Toggle::Weather)]);
@@ -433,7 +428,7 @@ mod tests {
         assert!(!s.persisted.settings.daylight);
     }
 
-    // Chromium's layout of today's SettingsMenu relative to its content (top 579.88): the name
+    // Today's SettingsMenu laid out relative to its content (top 579.88): the name
     // size's options from 54 (2 rows 30.19 apart), the slider at 153.54, the Data row at 240.14.
     const SETTINGS_TOP: f32 = 579.88;
 
@@ -442,7 +437,7 @@ mod tests {
         let ctx = Context::default();
         super::theme::apply(&ctx);
         let mut s = state();
-        // Large (Chromium: 1064 − 1061, 664.05 − 579.88)
+        // Large (today: 1064 − 1061, 664.05 − 579.88)
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(60.0, 664.05 - SETTINGS_TOP + 14.0), settings_menu);
         assert_eq!(actions, [Action::Set(Setting::LabelSize(1.25))]);
         assert_eq!(s.persisted.settings.label_size, 1.25);
@@ -453,7 +448,7 @@ mod tests {
         // and its left end: 1
         click_and_apply(&ctx, &mut s, Pos2::new(1.0, 733.42 - SETTINGS_TOP + 8.0), settings_menu);
         assert_eq!(s.persisted.settings.exaggeration, 1.0);
-        // Aircraft-reported data (Chromium: 820.02 − 579.88)
+        // Aircraft-reported data (today: 820.02 − 579.88)
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(40.0, 820.02 - SETTINGS_TOP + 17.0), settings_menu);
         assert_eq!(actions, [Action::Set(Setting::Adsb(false))]);
         assert!(!s.persisted.settings.adsb);
@@ -465,7 +460,7 @@ mod tests {
         super::theme::apply(&ctx);
         let mut s = state();
         s.persisted.settings.labels = false;
-        // Large stays where it was (Chromium: 643.25 − 559.08 with the note)
+        // Large stays where it was (today: 643.25 − 559.08 with the note)
         let actions = click_and_apply(&ctx, &mut s, Pos2::new(60.0, 643.25 - 559.08 + 14.0), settings_menu);
         assert!(actions.is_empty(), "{actions:?}");
         assert_eq!(s.persisted.settings.label_size, 1.0);

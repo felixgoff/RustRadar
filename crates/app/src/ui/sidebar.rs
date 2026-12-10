@@ -31,8 +31,7 @@
 //! heights are solved from the last frame's measures (an egui area learns its size by drawing).
 //!
 //! The status's and counts' `tabular-nums` are Overpass's tabular figures (`ui::text::tabular`),
-//! the stale badge's tooltip reads the viewer's time zone (`AppState::viewer_clocks`) and text
-//! stands on Chromium's baselines (`ui::text`'s hook; item F1).
+//! and the stale badge's tooltip reads the viewer's time zone (`AppState::viewer_clocks`).
 //!
 //! Deviations:
 //! - A card whose slot no item fills yet (the search box, a filter panel, a list) is not drawn.
@@ -563,7 +562,7 @@ mod tests {
 
     #[test]
     fn cards_that_fit_keep_their_natural_heights() {
-        // today's dark-v1: the primary card 248, the list 295 (269 of rows), 900 − 56 high
+        // the primary card 248, the list 295 (269 of rows), 900 − 56 high
         let primary = Item::fixed(248.0);
         let list = Item { base: 269.0, edges: 26.0, shrink: LIST_SHRINK, min: LIST_MIN_HEIGHT };
         assert!(near(&column(&[primary, list], 844.0, GAP), &[248.0, 295.0]));

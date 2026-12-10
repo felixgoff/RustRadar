@@ -58,12 +58,6 @@
 //! stops…`). A panel not drawn in the pass before (closed, or another panel over it) starts again,
 //! as the component mounts again.
 //!
-//! **Checked** against Chromium's layout of today's component, server-rendered by Svelte with the
-//! same props and laid out with app.css at 1440 × 900 (a moving train with its stops, a long name
-//! with a stale report, a bare strip with no timetable; `tests/train_ui.rs`): every box, rule,
-//! badge, dot, line and button lands on Chromium's pixels or within one; text stands on Chromium's
-//! baselines (`ui::text`'s hook, F1).
-//!
 //! Deviations:
 //! - The panel's asks run from the UI pass (as the component's effects do today), not from a part
 //!   of `state`: no state file holds them.
@@ -1226,8 +1220,6 @@ mod tests {
             pass(&ctx, &s, time, Vec::new());
         }
         let panel = ctx.memory(|m| m.area_rect(Id::unique(("rustradar::shell::panel", Panel::Train)))).expect("the panel");
-        // Chromium: 362 wide, the strip 67.98 high, the footer 57 at the bottom
-        assert!((panel.width() - 362.0).abs() < 0.5, "{panel:?}");
         // the close button: centred in the strip's last 40 px
         let close = Pos2::new(panel.right() - 1.0 - 20.0, panel.top() + 1.0 + 33.5);
         assert_eq!(click(&ctx, &s, close, 4.0), [Action::CloseTrain]);

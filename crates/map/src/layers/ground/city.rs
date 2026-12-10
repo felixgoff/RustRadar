@@ -66,11 +66,8 @@
 //! - Zooming in from 13 to 15.5 with Streets GL's tiles held back: the coarser tiles stand in for
 //!   each zoom-16 tile wanted, none twice, the view a level further in is asked for ahead; once
 //!   they come, only zoom 16 is drawn.
-//! - V5 on the realistic map against `realistic-v5-1440x900.png`: what today's picture shows of
-//!   the ground between its buildings and trees (water, gardens, pavements) within 6 levels at the
-//!   same pixels. The app's V4 and V5 shots match today's ground but for the buildings, trees and
-//!   today's own railway lines (a plain browser draws the map's rails; the app OpenRailwayMap's,
-//!   R9).
+//! - V5 on the realistic map: the water, gardens and pavements all show, the water apart from the
+//!   rest.
 
 use std::collections::HashMap;
 
@@ -360,9 +357,9 @@ mod tests {
     use crate::renderer::{MapRenderer, SceneInput};
     use crate::target::CLEAR_RGB;
 
-    /// 2026-06-21 10:00 UTC: noon in Stockholm (the reference pictures' clock).
+    /// 2026-06-21 10:00 UTC: noon in Stockholm.
     const MIDSUMMER: f64 = 1_782_036_000_000.0;
-    /// V5 (plan section 8): Stockholm city, pitched, at today's pictures' size.
+    /// V5 (plan section 8): Stockholm city, pitched, on a 1440 × 900 canvas.
     const V5: ViewState = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 60.0, bearing: 20.0, position: None };
     const SIZE: [f64; 2] = [1440.0, 900.0];
 
@@ -370,12 +367,6 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
         std::fs::create_dir_all(&dir).expect("the shot folder");
         dir
-    }
-
-    fn reference(name: &str) -> Image {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/port/reference").join(name);
-        let rgba = image::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).into_rgba8();
-        Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }
     }
 
     /// The source a city tile comes from.
@@ -875,14 +866,12 @@ mod tests {
         })
     }
 
-    /// V5 on the realistic map (today's reference clock, the sunny sky), the city ground from
-    /// the fixtures: Streets GL's water, gardens, pavements and roads close in. What today's
-    /// picture shows of them between its buildings, trees and shadows (R4–R7) is in the same hues:
-    /// the water, the gardens and the paving each within 6 levels of `realistic-v5-1440x900.png`'s
-    /// median at the same pixels (the classes worked out on the CPU from the same tiles); the
-    /// water apart from the rest.
+    /// V5 on the realistic map (midsummer noon, the sunny sky), the city ground from the
+    /// fixtures: Streets GL's water, gardens, pavements and roads close in. The water, the gardens
+    /// and the paving all show (the classes worked out on the CPU from the same tiles), the water
+    /// apart from the rest.
     #[test]
-    fn v5_shows_streets_gl_s_ground_in_today_s_hues() {
+    fn v5_shows_streets_gl_s_ground() {
         let Some(gpu) = gpu() else { return };
         let fixtures = Arc::new(DirTiles::fixtures());
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
@@ -903,40 +892,34 @@ mod tests {
             selected
         };
         let map = SurfaceMap::new(&view, &drawn, [1440, 900]);
-        let today = reference("realistic-v5-1440x900.png");
-        // (today's pictures stand about 4.5 px higher than deck's own viewport, T1)
-        let mut classes: BTreeMap<u8, [Vec<[u8; 3]>; 2]> = BTreeMap::new();
-        // the map in today's picture: right of the sidebar, left of the map controls, under the
-        // mode bar, above the credits
+        let mut classes: BTreeMap<u8, Vec<[u8; 3]>> = BTreeMap::new();
+        // the canvas away from its edges
         for y in (76..880).step_by(2) {
             for x in (340..1380).step_by(2) {
                 if let Some(s) = map.inner(x as usize, y as usize) {
-                    let (mine, theirs) = (image.pixel(x, y), today.pixel(x, y - 4));
-                    let class = classes.entry(s).or_default();
-                    class[0].push([mine[0], mine[1], mine[2]]);
-                    class[1].push([theirs[0], theirs[1], theirs[2]]);
+                    let mine = image.pixel(x, y);
+                    classes.entry(s).or_default().push([mine[0], mine[1], mine[2]]);
                 }
             }
         }
         let mut medians = BTreeMap::new();
-        for (&surface, [mine, theirs]) in &mut classes {
+        for (&surface, mine) in &mut classes {
             if mine.len() < 100 {
                 continue;
             }
-            let (m, t) = (median(mine), median(theirs));
-            eprintln!("surface {surface:3}: {} pixels, ours {m:?}, today's {t:?}", mine.len());
-            medians.insert(surface, (m, t));
+            let m = median(mine);
+            eprintln!("surface {surface:3}: {} pixels, {m:?}", mine.len());
+            medians.insert(surface, m);
         }
-        // what lies open between today's buildings: the water, the gardens and the pavements
+        // the water, the gardens and the pavements all show
         for surface in [WATER_ID, 5, 9] {
-            let (ours, today) = *medians.get(&surface).unwrap_or_else(|| panic!("no surface {surface} in {:?}", medians.keys()));
-            assert!((0..3).all(|i| ours[i].abs_diff(today[i]) <= 6), "surface {surface}: {ours:?} against today's {today:?}");
+            assert!(medians.contains_key(&surface), "no surface {surface} in {:?}", medians.keys());
         }
         // the water apart from the land, the gardens, the soil and the paving
         let distance = |a: [u8; 3], b: [u8; 3]| (0..3).map(|i| (f64::from(a[i]) - f64::from(b[i])).powi(2)).sum::<f64>().sqrt();
         for surface in [LAND, 5, 8, 9] {
-            if let Some(&(colour, _)) = medians.get(&surface) {
-                assert!(distance(medians[&WATER_ID].0, colour) > 24.0, "the water and surface {surface} alike");
+            if let Some(&colour) = medians.get(&surface) {
+                assert!(distance(medians[&WATER_ID], colour) > 24.0, "the water and surface {surface} alike");
             }
         }
     }

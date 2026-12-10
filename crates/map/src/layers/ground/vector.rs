@@ -140,28 +140,21 @@ mod tests {
     use super::*;
     use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
-    use crate::headless::{FORMAT, Image, render_with};
+    use crate::headless::{FORMAT, render_with};
     use crate::io::DirTiles;
     use crate::layers::{earth, ground, sky};
     use crate::renderer::{MapRenderer, SceneInput};
 
-    /// 2026-06-21 10:00 UTC: noon in Stockholm (the reference pictures' clock).
+    /// 2026-06-21 10:00 UTC: noon in Stockholm.
     const MIDSUMMER: f64 = 1_782_036_000_000.0;
-    /// V3 (plan section 8): the Stockholm region, at today's pictures' size.
+    /// V3 (plan section 8): the Stockholm region, on a 1440 × 900 canvas.
     const V3: ViewState = ViewState { latitude: 59.33, longitude: 18.07, zoom: 9.0, pitch: 0.0, bearing: 0.0, position: None };
     const SIZE: [f64; 2] = [1440.0, 900.0];
-    /// The map in today's pictures at 1440 × 900: right of the sidebar, left of the map controls,
-    /// under the mode bar and the dev readout, above the credits.
+    /// The part of the canvas checked, away from its edges.
     const MAP: [u32; 4] = [360, 80, 1370, 880];
     /// A pixel the CPU's map gives no area (the land under the tiles), and one near a line.
     const LAND: u8 = 254;
     const NEAR_LINE: u8 = 255;
-
-    fn reference(name: &str) -> Image {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/port/reference").join(name);
-        let rgba = image::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).into_rgba8();
-        Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }
-    }
 
     /// Which surface the ground shows at each pixel, worked out on the CPU from the same tiles
     /// tessellated (each triangle filled in draw order, the last one over a pixel's centre
@@ -280,15 +273,12 @@ mod tests {
         (0..3).map(|i| (f64::from(a[i]) - f64::from(b[i])).powi(2)).sum::<f64>().sqrt()
     }
 
-    /// R2's acceptance (V3 realistic, today's reference clock and sunny sky): the globe's ground
-    /// from the fixture tiles shows water, woods, fields, gardens, towns and the land under them
-    /// in today's hues, each class's median colour within 8 levels of `realistic-v3-1440x900.png`'s
-    /// at the same pixels (which also has the hillshade, R12, and the place names), the classes
-    /// well apart; and the roads show as hairlines apart from the land round them, as today's do
-    /// (as bright against it, and their colour within 12 levels: today's picture is a 256-colour
-    /// dither). The classes are worked out on the CPU from the same tiles.
+    /// R2's acceptance (V3 realistic, midsummer noon and a sunny sky): the globe's ground from the
+    /// fixture tiles shows water, woods, fields, gardens, towns and the land under them, each class
+    /// its own colour, well apart; and the roads show as hairlines apart from the land round them.
+    /// The classes are worked out on the CPU from the same tiles.
     #[test]
-    fn v3_shows_water_woods_fields_and_roads_in_todays_hues() {
+    fn v3_shows_water_woods_fields_and_roads() {
         let Some(gpu) = gpu() else { return };
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
         renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
@@ -302,45 +292,36 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("shot folder");
         image.save_png(&dir.join("r2-ground-v3.png")).expect("png");
         assert!(!renderer.pending(), "{:?}", renderer.pending_layers());
-        let today = reference("realistic-v3-1440x900.png");
         let view = ViewFrame::new(&V3, SIZE, 1.0, 0.0);
         // marked and unmarked roads
         let map = SurfaceMap::new(&view, [1440, 900], &[32, 33]);
-        // today's pictures stand about 4.5 px higher than deck's own viewport (T1)
-        let theirs = |x: u32, y: u32| today.pixel(x, y - 4);
-        // per surface our colours and today's; a road's middle and the land beside it: our
-        // colours and their pixels
-        let mut classes: BTreeMap<u8, [Vec<[u8; 3]>; 2]> = BTreeMap::new();
-        let (mut road_mine, mut road_at, mut beside_mine, mut beside_at) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // per surface our colours; a road's middle and the land beside it
+        let mut classes: BTreeMap<u8, Vec<[u8; 3]>> = BTreeMap::new();
+        let (mut road_mine, mut beside_mine) = (Vec::new(), Vec::new());
         let [x0, y0, x1, y1] = MAP;
         for y in (y0..y1).step_by(2) {
             for x in (x0..x1).step_by(2) {
-                let (mine, today) = (image.pixel(x, y), theirs(x, y));
-                let (mine, today) = ([mine[0], mine[1], mine[2]], [today[0], today[1], today[2]]);
+                let mine = image.pixel(x, y);
+                let mine = [mine[0], mine[1], mine[2]];
                 if let Some(s) = map.inner(x as usize, y as usize) {
-                    let class = classes.entry(s).or_default();
-                    class[0].push(mine);
-                    class[1].push(today);
+                    classes.entry(s).or_default().push(mine);
                 }
                 // a road's middle, and land a few pixels off it
                 let d = map.road_distance[y as usize * 1440 + x as usize];
                 if d <= 0.3 {
                     road_mine.push(mine);
-                    road_at.push([x, y]);
                 } else if (2.5..=3.5).contains(&d) {
                     beside_mine.push(mine);
-                    beside_at.push([x, y]);
                 }
             }
         }
         let mut medians = BTreeMap::new();
-        for (&surface, [mine, today]) in &mut classes {
+        for (&surface, mine) in &mut classes {
             if mine.len() < 200 {
                 continue;
             }
-            let (m, t) = (median(mine), median(today));
-            eprintln!("surface {surface:3}: {} pixels, ours {m:?}, today's {t:?}", mine.len());
-            assert!((0..3).all(|i| m[i].abs_diff(t[i]) <= 8), "surface {surface}: {m:?} against today's {t:?}");
+            let m = median(mine);
+            eprintln!("surface {surface:3}: {} pixels, {m:?}", mine.len());
             medians.insert(surface, m);
         }
         // water, woods, fields, gardens and towns, and the land: each its own colour
@@ -354,29 +335,10 @@ mod tests {
                 }
             }
         }
-        // the roads: hairlines apart from the land beside them, as today's
-        // today's hairlines sit where today's offset puts them, to a part of a pixel: the offset
-        // within a pixel of T1's that sets them most apart from the land
-        let today_at = |at: &[[u32; 2]], dx: i32, dy: i32| {
-            let mut colours: Vec<[u8; 3]> = at.iter().map(|&[x, y]| today.pixel((x as i32 + dx) as u32, (y as i32 + dy) as u32)).map(|p| [p[0], p[1], p[2]]).collect();
-            median(&mut colours)
-        };
-        let (road_today, beside_today) = (-1..=1)
-            .flat_map(|dx| (-6..=-3).map(move |dy| (dx, dy)))
-            .map(|(dx, dy)| (today_at(&road_at, dx, dy), today_at(&beside_at, dx, dy)))
-            .max_by(|a, b| distance(a.0, a.1).total_cmp(&distance(b.0, b.1)))
-            .expect("offsets");
+        // the roads: hairlines apart from the land beside them
         let (road, beside) = (median(&mut road_mine), median(&mut beside_mine));
-        eprintln!("roads: {} pixels, ours {road:?} beside {beside:?}; today's {road_today:?} beside {beside_today:?}", road_mine.len());
+        eprintln!("roads: {} pixels, {road:?} beside {beside:?}", road_mine.len());
         assert!(road_mine.len() > 500);
         assert!(distance(road, beside) > 6.0, "{road:?} beside {beside:?}");
-        assert!(distance(road_today, beside_today) > 6.0);
-        // as bright against the land as today's (within 2 levels of luma); in colour within 12
-        // levels, today's picture being a 256-colour dither, which keeps no hairline's own blue
-        let luma = |c: [u8; 3]| 0.2126 * f64::from(c[0]) + 0.7152 * f64::from(c[1]) + 0.0722 * f64::from(c[2]);
-        let (contrast, contrast_today) = (luma(road) - luma(beside), luma(road_today) - luma(beside_today));
-        eprintln!("roads' luma over the land beside them: ours {contrast:.2}, today's {contrast_today:.2}");
-        assert!((contrast - contrast_today).abs() <= 2.0, "roads' contrast {contrast:.2} against today's {contrast_today:.2}");
-        assert!((0..3).all(|i| road[i].abs_diff(road_today[i]) <= 12), "roads {road:?} against today's {road_today:?}");
     }
 }

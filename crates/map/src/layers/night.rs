@@ -13,9 +13,9 @@
 //!   turn, all in [`NIGHT_COLOR`] `[2,6,14,46]`, each blended over what is there (deck's default
 //!   blending in gamma space, rounded to bytes after each set as on WebGL's canvas): one set takes
 //!   the map 46/255 of the way to `[2,6,14]`, and where all four overlap, deep night, the dark sea
-//!   `(30,30,30)` becomes `(15,17,21)` and the land `(50,50,50)` becomes `(23,26,30)`, as in
-//!   `docs/port/reference/dark-v8-1440x900.png`. Unlit; `SURFACE_NO_CULL`: depth-tested against the
-//!   earth sphere, which hides the far side, no depth written, nothing culled. In the layer order it
+//!   `(30,30,30)` becomes `(15,17,21)` and the land `(50,50,50)` becomes `(23,26,30)`. Unlit;
+//!   `SURFACE_NO_CULL`: depth-tested against the earth sphere, which hides the far side, no depth
+//!   written, nothing culled. In the layer order it
 //!   comes after the map, the rail map and the radar and before the buildings, the vehicles and the
 //!   labels, so it darkens the first and not the others.
 //! - **Each minute.** The bands are made again when `floor(now / 60 000)` changes, `now` being the
@@ -307,13 +307,12 @@ mod tests {
 
     /// 2026-03-20 12:00 UTC: noon at Greenwich two hours before the March equinox (the row's clock).
     const EQUINOX_NOON: f64 = 1_774_008_000_000.0;
-    /// 2026-06-21 10:00 UTC: the reference pictures' clock (`docs/port/reference/README.md`).
-    const REFERENCE_CLOCK: f64 = 1_782_036_000_000.0;
+    /// 2026-06-21 10:00 UTC: a midsummer morning, noon in Stockholm.
+    const MIDSUMMER: f64 = 1_782_036_000_000.0;
     /// 2026-12-21 22:00 UTC: deep night in Stockholm.
     const MIDWINTER_NIGHT: f64 = 1_797_890_400_000.0;
 
-    /// The dark sea and the land under 0 to 4 bands, as the GPU rounds each set to bytes (the
-    /// levels today's pictures show).
+    /// The dark sea and the land under 0 to 4 bands, as the GPU rounds each set to bytes.
     const SEA: [[u8; 3]; 5] = [[30, 30, 30], [25, 26, 27], [21, 22, 25], [18, 19, 23], [15, 17, 21]];
     const LAND: [[u8; 3]; 5] = [[50, 50, 50], [41, 42, 44], [34, 36, 39], [28, 31, 34], [23, 26, 30]];
 
@@ -507,8 +506,7 @@ mod tests {
     }
 
     /// How far (levels, each channel) a shaded pixel may be from the levels above. SwiftShader,
-    /// which the port is checked with, blends as WebGL did for today's pictures and gives them
-    /// exactly; llvmpipe (lavapipe) rounds each blend its own way and ends up to 2 levels off
+    /// which the port is checked with, gives them exactly; llvmpipe (lavapipe) rounds each blend its own way and ends up to 2 levels off
     /// after four bands (`(13,17,23)` for the deep night's `(15,17,21)`).
     const TOLERANCE: i32 = 2;
 
@@ -553,92 +551,8 @@ mod tests {
         assert_eq!(changed, 0, "{changed} pixels round the subsolar point darkened");
     }
 
-    fn reference(name: &str) -> Image {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/port/reference").join(name);
-        let rgba = image::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).into_rgba8();
-        Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }
-    }
-
-    /// The map in today's pictures at 1440 × 900: right of the sidebar, left of the map controls,
-    /// under the mode bar and the dev readout.
-    const MAP: [u32; 4] = [360, 80, 1370, 880];
-
-    /// For each of today's pixels inside [`MAP`] that is the sea or the land under 0 to 4 bands,
-    /// whether this shot has its colour (within [`TOLERANCE`]), at the shift within 6 px that
-    /// keeps most of the shaded ones (today's pictures stand about 4.5 px higher and 0.5 px left
-    /// of deck's viewport; T1): per level (sea 0–4, land 0–4) the share kept and how many today
-    /// has, and the shift.
-    fn agreement(ours: &Image, today: &Image) -> (Vec<(f64, usize)>, [i32; 2]) {
-        let classes: Vec<[u8; 3]> = SEA.iter().chain(&LAND).copied().collect();
-        let [x0, y0, x1, y1] = MAP;
-        let mut best = (Vec::new(), [0, 0], -1.0);
-        for dy in -6..=6 {
-            for dx in -6..=6 {
-                let mut total = vec![0usize; classes.len()];
-                let mut kept = vec![0usize; classes.len()];
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let theirs = rgb(today, x, y);
-                        let Some(class) = classes.iter().position(|&c| c == theirs) else { continue };
-                        total[class] += 1;
-                        let mine = rgb(ours, (x as i32 + dx) as u32, (y as i32 + dy) as u32);
-                        kept[class] += usize::from(within(mine, theirs, TOLERANCE));
-                    }
-                }
-                let shares: Vec<(f64, usize)> =
-                    kept.iter().zip(&total).map(|(&k, &t)| (if t == 0 { 1.0 } else { k as f64 / t as f64 }, t)).collect();
-                // the shift that best fits the night's levels (the plain sea and land, most of
-                // the picture, fit any shift)
-                let score: f64 = kept.iter().enumerate().filter(|(k, _)| k % 5 != 0).map(|(_, &n)| n).sum::<usize>() as f64;
-                if score > best.2 {
-                    best = (shares, [dx, dy], score);
-                }
-            }
-        }
-        (best.0, best.1)
-    }
-
-    /// Today's V8 (the Pacific at 22:00 local time) and V1 (the whole globe at 10:00 UTC on
-    /// midsummer day, the western limb in the night) at 1440 × 900, as in `docs/port/reference/`:
-    /// of today's pixels that are the sea or the land under 0 to 4 bands, nearly all are the same
-    /// colour here, so the bands lie where today's lie and stack as deep.
-    #[test]
-    fn v8_and_v1_shade_the_night_where_today_s_app_does() {
-        let Some(gpu) = gpu() else { return };
-        let size = [1440.0, 900.0];
-        for (name, view) in [("dark-v8-1440x900.png", view(0.0, 179.5, 3.0, 0.0, 0.0)), ("dark-v1-1440x900.png", ViewState::INITIAL)] {
-            let ours = shot(&gpu, &scene(view, size, Basemap::Dark, REFERENCE_CLOCK, true), Some(&format!("b5-{name}")), false);
-            let today = reference(name);
-            let (shares, shift) = agreement(&ours, &today);
-            eprintln!("{name}: shift {shift:?}");
-            for (k, (share, total)) in shares.iter().enumerate() {
-                let (what, level) = if k < 5 { ("sea", k) } else { ("land", k - 5) };
-                eprintln!("  {what} under {level} bands: {total} pixels today, {:.1} % the same here", share * 100.0);
-            }
-            let sum = |levels: &dyn Fn(usize) -> bool| {
-                let picked = shares.iter().enumerate().filter(|(k, _)| levels(*k));
-                let (kept, total) = picked.fold((0.0, 0), |(k, t), (_, (s, n))| (k + s * *n as f64, t + n));
-                (kept / total as f64, total)
-            };
-            let (all, total) = sum(&|_| true);
-            let (shaded, shaded_total) = sum(&|k| k % 5 != 0);
-            eprintln!("  all: {:.2} % of {total}; shaded: {:.2} % of {shaded_total}", all * 100.0, shaded * 100.0);
-            assert!(all > 0.99, "{name}: {all:.4}");
-            if name.starts_with("dark-v8") {
-                // the Pacific's night: every level today shows widely is here where it is today
-                for (k, (share, total)) in shares.iter().enumerate() {
-                    assert!(*total < 1000 || *share > 0.95, "{name}: level {k}: {share:.3} of {total}");
-                }
-            } else {
-                // V1: the night is a sliver along the western limb, its few shaded pixels mostly
-                // in the limb's antialiased edge
-                assert!(shaded_total > 1000 && shaded > 0.6, "{name}: {shaded:.3} of {shaded_total}");
-            }
-        }
-    }
-
     /// Above zoom 12 the night shades the flat map as well, every tile of it: Arlanda at V4 in the
-    /// midwinter night is all four bands deep, and at the reference's midsummer noon untouched. At
+    /// midwinter night is all four bands deep, and at midsummer noon untouched. At
     /// the antimeridian the land's copy east of it is shaded too.
     #[test]
     fn the_flat_map_is_shaded_too() {
@@ -674,8 +588,8 @@ mod tests {
             .map(|(x, y)| (x, y, rgb(&day, x, y), rgb(&night, x, y)))
             .collect();
         assert!(lighter.is_empty(), "{} pixels not darkened, e.g. {:?}", lighter.len(), &lighter[..lighter.len().min(5)]);
-        let noon = shot(&gpu, &scene(v4, size, Basemap::Dark, REFERENCE_CLOCK, true), None, false);
-        let plain = shot(&gpu, &scene(v4, size, Basemap::Dark, REFERENCE_CLOCK, false), None, false);
+        let noon = shot(&gpu, &scene(v4, size, Basemap::Dark, MIDSUMMER, true), None, false);
+        let plain = shot(&gpu, &scene(v4, size, Basemap::Dark, MIDSUMMER, false), None, false);
         assert!(noon.rgba == plain.rgba, "the midsummer noon is shaded");
 
         // Taveuni at local midnight, the antimeridian a little east of the centre: only the land

@@ -57,7 +57,7 @@
 //! `--fixture` folder holds the canopy files' recorded ranges ([`fixture_canopy`], read for
 //! `io::DirTiles` as `backend::canopy` reads the network); only the 25 close-up tiles' canopy and
 //! land cover are held, so elsewhere the fixtures' trees grow without them (sparser in the
-//! courtyards than today's pictures, which had them).
+//! courtyards than with them).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1097,7 +1097,7 @@ mod tests {
     use crate::layers::{buildings, earth, ground, sky};
     use crate::renderer::{MapRenderer, SceneInput};
 
-    /// 2026-06-21 10:00 UTC: noon in Stockholm (the reference pictures' clock).
+    /// 2026-06-21 10:00 UTC: noon in Stockholm.
     const MIDSUMMER: f64 = 1_782_036_000_000.0;
     /// The same day at 16:00 UTC: the sun in the west, 27° up, the trees' shadows long to the east.
     const EVENING: f64 = 1_782_057_600_000.0;
@@ -1683,9 +1683,8 @@ mod tests {
         assert!(park.fixtures.misses().iter().all(|(source, _)| [CANOPY, "nmd", "worldcover"].contains(&source.as_str())), "{:?}", park.fixtures.misses());
     }
 
-    /// V5 from the fixtures at noon with the trees and without, for review beside
-    /// `docs/port/reference/realistic-v5-1440x900.png`: Humlegården's crowns at the top, the
-    /// trees along the quays and on the islands.
+    /// V5 from the fixtures at noon with the trees and without, for review: Humlegården's crowns
+    /// at the top, the trees along the quays and on the islands.
     #[test]
     fn v5_with_its_trees() {
         let Some(gpu) = gpu() else { return };

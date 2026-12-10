@@ -327,7 +327,7 @@ mod tests {
     const INK: [u8; 3] = [30, 30, 30];
     /// The shots' canvas (plan section 8).
     const SIZE: [f64; 2] = [1100.0, 720.0];
-    /// The reference pictures' canvas (`docs/port/reference/`).
+    /// A desktop canvas, 1440 × 900.
     const REFERENCE_SIZE: [f64; 2] = [1440.0, 900.0];
     /// V1 (plan section 8): the initial view.
     const V1: ViewState = ViewState::INITIAL;

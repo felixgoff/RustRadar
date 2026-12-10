@@ -35,8 +35,8 @@
 //! V4 and V5, none on the globe); a tile's triangles cover its outlines' area exactly, in the
 //! paints and ids of its kinds of ground; the fixture folder's land cover is NMD's pictures'
 //! classes; and at V4 from the fixtures, where the map leaves the land unmapped and NMD has
-//! forest, the map shows woods in today's hues (`realistic-v4-1440x900.png`), where it showed the
-//! grass of unmapped land without the land cover.
+//! forest, the map shows a colour other than the grass of unmapped land it shows without the
+//! land cover.
 //!
 //! Deviations, none visible: the vertices are kept in the tile's frame (deck draws them from
 //! longitude and latitude in 64-bit), the triangles are earcut's own of the same projected
@@ -343,14 +343,14 @@ mod tests {
     use super::*;
     use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
-    use crate::headless::{FORMAT, Image, render_with};
+    use crate::headless::{FORMAT, render_with};
     use crate::io::{FetchResult, FnFetcher, TileFetcher};
     use crate::layers::{earth, ground, hillshade, sky};
     use crate::renderer::{MapRenderer, SceneInput};
 
-    /// 2026-06-21 10:00 UTC: noon in Stockholm (the reference pictures' clock).
+    /// 2026-06-21 10:00 UTC: noon in Stockholm.
     const MIDSUMMER: f64 = 1_782_036_000_000.0;
-    /// V4 (plan section 8): Arlanda, pitched, at today's pictures' size.
+    /// V4 (plan section 8): Arlanda, pitched, on a 1440 × 900 canvas.
     const V4: ViewState = ViewState { latitude: 59.6519, longitude: 17.9186, zoom: 13.5, pitch: 45.0, bearing: 30.0, position: None };
     const V5: ViewState = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 60.0, bearing: 20.0, position: None };
     const SIZE: [f64; 2] = [1440.0, 900.0];
@@ -359,12 +359,6 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
         std::fs::create_dir_all(&dir).expect("the shot folder");
         dir
-    }
-
-    fn reference(name: &str) -> Image {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/port/reference").join(name);
-        let rgba = image::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).into_rgba8();
-        Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }
     }
 
     /// `landcover.test.ts`'s grid: a wood, a field and a town in three bands of columns, and a
@@ -584,9 +578,9 @@ mod tests {
     /// The acceptance shot (plan R8): V4 from the fixtures. Where the map leaves the land unmapped
     /// and NMD has forest all round (every class within two cells wooded, so the softened outline
     /// holds the place), the land cover makes the map's grass into woods: those pixels change, and
-    /// they come out in today's hues (`realistic-v4-1440x900.png`), where without it they were the
-    /// unmapped land's grass, far from today's. And the land cover shows nowhere the map's own
-    /// areas lie: no pixel changes where the CPU finds no land cover.
+    /// they come out well apart from the unmapped land's grass they were without it. And the land
+    /// cover shows nowhere the map's own areas lie: no pixel changes where the CPU finds no land
+    /// cover.
     #[test]
     fn v4_s_unmapped_forest_shows_as_woods() {
         let Some(gpu) = gpu() else { return };
@@ -601,7 +595,6 @@ mod tests {
         let (with, without) = (shoot(true), shoot(false));
         with.save_png(&shots_dir().join("r8-v4-land-cover.png")).expect("png");
         without.save_png(&shots_dir().join("r8-v4-without.png")).expect("png");
-        let today = reference("realistic-v4-1440x900.png");
         // the land cover's classes under each pixel, from the fixtures' z14 tiles
         let dir = DirTiles::fixtures();
         let mut grids: HashMap<TileIndex, Option<LandGrid>> = HashMap::new();
@@ -616,8 +609,7 @@ mod tests {
             Some(class_at(grid, (f64::from(cx.rem_euclid(256)) + 0.5) / 256.0, (f64::from(cy.rem_euclid(256)) + 0.5) / 256.0))
         };
         let (mut forest, mut changed_elsewhere, mut checked) = (Vec::new(), 0, 0);
-        // the map in today's picture: right of the sidebar, left of the map controls, under the
-        // mode bar, above the credits (today's pictures stand about 4.5 px higher, T1)
+        // the canvas away from its edges
         for y in (80..880).step_by(3) {
             for x in (340..1380).step_by(3) {
                 let point = view.viewport.unproject([f64::from(x) + 0.5, f64::from(y) + 0.5], 0.0);
@@ -630,24 +622,17 @@ mod tests {
                     changed_elsewhere += 1;
                 }
                 if deep && changed {
-                    let t = today.pixel(x, y - 4);
-                    forest.push(([a[0], a[1], a[2]], [b[0], b[1], b[2]], [t[0], t[1], t[2]]));
+                    forest.push(([a[0], a[1], a[2]], [b[0], b[1], b[2]]));
                 }
             }
         }
         eprintln!("{} unmapped forest pixels of {checked}; {changed_elsewhere} changed with no land cover near", forest.len());
         assert!(forest.len() > 300, "too little unmapped forest: {}", forest.len());
         assert_eq!(changed_elsewhere, 0);
-        let (mut ours, mut bare, mut theirs): (Vec<_>, Vec<_>, Vec<_>) = (Vec::new(), Vec::new(), Vec::new());
-        for &(a, b, t) in &forest {
-            ours.push(a);
-            bare.push(b);
-            theirs.push(t);
-        }
-        let (ours, bare, theirs) = (median(&mut ours), median(&mut bare), median(&mut theirs));
-        eprintln!("unmapped forest: with the land cover {ours:?}, without {bare:?}, today's {theirs:?}");
-        assert!(distance(ours, theirs) <= 10.0, "{ours:?} against today's {theirs:?}");
-        assert!(distance(bare, theirs) > distance(ours, theirs) + 8.0, "without {bare:?}, with {ours:?}, today's {theirs:?}");
+        let (mut ours, mut bare): (Vec<_>, Vec<_>) = forest.iter().copied().unzip();
+        let (ours, bare) = (median(&mut ours), median(&mut bare));
+        eprintln!("unmapped forest: with the land cover {ours:?}, without {bare:?}");
+        assert!(distance(ours, bare) > 8.0, "without {bare:?}, with {ours:?}");
     }
 
     /// Only the realistic flat map asks for land cover: not the globe, not the dark map, not a

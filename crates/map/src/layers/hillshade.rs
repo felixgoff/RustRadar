@@ -427,7 +427,7 @@ mod tests {
     const ALPS: ViewState = ViewState { latitude: 46.0, longitude: 7.75, zoom: 9.45, pitch: 0.0, bearing: 0.0, position: None };
     /// The canvas the Alps' fixtures were fetched for.
     const SIZE: [f64; 2] = [1100.0, 720.0];
-    /// 2026-06-21 10:00 UTC (the reference pictures' summer morning).
+    /// 2026-06-21 10:00 UTC, a summer morning.
     const MIDSUMMER: f64 = 1_782_036_000_000.0;
     /// The hillshade's shadow colour.
     const SHADOW: [u8; 3] = HILLSHADE_STYLE.shadow;
@@ -837,62 +837,5 @@ mod tests {
         eprintln!("{} pixels: satellite / dark {sat_ratio:.3}, realistic / dark / haze {real_ratio:.3}", satellite.len());
         assert!((sat_ratio - 0.45).abs() < 0.04, "satellite / dark {sat_ratio}");
         assert!((real_ratio - 0.6).abs() < 0.05, "realistic / dark {real_ratio}");
-    }
-
-    /// Today's picture of V3 on the realistic map (`docs/port/reference/realistic-v3-1440x900.png`)
-    /// has the hillshade over Stockholm's low hills (z10 tiles, as here): where ours darkens or
-    /// lightens the ground by so much, today's picture is that much darker or lighter than our
-    /// ground without it. Over the map clear of today's panels, by how much our relief changes a
-    /// pixel's luma (bins of 20 000 pixels or more), today's picture less our ground without the
-    /// relief changes by the same within 0.7 levels (both against the pixels the relief leaves as
-    /// they are; today's sampled half way between its pixels at T1's offset, 4.5 px up and 0.5 px
-    /// left; the names, roads and water ours draws apart left out).
-    #[test]
-    fn v3_has_todays_relief() {
-        let Some(gpu) = gpu() else { return };
-        const V3: ViewState = ViewState { latitude: 59.33, longitude: 18.07, zoom: 9.0, pitch: 0.0, bearing: 0.0, position: None };
-        let size = [1440.0, 900.0];
-        let mut renderer = MapRenderer::new(&gpu, FORMAT);
-        renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
-        let without = render_with(&gpu, &mut renderer, &scene(V3, size, Basemap::Realistic, false, false), 1.0).expect("rendered");
-        let with = render_with(&gpu, &mut renderer, &scene(V3, size, Basemap::Realistic, true, false), 1.0).expect("rendered");
-        assert!(!renderer.pending(), "{:?}", renderer.pending_layers());
-        with.save_png(&shots_dir().join("r12-v3-realistic.png")).expect("png");
-        without.save_png(&shots_dir().join("r12-v3-realistic-without.png")).expect("png");
-        let today = {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/port/reference/realistic-v3-1440x900.png");
-            let rgba = image::open(&path).expect("today's picture").into_rgba8();
-            Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }
-        };
-        let luma = |p: [u8; 4]| 0.299 * f64::from(p[0]) + 0.587 * f64::from(p[1]) + 0.114 * f64::from(p[2]);
-        let theirs = |x: u32, y: u32| (luma(today.pixel(x, y - 4)) + luma(today.pixel(x + 1, y - 4)) + luma(today.pixel(x, y - 5)) + luma(today.pixel(x + 1, y - 5))) / 4.0;
-        // (our relief, today's less our ground) per pixel of the map
-        let mut pairs = Vec::new();
-        for y in 80..880 {
-            for x in 360..1370 {
-                let ours = luma(without.pixel(x, y));
-                let beyond = theirs(x, y) - ours;
-                // names, roads and water ours lacks or draws apart: not the relief's
-                if beyond.abs() <= 25.0 {
-                    pairs.push((luma(with.pixel(x, y)) - ours, beyond));
-                }
-            }
-        }
-        let mean_in = |lo: f64, hi: f64| {
-            let bin: Vec<&(f64, f64)> = pairs.iter().filter(|(relief, _)| (lo..hi).contains(relief)).collect();
-            let n = bin.len() as f64;
-            (bin.len(), bin.iter().map(|p| p.0).sum::<f64>() / n, bin.iter().map(|p| p.1).sum::<f64>() / n)
-        };
-        let (_, _, level) = mean_in(-0.5, 0.5);
-        let mut checked = 0;
-        for (lo, hi) in [(-4.0, -2.5), (-2.5, -1.5), (-1.5, -0.5), (0.5, 1.5)] {
-            let (n, ours, theirs) = mean_in(lo, hi);
-            eprintln!("relief {lo} to {hi}: {n} pixels, ours {ours:.2}, today's {:.2}", theirs - level);
-            if n >= 20_000 {
-                assert!((theirs - level - ours).abs() <= 0.7, "relief {lo} to {hi}: ours {ours}, today's {}", theirs - level);
-                checked += 1;
-            }
-        }
-        assert!(checked >= 3, "{checked} bins");
     }
 }

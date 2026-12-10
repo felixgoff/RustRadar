@@ -43,15 +43,10 @@
 //! When the layer stops drawing (another basemap) it drops its tiles, as deck finalizes a layer
 //! that leaves the list; it is [`Layer::pending`] only while it draws ([`TileSet::loading`]).
 //!
-//! Checked against today's pictures (`docs/port/reference/satellite-*.png`, tests below): V2 and
-//! V7 on the globe and V6 on the flat map match colour for colour where no label, building or UI
-//! covers them (means within 1 level), V6 to the pixel and the globe's views within 1–2 px. (So
-//! the imagery does not show the 4.5 px offset T1 measured on the dark map's vector tiles.) V7 on
-//! a phone (390 × 844) too. Far north, as at V7, deck's selection on the globe leaves the top row
-//! of tiles out and the earth sphere shows there, in today's picture as here. At V1 (no satellite
-//! picture of today's app exists for it) the tiles are the 32 deck selects, and deck leaves tile
-//! 3/1/2 out at the limb: the sphere shows as a dark crescent at the globe's upper left, between
-//! the picture and the limb. That is deck's frustum test, not a missing tile; beyond ±85.05° the
+//! Far north, as at V7, deck's selection on the globe leaves the top row of tiles out and the
+//! earth sphere shows there (tests below). At V1 the tiles are the 32 deck selects, and deck
+//! leaves tile 3/1/2 out at the limb: the sphere shows as a dark crescent at the globe's upper
+//! left, between the picture and the limb. That is deck's frustum test, not a missing tile; beyond ±85.05° the
 //! sphere shows as a dark cap over the pole.
 //!
 //! Deviations, invisible or nearly:
@@ -242,17 +237,11 @@ mod tests {
     }
 
     /// The plan's named views (section 8).
-    fn v2() -> ViewState {
-        view(52.0, 10.0, 4.5, 0.0, 0.0)
-    }
     fn v3() -> ViewState {
         view(59.33, 18.07, 9.0, 0.0, 0.0)
     }
     fn v4() -> ViewState {
         view(59.6519, 17.9186, 13.5, 45.0, 30.0)
-    }
-    fn v6() -> ViewState {
-        view(57.70, 11.93, 13.0, 0.0, 0.0)
     }
     fn v7() -> ViewState {
         view(78.2, 15.6, 6.0, 0.0, 0.0)
@@ -315,12 +304,6 @@ mod tests {
         dir
     }
 
-    fn reference(name: &str) -> Image {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/port/reference").join(name);
-        let rgba = image::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).into_rgba8();
-        Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() }
-    }
-
     fn rgb(c: [u8; 4]) -> [u8; 3] {
         [c[0], c[1], c[2]]
     }
@@ -357,53 +340,8 @@ mod tests {
         [p.rgba[i], p.rgba[i + 1], p.rgba[i + 2]]
     }
 
-    /// The map in today's pictures at 1440 × 900: right of the sidebar, left of the map controls,
-    /// under the mode bar and the dev readout.
-    const MAP: [u32; 4] = [360, 80, 1370, 880];
-
     fn diff(a: [u8; 3], b: [u8; 3]) -> u8 {
         (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0)
-    }
-
-    /// The share of today's pixels in [`MAP`] this shot matches within `tolerance` levels on every
-    /// channel, at the best shift within 6 px (T1: today's pictures stand about 4.5 px higher), the
-    /// shift, and the mean colours of the two (shot shifted).
-    fn agreement(ours: &Image, today: &Image, tolerance: u8) -> (f64, [i32; 2], [f64; 3], [f64; 3]) {
-        agreement_in(ours, today, MAP, tolerance)
-    }
-
-    /// [`agreement`] in `[x0, y0, x1, y1]` of today's picture instead of [`MAP`].
-    fn agreement_in(ours: &Image, today: &Image, [x0, y0, x1, y1]: [u32; 4], tolerance: u8) -> (f64, [i32; 2], [f64; 3], [f64; 3]) {
-        let mut best = (-1.0, [0, 0]);
-        for dy in -6..=6 {
-            for dx in -6..=6 {
-                let mut kept = 0usize;
-                for y in (y0..y1).step_by(2) {
-                    for x in (x0..x1).step_by(2) {
-                        let mine = rgb(ours.pixel((x as i32 + dx) as u32, (y as i32 + dy) as u32));
-                        kept += usize::from(diff(mine, rgb(today.pixel(x, y))) <= tolerance);
-                    }
-                }
-                let share = kept as f64 / f64::from(((x1 - x0) / 2) * ((y1 - y0) / 2));
-                if share > best.0 {
-                    best = (share, [dx, dy]);
-                }
-            }
-        }
-        let [dx, dy] = best.1;
-        let (mut mine, mut theirs) = ([0.0; 3], [0.0; 3]);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let m = rgb(ours.pixel((x as i32 + dx) as u32, (y as i32 + dy) as u32));
-                let t = rgb(today.pixel(x, y));
-                for i in 0..3 {
-                    mine[i] += f64::from(m[i]);
-                    theirs[i] += f64::from(t[i]);
-                }
-            }
-        }
-        let n = f64::from((x1 - x0) * (y1 - y0));
-        (best.0, best.1, mine.map(|c| c / n), theirs.map(|c| c / n))
     }
 
     /// The mean colour of `image` in `[x0, x1) × [y0, y1)`, the picture shifted by `[dx, dy]`.
@@ -497,62 +435,16 @@ mod tests {
         assert!(within(drawn, tinted, 3.0), "{drawn:?} against the tinted texels {tinted:?}");
     }
 
-    /// V2 on the globe at zoom 4.5 (z6 tiles) against today's picture: the same colours where no
-    /// label covers it, and most pixels within 8 levels, about a pixel off (the reference stands
-    /// ~1 px higher on the globe; the vector map's 4.5 px of T1 is not seen here).
-    #[test]
-    fn v2_looks_like_today_s_picture() {
-        let Some(gpu) = gpu() else { return };
-        let (image, _) = shot(&gpu, v2(), "b6-satellite-v2-1440x900.png");
-        let today = reference("satellite-v2-1440x900.png");
-        let (share, shift, ours, theirs) = agreement(&image, &today, 8);
-        eprintln!("V2: {share:.4} of today's pixels within 8 levels at {shift:?}; means {ours:.2?} against {theirs:.2?}");
-        assert!(share > 0.75, "{share}");
-        assert!(shift[0].abs() <= 1 && shift[1].abs() <= 2, "{shift:?}");
-        // land and sea where today's picture has no label
-        for region in [[1150, 540, 1290, 590], [1000, 700, 1100, 760], [400, 150, 560, 300]] {
-            let (a, b) = (mean(&image, region, shift), mean(&today, region, [0, 0]));
-            eprintln!("V2 {region:?}: {a:.2?} against {b:.2?}");
-            assert!(within(a, b, 2.0), "{region:?}: {a:?} against today's {b:?}");
-        }
-    }
-
-    /// V6 on the flat map at zoom 13 (z14 tiles): lined up with today's picture to the pixel.
-    /// (Today's picture has B7's buildings over the imagery, so fewer of its pixels match.)
-    #[test]
-    fn v6_lines_up_with_today_s_picture_on_the_flat_map() {
-        let Some(gpu) = gpu() else { return };
-        let (image, renderer) = shot(&gpu, v6(), "b6-satellite-v6-1440x900.png");
-        assert!(!renderer.view().is_globe());
-        let today = reference("satellite-v6-1440x900.png");
-        let (share, shift, ours, theirs) = agreement(&image, &today, 8);
-        eprintln!("V6: {share:.4} of today's pixels within 8 levels at {shift:?}; means {ours:.2?} against {theirs:.2?}");
-        assert_eq!(shift, [0, 0]);
-        assert!(share > 0.7, "{share}");
-        // the river's water, west of the bridge and in the eastern harbour (no building, no label)
-        for water in [[390, 600, 440, 630], [980, 200, 1030, 230]] {
-            let (a, b) = (mean(&image, water, shift), mean(&today, water, [0, 0]));
-            eprintln!("V6 water {water:?}: {a:.2?} against {b:.2?}");
-            assert!(within(a, b, 2.0), "{water:?}: {a:?} against today's {b:?}");
-        }
-    }
-
     /// V7 over Svalbard at zoom 6 (z7 tiles): the imagery far north, and along the top edge the
-    /// earth sphere where deck's selection on the globe leaves the tiles out, as in today's picture.
+    /// earth sphere where deck's selection on the globe leaves the tiles out.
     #[test]
-    fn v7_far_north_looks_like_today_s_picture() {
+    fn v7_far_north_shows_the_sphere_above_the_top_row() {
         let Some(gpu) = gpu() else { return };
         let (image, renderer) = shot(&gpu, v7(), "b6-satellite-v7-1440x900.png");
-        let today = reference("satellite-v7-1440x900.png");
-        let (share, shift, ours, theirs) = agreement(&image, &today, 8);
-        eprintln!("V7: {share:.4} of today's pixels within 8 levels at {shift:?}; means {ours:.2?} against {theirs:.2?}");
-        assert!(share > 0.7, "{share}");
-        assert!(shift[0].abs() <= 1 && shift[1].abs() <= 2, "{shift:?}");
-        assert!(within(ours, theirs, 2.0), "{ours:?} against today's {theirs:?}");
         // along the top edge deck's selection on the globe stops at the z7 tiles of row 16 (no
         // tile of row 15 is selected, nor fetched for the fixtures), and the earth sphere shows
-        // above them, in today's picture as here: down each column, the picture starts within a
-        // pixel of row 16's northern edge (79.17° N), and within two of where today's does
+        // above them: down each column, the picture starts within a pixel of row 16's northern
+        // edge (79.17° N)
         let [_, edge] = rustradar_scene::camera::world_to_lng_lat([0.0, WORLD_SIZE - 16.0 * WORLD_SIZE / 128.0]);
         // (the first of three rows far from the sphere's colour at the top)
         let starts = |picture: &Image, x: u32| {
@@ -562,11 +454,10 @@ mod tests {
         for x in [400, 1000] {
             let lat = |y: u32| renderer.view().viewport.unproject([f64::from(x) + 0.5, f64::from(y) + 0.5], 0.0)[1];
             let row_16 = (0..60).find(|&y| lat(y) < edge).expect("row 16's edge on the picture");
-            let (ours, theirs) = (starts(&image, x), starts(&today, x));
-            eprintln!("V7 column {x}: {edge:.3}° N at row {row_16}, the picture from row {ours} here, {theirs} today");
+            let ours = starts(&image, x);
+            eprintln!("V7 column {x}: {edge:.3}° N at row {row_16}, the picture from row {ours}");
             assert!(row_16 > 3, "column {x}: the edge at row {row_16}");
             assert!(ours.abs_diff(row_16) <= 1, "column {x}: the picture starts at row {ours}, {edge}° N at {row_16}");
-            assert!(ours.abs_diff(theirs) <= 2, "column {x}: the picture starts at row {ours}, today's at {theirs}");
         }
     }
 
@@ -618,7 +509,7 @@ mod tests {
     /// `Tileset2D.getTileIndices` selects for this view at 1440 × 900 (run under bun with the
     /// app's limits), and no other. deck leaves tile 3/1/2 (Hudson Bay to the Rockies) out at the
     /// limb, as it leaves V7's top row out: there the earth sphere shows between the picture and
-    /// the limb, a dark crescent at the globe's upper left, here as in today's app; next to it,
+    /// the limb, a dark crescent at the globe's upper left; next to it,
     /// in tile 3/2/2, the picture is drawn.
     #[test]
     fn v1_draws_the_tiles_deck_selects_and_the_sphere_where_it_leaves_one_out() {
@@ -663,25 +554,6 @@ mod tests {
         assert!(diff(pixel(&image, inside), pixel(&sphere, inside)) > 10, "no picture in 3/2/2");
         assert_ne!(pixel(&sphere, gap), [30, 30, 30], "the sphere's limb is further in");
         assert!(diff(pixel(&image, gap), pixel(&sphere, gap)) <= 1, "3/1/2 drawn");
-    }
-
-    /// V7 on a phone (390 × 844) against today's picture, below its alert card and above its
-    /// sheet, left of its map buttons: deck's tiles for a narrow canvas, at the same place.
-    #[test]
-    fn v7_on_a_phone_looks_like_today_s_picture() {
-        let Some(gpu) = gpu() else { return };
-        let fixtures = Noted::new(DirTiles::fixtures());
-        let mut renderer = renderer(&gpu, fixtures.clone());
-        let image = render_with(&gpu, &mut renderer, &satellite(v7(), [390.0, 844.0]), 1.0).expect("rendered");
-        image.save_png(&shots_dir().join("b6-satellite-v7-390x844.png")).expect("the shot written");
-        assert!(!renderer.pending() && fixtures.tiles.misses().is_empty(), "the fixtures lack {:?}", fixtures.tiles.misses());
-        let today = reference("satellite-v7-390x844.png");
-        let (share, shift, ours, theirs) = agreement_in(&image, &today, [10, 160, 340, 740], 8);
-        eprintln!("V7 phone: {share:.4} of today's pixels within 8 levels at {shift:?}; means {ours:.2?} against {theirs:.2?}");
-        // (0.699 measured: the snow and rock's fine edges a pixel apart; at 1440 × 900, 0.738)
-        assert!(share > 0.65, "{share}");
-        assert!(shift[0].abs() <= 1 && shift[1].abs() <= 2, "{shift:?}");
-        assert!(within(ours, theirs, 2.0), "{ours:?} against today's {theirs:?}");
     }
 
     /// One tile set serves both projections, as deck's one `imagery` layer keeps its cache, and

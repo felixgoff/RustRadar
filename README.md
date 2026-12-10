@@ -145,7 +145,7 @@ cargo run -p rustradar -- --screenshot out.png --size 1440x900 \
 fixtures in `crates/map/tests/data`, refreshed by `cargo xtask fixtures`, hold tiles, radar,
 clouds and weather but no live flights, so the example shows the demo trains); `--ui` draws the
 interface over the map; `--mode`, `--select ID`, `--scale`, `--wait SECONDS` and `--set KEY=VALUE`
-set up the rest. Named views V1 to V8 and the reference pictures are in `docs/port/reference/`.
+set up the rest. Named views V1 to V8 are listed in `docs/port/reference/README.md`.
 
 ## Releases and versions
 

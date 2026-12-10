@@ -176,7 +176,7 @@ jobs:
       - name: Rust tests (the Android build's assets)
         run: cargo test -p rustradar-core --locked --features apk-assets --lib assets
 
-      # The shots the GPU tests drew (target/shots), to look at beside docs/port/reference.
+      # The shots the GPU tests drew (target/shots), to look at.
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

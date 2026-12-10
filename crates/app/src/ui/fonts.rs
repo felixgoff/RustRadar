@@ -202,10 +202,9 @@ pub fn definitions() -> FontDefinitions {
 }
 
 /// Gives `ctx` the fonts of [`definitions`] (from its next pass, as egui's `set_fonts` does:
-/// call it before the first pass) and `ui::text`'s baseline hook.
+/// call it before the first pass).
 pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(definitions());
-    super::text::install(ctx);
 }
 
 #[cfg(test)]

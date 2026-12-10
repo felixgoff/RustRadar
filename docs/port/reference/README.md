@@ -1,12 +1,9 @@
-# Reference pictures of today's app
+# The named views
 
-Pictures of the Svelte + deck.gl app as it is before the port (plan item S1.33), for the drawing and UI items to
-compare their shots with by eye (plan section 8, "Visual review"). Twelve views across the three basemaps, each at
-1440×900 (desktop layout) and 390×844 (phone layout), made by `scripts/port/reference-shots.mjs`.
-
-Without the Rust backend there is no live data: no aircraft, ships or trains, and the sidebar shows the
-"No live … data in a plain browser" alert. These are references for the **basemaps and the shell**, not for the
-vehicle layers or the detail panels.
+The views `V1`…`V8` that shots, fixtures and tests use. The port first had pictures of the old
+Svelte + deck.gl app at each of them (taken by `scripts/port/reference-shots.mjs`) and tests that
+matched the native app against them pixel by pixel. The native app no longer copies the old app's
+pixels, so the pictures and those tests are gone; the table below still names the files they had.
 
 ## The views
 

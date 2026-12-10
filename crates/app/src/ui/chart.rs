@@ -459,8 +459,7 @@ fn text_at(painter: &egui::Painter, text: &str, style: &Style, at: Pos2, anchor:
         Anchor::Middle => at.x - w / 2.0,
         Anchor::End => at.x - w,
     };
-    // `ui::text`'s hook puts the baseline `css_baseline` under the top, on the nearest pixel
-    let top = at.y - style.css_baseline();
+    let top = at.y - text::row_baseline(&galley, 0);
     painter.galley(Pos2::new(x, top), galley, style.color);
 }
 
@@ -489,10 +488,10 @@ pub fn chart(ui: &mut Ui, id: Id, chart: &Chart<'_>, clocks: &Clocks) -> Placed 
     let small = small_style();
     let line12 = small.line_px();
     let header_h = if trigger.is_some() { export_menu::BLOCK_LINE } else { line12 };
-    // CSS's baselines (each box's top is the row's baseline less its own)
-    let b12 = small.css_baseline();
-    let b11 = zone_style().css_baseline();
-    let baseline_off = if trigger.is_some() { strut_style().css_baseline() } else { b12 };
+    // the baselines (each box's top is the row's baseline less its own)
+    let b12 = text::baseline(&ctx, &small);
+    let b11 = text::baseline(&ctx, &zone_style());
+    let baseline_off = if trigger.is_some() { text::baseline(&ctx, &strut_style()) } else { b12 };
 
     // what is under the header, and its height
     let table_rows = if drawable && kept.table { table_rows(profile.points.len()) } else { Vec::new() };

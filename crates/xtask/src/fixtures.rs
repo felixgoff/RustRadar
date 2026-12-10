@@ -392,8 +392,8 @@ impl Cover {
     }
 }
 
-/// The canvas sizes in CSS pixels the reference views are covered at: the shot command's default
-/// and the two sizes of `docs/port/reference`.
+/// The canvas sizes in pixels the named views are covered at: the shot command's default, the
+/// desktop layout and the phone layout.
 pub const SIZES: [[f64; 2]; 3] = [[1100.0, 720.0], [1440.0, 900.0], [390.0, 844.0]];
 /// The shot command's default size alone: the views of stages 8 to 10 with no reference picture.
 pub const SHOT_SIZE: [[f64; 2]; 1] = [[1100.0, 720.0]];

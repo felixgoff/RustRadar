@@ -602,6 +602,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
       - uses: android-actions/setup-android@v3
         with:
@@ -645,8 +646,20 @@ jobs:
           ANDROID_KEYSTORE: ${{ needs.tree.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE || '' }}
           ANDROID_KEYSTORE_PASSWORD: ${{ needs.tree.outputs.publish == 'true' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
           ANDROID_KEY_ALIAS: ${{ needs.tree.outputs.publish == 'true' && secrets.ANDROID_KEY_ALIAS || '' }}
+        # Maven Central sometimes answers GitHub's runners with 429 Too Many Requests while Gradle
+        # resolves its plugins (v1.0.4's build, twice): wait and try again, up to three times, only
+        # on that answer. The Rust half is built by then, so a retry only reruns Gradle.
         run: |
-          target/debug/xtask android-release --version "$VERSION" --out dist
+          for attempt in 1 2 3; do
+            if target/debug/xtask android-release --version "$VERSION" --out dist 2>&1 | tee android-release.log; then
+              break
+            fi
+            if [ "$attempt" = 3 ] || ! grep -q "Received status code 429" android-release.log; then
+              exit 1
+            fi
+            echo "Maven Central rate-limited Gradle; trying again in $((attempt * 120)) s"
+            sleep $((attempt * 120))
+          done
           ls -l dist
 
       - uses: actions/upload-artifact@v4
@@ -833,6 +846,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
 
       - uses: android-actions/setup-android@v3
         with:

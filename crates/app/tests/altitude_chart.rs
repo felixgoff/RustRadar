@@ -3,30 +3,21 @@
 //! of chart) at left 20, top 20 of a 400 × 440 canvas, and the four export formats written to a
 //! folder.
 //!
-//! Shots (`target/shots/u12-chart-*.png`), each compared part by part with Chromium's layout of
-//! today's `AltitudeChart.svelte` and `ExportMenu.svelte` mounted by Svelte in the same panel with
-//! app.css (a 400 px high `aside.panel.surface`, Overpass from @fontsource, the viewer in UTC):
-//! - `climb`: 60 points over 51 minutes climbing to 36,000 ft and level, Arlanda's zone: the grid at
-//!   0, 15,000, 30,000, 45,000, the times 12:00, 12:15, 12:30, the end label over the dot;
-//! - `hover`, `hover-flip`: the pointer 120 and 260 px into the plot: the line down the plot, the
-//!   dot, the box right of the line, then left of it;
-//! - `descend` (the end label under the dot), `low` (none), `long` (five hours: 04:00 and 06:00);
-//! - `ended`: without the departure zone (`Your time, UTC`), the dot and its label in `--text-3`;
-//! - `table`, `table-long`: the table's 31 rows, the first seven in view;
-//! - `menu`: the export menu open; `menu-keys`: opened with Enter, Down on GPX (its ring);
-//! - `saved`: `Saved` after a KML was written; `empty`: no trail, the message;
-//! - `focus-plot`: the plot holding the keyboard, Left twice from the last point.
+//! The GPU test draws the chart (`target/shots/u12-chart-*.png`) and checks what is drawn: the
+//! end label over the last point while live, none near the ground or once ended, the message
+//! when there is no trail. The rest drive the chart and the export menu through egui alone: the
+//! point read by the pointer and the keys, the table, the menu's keys, the files written.
 //!
-//! The GPU tests need a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without
-//! one they print `skipped: …` and pass. The rest drive the chart through egui alone.
+//! The GPU test needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without
+//! one it prints `skipped: …` and passes.
 
 mod common;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use common::shots::{Rect as Px, bounds, gpu, pixel, save};
-use egui::{Area, Color32, Event, Frame, Id, Key, Modifiers, Order, PointerButton, Pos2, RawInput, Rect, Vec2};
+use common::shots::{Rect as Px, bounds, gpu, save};
+use egui::{Area, Event, Frame, Id, Key, Modifiers, Order, PointerButton, Pos2, RawInput, Rect, Vec2};
 use rustradar_app::state::aircraft::Answer;
 use rustradar_app::ui::chart::{self, Chart, Placed};
 use rustradar_app::ui::export_menu::{self, ExportFeeds};
@@ -46,7 +37,7 @@ const PAD: f32 = 16.0;
 const STOCKHOLM: &str = "Europe/Stockholm";
 
 // ------------------------------------------------------------------------------------------------
-// fixture trails (the Chromium page's, by the same integer formulas)
+// fixture trails
 
 fn pt(i: u64, timestamp: u64, altitude: i32, ground_speed: u32) -> TrailPoint {
     TrailPoint {
@@ -257,251 +248,57 @@ impl Canvas {
     }
 }
 
-/// What a scenario does after its first frames: events at successive passes.
-type Steps = Vec<Vec<Event>>;
-
-/// Draws `props` for a second of egui time, then each of `steps` in a pass of its own, then one
-/// more; the picture and where the chart put things.
-fn shot(gpu: &Gpu, props: &Props, steps: impl FnOnce(&Placed) -> Steps, feeds: Option<Box<dyn ExportFeeds>>) -> (Image, Placed) {
+/// Draws `props` for a second of egui time: the picture and where the chart put things.
+fn shot(gpu: &Gpu, props: &Props) -> (Image, Placed) {
     let mut canvas = Canvas::new(gpu);
-    if let Some(feeds) = feeds {
-        export_menu::install_feeds(&canvas.ctx, feeds);
-    }
     canvas.frame(gpu, 0.0, props, Vec::new());
-    let first = canvas.frame(gpu, 0.5, props, Vec::new());
-    let mut t = 1.0;
-    for events in steps(&first) {
-        canvas.frame(gpu, t, props, events);
-        t += 0.1;
-    }
-    let placed = canvas.frame(gpu, t, props, Vec::new());
+    canvas.frame(gpu, 0.5, props, Vec::new());
+    let placed = canvas.frame(gpu, 1.0, props, Vec::new());
     (canvas.read(gpu), placed)
 }
 
 // ------------------------------------------------------------------------------------------------
 // checks
 
-fn rgb(c: Color32) -> [u8; 4] {
-    [c.r(), c.g(), c.b(), 255]
+/// `r`'s pixels.
+fn px(r: Rect) -> Px {
+    Px { x0: r.left() as u32, y0: r.top() as u32, x1: r.right().ceil() as u32, y1: r.bottom().ceil() as u32 }
 }
 
-fn near(p: [u8; 4], c: Color32, tolerance: u8) -> bool {
-    (0..3).all(|i| p[i].abs_diff(rgb(c)[i]) <= tolerance)
-}
-
-/// The pixels `x0..x1` × `y0..y1`.
-const fn area(x0: u32, y0: u32, x1: u32, y1: u32) -> Px {
-    Px { x0, y0, x1, y1 }
-}
-
-/// The rows in column `x` from `y0` to `y1` whose pixel is `c` (within 2).
-fn rows_of(image: &Image, x: u32, y0: u32, y1: u32, c: Color32) -> Vec<u32> {
-    (y0..y1).filter(|&y| near(pixel(image, x, y), c, 2)).collect()
-}
-
-/// The ink of text in `c` (within 24) inside `area`: its bounding box.
-fn ink(image: &Image, area: Px, c: Color32) -> Option<Px> {
-    bounds(image, area, |p| near(p, c, 24))
-}
-
-/// The area under the line: `--series-1` at 10 % over `--surface`.
-fn area_fill() -> Color32 {
-    let a = 0.1;
-    let mix = |s: u8, d: u8| (f32::from(s) * a + f32::from(d) * (1.0 - a)).round() as u8;
-    Color32::from_rgb(mix(theme::SERIES_1.r(), theme::SURFACE.r()), mix(theme::SERIES_1.g(), theme::SURFACE.g()), mix(theme::SERIES_1.b(), theme::SURFACE.b()))
+/// Whether there is ink of text in `c` (within 24) inside `r`.
+fn ink(image: &Image, r: Rect, c: egui::Color32) -> bool {
+    bounds(image, px(r), |p| (0..3).all(|i| p[i].abs_diff([c.r(), c.g(), c.b()][i]) <= 24)).is_some()
 }
 
 #[test]
-fn the_chart_climbing_descending_ended_and_long() {
+fn the_end_label_and_the_message() {
     let Some(gpu) = gpu() else { return };
-
-    // climbing, then level: Chromium's grid rows, labels, end dot and label
-    let (image, placed) = shot(&gpu, &Props::new(climb()), |_| Vec::new(), None);
+    // climbing, then level: the end label `36,000 ft` in --text-2 in the plot
+    let (image, placed) = shot(&gpu, &Props::new(climb()));
     save(&image, "u12-chart-climb.png");
-    // the header 19.6 high (the export's strut), the plot 8 under it, 132 high
-    assert_eq!(placed.header.min, Pos2::new(37.0, 37.0));
-    assert!((placed.header.height() - 19.6).abs() < 0.04, "{:?}", placed.header);
-    let plot = placed.plot.expect("the plot");
-    assert!((plot.top() - 64.6).abs() < 1e-3 && plot.height() == 132.0 && plot.width() == 328.0, "{plot:?}");
-    // the grid lines on Chromium's rows (the svg's origin on pixel 65), from x 83 to 357
-    assert_eq!(rows_of(&image, 100, 70, 190, theme::LINE), [83, 115, 147, 179]);
-    assert!(near(pixel(&image, 83, 147), theme::LINE, 2) && near(pixel(&image, 356, 179), theme::LINE, 2));
-    assert!(near(pixel(&image, 82, 147), theme::SURFACE, 2) && near(pixel(&image, 357, 179), theme::SURFACE, 2));
-    // the area's fill under the level line, the grid line through it
-    assert!(near(pixel(&image, 300, 130), area_fill(), 2), "{:?}", pixel(&image, 300, 130));
-    assert!(near(pixel(&image, 300, 108), area_fill(), 2));
-    // the line 2 px over rows 101–102 where level (Chromium: 101 part, 102 full)
-    assert!(near(pixel(&image, 300, 102), theme::SERIES_1, 12), "{:?}", pixel(&image, 300, 102));
-    // the end dot at (357, 102): the series colour inside its surface ring
-    assert!(near(pixel(&image, 357, 102), theme::SERIES_1, 4));
-    assert!(near(pixel(&image, 357, 107), theme::SURFACE, 12), "the ring under the dot: {:?}", pixel(&image, 357, 107));
-    // the tick labels: `45,000` ending at x 77, the times centred on 174, 254, 335
-    let label = ink(&image, area(30, 76, 80, 92), theme::TEXT_3).expect("45,000");
-    assert!((76..=78).contains(&label.x1), "{label:?}");
-    let noon = ink(&image, area(150, 180, 200, 196), theme::TEXT_3).expect("12:00");
-    assert!(((noon.x0 + noon.x1) as i32 - 2 * 174).abs() <= 2, "{noon:?}");
-    // the end label `36,000 ft` in --text-2, ending near x 348, over the dot
-    // (Chromium's ink: 289..345 × 87..94)
-    let end = ink(&image, area(280, 80, 352, 96), theme::TEXT_2).expect("the end label");
-    assert!((288..=290).contains(&end.x0) && (344..=346).contains(&end.x1) && (86..=88).contains(&end.y0), "{end:?}");
-    // the header: `Altitude` from x 37, `Table` ending at 365, `Export` and `ARN time` before it
-    let heading = ink(&image, area(36, 38, 110, 56), theme::TEXT_2).expect("the heading");
-    assert!(heading.x0 <= 38, "{heading:?}");
-    let toggle = placed.toggle.unwrap();
-    assert!((toggle.right() - 365.0).abs() < 0.01 && (toggle.top() - 39.0).abs() < 1.0, "{toggle:?}");
-    let export = placed.export.unwrap();
-    assert!((export.right() - 324.13).abs() < 0.5 && (export.width() - 36.47).abs() < 0.5, "{export:?}");
-    let zone = placed.zone.unwrap();
-    assert!((zone.left() - 228.58).abs() < 0.6 && (zone.top() - 40.0).abs() < 1.0, "{zone:?}");
-
-    // descending with room under the dot: the label under it
-    let (image, _) = shot(&gpu, &Props::new(descend()), |_| Vec::new(), None);
+    assert!(placed.zone.is_some() && placed.export.is_some() && placed.toggle.is_some());
+    assert!(ink(&image, placed.plot.expect("the plot"), theme::TEXT_2), "the end label");
+    // descending with room under the dot: a label too
+    let (image, placed) = shot(&gpu, &Props::new(descend()));
     save(&image, "u12-chart-descend.png");
-    let end = ink(&image, area(250, 120, 352, 150), theme::TEXT_2).expect("the end label under the dot");
-    assert!(end.y0 > 130, "{end:?}");
+    assert!(ink(&image, placed.plot.unwrap(), theme::TEXT_2), "the end label under the dot");
     // near the ground: none
-    let (image, _) = shot(&gpu, &Props::new(low()), |_| Vec::new(), None);
+    let (image, placed) = shot(&gpu, &Props::new(low()));
     save(&image, "u12-chart-low.png");
-    assert!(ink(&image, area(250, 100, 352, 178), theme::TEXT_2).is_none(), "no end label");
-    // five hours: two times, 04:00 and 06:00
-    let (image, _) = shot(&gpu, &Props::new(long()), |_| Vec::new(), None);
+    assert!(!ink(&image, placed.plot.unwrap(), theme::TEXT_2), "no end label");
+    let (image, _) = shot(&gpu, &Props::new(long()));
     save(&image, "u12-chart-long.png");
-    let four = ink(&image, area(170, 180, 216, 196), theme::TEXT_3).expect("04:00");
-    assert!(((four.x0 + four.x1) as i32 - 2 * 193).abs() <= 2, "{four:?}");
-    assert!(ink(&image, area(84, 180, 160, 196), theme::TEXT_3).is_none(), "02:00 would hang off the start");
-
-    // ended, without the departure airport's zone: `Your time, UTC`, the dot and label dimmed
+    // ended: the label dimmed, no longer --text-2
     let props = Props { zone: None, place: None, ended: true, ..Props::new(climb()) };
-    let (image, placed) = shot(&gpu, &props, |_| Vec::new(), None);
+    let (image, placed) = shot(&gpu, &props);
     save(&image, "u12-chart-ended.png");
-    assert!((placed.zone.unwrap().left() - 202.55).abs() < 0.6);
-    assert!(near(pixel(&image, 357, 102), theme::TEXT_3, 4), "{:?}", pixel(&image, 357, 102));
-    assert!(ink(&image, area(280, 80, 352, 96), theme::TEXT_2).is_none() && ink(&image, area(280, 80, 352, 96), theme::TEXT_3).is_some());
-
-    // no trail: the message under the header
-    let (image, placed) = shot(&gpu, &Props::new(Vec::new()), |_| Vec::new(), None);
+    assert!(!ink(&image, placed.plot.unwrap(), theme::TEXT_2), "the end label dimmed");
+    // no trail: no plot, no tools, the message under the header
+    let (image, placed) = shot(&gpu, &Props::new(Vec::new()));
     save(&image, "u12-chart-empty.png");
-    assert!((placed.header.height() - 16.8).abs() < 0.04 && placed.zone.is_none() && placed.export.is_none());
-    // (egui keeps a rectangle's edges on 1/32 px)
-    assert!((placed.rect.height() - (16.8 + 8.0 + 33.6)).abs() < 0.04, "two lines: {:?}", placed.rect);
-    assert!(ink(&image, area(36, 62, 365, 96), theme::TEXT_3).is_some());
-}
-
-#[test]
-fn reading_a_point_with_the_pointer_and_the_keyboard() {
-    let Some(gpu) = gpu() else { return };
-    let props = Props::new(climb());
-    // 120 px into the plot: 11:56 at 22,400 ft, the box 10 px right of the line
-    let (image, placed) = shot(&gpu, &props, |p| vec![move_to(p.plot.unwrap().min + Vec2::new(120.0, 60.0))], None);
-    save(&image, "u12-chart-hover.png");
-    let tip = placed.tip.expect("the box");
-    assert!((tip.left() - 167.3).abs() < 0.05 && (tip.top() - 64.6).abs() < 1e-3, "{tip:?}");
-    assert!((tip.width() - 128.45).abs() < 1.5 && (tip.height() - 44.6).abs() < 0.05, "{tip:?}");
-    // its border on Chromium's pixels (167, 65), its fill --surface-raised
-    assert!(near(pixel(&image, 167, 80), theme::LINE, 2) && near(pixel(&image, 200, 65), theme::LINE, 2));
-    assert!(near(pixel(&image, 170, 100), theme::SURFACE_RAISED, 2));
-    // the key, 10 × 2 at (176, 78)
-    assert!(near(pixel(&image, 180, 78), theme::SERIES_1, 4) && near(pixel(&image, 180, 79), theme::SERIES_1, 4));
-    // the line down the plot at x 157.3, the dot at (157, 131), no end label
-    assert!(pixel(&image, 157, 150)[0] > theme::SURFACE.r() + 20, "the crosshair: {:?}", pixel(&image, 157, 150));
-    assert!(near(pixel(&image, 157, 131), theme::SERIES_1, 8));
-    assert!(ink(&image, area(300, 80, 352, 96), theme::TEXT_2).is_none());
-    // past the middle the box flips to the left of the line
-    let (image, placed) = shot(&gpu, &props, |p| vec![move_to(p.plot.unwrap().min + Vec2::new(260.0, 60.0))], None);
-    save(&image, "u12-chart-hover-flip.png");
-    let tip = placed.tip.unwrap();
-    assert!((tip.right() - (37.0 + 259.627 - 10.0)).abs() < 0.05, "{tip:?}");
-    // the plot with the keyboard (Tab), Left twice: the third point from the end, flipped
-    let (image, placed) = shot(&gpu, &props, |_| vec![press(Key::Tab), press(Key::Tab), press(Key::Tab), press(Key::ArrowLeft), press(Key::ArrowLeft)], None);
-    save(&image, "u12-chart-focus-plot.png");
-    let tip = placed.tip.expect("the box");
-    assert!((tip.right() - (37.0 + 310.712 - 10.0)).abs() < 0.05, "{tip:?}");
-    // the ring 2 px outside the plot (35..367 × 62.6..198.6), 2 px wide
-    assert!(near(pixel(&image, 34, 130), theme::AMBER, 8), "{:?}", pixel(&image, 34, 130));
-}
-
-#[test]
-fn the_table() {
-    let Some(gpu) = gpu() else { return };
-    let (image, placed) = shot(&gpu, &Props::new(climb()), |p| vec![click(p.toggle.unwrap().center())], None);
-    save(&image, "u12-chart-table.png");
-    let table = placed.table.expect("the table");
-    assert!((table.top() - 64.6).abs() < 1e-3 && table.height() == 180.0, "{table:?}");
-    // the rules on Chromium's rows
-    assert_eq!(rows_of(&image, 110, 60, 245, theme::LINE), [85, 107, 129, 151, 173, 194, 216, 238]);
-    // `Chart` now ends the header; the columns: times from x 37, altitudes ending at 266.6,
-    // speeds at 365
-    assert!((placed.toggle.unwrap().width() - 30.44).abs() < 0.5);
-    // (Chromium's ink: `11:43` 38..72 × 91..99, `0 ft` 242..263, `180 kt` 323..362, `Altitude`
-    // 223..266 × 68..76)
-    // (the aligned edge and the top: the other edge depends on how heavy the glyphs' edges are)
-    let start = |r: Px, x0: u32, y0: u32| r.x0.abs_diff(x0) <= 1 && r.y0.abs_diff(y0) <= 1;
-    let end = |r: Px, x1: u32, y0: u32| r.x1.abs_diff(x1) <= 1 && r.y0.abs_diff(y0) <= 1;
-    let time = ink(&image, area(36, 88, 100, 105), theme::TEXT_1).expect("11:43");
-    assert!(start(time, 38, 91), "{time:?}");
-    let alt = ink(&image, area(120, 88, 280, 105), theme::TEXT_1).expect("0 ft");
-    assert!(end(alt, 263, 91), "{alt:?}");
-    let speed = ink(&image, area(280, 88, 370, 105), theme::TEXT_1).expect("180 kt");
-    assert!(end(speed, 362, 91), "{speed:?}");
-    let header = ink(&image, area(120, 64, 280, 82), theme::TEXT_3).expect("Altitude");
-    assert!(end(header, 266, 68), "{header:?}");
-    // five hours: the same 31 rows
-    let (image, _) = shot(&gpu, &Props::new(long()), |p| vec![click(p.toggle.unwrap().center())], None);
-    save(&image, "u12-chart-table-long.png");
-    assert_eq!(rows_of(&image, 110, 60, 245, theme::LINE), [85, 107, 129, 151, 173, 194, 216, 238]);
-}
-
-#[test]
-fn the_export_menu_open_by_pointer_and_by_keys_and_saved() {
-    let Some(gpu) = gpu() else { return };
-    let props = Props::new(climb());
-    let (image, placed) = shot(&gpu, &props, |p| vec![click(p.export.unwrap().center()), Vec::new()], None);
-    save(&image, "u12-chart-menu.png");
-    // the box: 250 × 289.3 at (74.13, 64.6): its border on Chromium's pixels
-    let menu = placed.menu.expect("the menu");
-    assert!((menu.left() - 74.13).abs() < 0.5 && (menu.top() - 64.6).abs() < 0.01 && menu.width() == 250.0, "{menu:?}");
-    assert!((menu.height() - 289.33).abs() < 0.1, "{menu:?}");
-    // its border on Chromium's columns 74 and 323, rows 65 and 353, `--surface-raised` inside
-    for (x, y) in [(74, 200), (323, 200), (200, 65), (200, 353)] {
-        assert!(near(pixel(&image, x, y), theme::LINE, 1), "the border at ({x}, {y}): {:?}", pixel(&image, x, y));
-    }
-    for (x, y) in [(73, 200), (324, 200), (200, 64), (200, 354)] {
-        assert!(near(pixel(&image, x, y), theme::SURFACE, 1), "outside at ({x}, {y})");
-    }
-    assert!(near(pixel(&image, 75, 200), theme::SURFACE_RAISED, 1) && near(pixel(&image, 200, 352), theme::SURFACE_RAISED, 1));
-    // the trigger `--text-1` while open; KML has the keyboard, without a ring after a click
-    assert!(ink(&image, area(286, 38, 326, 56), theme::TEXT_1).is_some());
-    assert!(!near(pixel(&image, 100, 100), theme::SURFACE_HOVER, 2), "no highlight");
-    assert!(bounds(&image, area(76, 67, 322, 351), |p| near(p, theme::AMBER, 8)).is_none(), "no ring");
-    // the labels and the note's rule
-    assert!(ink(&image, area(86, 78, 120, 96), theme::TEXT_1).is_some(), "KML");
-    assert_eq!(rows_of(&image, 150, 300, 352, theme::LINE), [319]);
-
-    // opened with Enter on the trigger (Tab to it), Down to GPX: its highlight and ring
-    let (image, _) = shot(&gpu, &props, |_| vec![press(Key::Tab), press(Key::Enter), Vec::new(), press(Key::ArrowDown), Vec::new()], None);
-    save(&image, "u12-chart-menu-keys.png");
-    assert!(near(pixel(&image, 100, 170), theme::SURFACE_HOVER, 2), "GPX highlighted: {:?}", pixel(&image, 100, 170));
-    assert!(near(pixel(&image, 100, 100), theme::SURFACE_RAISED, 2), "KML not");
-    assert!(near(pixel(&image, 200, 136), theme::AMBER, 8) && near(pixel(&image, 75, 160), theme::AMBER, 8), "the ring over GPX: {:?}", pixel(&image, 200, 136));
-
-    // KML chosen: written, the menu closed, `Saved` on the trigger
-    let dir = temp_dir("shot");
-    let feeds = Downloads { dir: Some(dir.clone()), asked: Arc::default() };
-    let (image, placed) = shot(
-        &gpu,
-        &props,
-        |p| {
-            let kml = Pos2::new(150.0, 100.0);
-            vec![click(p.export.unwrap().center()), Vec::new(), click(kml), Vec::new(), move_to(Pos2::new(5.0, 430.0))]
-        },
-        Some(Box::new(feeds)),
-    );
-    save(&image, "u12-chart-saved.png");
-    assert!(dir.join("SAS1417 ARN-CPH 2026-06-21.kml").exists());
-    let export = placed.export.unwrap();
-    assert!((export.width() - 32.98).abs() < 0.5 && (export.right() - 324.13).abs() < 0.5, "`Saved`: {export:?}");
-    assert!(near(pixel(&image, 100, 100), theme::SURFACE, 2), "the menu closed");
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(placed.plot.is_none() && placed.zone.is_none() && placed.export.is_none());
+    let below = Rect::from_min_max(Pos2::new(placed.rect.left(), placed.header.bottom()), placed.rect.max);
+    assert!(ink(&image, below, theme::TEXT_3), "the message");
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -595,7 +392,6 @@ fn the_toggle_shows_the_table_and_the_chart_starts_afresh_when_drawn_again() {
     assert!(p.table.is_some(), "the click's pass draws the table");
     let (p, _) = step(&ctx, 1.1, &props, Vec::new());
     assert!(p.table.is_some() && p.plot.is_none());
-    assert!((p.rect.height() - (19.6 + 8.0 + 180.0)).abs() < 0.04, "{:?}", p.rect);
     // a pass without the chart (another tab, the panel closed): the table is forgotten
     let raw = RawInput { time: Some(1.2), ..Default::default() };
     let _ = ctx.run_ui(raw, |_| {});

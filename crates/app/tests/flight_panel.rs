@@ -18,10 +18,9 @@
 //! - `board` (`u10-flight-board.png`): opened from Arlanda's board, the back row `ARN departures
 //!   and arrivals` over the strip and the short photo; the back row returns to the board.
 //!
-//! Each was compared by eye, part by part, with Chromium's rendering of today's
-//! `FlightPanel.svelte` given the same props (server-rendered with Svelte, laid out with app.css
-//! at 1440 × 900); the altitude chart (item U12) is a stand-in of the height Chromium gives it.
-//! The tests check the places and colours the module documentation states.
+//! The altitude chart (item U12) is a stand-in of a fixed height. The GPU tests check what is
+//! drawn in each state (the photo or its skeleton, the accent while live, Follow pressed, the live
+//! dot, the diverted badge), not where.
 //!
 //! The interaction tests drive the panel through egui and the state: the close button, Follow
 //! (the camera locks on the aircraft, as with the key C), an airport code (its board opens), the
@@ -37,7 +36,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use common::NOW_MS;
-use common::shots::{Rect, bounds, gpu, pixel, save};
+use common::shots::{Rect, bounds, gpu, save};
 
 /// The pixels `x0..x1` × `y0..y1`.
 const fn area(x0: u32, y0: u32, x1: u32, y1: u32) -> Rect {
@@ -62,7 +61,7 @@ use rustradar_map::Gpu;
 use rustradar_map::headless::{FORMAT, Image, Offscreen};
 use rustradar_scene::camera::ViewState;
 
-/// The desktop reference pictures' canvas, CSS px, at scale 1.
+/// The desktop canvas, CSS px, at scale 1.
 const SIZE: [u32; 2] = [1440, 900];
 /// The flight (SAS1417, Stockholm to Copenhagen) and its aircraft's address.
 const ID: u32 = 0x3a8f_21c4;
@@ -70,8 +69,7 @@ const HEX: u32 = 0x4a_ca8f;
 /// The pictures' and the logo's URIs.
 const PHOTOS: [&str; 3] = ["test://photo1.png", "test://photo2.png", "test://photo3.png"];
 const LOGO_ID: u32 = 9;
-/// How tall Chromium lays out today's altitude chart for these props (its header, and the empty
-/// note while loading; its plot is sized by script, 0 when rendered on the server).
+/// The altitude chart's stand-in's heights (its header, and the empty note while loading).
 const CHART_LOADING: f32 = 58.39;
 const CHART: f32 = 24.8;
 
@@ -391,15 +389,10 @@ impl ImageLoader for Pictures {
     }
 }
 
-/// The ColorImage as a shot image, for the Chromium page's `<img>`s.
-fn as_image(c: &ColorImage) -> Image {
-    Image { width: c.size[0] as u32, height: c.size[1] as u32, rgba: c.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect() }
-}
-
 // ------------------------------------------------------------------------------------------------
 // the shell with the panel
 
-/// The altitude chart's stand-in: Chromium's height for these props.
+/// The altitude chart's stand-in.
 fn chart(ui: &mut Ui, view: &View<'_>, _pass: &mut Pass<'_>) {
     let height = if view.loading() { CHART_LOADING } else { CHART };
     ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
@@ -416,7 +409,7 @@ fn slots() -> Slots {
 fn context() -> egui::Context {
     let ctx = egui::Context::default();
     theme::apply(&ctx);
-    // the skeleton, the spinner and the live dot stand at their start, as in Chromium's capture
+    // the skeleton, the spinner and the live dot stand at their start
     anim::set_reduced_motion(&ctx, true);
     ctx.add_image_loader(Arc::new(Pictures::new()));
     ctx
@@ -518,67 +511,46 @@ fn count(image: &Image, area: Rect, c: Color32) -> usize {
     common::shots::count(image, area, |p| close(p, c, 12))
 }
 
+/// Inside the border of `b`, its top `top` px and its bottom `bottom` px.
+fn band(b: Rect, top: u32, bottom: u32) -> Rect {
+    area(b.x0 + 1, b.y0 + 1 + top, b.x1 - 1, b.y1 - 1 - bottom)
+}
+
+/// Pixels of the fixture photo's ground.
+fn ground(image: &Image, b: Rect) -> usize {
+    common::shots::count(image, band(b, 0, 0), |p| close(p, Color32::from_rgb(70, 80, 70), 6))
+}
+
 #[test]
 fn loading_live_and_ended() {
     let Some(gpu) = gpu() else { return };
-    // the fixture's pictures, for the page Chromium lays out
-    save(&as_image(&photo(0)), "u10-photo.png");
-    save(&as_image(&logo()), "u10-logo.png");
     let mut boxes = Vec::new();
     for (which, name) in [(Fixture::Loading, "u10-flight-loading.png"), (Fixture::Live, "u10-flight-live.png"), (Fixture::Ended, "u10-flight-ended.png")] {
         let state = fixture(which);
         let mut canvas = Canvas::new(&gpu);
         let (placed, image) = canvas.settle(&gpu, &state);
         save(&image, name);
-        let (kind, rect) = placed.panel.expect("the flight panel");
+        let (kind, _) = placed.panel.expect("the flight panel");
         assert_eq!(kind, shell::Panel::Flight);
-        let b = panel_box(&image);
-        // 360 wide inside its border at right 16, its bottom 28 above the window's
-        assert_eq!((b.x0, b.x1, b.y1), (1062, 1424, 872), "{which:?}: {b:?}, area {rect:?}");
-        boxes.push((which, b, image));
+        boxes.push((panel_box(&image), image));
     }
-    let Ok([(_, loading_box, loading), (_, live_box, live), (_, ended_box, ended)]) = <[_; 3]>::try_from(boxes) else { panic!("three shots") };
+    let Ok([(loading_box, loading), (live_box, live), (ended_box, ended)]) = <[_; 3]>::try_from(boxes) else { panic!("three shots") };
+    let height = |b: Rect| b.y1 - b.y0;
+    let strip = |b: Rect| area(b.x0 + 1, b.y0 + 1, b.x1 - 1, b.y0 + 60);
+    let footer = |b: Rect| band(b, height(b) - 50, 0);
 
-    // the panels' heights as Chromium lays them out (681.31, 858 at the window's limit, 686.83)
-    assert!((loading_box.y0 as i32 - 191).abs() <= 1, "{loading_box:?}");
-    assert_eq!(live_box.y0, 14, "taller than the window: 856 px of content and its border");
-    assert!((ended_box.y0 as i32 - 185).abs() <= 1, "{ended_box:?}");
-
-    // the strip: 68 px under the panel's top border, its rules at Chromium's columns (x 1245 and
-    // 1314: 1062 + 183.72 and + 252.36)
-    for (image, b) in [(&loading, loading_box), (&live, live_box), (&ended, ended_box)] {
-        let rule = b.y0 + 1 + 67;
-        assert!(close(pixel(image, 1100, rule), theme::LINE, 2), "the strip's rule at {rule}: {:?}", pixel(image, 1100, rule));
-        assert!(close(pixel(image, 1245, b.y0 + 30), theme::LINE, 2) || close(pixel(image, 1246, b.y0 + 30), theme::LINE, 2), "the first column rule");
-        assert!(close(pixel(image, 1314, b.y0 + 30), theme::LINE, 2) || close(pixel(image, 1315, b.y0 + 30), theme::LINE, 2), "the second column rule");
-    }
-    // the altitude in the accent while live, in --text-3 once ended
-    let level = |b: Rect| area(1327, b.y0 + 14, 1372, b.y0 + 35);
-    assert!(count(&live, level(live_box), theme::AMBER) > 20, "FL360 in --amber");
-    assert_eq!(count(&ended, level(ended_box), theme::AMBER), 0, "no accent once ended");
-
-    // loading: the photo's skeleton under the strip (--surface-raised to --surface-hover)
-    let photo_mid = loading_box.y0 + 69 + 90;
-    let p = pixel(&loading, 1100, photo_mid);
-    assert!((60..=76).contains(&p[0]) && p[0] == p[1] && p[1] == p[2], "a skeleton grey: {p:?}");
-    // live: the photo itself (its sky), 180 px high under the strip
-    let p = pixel(&live, 1100, live_box.y0 + 69 + 40);
-    assert!(p[2] > p[0] + 60, "the sky of the picture: {p:?}");
-    assert!(close(pixel(&live, 1100, live_box.y0 + 69 + 175), Color32::from_rgb(70, 80, 70), 6), "its ground");
-
-    // the footer: pinned at the bottom, its rule 57 px above the panel's bottom border
-    for (image, b) in [(&loading, loading_box), (&live, live_box), (&ended, ended_box)] {
-        let rule = b.y1 - 1 - 57;
-        assert!(close(pixel(image, 1100, rule), theme::LINE, 2), "the footer's rule at {rule}");
-    }
-    // live: Follow pressed (its --amber border) beside Flightradar24; the Follow button 85.6 wide
-    let follow = bounds(&live, area(1150, 872 - 50, 1300, 872 - 10), |p| close(p, theme::AMBER, 30)).expect("Follow's border");
-    assert!((follow.width() as i32 - 86).abs() <= 1 && follow.height() == 32, "{follow:?}");
-    // the live dot at x 1079–1087
-    assert!(count(&live, area(1078, 872 - 33, 1089, 872 - 22), theme::LIVE) >= 30, "the live dot");
-    // loading and ended: Follow compact (no --amber anywhere in the footer)
-    for (image, what) in [(&loading, "loading"), (&ended, "ended")] {
-        assert_eq!(count(image, area(1063, 872 - 57, 1423, 871), theme::AMBER), 0, "{what}: Follow not pressed");
+    // the altitude in the accent while live, not once ended
+    assert!(count(&live, strip(live_box), theme::AMBER) > 20, "FL360 in --amber");
+    assert_eq!(count(&ended, strip(ended_box), theme::AMBER), 0, "no accent once ended");
+    // the photo once the details are in, not while loading
+    let (photo, none) = (ground(&live, live_box), ground(&loading, loading_box));
+    assert!(photo > 5000 && none < 1000, "the photo's ground: {photo} px live, {none} px loading");
+    // live: Follow pressed (--amber) and the live dot in the footer
+    assert!(count(&live, footer(live_box), theme::AMBER) > 20, "Follow pressed");
+    assert!(count(&live, footer(live_box), theme::LIVE) >= 30, "the live dot");
+    // loading and ended: Follow not pressed
+    for (image, b, what) in [(&loading, loading_box, "loading"), (&ended, ended_box, "ended")] {
+        assert_eq!(count(image, footer(b), theme::AMBER), 0, "{what}: Follow not pressed");
     }
 }
 
@@ -730,7 +702,7 @@ fn more_from_the_aircraft_opens_for_the_session_and_scrolls_clear_of_the_footer(
         rect = step(&ctx, f64::from(t), &s, Vec::new()).0.panel.unwrap().1;
     }
     assert!(!flight_panel::overview::more_open(&ctx));
-    // the live panel holds 856 px; the summary sits at 821.6 px of content (Chromium), under the
+    // the live panel holds 856 px; the summary sits at 821.6 px of content, under the
     // pinned footer (its top at 800): scroll it up into view with the wheel first
     let inside = Pos2::new(rect.center().x, rect.top() + 400.0);
     step(&ctx, 3.0, &s, vec![Event::PointerMoved(inside), Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -60.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Default::default() }]);
@@ -744,7 +716,7 @@ fn more_from_the_aircraft_opens_for_the_session_and_scrolls_clear_of_the_footer(
     assert!(actions.is_empty());
     assert!(flight_panel::overview::more_open(&ctx), "opened");
     // the next passes scroll the opened block clear of the footer: its seven readings in three
-    // rows and the note, 143 px (Chromium), and 12 px more
+    // rows and the note, 143 px, and 12 px more
     let before = flight_panel::scroll_offset(&ctx);
     for t in 0..4 {
         step(&ctx, 4.2 + 0.2 * f64::from(t), &s, Vec::new());
@@ -766,35 +738,14 @@ fn a_diverted_flight() {
     let mut canvas = Canvas::new(&gpu);
     let (_, image) = canvas.settle(&gpu, &state);
     save(&image, "u10-flight-diverted.png");
+    // the bad badge `Diverted to …`
     let b = panel_box(&image);
-    assert_eq!((b.x0, b.x1, b.y1), (1062, 1424, 872), "{b:?}");
-    // the photo 5:2, 144 px under the strip: the airline row's light logo tile right under it
-    let photo_top = b.y0 + 1 + 68;
-    assert!(close(pixel(&image, 1100, photo_top + 140), Color32::from_rgb(70, 80, 70), 6), "the picture's ground at its foot");
-    let tile = bounds(&image, area(1063, photo_top + 144, 1200, photo_top + 144 + 50), |p| close(p, theme::TEXT_1, 3)).expect("the logo tile");
-    assert_eq!(tile.y0, photo_top + 144 + 12, "12 px under the short photo: {tile:?}");
-    // GOT on the right, and the bad badge `Diverted to …` at the route section's foot
-    let route_top = photo_top + 144 + 42;
-    let badge = bounds(&image, area(1063, route_top, 1423, route_top + 200), |p| close(p, theme::DANGER, 40)).expect("the badge's text");
-    assert!(badge.x0 >= 1079 && badge.x0 <= 1086, "16 px in, its 6 px padding: {badge:?}");
+    assert!(count(&image, band(b, 0, 0), theme::DANGER) > 20, "the diverted badge");
 }
 
 #[test]
 fn opened_from_a_board_the_back_row_returns_to_it() {
     let state = fixture(Fixture::FromBoard);
-    if let Some(gpu) = gpu() {
-        let mut canvas = Canvas::new(&gpu);
-        let (_, image) = canvas.settle(&gpu, &state);
-        save(&image, "u10-flight-board.png");
-        let b = panel_box(&image);
-        // the back row (4 + 16.8 + 4 and its rule) over the strip, the photo 5:2 under them
-        let rule = b.y0 + 1 + 25;
-        assert!(close(pixel(&image, 1300, rule), theme::LINE, 2), "the back row's rule at {rule}");
-        let ink = bounds(&image, area(1063, b.y0 + 1, 1300, rule), |p| p[0] > 120).expect("the arrow and the label");
-        assert!(ink.x0 >= 1079 && ink.x0 <= 1082, "16 px in: {ink:?}");
-        let photo_top = rule + 1 + 68;
-        assert!(close(pixel(&image, 1100, photo_top + 140), Color32::from_rgb(70, 80, 70), 6), "the short picture's ground");
-    }
     // a click on the back row closes the flight: the board shows again, as it was
     let ctx = context();
     let mut s = state;

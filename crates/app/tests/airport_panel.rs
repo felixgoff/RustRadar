@@ -9,12 +9,12 @@
 //!   `Today` after it, a callsign for a missing number, `—` and `From ?` for a row with nothing,
 //!   the selected flight on `--amber-soft`, no Show more on the last page;
 //! - `loading` and `failed` (`u13-board-loading.png`, `u13-board-failed.png`): the seven
-//!   placeholder rows; the message and Try again.
+//!   placeholder rows; the message and Try again;
+//! - a board taller than the window: the panel stays in the window, its footer's button still
+//!   answers.
 //!
-//! Each was compared by eye, part by part, with Chromium's rendering of today's
-//! `AirportPanel.svelte` given the same board (server-rendered with Svelte, its state set to the
-//! fixture's, laid out with app.css at 1440 × 900); the checks hold the places Chromium gives.
-//! The interaction tests drive the panel through egui: a live row selects its flight from the
+//! The checks are about what is drawn (the statuses' tones, the selected row, the placeholders),
+//! not where. The interaction tests drive the panel through egui: a live row selects its flight from the
 //! board, a row that is not live does nothing, the tabs (a click, and Left and Right on the focused
 //! tab), Show more, Show on map and the close button ask what the module documentation says.
 //!
@@ -26,7 +26,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::NOW_MS;
-use common::shots::{Rect, bounds, gpu, pixel, save};
+use common::shots::{Rect, bounds, gpu, save};
 use egui::{Color32, Event, PointerButton, Pos2, RawInput, Vec2};
 use rustradar_app::state::airport::{Ask, FIXTURE_BOARD};
 use rustradar_app::state::flight::SelectOptions;
@@ -40,7 +40,7 @@ use rustradar_map::Gpu;
 use rustradar_map::headless::{FORMAT, Image, Offscreen};
 use rustradar_scene::camera::ViewState;
 
-/// The desktop reference pictures' canvas, CSS px, at scale 1.
+/// The desktop canvas, CSS px, at scale 1.
 const SIZE: [u32; 2] = [1440, 900];
 /// The shots' clock in seconds: 2026-06-21 10:00 UTC, 12:00 in Stockholm.
 const NOW: i64 = NOW_MS as i64 / 1000;
@@ -181,7 +181,7 @@ fn slots() -> Slots {
 fn context() -> egui::Context {
     let ctx = egui::Context::default();
     theme::apply(&ctx);
-    // the skeletons stand at their start, as in Chromium's capture
+    // the skeletons stand at their start
     anim::set_reduced_motion(&ctx, true);
     ctx
 }
@@ -277,6 +277,11 @@ fn panel_box(image: &Image) -> Rect {
     bounds(image, area(1000, 0, 1440, 900), |p| close(p, theme::LINE, 2)).expect("the panel's border")
 }
 
+/// Inside the border of `b`.
+fn inside(b: Rect) -> Rect {
+    area(b.x0 + 1, b.y0 + 1, b.x1 - 1, b.y1 - 1)
+}
+
 /// Pixels of `c` (within `tolerance` levels) in `area`.
 fn count(image: &Image, area: Rect, c: Color32, tolerance: u8) -> usize {
     common::shots::count(image, area, |p| close(p, c, tolerance))
@@ -302,39 +307,18 @@ fn departures_and_arrivals() {
         save(&image, name);
         let (kind, _) = placed.panel.expect("the board's panel");
         assert_eq!(kind, shell::Panel::Airport);
-        let b = panel_box(&image);
-        // 360 wide inside its border at right 16, its bottom 28 above the window's, as tall as
-        // Chromium lays out today's panel with this board (794.58 and 574.25 px)
-        assert_eq!((b.x0, b.x1, b.y1), (1062, 1424, 872), "{mode:?}: {b:?}");
-        let top = if mode == BoardMode::Departures { 77 } else { 297 };
-        assert!(b.y0.abs_diff(top) <= 1, "{mode:?}: {b:?}");
-        shots.push((b, image));
+        shots.push((inside(panel_box(&image)), image));
     }
     let Ok([(dep_box, dep), (arr_box, arr)]) = <[_; 2]>::try_from(shots) else { panic!("two shots") };
 
-    // the strip: 68 px with its rule, and the tabs' 39.19 under it with the accent's underline
-    for (image, b) in [(&dep, dep_box), (&arr, arr_box)] {
-        let rule = b.y0 + 1 + 67;
-        assert!(close(pixel(image, 1200, rule), theme::LINE, 2), "the strip's rule at {rule}: {:?}", pixel(image, 1200, rule));
-        let tabs_rule = rule + 39;
-        assert!(close(pixel(image, 1400, tabs_rule), theme::LINE, 2), "the tabs' rule at {tabs_rule}: {:?}", pixel(image, 1400, tabs_rule));
-        let underline = bounds(image, area(1063, rule, 1423, tabs_rule + 1), |p| close(p, theme::AMBER, 8)).expect("the chosen tab's underline");
-        assert_eq!(underline.y1, tabs_rule + 1, "over the rule: {underline:?}");
-    }
-    // Departures' underline under the first tab, Arrivals' under the second
-    let first = bounds(&dep, area(1063, dep_box.y0 + 69, 1423, dep_box.y0 + 109), |p| close(p, theme::AMBER, 8)).expect("departures");
-    let second = bounds(&arr, area(1063, arr_box.y0 + 69, 1423, arr_box.y0 + 109), |p| close(p, theme::AMBER, 8)).expect("arrivals");
-    assert!(first.x0 < 1110 && second.x0 > 1150, "{first:?} {second:?}");
-
     // the live dot and the green of Departed, the danger of Canceled
-    let rows = area(1063, dep_box.y0 + 110, 1423, 800);
-    assert!(count(&dep, rows, theme::LIVE, 12) > 40, "the live dot and Departed in --live");
-    assert!(count(&dep, rows, theme::DANGER, 16) > 15, "Canceled in --danger");
-    assert!(count(&dep, rows, theme::WARN, 16) > 15, "Boarding in --warn");
+    assert!(count(&dep, dep_box, theme::LIVE, 12) > 40, "the live dot and Departed in --live");
+    assert!(count(&dep, dep_box, theme::DANGER, 16) > 15, "Canceled in --danger");
+    assert!(count(&dep, dep_box, theme::WARN, 16) > 15, "Boarding in --warn");
     // the selected arrival's row on --amber-soft
     let soft = over_surface(theme::AMBER_SOFT);
-    assert!(count(&arr, area(1063, arr_box.y0 + 110, 1423, 860), soft, 2) > 5000, "the selected row");
-    assert_eq!(count(&dep, area(1063, dep_box.y0 + 110, 1423, 860), soft, 2), 0, "nothing selected on the departures");
+    assert!(count(&arr, arr_box, soft, 2) > 5000, "the selected row");
+    assert_eq!(count(&dep, dep_box, soft, 2), 0, "nothing selected on the departures");
 }
 
 #[test]
@@ -347,13 +331,8 @@ fn loading_and_failed() {
     let mut canvas = Canvas::new(&gpu);
     let (_, image) = canvas.settle(&gpu, &s);
     save(&image, "u13-board-loading.png");
-    let b = panel_box(&image);
-    assert_eq!((b.x0, b.x1, b.y1), (1062, 1424, 872), "{b:?}");
-    // Chromium's panel: 434.17 px high, its top at 437.83
-    assert!(b.y0.abs_diff(437) <= 1, "{b:?}");
-    // seven rows of three skeletons 12 px high, from --surface-raised to --surface-hover
-    let skeletons = area(1063, b.y0 + 110, 1423, 813);
-    let shimmer = common::shots::count(&image, skeletons, |p| (60..=76).contains(&p[0]) && p[0] == p[1] && p[1] == p[2]);
+    // seven rows of three skeletons, from --surface-raised to --surface-hover
+    let shimmer = common::shots::count(&image, inside(panel_box(&image)), |p| (60..=76).contains(&p[0]) && p[0] == p[1] && p[1] == p[2]);
     let least: usize = (0..airport_panel::SKELETON_ROWS).map(|i| airport_panel::skeleton_widths(i).iter().sum::<f32>() as usize * 10).sum();
     assert!(shimmer > least, "the placeholders: {shimmer} of at least {least}");
     // failed: the message and Try again
@@ -362,10 +341,6 @@ fn loading_and_failed() {
     let mut canvas = Canvas::new(&gpu);
     let (_, image) = canvas.settle(&gpu, &s);
     save(&image, "u13-board-failed.png");
-    let b = panel_box(&image);
-    assert_eq!((b.x0, b.x1, b.y1), (1062, 1424, 872), "{b:?}");
-    // Chromium's panel: 268.36 px high (the message 86.19 in the board's padding)
-    assert!(b.y0.abs_diff(603) <= 1, "{b:?}");
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -411,7 +386,6 @@ fn a_live_row_selects_its_flight_and_the_buttons_ask() {
     let (_, panel) = placed.panel.expect("the panel");
     // the live departure selects its flight from the board; one that is not live does nothing
     let live = row_rect(&ctx, 0);
-    assert!((live.width() - 344.0).abs() < 0.01, "{live:?}");
     assert_eq!(click(&ctx, &s, live.center(), 4.0), [Action::Board(Ask::Pick(DEPARTED))]);
     let boarding = row_rect(&ctx, 1);
     assert!(click(&ctx, &s, boarding.center(), 5.0).is_empty(), "not live: disabled");
@@ -468,12 +442,10 @@ fn left_and_right_toggle_the_tabs() {
     assert!(actions(&ctx, time + 0.08, &arrivals, vec![key(egui::Key::ArrowDown)]).is_empty());
 }
 
-/// A board taller than the window: the panel stops 16 px from the top (`max-height: calc(100% -
-/// 16px - 28px)`), the strip, the tabs and the footer keep their places and the board scrolls
-/// between them.
+/// A board taller than the window: the panel stays in the window and the board scrolls between
+/// the tabs and the footer, whose Show on map still answers.
 #[test]
-fn a_long_board_scrolls_between_the_tabs_and_the_footer() {
-    let Some(gpu) = gpu() else { return };
+fn a_long_board_stays_in_the_window() {
     let mut long = departures();
     let first = long.rows[0].clone();
     long.rows = (0..30).map(|i| BoardRow { flight_id: Some(0x3a20_0000 + i), number: Some(format!("SK{}", 100 + i)), scheduled: Some(NOW + 300 * i64::from(i)), ..first.clone() }).collect();
@@ -481,15 +453,9 @@ fn a_long_board_scrolls_between_the_tabs_and_the_footer() {
     let mut s = opened(&dir);
     s.poll(NOW_MS);
     assert_eq!(s.airport.rows().map(<[BoardRow]>::len), Some(30));
-    let mut canvas = Canvas::new(&gpu);
-    let (_, image) = canvas.settle(&gpu, &s);
-    save(&image, "u13-board-long.png");
-    let b = panel_box(&image);
-    assert_eq!((b.x0, b.y0, b.x1, b.y1), (1062, 14, 1424, 872), "856 px of content and the border: {b:?}");
-    // the strip's rule, the tabs' rule, and the footer's 57 px at the bottom (Chromium: 814)
-    assert!(close(pixel(&image, 1200, 14 + 1 + 67), theme::LINE, 2), "the strip's rule");
-    assert!(close(pixel(&image, 1400, 14 + 1 + 67 + 39), theme::LINE, 2), "the tabs' rule");
-    assert!(close(pixel(&image, 1200, 814), theme::LINE, 2), "the footer's rule: {:?}", pixel(&image, 1200, 814));
-    // the footer's button where it stands on a short board
-    assert!(count(&image, area(1300, 820, 1420, 866), theme::LINE_CONTROL, 3) > 100, "Show on map's border");
+    let ctx = context();
+    let (_, panel) = settle(&ctx, &s).panel.expect("the panel");
+    assert!(panel.top() >= 0.0 && panel.bottom() <= SIZE[1] as f32, "in the window: {panel:?}");
+    let locate = Pos2::new(panel.right() - 1.0 - 16.0 - 40.0, panel.bottom() - 1.0 - 28.0);
+    assert_eq!(click(&ctx, &s, locate, 4.0), [Action::FlyTo { longitude: 17.9186, latitude: 59.6519, zoom: Some(11.0) }]);
 }

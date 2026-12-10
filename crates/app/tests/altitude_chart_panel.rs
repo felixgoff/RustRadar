@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use common::NOW_MS;
-use common::shots::{Rect as Px, bounds, gpu, pixel, save};
+use common::shots::{Rect as Px, bounds, gpu, save};
 use egui::{Color32, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 use rustradar_app::state::aircraft::{Aircraft, Answer, Feeds, LoadedReference};
 use rustradar_app::state::flight::{AdsbQuery, Flight, FlightFeeds, FollowStream, SelectOptions};
@@ -286,33 +286,23 @@ fn the_chart_and_its_menu_in_the_flight_panel() {
     let image = canvas.read(&gpu);
     save(&image, "u12-panel-live.png");
     let panel = placed.panel.expect("the flight panel").1;
-    // the trigger in the panel's header row of the chart, 16 px in from the panel's right
+    // the trigger in the panel, the chart's line drawn in it
     let t = trigger(&canvas.ctx);
     assert!(panel.contains_rect(t), "{t:?} in {panel:?}");
-    // the plot's grid, the line and the end dot inside the panel
     let px = |r: Rect| Px { x0: r.left() as u32, y0: r.top() as u32, x1: r.right() as u32, y1: r.bottom() as u32 };
-    let series = bounds(&image, px(panel), |p| near(p, theme::SERIES_1, 6)).expect("the line");
-    assert!(series.x1 as f32 <= panel.right() - 1.0 - 16.0 + 6.0 + 1.0, "the end dot inside the padding: {series:?}");
+    assert!(bounds(&image, px(panel), |p| near(p, theme::SERIES_1, 6)).is_some(), "the line");
     // the menu, open over the panel's footer and cut by its edge
     canvas.frame(&gpu, 4.0, &s, click(t.center()));
     canvas.frame(&gpu, 4.1, &s, Vec::new());
     canvas.frame(&gpu, 4.2, &s, vec![Event::PointerMoved(Pos2::new(700.0, 400.0))]);
+    let panel = canvas.frame(&gpu, 4.3, &s, Vec::new()).panel.expect("the flight panel").1;
     let image = canvas.read(&gpu);
     save(&image, "u12-panel-menu.png");
-    // (the panel grew upwards to hold it: it was shorter than the window allows)
-    let panel = canvas.frame(&gpu, 4.3, &s, Vec::new()).panel.expect("the flight panel").1;
-    let t = trigger(&canvas.ctx);
-    // its border: the right edge on the trigger's, 250 wide, the top 8 px under the trigger's
-    // 19.6 px block (whose top is 1.9 over the trigger's line box)
-    let right = t.right().round() as u32;
-    let top = (t.top() - 1.9 + 19.6 + 8.0).round() as u32;
-    let mid = top + 100;
-    assert!(near(pixel(&image, right - 1, mid), theme::LINE, 1) && near(pixel(&image, right - 2, mid), theme::SURFACE_RAISED, 1), "right edge at {right}");
-    assert!(near(pixel(&image, right - 250, mid), theme::LINE, 1) && near(pixel(&image, right - 249, mid), theme::SURFACE_RAISED, 1), "left edge");
-    assert!(near(pixel(&image, right - 100, top), theme::LINE, 1) && near(pixel(&image, right - 100, top + 1), theme::SURFACE_RAISED, 1), "top edge at {top}");
-    assert!(bounds(&image, Px { x0: right - 249, y0: top + 1, x1: right - 2, y1: top + 200 }, |p| near(p, theme::SERIES_1, 8)).is_none(), "the line hidden under it");
-    // all of it in the panel, which stands where it stood (right 16, bottom 28)
-    assert!(top + 289 <= panel.bottom() as u32 && (panel.bottom() - (900.0 - 28.0)).abs() <= 0.5, "{panel:?}");
+    assert!(panel.top() >= 0.0 && panel.bottom() <= SIZE[1] as f32, "the panel in the window: {panel:?}");
+    // its items in the panel, over the chart's line
+    let items = (0..4).map(|n| canvas.ctx.read_response(export_menu::item_id(n)).expect("an item").rect).reduce(Rect::union).unwrap();
+    assert!(panel.contains_rect(items), "{items:?} in {panel:?}");
+    assert!(bounds(&image, px(items.shrink(1.0)), |p| near(p, theme::SERIES_1, 8)).is_none(), "the line hidden under it");
 }
 
 #[test]

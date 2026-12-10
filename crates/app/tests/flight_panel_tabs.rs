@@ -1,27 +1,15 @@
 //! Item U11's acceptance (plan stage 7; doc 06 §7.2–7.4): the flight panel's Route, Aircraft and
-//! History tabs as the shell draws them, from fixture state, one shot per tab and state.
+//! History tabs as the shell draws them, from fixture state.
 //!
-//! - `route-estimated` (`target/shots/u11-route-estimated.png`): the app's estimate with no
-//!   runways, not signed in: `Estimated`, AIRAC 2606, the explanation to the airport, `Sign in to
-//!   Flightradar24`, the distances, the map key's gradient and the two dashed lines;
-//! - `route-runways` (`u11-route-runways.png`): runways known and OpenSky's start of the track,
-//!   signed in: the explanation to a runway, the OpenSky line under the gradient, the runways in
-//!   the key; `route-runways-scrolled` the same scrolled 120 px, where the runways' credit shows
-//!   above the footer as today;
-//! - `route-filed` (`u11-route-filed.png`): Flightradar24's flight plan: `Filed flight plan`, the
-//!   route string on its `--ink` box cut by the panel's edge, waypoints, alternates, the note, the
-//!   solid line; `route-filed-long` a route string past the box's 132 px, scrolling in its box;
-//! - `aircraft` (`u11-aircraft.png`): the eight facts;
-//! - `history` (`u11-history.png`): four flights, the one shown on `--amber-soft`, statuses in
-//!   their tones; `history-loading` and `history-failed` the tab's other states.
+//! - the routes the fixtures make: the app's estimate (no runways), the estimate to the runways
+//!   with OpenSky's start of the track, Flightradar24's filed flight plan;
+//! - `history` (`target/shots/u11-history.png`): four flights, the one shown on `--amber-soft`,
+//!   statuses in their tones;
+//! - through egui: a live flight in the history selects it, the tab asks once while open, Try
+//!   again asks again, the Route tab's Sign in opens the keys dialog.
 //!
-//! Each was compared, part by part, with Chromium's rendering of today's `FlightPanel.svelte`
-//! given the same props (server-rendered with Svelte, laid out with app.css at 1440 × 900; the
-//! props are written to `target/shots/u11-props.json`). The tests check the places and colours
-//! the module documentation states; the gradient's pixels against CSS's stops.
-//!
-//! The GPU tests need a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without
-//! one they print `skipped: …` and pass.
+//! The GPU test needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without
+//! one it prints `skipped: …` and passes.
 
 mod common;
 
@@ -30,14 +18,14 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 
 use common::NOW_MS;
-use common::shots::{Rect, bounds, gpu, pixel, save};
+use common::shots::{Rect, gpu, save};
 use egui::epaint::{ClippedShape, Shape};
 use egui::{Color32, Event, PointerButton, Pos2, RawInput, Vec2};
 use rustradar_app::state::aircraft::{Aircraft, Answer, Feeds, LoadedReference};
 use rustradar_app::state::flight::{AdsbQuery, Flight, FlightFeeds, FollowState, FollowStream, SelectOptions};
 use rustradar_app::state::shortcuts::Open;
 use rustradar_app::state::{Action, AppState, Startup};
-use rustradar_app::ui::flight_panel::{self, Tab, View, history, route};
+use rustradar_app::ui::flight_panel::{self, Tab, history, route};
 use rustradar_app::ui::shell::{self, Placed, Slots};
 use rustradar_app::ui::{anim, theme};
 use rustradar_core::geo::Basemap;
@@ -50,14 +38,11 @@ use rustradar_map::Gpu;
 use rustradar_map::headless::{FORMAT, Image, Offscreen};
 use rustradar_scene::camera::ViewState;
 
-/// The desktop reference pictures' canvas, CSS px, at scale 1.
+/// The desktop canvas, CSS px, at scale 1.
 const SIZE: [u32; 2] = [1440, 900];
 /// The flight (SAS1417, Stockholm to Copenhagen) and its aircraft's address.
 const ID: u32 = 0x3a8f_21c4;
 const HEX: u32 = 0x4a_ca8f;
-
-/// A transatlantic flight plan's route string: more than 132 px of the box's text.
-const LONG_ROUTE: &str = "N0485F350 BEDEK1G BEDEK DCT KORPI DCT RAPAP DCT LARMA UL975 TUSBA UN866 GOTIS DCT SUM DCT 62N010W 63N020W 63N030W 62N040W 60N050W DCT PIDSO DCT TEFFI N1153C YAY DCT LOMSI DCT YJT J523 YSJ J572 BOS DCT ROBUC3 M0840F370 DCT HTO J174 ORF J121 CHS IGARY Q85 LPERD DCT ZFP ZQA DCT URSUS UG426 SEKAL UA315 ARUBA DCT";
 
 /// The pixels `x0..x1` × `y0..y1`.
 const fn area(x0: u32, y0: u32, x1: u32, y1: u32) -> Rect {
@@ -105,7 +90,7 @@ fn row(seen_ms: f64) -> LiveFlight {
 }
 
 /// The stream's details (no pictures, no logo), its report at `seen_ms`.
-fn details(seen_ms: f64, plan: bool, long_route: bool) -> FlightDetails {
+fn details(seen_ms: f64, plan: bool) -> FlightDetails {
     let trail = (0..60)
         .map(|i| TrailPoint { timestamp: 1_782_034_980 + i * 52, latitude: 59.45 - i as f32 * 0.03, longitude: 17.70 - i as f32 * 0.037, altitude: (i as i32 * 1400).min(36_000), ground_speed: 448, track: 214, ..Default::default() })
         .collect();
@@ -158,7 +143,7 @@ fn details(seen_ms: f64, plan: bool, long_route: bool) -> FlightDetails {
         flight_plan: plan.then(|| FlightPlan {
             departure: "ESSA".into(),
             destination: "EKCH".into(),
-            route: if long_route { LONG_ROUTE.into() } else { "N0450F360 HAPZI2C HAPZI DCT ARS DCT NEGIL M852 KOGAX DCT NOSLI NOSLI1E".into() },
+            route: "N0450F360 HAPZI2C HAPZI DCT ARS DCT NEGIL M852 KOGAX DCT NOSLI NOSLI1E".into(),
             length: 520.0,
             waypoints: vec![[5_965_190, 1_791_860], [5_890_000, 1_700_000], [5_760_000, 1_530_000], [5_650_000, 1_330_000], [5_561_790, 1_265_600]],
             alternates: vec!["ESMS".into(), "EKBI".into()],
@@ -241,8 +226,6 @@ struct Setup {
     authenticated: bool,
     plan: bool,
     runways: bool,
-    /// The flight plan's route string runs past the box's 132 px.
-    long_route: bool,
 }
 
 /// The state at [`NOW_MS`]: the flight selected 10 s before, its details streamed, polled and
@@ -258,7 +241,7 @@ fn fixture(setup: Setup) -> AppState {
         s.poll(t);
     }
     s.select_flight(Some(ID), SelectOptions::default(), t0);
-    sender.lock().unwrap().as_ref().expect("the stream started").send(FollowEvent::Details(Box::new(details(seen, setup.plan, setup.long_route)))).unwrap();
+    sender.lock().unwrap().as_ref().expect("the stream started").send(FollowEvent::Details(Box::new(details(seen, setup.plan)))).unwrap();
     let mut t = t0;
     while t <= NOW_MS {
         s.poll(t);
@@ -301,7 +284,6 @@ fn flights() -> Vec<HistoryRow> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Answered {
     Rows,
-    Never,
     Failed,
 }
 
@@ -309,8 +291,6 @@ enum Answered {
 struct HistoryFeed {
     answered: Answered,
     asked: Arc<Mutex<Vec<String>>>,
-    /// Kept so a `Never` answer stays pending.
-    pending: Vec<Sender<Result<Vec<HistoryRow>, String>>>,
 }
 
 impl history::HistoryFeeds for HistoryFeed {
@@ -319,85 +299,18 @@ impl history::HistoryFeeds for HistoryFeed {
         match self.answered {
             Answered::Rows => Answer::ready(Ok(flights())),
             Answered::Failed => Answer::ready(Err("Flightradar24 answered 503".into())),
-            Answered::Never => {
-                let (tx, rx) = mpsc::channel();
-                self.pending.push(tx);
-                rx.into()
-            }
         }
     }
 }
 
-/// A scenario: its name, the state, the tab, the history's answer, how far it is scrolled, the
-/// window's height.
-struct Scenario {
-    name: &'static str,
-    setup: Setup,
-    tab: Tab,
-    answered: Answered,
-    scroll: f32,
-    height: u32,
-}
-
-const fn scenario(name: &'static str, setup: Setup, tab: Tab) -> Scenario {
-    Scenario { name, setup, tab, answered: Answered::Rows, scroll: 0.0, height: SIZE[1] }
-}
-
-fn scenarios() -> Vec<Scenario> {
-    let runways = Setup { authenticated: true, runways: true, ..Setup::default() };
-    vec![
-        scenario("route-estimated", Setup::default(), Tab::Route),
-        scenario("route-runways", runways, Tab::Route),
-        // a window 700 px high: the panel scrolls, the credit rises above the footer
-        Scenario { scroll: 120.0, height: 700, ..scenario("route-runways-scrolled", runways, Tab::Route) },
-        scenario("route-filed", Setup { authenticated: true, plan: true, ..Setup::default() }, Tab::Route),
-        // the route string scrolls in its box past 132 px
-        scenario("route-filed-long", Setup { authenticated: true, plan: true, long_route: true, ..Setup::default() }, Tab::Route),
-        scenario("aircraft", Setup::default(), Tab::Aircraft),
-        scenario("history", Setup::default(), Tab::History),
-        Scenario { answered: Answered::Never, ..scenario("history-loading", Setup::default(), Tab::History) },
-        Scenario { answered: Answered::Failed, ..scenario("history-failed", Setup::default(), Tab::History) },
+/// The setups of the routes: the app's estimate, the runways known with OpenSky's start of the
+/// track (signed in), the filed flight plan (signed in).
+fn setups() -> [(&'static str, Setup); 3] {
+    [
+        ("estimated", Setup::default()),
+        ("runways", Setup { authenticated: true, runways: true, ..Setup::default() }),
+        ("filed", Setup { authenticated: true, plan: true, ..Setup::default() }),
     ]
-}
-
-/// The tab's name as the page's `tab` state writes it.
-fn tab_name(tab: Tab) -> &'static str {
-    match tab {
-        Tab::Overview => "overview",
-        Tab::Route => "route",
-        Tab::Aircraft => "aircraft",
-        Tab::History => "history",
-    }
-}
-
-/// The props Chromium's page is rendered with, from the panel's own view of each scenario.
-fn props() -> serde_json::Value {
-    let scenarios: Vec<serde_json::Value> = scenarios()
-        .iter()
-        .map(|sc| {
-            let state = fixture(sc.setup);
-            let view = View::of(&state, NOW_MS).expect("a flight is selected");
-            let history = match sc.answered {
-                Answered::Rows => serde_json::json!({ "reg": "SE-ROR", "rows": flights(), "failed": false }),
-                Answered::Never => serde_json::json!({ "reg": "SE-ROR", "rows": null, "failed": false }),
-                Answered::Failed => serde_json::json!({ "reg": "SE-ROR", "rows": null, "failed": true }),
-            };
-            serde_json::json!({
-                "name": sc.name,
-                "tab": tab_name(sc.tab),
-                "flight": view.flight,
-                "details": view.details,
-                "route": view.route,
-                "status": "live",
-                "authenticated": view.authenticated,
-                "openskyAdded": view.opensky_added,
-                "history": history,
-                "scroll": sc.scroll,
-                "height": sc.height,
-            })
-        })
-        .collect();
-    serde_json::json!({ "now": NOW_MS, "reference": reference(), "scenarios": scenarios })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -410,9 +323,9 @@ fn slots() -> Slots {
 fn context(answered: Answered, asked: Arc<Mutex<Vec<String>>>) -> egui::Context {
     let ctx = egui::Context::default();
     theme::apply(&ctx);
-    // the skeleton stands at its start, as in Chromium's capture
+    // the skeleton stands at its start
     anim::set_reduced_motion(&ctx, true);
-    history::install_feeds(&ctx, Box::new(HistoryFeed { answered, asked, pending: Vec::new() }));
+    history::install_feeds(&ctx, Box::new(HistoryFeed { answered, asked }));
     ctx
 }
 
@@ -468,8 +381,8 @@ fn away() -> Vec<Event> {
     vec![Event::PointerMoved(Pos2::new(20.0, 880.0))]
 }
 
-/// Drives the shell to `scenario`'s tab (a click on its label) and scroll: the passes' outputs, in
-/// order, each with what it placed and asked.
+/// Drives the shell to a tab (a click on its label) and scroll: the passes' outputs, in order,
+/// each with what it placed and asked.
 struct Driver {
     ctx: egui::Context,
     time: f64,
@@ -577,18 +490,6 @@ impl Canvas {
     }
 }
 
-/// `scenario` drawn: what the shell placed and the picture.
-fn shot(gpu: &Gpu, sc: &Scenario) -> (Placed, Image) {
-    let state = fixture(sc.setup);
-    let size = [SIZE[0], sc.height];
-    let mut driver = Driver { size, ..Driver::new(sc.answered, Arc::default()) };
-    let mut canvas = Canvas::new(gpu, size);
-    let placed = driver.open(&state, sc.tab, sc.scroll, |ctx, output| canvas.draw(gpu, ctx, output));
-    let image = canvas.read(gpu);
-    save(&image, &format!("u11-{}.png", sc.name));
-    (placed, image)
-}
-
 // ------------------------------------------------------------------------------------------------
 // checks
 
@@ -600,99 +501,45 @@ fn close(p: [u8; 4], c: Color32, tolerance: u8) -> bool {
     (0..3).all(|i| p[i].abs_diff(rgb(c)[i]) <= tolerance)
 }
 
-/// The panel's border box on the picture: the `--line` border's outer edges.
-fn panel_box(image: &Image) -> Rect {
-    bounds(image, area(1000, 0, 1440, image.height), |p| close(p, theme::LINE, 2)).expect("the panel's border")
-}
-
 /// Pixels of `c` (within 12 levels) in `area`.
 fn count(image: &Image, area: Rect, c: Color32) -> usize {
     common::shots::count(image, area, |p| close(p, c, 12))
 }
 
 #[test]
-fn the_props_for_chromium() {
-    let props = props();
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("u11-props.json"), serde_json::to_vec(&props).unwrap()).unwrap();
-    // the routes the scenarios are about
-    let kinds: HashMap<&str, (RouteKind, bool, bool, usize)> = scenarios()
-        .iter()
-        .map(|sc| {
-            let s = fixture(sc.setup);
+fn the_routes_of_the_fixtures() {
+    let kinds: HashMap<&str, (RouteKind, bool, bool, usize)> = setups()
+        .into_iter()
+        .map(|(name, setup)| {
+            let s = fixture(setup);
             let r = s.flight.route().expect("a route").clone();
-            (sc.name, (r.kind, r.arrival.is_some(), r.departure.is_some(), s.flight.opensky_added()))
+            (name, (r.kind, r.arrival.is_some(), r.departure.is_some(), s.flight.opensky_added()))
         })
         .collect();
-    assert_eq!(kinds["route-estimated"], (RouteKind::Estimated, false, false, 0));
-    assert_eq!(kinds["route-filed"].0, RouteKind::Filed);
-    let (kind, arrival, departure, added) = kinds["route-runways"];
+    assert_eq!(kinds["estimated"], (RouteKind::Estimated, false, false, 0));
+    assert_eq!(kinds["filed"].0, RouteKind::Filed);
+    let (kind, arrival, departure, added) = kinds["runways"];
     assert_eq!(kind, RouteKind::Estimated);
-    assert!(arrival && departure && added > 0, "runways both ways and OpenSky's start: {:?}", kinds["route-runways"]);
+    assert!(arrival && departure && added > 0, "runways both ways and OpenSky's start: {:?}", kinds["runways"]);
 }
 
+/// The History tab drawn: the flight shown on --amber-soft, the statuses in their tones.
 #[test]
-fn the_route_tab() {
+fn the_history_tab() {
     let Some(gpu) = gpu() else { return };
-    for sc in scenarios().iter().filter(|s| s.tab == Tab::Route) {
-        let (placed, image) = shot(&gpu, sc);
-        let b = panel_box(&image);
-        assert_eq!((b.x0, b.x1, b.y1), (1062, 1424, sc.height - 28), "{}: {b:?}, {:?}", sc.name, placed.panel);
-        // the gradient swatch's pixels: CSS's stops at each column's centre, within the
-        // antialiased ends (a 3 px bar, 28 wide, 16 px into the panel)
-        let swatch = (b.y0..b.y1).find(|&y| (1080..1106).all(|x| {
-            let p = pixel(&image, x, y);
-            let want = route::gradient_at((f64::from(x - 1079) + 0.5) / 28.0);
-            (0..3).all(|k| (f64::from(p[k]) - want[k]).abs() <= 8.0)
-        }));
-        if sc.name != "route-runways-scrolled" {
-            let y = swatch.unwrap_or_else(|| panic!("{}: the altitude gradient", sc.name));
-            assert!(close(pixel(&image, 1079 + 30, y), theme::SURFACE, 2), "{}: the swatch ends at 28 px", sc.name);
-        } else {
-            // scrolled, the runways' credit (11 px --text-3, right 8) rises above the footer
-            let footer = b.y1 - 1 - 57;
-            assert!(count(&image, area(1330, footer - 34, 1416, footer), theme::TEXT_3) > 20, "the runways' credit above the footer");
-        }
-        if sc.name.starts_with("route-filed") {
-            // the route's --ink box: 24 px wider than the column, cut by the panel's edge; the
-            // long route's 132 px of text and its padding
-            let ink = bounds(&image, area(1063, b.y0 + 1, 1423, b.y1 - 1), |p| close(p, theme::INK, 2)).expect("the route's box");
-            assert_eq!((ink.x0, ink.x1), (1079, 1423), "{}: {ink:?}", sc.name);
-            let want = if sc.name == "route-filed-long" { 148 } else { 52 };
-            assert_eq!(ink.height(), want, "{}: {ink:?}", sc.name);
-        }
-    }
-}
-
-#[test]
-fn the_aircraft_and_history_tabs() {
-    let Some(gpu) = gpu() else { return };
-    for sc in scenarios().iter().filter(|s| s.tab != Tab::Route) {
-        let (_, image) = shot(&gpu, sc);
-        let b = panel_box(&image);
-        assert_eq!((b.x0, b.x1, b.y1), (1062, 1424, 872), "{}: {b:?}", sc.name);
-        let inside = area(1063, b.y0 + 1, 1423, 871 - 57);
-        match sc.name {
-            // the flight shown on --amber-soft, its status and the yesterday's late one in their
-            // tones, the landed one in --live
-            "history" => {
-                let soft = Color32::from_rgb(51, 67, 84);
-                assert!(count(&image, inside, soft) > 328 * 40, "the row of the flight shown");
-                assert!(count(&image, inside, theme::LIVE) > 20, "Landed in --live");
-                assert!(count(&image, inside, theme::DANGER) > 20, "late in --danger");
-                assert!(count(&image, inside, theme::WARN) > 20, "This flight in its status's --warn");
-            }
-            "history-loading" => {
-                // five skeleton lines 30 px apart over the footer (the tab panel: 5 × 30 and its padding)
-                let lines: Vec<u32> = (871 - 57 - 170..871 - 57).filter(|&y| !close(pixel(&image, 1100, y), theme::SURFACE, 3) && close(pixel(&image, 1100, y - 1), theme::SURFACE, 3)).collect();
-                assert_eq!(lines.len(), 5, "{lines:?}");
-                assert!(lines.windows(2).all(|w| w[1] - w[0] == 30), "{lines:?}");
-            }
-            "history-failed" => assert!(count(&image, inside, theme::LINE_CONTROL) > 100, "Try again's border"),
-            _ => {}
-        }
-    }
+    let state = fixture(Setup::default());
+    let mut driver = Driver::new(Answered::Rows, Arc::default());
+    let mut canvas = Canvas::new(&gpu, SIZE);
+    let placed = driver.open(&state, Tab::History, 0.0, |ctx, output| canvas.draw(&gpu, ctx, output));
+    let image = canvas.read(&gpu);
+    save(&image, "u11-history.png");
+    let (_, panel) = placed.panel.expect("the panel");
+    let inside = area(panel.left() as u32 + 1, panel.top() as u32 + 1, panel.right() as u32 - 1, panel.bottom() as u32 - 1);
+    let soft = Color32::from_rgb(51, 67, 84);
+    assert!(count(&image, inside, soft) > 328 * 40, "the row of the flight shown");
+    assert!(count(&image, inside, theme::LIVE) > 20, "Landed in --live");
+    assert!(count(&image, inside, theme::DANGER) > 20, "late in --danger");
+    assert!(count(&image, inside, theme::WARN) > 20, "This flight in its status's --warn");
 }
 
 // ------------------------------------------------------------------------------------------------

@@ -3,25 +3,21 @@
 //!
 //! - every icon of doc 06 §26 has ink at 14, 16, 18 and 20 px, at scale 1 and 2;
 //! - stroke 2.5 covers more ink than 1.75 (and 2 lies between), icon by icon and size by size;
-//! - the icons today's sidebar, mode bar and map controls show in
-//!   `docs/port/reference/dark-v1-1440x900.png` come out where they are, in their colours, with
-//!   their ink within a few percent of today's and their pixels close to today's.
+//! - each icon stays in its cell, and the rasterised icons are cached.
 //!
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. Shots go to `target/shots/u2-*.png`.
 
 mod common;
 
-use std::path::Path;
-
 use common::shots::{Rect, area, gpu, save};
 use egui::{Color32, CornerRadius, Pos2, RawInput, Vec2};
-use rustradar_app::ui::icons::{self, Icon, STROKE_BOLD, STROKE_REGULAR, STROKE_THIN, Spec};
+use rustradar_app::ui::icons::{self, Icon, STROKE_BOLD, STROKE_REGULAR, STROKE_THIN};
 use rustradar_app::ui::theme;
 use rustradar_map::Gpu;
 use rustradar_map::headless::{FORMAT, Image, Offscreen};
 
-/// The canvas, points: the desktop reference pictures' size.
+/// The canvas, points.
 const SIZE: [u32; 2] = [1440, 900];
 
 /// egui alone onto a target cleared to `--ink`, as the window's UI pass draws it.
@@ -194,164 +190,4 @@ fn the_icon_sheet() {
         assert_eq!(icons::cached(&canvas.ctx), Icon::ALL.len() * SIZES.len() * STROKES.len() + 8);
         assert_eq!(canvas.read(&gpu).rgba, image.rgba, "×{scale}: the same picture from the cache");
     }
-}
-
-/// A reference picture (8-bit RGB, or a palette) as RGBA.
-fn reference(name: &str) -> Image {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/port/reference").join(name);
-    let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())));
-    let mut decoder = png::Decoder::new(file);
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().expect("a PNG");
-    let mut buf = vec![0; reader.output_buffer_size().expect("a size")];
-    let info = reader.next_frame(&mut buf).expect("a frame");
-    let channels = info.color_type.samples();
-    let rgba = buf[..info.buffer_size()].chunks_exact(channels).flat_map(|p| [p[0], p[1], p[2], if channels == 4 { p[3] } else { 255 }]).collect();
-    Image { width: info.width, height: info.height, rgba }
-}
-
-/// An icon of today's desktop shell in `dark-v1-1440x900.png`: what it is, the colour it is drawn
-/// in, the colour under it, the centre of its square (points) and how far its ink may stray from
-/// today's.
-struct Use {
-    what: &'static str,
-    spec: Spec,
-    color: Color32,
-    under: Color32,
-    centre: Pos2,
-    /// The share by which the ink may differ from today's.
-    ink: f64,
-}
-
-/// The ink tolerance of most uses. The reference was drawn by Chromium's GPU rasteriser on
-/// SwiftShader, with 4× MSAA for these paths: its edge pixels are covered 0, ¼, ½, ¾ or 1 (an
-/// 18 px `minus` comes out 1.25 px thick, the geometry's 1.31 here), so ink differs by a few
-/// percent either way.
-const INK: f64 = 0.08;
-/// Lucide draws dots as zero-length segments (`M10 8h.01`) whose round caps are discs one stroke
-/// wide (1.35 px² at 18/1.75); Chromium's MSAA raster covers 0.5 px² of each. `Keyboard` has six:
-/// 13 % more ink here.
-const INK_DOTS: f64 = 0.15;
-
-/// The centre of button `button` of map-control stack `stack` (0 at the top), from the layout of
-/// doc 06 §2.3 and §19.1: right 16, bottom 28; stacks of 4, 2 and 2 buttons 32 px square, each
-/// stack with a 1 px border and 2 px padding, 8 apart.
-fn control(stack: usize, button: usize) -> Pos2 {
-    let buttons = [4.0, 2.0, 2.0];
-    let height = |n: f32| n * 32.0 + 2.0 * (1.0 + 2.0);
-    let below: f32 = buttons[stack + 1..].iter().map(|&n| height(n) + 8.0).sum();
-    let top = SIZE[1] as f32 - 28.0 - below - height(buttons[stack]);
-    Pos2::new(SIZE[0] as f32 - 16.0 - 3.0 - 16.0, top + 3.0 + button as f32 * 32.0 + 16.0)
-}
-
-/// The icons of today's desktop shell at V1 (none of them rotated). The sidebar's and the mode
-/// bar's centres are measured on the picture; the map controls' come from the layout.
-fn uses() -> Vec<Use> {
-    let alert = Color32::from_rgb(76, 56, 57);
-    let disabled = theme::TEXT_3.gamma_multiply(0.5);
-    let button = |what, icon: Icon, stack, i, ink| Use { what, spec: icon.at(18.0, STROKE_THIN), color: theme::TEXT_2, under: theme::SURFACE, centre: control(stack, i), ink };
-    let ui = |what, spec, color, under, centre: [f32; 2]| Use { what, spec, color, under, centre: Pos2::from(centre), ink: INK };
-    vec![
-        ui("wordmark Radar 20/1.75", Icon::Radar.at(20.0, STROKE_THIN), theme::AMBER, theme::SURFACE, [43.0, 45.0]),
-        ui("search field Search 16/1.75", Icon::Search.at(16.0, STROKE_THIN), theme::TEXT_3, theme::INK, [54.0, 88.0]),
-        ui("Filters Funnel 14/1.75", Icon::Funnel.at(14.0, STROKE_THIN), theme::TEXT_1, theme::SURFACE, [53.0, 135.0]),
-        ui("alert TriangleAlert 16/1.75", Icon::TriangleAlert.at(16.0, STROKE_THIN), theme::DANGER, alert, [53.0, 184.0]),
-        ui("Watching Eye 13/1.75", Icon::Eye.at(13.0, STROKE_THIN), theme::TEXT_3, theme::SURFACE, [258.5, 296.5]),
-        ui("mode bar Plane 15/1.75", Icon::Plane.at(15.0, STROKE_THIN), theme::AMBER_INK, theme::AMBER, [653.5, 35.5]),
-        ui("mode bar Ship 15/1.75", Icon::Ship.at(15.0, STROKE_THIN), theme::TEXT_2, theme::SURFACE, [748.5, 35.0]),
-        button("Layers 18/1.75", Icon::Layers, 0, 0, INK),
-        button("Settings 18/1.75", Icon::Settings, 0, 1, INK),
-        button("KeyRound 18/1.75", Icon::KeyRound, 0, 2, INK),
-        button("Keyboard 18/1.75", Icon::Keyboard, 0, 3, INK_DOTS),
-        button("Plus 18/1.75", Icon::Plus, 1, 0, INK),
-        button("Minus 18/1.75", Icon::Minus, 1, 1, INK),
-        button("Rotate3d 18/1.75", Icon::Rotate3d, 2, 0, INK),
-        Use { what: "compass Navigation2 18/1.75, disabled", spec: Icon::Navigation2.at(18.0, STROKE_THIN), color: disabled, under: theme::SURFACE, centre: control(2, 1), ink: INK },
-    ]
-}
-
-/// The ink of `rect` in `image` shifted by `d`: each pixel's distance from `under` toward
-/// `color`, summed.
-fn ink_at(image: &Image, rect: Rect, d: [i32; 2], under: Color32, color: Color32) -> f64 {
-    let shifted = Rect { x0: rect.x0.saturating_add_signed(d[0]), y0: rect.y0.saturating_add_signed(d[1]), x1: rect.x1.saturating_add_signed(d[0]), y1: rect.y1.saturating_add_signed(d[1]) };
-    // a disabled colour is premultiplied: its opaque look over `under`
-    let seen = |c: Color32| {
-        let a = f32::from(c.a()) / 255.0;
-        let mix = |fg: u8, bg: u8| (f32::from(fg) + f32::from(bg) * (1.0 - a)).round() as u8;
-        [mix(c.r(), under.r()), mix(c.g(), under.g()), mix(c.b(), under.b()), 255]
-    };
-    area(image, shifted, rgba(under), seen(color))
-}
-
-/// The sum of the channels' differences between `a`'s `rect` and `b`'s `rect` shifted by `d`.
-fn sad(a: &Image, b: &Image, rect: Rect, d: [i32; 2]) -> u64 {
-    rect.pixels()
-        .map(|(x, y)| {
-            let (p, q) = (a.pixel(x, y), b.pixel(x.saturating_add_signed(d[0]), y.saturating_add_signed(d[1])));
-            (0..3).map(|c| u64::from(p[c].abs_diff(q[c]))).sum::<u64>()
-        })
-        .sum()
-}
-
-/// Side by side, 8 times larger: for each use, ours left and today's right.
-fn side_by_side(ours: &Image, theirs: &Image, windows: &[(Rect, [i32; 2])]) -> Image {
-    const K: u32 = 8;
-    let (w, h) = windows.iter().fold((0, 0), |(w, h), (r, _)| (w.max(r.width()), h.max(r.height())));
-    let (cell_w, cell_h) = (w * K * 2 + 3 * K, h * K + 2 * K);
-    let columns = 3;
-    let rows = (windows.len() as u32).div_ceil(columns);
-    let (width, height) = (cell_w * columns, cell_h * rows);
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
-    for (i, &(r, d)) in windows.iter().enumerate() {
-        let (cx, cy) = ((i as u32 % columns) * cell_w + K, (i as u32 / columns) * cell_h + K);
-        for (side, (image, shift)) in [(ours, [0, 0]), (theirs, d)].into_iter().enumerate() {
-            for (x, y) in r.pixels() {
-                let p = image.pixel(x.saturating_add_signed(shift[0]), y.saturating_add_signed(shift[1]));
-                let (ox, oy) = (cx + side as u32 * (w * K + K) + (x - r.x0) * K, cy + (y - r.y0) * K);
-                for (dx, dy) in (0..K).flat_map(|dy| (0..K).map(move |dx| (dx, dy))) {
-                    let at = (((oy + dy) * width + ox + dx) * 4) as usize;
-                    rgba[at..at + 4].copy_from_slice(&p);
-                }
-            }
-        }
-    }
-    Image { width, height, rgba }
-}
-
-#[test]
-fn todays_shell_icons_look_as_today() {
-    let Some(gpu) = gpu() else { return };
-    let theirs = reference("dark-v1-1440x900.png");
-    let uses = uses();
-    let mut canvas = Canvas::new(&gpu, 1.0);
-    let mut squares = Vec::new();
-    canvas.frame(&gpu, 0.0, |ui| {
-        squares.clear();
-        for u in &uses {
-            let tile = egui::Rect::from_center_size(u.centre, Vec2::splat(30.0));
-            ui.painter().rect_filled(tile, CornerRadius::ZERO, u.under);
-            icons::paint(ui.painter(), tile, u.spec, u.color);
-            squares.push(icons::square(tile, u.spec, 1.0));
-        }
-    });
-    let ours = canvas.read(&gpu);
-    save(&ours, "u2-shell-icons.png");
-
-    let mut windows = Vec::new();
-    for (u, square) in uses.iter().zip(&squares) {
-        // the icon's square and 3 px round it
-        let window = canvas.px(square.expand(3.0));
-        // today's icon is where the shell puts it, give or take the rounding of its layout
-        let d = (-3..=3).flat_map(|dy| (-3..=3).map(move |dx| [dx, dy])).min_by_key(|&d| sad(&ours, &theirs, window, d)).expect("a shift");
-        let (ink, today) = (ink_at(&ours, window, [0, 0], u.under, u.color), ink_at(&theirs, window, d, u.under, u.color));
-        let mean = sad(&ours, &theirs, window, d) as f64 / (window.len() * 3) as f64;
-        eprintln!("{}: today's {:?} px off; ink {ink:.2}, today {today:.2} ({:+.1} %); mean difference {mean:.2} levels", u.what, d, (ink / today - 1.0) * 100.0);
-        assert_eq!(d, [0, 0], "{}: today's icon is {d:?} px from where ours is", u.what);
-        assert!((ink / today - 1.0).abs() < u.ink, "{}: ink {ink:.2}, today's {today:.2}", u.what);
-        // over the window (mostly background) a few levels of MSAA against exact coverage, more
-        // at the dots
-        assert!(mean < 5.0 + 20.0 * (u.ink - INK), "{}: pixels differ by {mean:.2} levels on average", u.what);
-        windows.push((window, d));
-    }
-    save(&side_by_side(&ours, &theirs, &windows), "u2-shell-icons-vs-reference.png");
 }

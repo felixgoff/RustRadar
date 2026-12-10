@@ -150,7 +150,7 @@ fn every_tile_the_shot_views_select_is_held() {
     ];
     let mut asked = 0;
     for view in VIEWS {
-        // the shot command's default size and the reference shots' sizes
+        // the shot command's default size, the desktop and the phone canvases
         for size in [[1100.0, 720.0], [1440.0, 900.0], [390.0, 844.0]] {
             let viewport = viewport_for(&view_state(view), size);
             for (source, opts) in sources {

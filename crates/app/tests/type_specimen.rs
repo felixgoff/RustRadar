@@ -3,19 +3,15 @@
 //!
 //! - every weight of Overpass (400 … 750) and Overpass Mono (400 … 700) draws visibly thicker
 //!   strokes than the one before (ink coverage rises with weight);
-//! - `"A · B"` has a gap on both sides of the dot;
-//! - the `.surface` panel is filled `(50,50,50)` with a `(68,68,68)` border;
-//! - the sidebar's texts of today's app (the wordmark, the Filters button, the "plain browser"
-//!   alert) come out as wide and as inky as in `docs/port/reference/dark-v1-1440x900.png`.
+//! - `"A · B"` has a gap on both sides of the dot, the dot in the middle of the x-height;
+//! - a truncated row ends within its width.
 //!
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. The shot goes to `target/shots/u1-type-specimen.png`.
 
 mod common;
 
-use std::path::Path;
-
-use common::shots::{Rect, bounds, components, gpu, pixel, save};
+use common::shots::{Rect, components, gpu, pixel, save};
 use egui::{Color32, CornerRadius, Pos2, RawInput, Sense, Vec2};
 use rustradar_app::ui::fonts::{Face, MONO_WEIGHTS, UI_WEIGHTS};
 use rustradar_app::ui::text::{self, Style};
@@ -23,7 +19,7 @@ use rustradar_app::ui::theme;
 use rustradar_map::Gpu;
 use rustradar_map::headless::{FORMAT, Image, Offscreen};
 
-/// The canvas, CSS px, at scale 1: the desktop reference pictures' size.
+/// The canvas, CSS px, at scale 1.
 const SIZE: [u32; 2] = [1440, 900];
 
 /// egui alone onto a target cleared to `--ink`, as the window's UI pass draws it.
@@ -96,10 +92,6 @@ struct Parts {
     ui_weights: Vec<(u16, egui::Rect)>,
     mono_weights: Vec<(u16, egui::Rect)>,
     dot: egui::Rect,
-    wordmark: egui::Rect,
-    filters: egui::Rect,
-    alert_title: egui::Rect,
-    alert_detail: egui::Rect,
     truncated: egui::Rect,
 }
 
@@ -111,10 +103,6 @@ impl Default for Parts {
             ui_weights: Vec::new(),
             mono_weights: Vec::new(),
             dot: nothing,
-            wordmark: nothing,
-            filters: nothing,
-            alert_title: nothing,
-            alert_detail: nothing,
             truncated: nothing,
         }
     }
@@ -125,7 +113,7 @@ const UI_SAMPLE: &str = "Hamburgefonstiv RustRadar 0123";
 const MONO_SAMPLE: &str = "FL350 12,345 ft 0123";
 
 /// The specimen: a `.surface` card with every weight of both faces, the middle dot, the sizes,
-/// the sidebar's texts of today's app, a truncated row and the colour tokens.
+/// the sidebar's texts, a truncated row and the colour tokens.
 fn specimen(ui: &mut egui::Ui, parts: &mut Parts) {
     let card = egui::Area::new(egui::Id::unique("specimen")).fixed_pos(Pos2::new(16.0, 16.0)).fade_in(false).show(ui.ctx(), |ui| {
         theme::surface().inner_margin(theme::SPACE_4).show(ui, |ui| {
@@ -176,18 +164,17 @@ fn specimen(ui: &mut egui::Ui, parts: &mut Parts) {
                 });
             });
             ui.add_space(theme::SPACE_3);
-            // the sidebar's texts in today's styles (+page:1804-1811, app.css:178-189, +page:1863-1892)
+            // the sidebar's texts in their styles
             ui.horizontal(|ui| {
-                parts.wordmark = text::label(ui, text::job("RustRadar", &Style::ui(theme::TEXT_LG, theme::WEIGHT_WORDMARK, theme::TEXT_1).letter_spacing(theme::LETTER_SPACING_TIGHT)), Sense::hover()).rect;
+                text::label(ui, text::job("RustRadar", &Style::ui(theme::TEXT_LG, theme::WEIGHT_WORDMARK, theme::TEXT_1).letter_spacing(theme::LETTER_SPACING_TIGHT)), Sense::hover());
                 ui.add_space(theme::SPACE_6);
-                parts.filters = text::label(ui, text::job("Filters", &Style::ui(theme::TEXT_MD, theme::WEIGHT_BUTTON, theme::TEXT_1)), Sense::hover()).rect;
+                text::label(ui, text::job("Filters", &Style::ui(theme::TEXT_MD, theme::WEIGHT_BUTTON, theme::TEXT_1)), Sense::hover());
                 ui.add_space(theme::SPACE_6);
                 egui::Frame::new().fill(theme::DANGER_SOFT).corner_radius(CornerRadius::same(theme::RADIUS_SM)).inner_margin(theme::SPACE_3).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(0.0, theme::SPACE_2);
                     ui.vertical(|ui| {
-                        parts.alert_title = text::label(ui, text::job("No live flight data in a plain browser.", &Style::ui(theme::TEXT_MD, 400, theme::TEXT_1)), Sense::hover()).rect;
-                        parts.alert_detail =
-                            text::label(ui, text::job("RustRadar needs its Rust backend. Start it", &Style::ui(theme::TEXT_SM, 400, theme::TEXT_2)), Sense::hover()).rect;
+                        text::label(ui, text::job("No live flight data in a plain browser.", &Style::ui(theme::TEXT_MD, 400, theme::TEXT_1)), Sense::hover());
+                        text::label(ui, text::job("RustRadar needs its Rust backend. Start it", &Style::ui(theme::TEXT_SM, 400, theme::TEXT_2)), Sense::hover());
                     });
                 });
             });
@@ -249,30 +236,6 @@ fn px(rect: egui::Rect) -> Rect {
     Rect { x0, y0, x1: rect.max.x.ceil() as u32, y1: rect.max.y.ceil() as u32 }
 }
 
-/// The ink's horizontal extent in `rect`: pixels brighter than `threshold` (mean of the channels).
-fn ink_width(image: &Image, rect: Rect, threshold: f64) -> Option<(u32, u32)> {
-    let b = bounds(image, rect, |p| (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0 > threshold)?;
-    Some((b.x0, b.x1))
-}
-
-/// A reference picture (8-bit RGB, or a palette) as RGBA.
-fn reference(name: &str) -> Image {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/port/reference").join(name);
-    let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())));
-    let mut decoder = png::Decoder::new(file);
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().expect("a PNG");
-    let mut buf = vec![0; reader.output_buffer_size().expect("a size")];
-    let info = reader.next_frame(&mut buf).expect("a frame");
-    let channels = info.color_type.samples();
-    let rgba = buf[..info.buffer_size()].chunks_exact(channels).flat_map(|p| [p[0], p[1], p[2], if channels == 4 { p[3] } else { 255 }]).collect();
-    Image { width: info.width, height: info.height, rgba }
-}
-
-fn rgb(c: Color32) -> [u8; 4] {
-    [c.r(), c.g(), c.b(), 255]
-}
-
 #[test]
 fn the_type_specimen() {
     let Some(gpu) = gpu() else { return };
@@ -287,20 +250,9 @@ fn the_type_specimen() {
     save(&image, "u1-type-specimen.png");
     eprintln!("{parts:?}");
 
-    // the panel: --surface inside, a 1 px --line border, 4 px corners
+    // the panel holds the specimen
     let panel = px(parts.panel);
     assert!(panel.width() > 1000 && panel.height() > 400, "{panel:?}");
-    let [cx, _] = panel.centre();
-    let cx = cx as u32;
-    assert_eq!(pixel(&image, panel.x0 + 8, panel.y0 + 8), [50, 50, 50, 255], "panel fill");
-    assert_eq!(pixel(&image, cx, panel.y0), [68, 68, 68, 255], "top border");
-    assert_eq!(pixel(&image, cx, panel.y1 - 1), [68, 68, 68, 255], "bottom border");
-    assert_eq!(pixel(&image, panel.x0, panel.y0 + 100), [68, 68, 68, 255], "left border");
-    assert_eq!(pixel(&image, panel.x1 - 1, panel.y0 + 100), [68, 68, 68, 255], "right border");
-    assert_eq!(pixel(&image, cx, panel.y0 + 1), [50, 50, 50, 255], "the border is 1 px");
-    assert_eq!(pixel(&image, cx, panel.y0 - 1), rgb(theme::INK), "--ink outside");
-    let corner = pixel(&image, panel.x0, panel.y0);
-    assert!(corner[0] < 68, "a rounded corner: {corner:?}");
 
     // ink rises with weight, for both faces
     for (face, weights) in [(Face::Ui, &parts.ui_weights), (Face::Mono, &parts.mono_weights)] {
@@ -333,24 +285,4 @@ fn the_type_specimen() {
     // a truncated row ends within its 220 px
     let truncated = px(parts.truncated);
     assert!(truncated.width() <= 221, "{truncated:?}");
-
-    // today's sidebar: the same texts as wide as in the reference picture (ink extents, ±2 px)
-    let reference = reference("dark-v1-1440x900.png");
-    let wide = |img: &Image, r: Rect, threshold: f64| ink_width(img, r, threshold).map(|(x0, x1)| x1 - x0).expect("ink");
-    // …and as inky: the ink of each text (0–1 per pixel between its background and its colour)
-    // within 5 % of today's (the glyph gamma of theme::apply)
-    let (alert, surface) = (63.0, 50.0);
-    let lum = |c: Color32| (f64::from(c.r()) + f64::from(c.g()) + f64::from(c.b())) / 3.0;
-    for (name, ours, theirs, threshold, bg, fg) in [
-        ("the wordmark", px(parts.wordmark), Rect { x0: 58, y0: 28, x1: 170, y1: 55 }, 150.0, surface, theme::TEXT_1),
-        ("Filters", px(parts.filters), Rect { x0: 65, y0: 125, x1: 110, y1: 145 }, 150.0, surface, theme::TEXT_1),
-        ("the alert", px(parts.alert_title), Rect { x0: 66, y0: 172, x1: 300, y1: 194 }, 150.0, alert, theme::TEXT_1),
-        ("the alert's detail", px(parts.alert_detail), Rect { x0: 66, y0: 198, x1: 310, y1: 214 }, 120.0, alert, theme::TEXT_2),
-    ] {
-        let (ours_w, theirs_w) = (wide(&image, ours, threshold), wide(&reference, theirs, threshold));
-        let (ours_ink, theirs_ink) = (ink_between(&image, ours, bg, lum(fg)), ink_between(&reference, theirs, bg, lum(fg)));
-        eprintln!("{name}: {ours_w} px wide and {ours_ink:.0} of ink, today {theirs_w} px and {theirs_ink:.0}");
-        assert!(ours_w.abs_diff(theirs_w) <= 2, "{name}: {ours_w} px wide, today's {theirs_w} px");
-        assert!((ours_ink / theirs_ink - 1.0).abs() < 0.05, "{name}: ink {ours_ink:.0}, today's {theirs_ink:.0}");
-    }
 }

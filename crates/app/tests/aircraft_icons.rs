@@ -5,9 +5,7 @@
 //! icon shots keep only the scene's icons (the meshes, shadows and labels are other items' and
 //! are checked by their own shots) and draw them over the map with no tiles; the same scene
 //! without the icons is drawn too, and the pixels that differ are the silhouettes and their
-//! borders. The map shot draws the app's whole scene over the committed tiles, to be looked at
-//! beside `docs/port/reference/dark-v2-1440x900.png` (which has no aircraft: it was taken without
-//! the backend).
+//! borders. The map shot draws the app's whole scene over the committed tiles.
 //!
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. Shots go to `target/shots/a4-*.png`.
@@ -31,7 +29,7 @@ use rustradar_map::{Gpu, SceneInput};
 use rustradar_scene::aircraft::{AircraftBuilder, AircraftScene, Icon};
 use rustradar_scene::camera::{GLOBE_RADIUS, ViewState, viewport_for};
 
-/// The reference pictures' canvas.
+/// The desktop canvas.
 const SIZE: [u32; 2] = [1440, 900];
 
 /// Fewer pixels than this, next to a blob, make a crumb of its edge ([`aircraft_blobs`]).
@@ -411,8 +409,8 @@ fn a_selected_icon_is_selection_blue() {
     assert_eq!(elsewhere, 0, "nothing else changed");
 }
 
-/// The app's whole V2 scene with the snapshot over the committed tiles, to be looked at beside
-/// today's picture: the silhouettes' white middles (pure white: the place names are
+/// The app's whole V2 scene with the snapshot over the committed tiles: the silhouettes' white
+/// middles (pure white: the place names are
 /// `(241,238,231)`) are all at aircraft. Most are icons; the aircraft with no published model
 /// (balloons, ground vehicles: item A5's built-in meshes, white too) are drawn as meshes beside
 /// them.

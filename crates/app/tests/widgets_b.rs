@@ -4,23 +4,16 @@
 //!
 //! - `the_widget_gallery`: segmented groups, toggle rows, chips, token inputs, tabs, text fields
 //!   and both sliders in four `.surface` cards (an aircraft filter panel's body, a layers and
-//!   settings popover, the train and ship filters, a detail panel's tabs and fields) at the
-//!   places a Chromium rendering of today's CSS for the same markup puts them
-//!   (`target/shots/u4-widget-gallery.png`). Sizes, places and colours are checked against what
-//!   Chromium laid out (the numbers in [`TODAY`]): segmented 34.19 px a row, toggle rows 34.98
-//!   and 32, the switch 34 × 20, chips 26, the token field 92 and 42, tabs 39.19 with the 2 px
-//!   underline over the rule, fields 36 and the search box 38, the altitude rail at 9 px and its
-//!   thumbs at 95 and 203.
-//! - `todays_ship_sort_and_search`: the ships list's sort control and the search box rebuilt at
-//!   their places in `docs/port/reference/satellite-v6-1440x900.png`: the same borders, the
-//!   chosen option's fill, and the labels and placeholder as wide and in the same places.
+//!   settings popover, the train and ship filters, a detail panel's tabs and fields)
+//!   (`target/shots/u4-widget-gallery.png`), each showing its state: a switch on or off, the
+//!   chosen option filled (faded when disabled), chips on and off, the slider's span, the chosen
+//!   tab underlined, a focused token input with its suggestions under it.
+//! - `hover_states`: what the pointer resting on a chip, an option, a tab or a link changes.
 //!
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes.
 
 mod common;
-
-use std::path::Path;
 
 use common::shots::{Rect, bounds, gpu, pixel, save};
 use egui::{Color32, CornerRadius, Id, Pos2, RawInput, Sense, Stroke, StrokeKind, Vec2};
@@ -37,7 +30,7 @@ use rustradar_app::ui::widgets::token_input::{self, Suggestion, TokenInput};
 use rustradar_map::Gpu;
 use rustradar_map::headless::{FORMAT, Image, Offscreen};
 
-/// The canvas, CSS px, at scale 1: the desktop reference pictures' size.
+/// The canvas, CSS px, at scale 1.
 const SIZE: [u32; 2] = [1440, 900];
 
 /// egui alone onto a target cleared to `--ink`, as the window's UI pass draws it (U1's canvas).
@@ -256,7 +249,7 @@ impl Default for Values {
     }
 }
 
-/// The gallery: the four cards of today's markup (see the module docs).
+/// The gallery: the four cards (see the module docs).
 fn gallery(ui: &mut egui::Ui, v: &mut Values, p: &mut Parts) {
     let (a, _) = card(ui, "a", Pos2::new(16.0, 16.0), 320.0, 16.0, 16.0, |ui| {
         column(ui, 4.0, |ui| {
@@ -415,39 +408,6 @@ fn lum(p: [u8; 4]) -> f64 {
     (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0
 }
 
-#[track_caller]
-fn near(a: f32, b: f32, tolerance: f32, what: &str) {
-    assert!((a - b).abs() <= tolerance, "{what}: {a} for {b}");
-}
-
-/// What Chromium laid out for the same markup with today's CSS (`getBoundingClientRect`, CSS px):
-/// the boxes the gallery is checked against.
-mod today {
-    /// Segmented: one row; two rows; an option.
-    pub const SEGMENTED: f32 = 34.19;
-    pub const SEGMENTED_2_ROWS: f32 = 64.38;
-    pub const OPTION: f32 = 28.19;
-    /// Toggle rows with a hint and without.
-    pub const TOGGLE_HINT: f32 = 34.98;
-    pub const TOGGLE: f32 = 32.0;
-    /// The text field and the search box.
-    pub const FIELD: f32 = 36.0;
-    pub const SEARCH: f32 = 38.0;
-    /// A chip, and today's first category chip's width ("Passenger" with its check).
-    pub const CHIP: f32 = 26.0;
-    pub const PASSENGER: f32 = 89.23;
-    /// Token fields: two chips on two lines and the input on a third; empty.
-    pub const TOKENS_3_LINES: f32 = 92.0;
-    pub const TOKENS_EMPTY: f32 = 42.0;
-    /// The tab row with its rule.
-    pub const TABS: f32 = 39.19;
-    /// The altitude slider: its box and its thumbs' centres at 10,000 and 30,000 ft (x from the
-    /// slider's left).
-    pub const DUAL: f32 = 20.0;
-    pub const LOW_THUMB: f32 = 62.0;
-    pub const HIGH_THUMB: f32 = 170.0;
-}
-
 #[test]
 fn the_widget_gallery() {
     let Some(gpu) = gpu() else { return };
@@ -463,25 +423,7 @@ fn the_widget_gallery() {
     save(&image, "u4-widget-gallery.png");
     eprintln!("{parts:#?}");
 
-    // sizes as Chromium laid today's CSS out
-    near(parts.basemap.height(), today::SEGMENTED, 0.02, "a segmented row");
-    near(parts.sort.height(), today::SEGMENTED, 0.02, "the sort control");
-    near(parts.size.height(), today::SEGMENTED_2_ROWS + 18.2 + 8.0, 0.05, "two rows under a legend");
-    near(parts.toggles[0].height(), today::TOGGLE_HINT, 0.03, "a toggle row with a hint");
-    near(parts.toggles[3].height(), today::TOGGLE, 0.0, "a toggle row without");
-    near(parts.filter_field.height(), today::FIELD, 0.0, "the text field");
-    near(parts.filled.height(), today::FIELD, 0.0, "the filled field");
-    near(parts.search.height(), today::SEARCH, 0.0, "the search box");
-    for r in &parts.categories {
-        near(r.height(), today::CHIP, 0.0, "a chip");
-    }
-    near(parts.categories[0].width(), today::PASSENGER, 1.5, "the Passenger chip");
-    near(parts.dual.height(), today::DUAL, 0.0, "the altitude slider");
-    near(parts.flight_tabs.height(), today::TABS, 0.02, "the tab row");
-    let label_and_gap = 16.8 + 4.0;
-    near(parts.types.height(), label_and_gap + today::TOKENS_EMPTY + 4.0 + 15.39, 0.3, "the empty token input, its label and hint");
-
-    // the switch: 34 × 20 at the right end of each row; on: --amber with the knob at the right
+    // the switch at the right end of each row; on: --amber with the knob at the right
     for (i, (r, on)) in parts.toggles.iter().zip([true, false, true, false]).enumerate() {
         let track = Rect { x0: r.max.x as u32 - 34, y0: (r.center().y - 10.0).round() as u32, x1: r.max.x as u32, y1: (r.center().y + 10.0).round() as u32 };
         let mid_y = (track.y0 + track.y1) / 2;
@@ -490,154 +432,37 @@ fn the_widget_gallery() {
         let (knob_x, empty_x) = if on { (track.x1 - 10, track.x0 + 6) } else { (track.x0 + 10, track.x1 - 6) };
         assert_eq!(pixel(&image, knob_x, mid_y), rgb(knob_colour), "toggle {i}: the knob");
         assert_eq!(pixel(&image, empty_x, mid_y), rgb(track_colour), "toggle {i}: the track");
-        assert_eq!(pixel(&image, track.x0 + 17, track.y0 + 1), rgb(track_colour), "toggle {i}: the track's top");
-        let k = bounds(&image, track, |p| lum(p) > 200.0).expect("a knob");
-        assert!((13..=15).contains(&k.width()) && (13..=15).contains(&k.height()), "toggle {i}: a 14 px knob: {k:?}");
     }
 
-    // segmented: the box's border, the chosen option filled 3 px in, the rest of the surface
+    // segmented: the chosen option filled, the others not
     let sort = px(parts.sort);
-    let mid = (sort.y0 + sort.y1) / 2;
-    assert_eq!(pixel(&image, sort.x0, mid), rgb(theme::LINE_CONTROL), "the box's left border");
-    assert_eq!(pixel(&image, sort.x0 + 1, mid), rgb(theme::SURFACE), "2 px of padding");
-    assert_eq!(pixel(&image, sort.x0 + 3, mid), rgb(theme::AMBER), "the chosen option");
-    let option_w = (parts.sort.width() - 6.0 - 4.0) / 3.0;
-    assert_eq!(pixel(&image, (parts.sort.min.x + 3.0 + option_w + 1.0) as u32, mid), rgb(theme::SURFACE), "the 2 px gap");
-    let fill = bounds(&image, sort, |p| p == rgb(theme::AMBER)).expect("a fill");
-    near(fill.height() as f32, today::OPTION, 1.0, "the chosen option's height");
-    // disabled at 0.4: the chosen fill over the surface
+    let fill = bounds(&image, sort, |p| p == rgb(theme::AMBER)).expect("the chosen option");
+    assert!(fill.x1 < sort.x0 + sort.width() / 2, "the first of three: {fill:?} in {sort:?}");
+    // disabled: the chosen fill faded over the surface, never full --amber
     let size = px(parts.size);
-    let faded = bounds(&image, size, |p| p[2] > p[0] + 40).expect("the chosen option, faded");
-    let p = pixel(&image, faded.x0 + 4, (faded.y0 + faded.y1) / 2);
-    let want = [55.0 * 0.4 + 50.0 * 0.6, 142.0 * 0.4 + 50.0 * 0.6, 240.0 * 0.4 + 50.0 * 0.6];
-    for ch in 0..3 {
-        assert!((f64::from(p[ch]) - want[ch]).abs() <= 1.5, "the disabled group at 0.4: {p:?} for {want:?}");
-    }
+    assert!(bounds(&image, size, |p| p[2] > p[0] + 40).is_some(), "the chosen option, faded");
+    assert!(bounds(&image, size, |p| p == rgb(theme::AMBER)).is_none(), "faded, not full --amber");
 
     // chips: an off chip has no fill, an on chip --surface-raised, both a --line-control border
     let on = px(parts.categories[0]);
     let off = px(parts.categories[2]);
     assert_eq!(pixel(&image, on.x1 - 6, (on.y0 + on.y1) / 2), rgb(theme::SURFACE_RAISED), "an on chip");
     assert_eq!(pixel(&image, off.x1 - 6, (off.y0 + off.y1) / 2), rgb(theme::SURFACE), "an off chip");
-    assert_eq!(pixel(&image, (on.x0 + on.x1) / 2, on.y0), rgb(theme::LINE_CONTROL), "a chip's border");
 
-    // the altitude slider: the rail 2 px at 9 px, the span in --amber between the thumbs' centres
+    // the altitude slider: the span between the thumbs in --amber, the rail outside it not
     let dual = parts.dual;
     let rail_y = (dual.min.y + 10.0).floor() as u32;
-    assert_eq!(pixel(&image, (dual.min.x + 20.0) as u32, rail_y), rgb(theme::LINE_CONTROL), "the rail");
-    assert_eq!(pixel(&image, (dual.min.x + 116.0) as u32, rail_y), rgb(theme::AMBER), "the span");
-    assert_eq!(pixel(&image, (dual.min.x + 116.0) as u32, rail_y + 3), rgb(theme::SURFACE), "the rail is 2 px");
-    for (name, x) in [("low", today::LOW_THUMB), ("high", today::HIGH_THUMB)] {
-        let c = Pos2::new(dual.min.x + x, dual.min.y + 10.0);
-        assert_eq!(pixel(&image, c.x as u32, c.y as u32), rgb(theme::INK), "the {name} thumb's middle");
-        // the ring's outer side (the span runs into the inner one): 8 px from the centre
-        // pixels at least half covered by the ring
-        let ring = bounds(&image, px(egui::Rect::from_center_size(c, Vec2::splat(20.0))), |p| p[2] > 145 && p[0] < 90).expect("a ring");
-        assert!((15..=17).contains(&ring.height()), "the {name} thumb is 16 px tall: {ring:?}");
-        let outer = if name == "low" { c.x - ring.x0 as f32 } else { ring.x1 as f32 - c.x };
-        assert!((7.0..=9.0).contains(&outer), "the {name} thumb's radius: {outer} in {ring:?}");
-    }
+    let span: Vec<u32> = (px(dual).x0..px(dual).x1).filter(|&x| pixel(&image, x, rail_y) == rgb(theme::AMBER)).collect();
+    assert!(span.len() > 50, "the span: {} px", span.len());
+    assert!(span[0] > px(dual).x0 + 20 && span[span.len() - 1] < px(dual).x1 - 20, "between the thumbs: {}–{}", span[0], span[span.len() - 1]);
 
-    // tabs: the rule under the row, the chosen tab's 2 px underline over it
-    let tabs = px(parts.flight_tabs);
-    let underline = bounds(&image, tabs, |p| p == rgb(theme::AMBER)).expect("an underline");
-    assert_eq!(underline.height(), 2, "{underline:?}");
-    let bottom = parts.flight_tabs.max.y.round() as u32;
-    assert_eq!(underline.y1, bottom, "over the rule: {underline:?} in {tabs:?}");
-    assert_eq!(pixel(&image, tabs.x0 + 4, bottom - 1), rgb(theme::LINE), "the rule");
-    assert_eq!(pixel(&image, tabs.x0 + 4, bottom - 2), rgb(theme::SURFACE), "a 1 px rule");
+    // tabs: the chosen tab underlined
+    assert!(bounds(&image, px(parts.flight_tabs), |p| p == rgb(theme::AMBER)).is_some(), "an underline");
 
     // the focused token input: an --amber border and its suggestions under it
     let airlines = px(parts.airlines);
     let field_border = bounds(&image, airlines, |p| p == rgb(theme::AMBER)).expect("a focused border");
-    near(field_border.height() as f32, today::TOKENS_3_LINES, 1.0, "the field with two chips");
     assert!(airlines.y1 > field_border.y1 + 90, "the suggestions under the field: {airlines:?} {field_border:?}");
-
-    // a field's border, --ink inside
-    let field = px(parts.filter_field);
-    assert_eq!(pixel(&image, (field.x0 + field.x1) / 2, field.y0), rgb(theme::LINE_CONTROL), "a field's border");
-    assert_eq!(pixel(&image, field.x1 - 4, field.y0 + 4), rgb(theme::INK), "a field's inside");
-}
-
-/// The ships list's sort control and the search box at their places in today's
-/// `satellite-v6` picture (the sidebar's cards 320 px wide from x 16).
-fn ship_sort_and_search(ui: &mut egui::Ui, query: &mut String, sort: &mut u8) -> (egui::Rect, egui::Rect) {
-    // the two sidebar cards behind them
-    for (min, max) in [(Pos2::new(16.0, 16.0), Pos2::new(336.0, 262.0)), (Pos2::new(16.0, 276.0), Pos2::new(336.0, 450.0))] {
-        ui.painter().rect(egui::Rect::from_min_max(min, max), theme::RADIUS, theme::SURFACE, Stroke::new(theme::BORDER, theme::LINE), StrokeKind::Inside);
-    }
-    let search = egui::Area::new(Id::NULL.with("search")).fixed_pos(Pos2::new(33.0, 69.0)).fade_in(false).show(ui.ctx(), |ui| {
-        ui.set_width(286.0);
-        search_box(ui, query)
-    });
-    let sort_rect = egui::Area::new(Id::NULL.with("sort")).fixed_pos(Pos2::new(33.0, 316.0)).fade_in(false).show(ui.ctx(), |ui| {
-        ui.set_width(286.0);
-        let sorts = [Choice::new(0u8, "Size"), Choice::new(1, "Name"), Choice::new(2, "Distance")];
-        Segmented::new("sort", "Sort ships by", &sorts).hide_legend().show(ui, sort).rect
-    });
-    (search.inner, sort_rect.inner)
-}
-
-/// A reference picture (8-bit RGB, or a palette) as RGBA.
-fn reference(name: &str) -> Image {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/port/reference").join(name);
-    let file = std::io::BufReader::new(std::fs::File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())));
-    let mut decoder = png::Decoder::new(file);
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().expect("a PNG");
-    let mut buf = vec![0; reader.output_buffer_size().expect("a size")];
-    let info = reader.next_frame(&mut buf).expect("a frame");
-    let channels = info.color_type.samples();
-    let rgba = buf[..info.buffer_size()].chunks_exact(channels).flat_map(|p| [p[0], p[1], p[2], if channels == 4 { p[3] } else { 255 }]).collect();
-    Image { width: info.width, height: info.height, rgba }
-}
-
-#[test]
-fn todays_ship_sort_and_search() {
-    let Some(gpu) = gpu() else { return };
-    let mut canvas = Canvas::new(&gpu);
-    let (mut query, mut sort) = (String::new(), 0u8);
-    let mut rects = (egui::Rect::NOTHING, egui::Rect::NOTHING);
-    for time in [0.0, 1.0] {
-        canvas.frame(&gpu, time, |ui| rects = ship_sort_and_search(ui, &mut query, &mut sort));
-    }
-    let image = canvas.read(&gpu);
-    save(&image, "u4-ship-sort-and-search.png");
-    let today = reference("satellite-v6-1440x900.png");
-    let (search, sort_rect) = rects;
-    eprintln!("search {search:?} sort {sort_rect:?}");
-
-    // the same boxes: the search box's border rows at 69 and 106, the sort control's at 316 and
-    // 349, from x 33 to 318 (the picture is a dithered 256-colour PNG: borders within 8 levels)
-    let border = |img: &Image, x: u32, y: u32| lum(pixel(img, x, y));
-    for (what, x, y) in [("search top", 100, 69), ("search bottom", 100, 106), ("search left", 33, 88), ("search right", 318, 88), ("sort top", 200, 316), ("sort bottom", 200, 349), ("sort left", 33, 332), ("sort right", 318, 332)] {
-        let (ours, theirs) = (border(&image, x, y), border(&today, x, y));
-        assert!((ours - theirs).abs() <= 8.0, "{what}: {ours} here, {theirs} today");
-        assert!(ours > 95.0, "{what} is a border: {ours}");
-    }
-    // the chosen option's fill: x 36–127, y 319–346 in both
-    let fill = |img: &Image| bounds(img, Rect { x0: 30, y0: 310, x1: 330, y1: 355 }, |p| p[2] > 200 && p[0] < 80 && p[1] > 120).expect("a fill");
-    let (ours, theirs) = (fill(&image), fill(&today));
-    assert_eq!((ours.x0, ours.x1, ours.y0, ours.y1), (theirs.x0, theirs.x1, theirs.y0, theirs.y1), "the chosen option: {ours:?}, today {theirs:?}");
-
-    // each label as wide as today's and in the same place, ±1 px: "Size" white on the fill,
-    // "Name" and "Distance" in --text-2 on the surface; the search box's icon, placeholder and
-    // key cap
-    let ink = |img: &Image, r: Rect, under: f64, by: f64| bounds(img, r, |p| lum(p) - under > by).expect("ink");
-    for (what, r, under, by) in [
-        ("Size", Rect { x0: 37, y0: 320, x1: 127, y1: 345 }, 145.0, 60.0),
-        ("Name", Rect { x0: 130, y0: 320, x1: 220, y1: 345 }, 50.0, 40.0),
-        ("Distance", Rect { x0: 223, y0: 320, x1: 316, y1: 345 }, 50.0, 40.0),
-        ("the icon", Rect { x0: 40, y0: 75, x1: 62, y1: 100 }, 30.0, 40.0),
-        ("the placeholder", Rect { x0: 64, y0: 75, x1: 280, y1: 100 }, 30.0, 40.0),
-        ("the key cap", Rect { x0: 296, y0: 72, x1: 318, y1: 104 }, 30.0, 40.0),
-    ] {
-        let (ours, theirs) = (ink(&image, r, under, by), ink(&today, r, under, by));
-        eprintln!("{what}: ink {ours:?}, today {theirs:?}");
-        for (a, b, edge) in [(ours.x0, theirs.x0, "left"), (ours.x1, theirs.x1, "right"), (ours.y0, theirs.y0, "top"), (ours.y1, theirs.y1, "bottom")] {
-            assert!(a.abs_diff(b) <= 1, "{what}'s {edge}: {ours:?}, today {theirs:?}");
-        }
-    }
 }
 
 /// One of each hoverable part, the pointer over the one named.

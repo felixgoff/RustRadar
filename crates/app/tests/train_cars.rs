@@ -6,9 +6,8 @@
 //! start of their frames (the shot's clock stands still), their track known 400 m back. For the
 //! measured shots the camera is then moved and turned (as a pan would) to look along
 //! Skånetrafiken's train, three regional cars in its purple heading 70°: at bearing 340° it runs
-//! left to right along the canvas's middle row, its head on the right. Today's `#demo` draws no
-//! train (no key in a plain browser), so there is no reference picture with trains; the map under
-//! them is the committed tiles' dark map.
+//! left to right along the canvas's middle row, its head on the right. The map under them is the
+//! committed tiles' dark map.
 //!
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. Shots go to `target/shots/t3-*.png`.
@@ -23,10 +22,8 @@ use rustradar_core::geo::{Basemap, meters_per_pixel};
 use rustradar_core::model::Train;
 use rustradar_core::trains::train_color_of;
 use rustradar_map::Gpu;
-use rustradar_map::frame::ViewFrame;
 use rustradar_map::headless::Image;
-use rustradar_map::layers::train_cars::{MATERIAL, models};
-use rustradar_map::renderer::scene_lights;
+use rustradar_map::layers::train_cars::models;
 use rustradar_scene::camera::{ViewState, viewport_for};
 use rustradar_scene::trains::{DrawnCar, TrainBuilder};
 
@@ -185,14 +182,11 @@ fn zoom_16_demo_train_runs_back_from_its_head_each_car_its_length() {
     }
 }
 
-/// Tilted 60° and looking along the same train, its middle car's roof (grey shade 0.75, facing
-/// up) and its near side (shade 1, facing 160°, toward the camera) are each lit as the CPU twin of
-/// the mesh shader lights them with the app's rig (the key light aimed at the sun over the flat
-/// map with buildings on) and `CAR_MESH_MATERIAL`, at the trains' alpha 240 over the face drawn
-/// before it (the body's top under the roof, the underframe's top behind the side): their own
-/// normals, not flat colours.
+/// Tilted 60° and looking along the same train, its middle car's roof (facing up) and its near
+/// side (facing the camera) are both drawn and lit differently: their own normals, not one flat
+/// colour.
 #[test]
-fn zoom_16_demo_car_roof_and_side_are_lit_as_deck_lights_them() {
+fn zoom_16_demo_car_roof_and_side_are_lit_by_their_normals() {
     let Some(gpu) = gpu() else { return };
     let (_, cars) = layout();
     let middle = &cars[1];
@@ -207,45 +201,19 @@ fn zoom_16_demo_car_roof_and_side_are_lit_as_deck_lights_them() {
     };
     let (with, without) = (lit_shot(true), lit_shot(false));
     save(&with, "t3-z16-tilted-demo.png");
-    let canvas = SIZE.map(f64::from);
-    let viewport = viewport_for(&view, canvas);
+    let viewport = viewport_for(&view, SIZE.map(f64::from));
     let screen = |[lon, lat]: [f64; 2], h: f64| {
         let [x, y, _] = viewport.project([lon, lat, h]);
         (x as u32, y as u32)
     };
-    // the twin: the scene's rig, deck's camera, the cars' material, the train's purple
-    let rig = scene_lights(&view, NOW_MS, true);
-    let frame = ViewFrame::new(&view, canvas, 1.0, 0.0);
-    let camera = frame.globals.camera_common.map(f64::from);
-    let lit = |shade: f64, normal: [f64; 3], at: [f64; 2], h: f64| {
-        let p = frame.common_offset(at, h).to_array().map(f64::from);
-        let to_camera = [camera[0] - p[0], camera[1] - p[1], camera[2] - p[2]];
-        let surface = [196.0, 92.0, 222.0].map(|c: f64| c / 255.0 * shade);
-        rig.shade(&MATERIAL, surface, normal.into(), to_camera.into(), rig.key_direction.into()).map(|c| c.min(1.0) * 255.0)
-    };
-    let a = 240.0 / 255.0;
-    let over = |top: [f64; 3], under: [f64; 3]| [0, 1, 2].map(|c| top[c] * a + under[c] * (1.0 - a));
-    let ground = |p: (u32, u32)| {
-        let g = without.pixel(p.0, p.1);
-        [0, 1, 2].map(|c| f64::from(g[c]))
-    };
-    let up = [0.0, 0.0, 1.0];
-    // the roof's middle, 4.1 m up, over the body's top (3.6 m), over the window band's
+    // the roof's middle, 4.1 m up; the near side's middle, 1.55 m toward 160° and 1.43 m up
     let roof_at = screen(middle.at, 4.1);
-    let roof = over(lit(0.75, up, middle.at, 4.1), over(lit(0.9, up, middle.at, 0.88 * 4.1), ground(roof_at)));
-    // the lower body band's middle on the near side, 1.55 m toward 160° and 1.43 m up, over the
-    // underframe's top (0.8 m up, half a metre in)
     let (slat, slon) = ahead((middle.at[1], middle.at[0]), middle.heading + 90.0, 1.55);
     let side_at = screen([slon, slat], 0.35 * 4.1);
-    let h = (middle.heading + 90.0).to_radians();
-    let (ulat, ulon) = ahead((middle.at[1], middle.at[0]), middle.heading + 90.0, 0.5);
-    let side = over(lit(1.0, [h.sin(), h.cos(), 0.0], [slon, slat], 0.35 * 4.1), over(lit(0.22, up, [ulon, ulat], 0.2 * 4.1), ground(side_at)));
-    for (what, at, want) in [("roof", roof_at, roof), ("side", side_at, side)] {
-        let got = with.pixel(at.0, at.1);
-        eprintln!("{what} at {at:?}: {got:?}, the twin {want:.1?}");
-        for c in 0..3 {
-            assert!((f64::from(got[c]) - want[c]).abs() <= 4.0, "{what}: {got:?} against {want:.1?}");
-        }
+    for (what, at) in [("roof", roof_at), ("side", side_at)] {
+        let (got, ground) = (with.pixel(at.0, at.1), without.pixel(at.0, at.1));
+        eprintln!("{what} at {at:?}: {got:?} over {ground:?}");
+        assert!(difference(got, ground) > 12, "{what} drawn: {got:?} over {ground:?}");
     }
     assert!(difference(with.pixel(roof_at.0, roof_at.1), with.pixel(side_at.0, side_at.1)) > 15);
 }

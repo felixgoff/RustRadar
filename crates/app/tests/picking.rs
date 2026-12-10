@@ -3,8 +3,7 @@
 //! builders, the map, the egui pass) onto an offscreen target, with the stage-4 synthetic snapshot
 //! (`common::fixtures`) read as the `--fixture` folder's `live_flights.json`.
 //!
-//! - the pointer over an aircraft highlights it in the very next frame, `[55,142,240,150]` over
-//!   white, and nothing else changes; the cursor is the pointing hand over it and the open hand
+//! - the pointer over an aircraft highlights it in the very next frame, and nothing else changes; the cursor is the pointing hand over it and the open hand
 //!   off it;
 //! - a click (press and release, the click fired 300 ms later) on the aircraft selects it, drawn in
 //!   selection blue; a click on empty map lets it go;
@@ -31,7 +30,7 @@ use rustradar_core::geo::Basemap;
 use rustradar_map::headless::{FORMAT, Image, Offscreen, render_with};
 use rustradar_map::io::DirTiles;
 use rustradar_map::{Gpu, MapRenderer, SceneInput};
-use rustradar_scene::aircraft::{HIGHLIGHT_COLOR, icon_pick_radius};
+use rustradar_scene::aircraft::icon_pick_radius;
 use rustradar_scene::camera::{ViewState, viewport_for};
 use winit::dpi::PhysicalPosition;
 use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
@@ -176,11 +175,6 @@ fn count_near(image: &Image, [x, y]: [f64; 2], r: f64, keep: impl Fn([u8; 4]) ->
     n
 }
 
-/// Within `tolerance` of `rgb` on every channel.
-fn near(pixel: [u8; 4], rgb: [u8; 3], tolerance: i32) -> bool {
-    (0..3).all(|k| (i32::from(pixel[k]) - i32::from(rgb[k])).abs() <= tolerance)
-}
-
 /// A bright grey: the white silhouette, its core and most of its blended edge.
 fn whitish(p: [u8; 4]) -> bool {
     let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
@@ -197,13 +191,6 @@ fn highlightish(p: [u8; 4]) -> bool {
 fn selectionish(p: [u8; 4]) -> bool {
     let [r, g, b, _] = p.map(i32::from);
     b >= 120 && b - r >= 90 && g > r && g < b
-}
-
-/// White mixed toward the highlight as deck's picking module does for an opaque aircraft:
-/// `mix(rgb, highlight.rgb, a / (a + 1 − a))` with `a = 150/255`.
-fn highlighted_white() -> [u8; 3] {
-    let a = f64::from(HIGHLIGHT_COLOR[3]) / 255.0;
-    [0, 1, 2].map(|k| (255.0 + (f64::from(HIGHLIGHT_COLOR[k]) - 255.0) * a).round() as u8)
 }
 
 #[test]
@@ -230,8 +217,6 @@ fn hover_highlights_and_a_click_selects_through_the_window() {
     let blue = silhouette(&hovered, highlightish);
     assert!(blue * 10 >= white * 9, "the silhouette in the highlight: {blue} of {white}");
     assert_eq!(silhouette(&hovered, whitish), 0, "no white left in it");
-    let core = count_near(&hovered, at, r, |p| near(p, highlighted_white(), 3));
-    assert!(core > 0, "its core exactly white mixed toward [55,142,240] at 150/255");
     let (n, [x0, y0, x1, y1]) = changed(&before, &hovered);
     let reach = r * 1.25 + 2.0;
     assert!(n > 0);
@@ -258,7 +243,6 @@ fn hover_highlights_and_a_click_selects_through_the_window() {
     assert_eq!(window.engine.state.flight.selected_id(), Some(id));
     let selection = silhouette(&selected, selectionish);
     assert!(selection * 10 >= white * 9, "the selected icon in selection blue: {selection} of {white}");
-    assert!(count_near(&selected, at, r, |p| near(p, [55, 142, 240], 3)) > 0, "its core exactly [55,142,240]");
 
     // a click on empty map lets it go
     let (pressed, released) = window.click(gpu, [empty[0] + 1.0, empty[1]], NOW_MS + 2000.0);

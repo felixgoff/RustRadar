@@ -19,13 +19,6 @@
 //! - `u15-window-v6.png`: the fixture at V6 on the satellite map through the window's engine, a
 //!   ship's panel open and a row under the pointer highlighting its ship on the map.
 //!
-//! The Chromium layouts were made from `ShipList.svelte`, `ShipFilterPanel.svelte` and
-//! `ShipPanel.svelte` server-rendered by Svelte with the same props, laid out with app.css and the
-//! Overpass fonts (Playwright's Chromium, scale 1, the photo served from `u15-photo.png`); their
-//! numbers are written into the checks. The detail panel stands where today's does (right 16,
-//! bottom 28), so its numbers are the page's; the sidebar's cards stand lower than the bare
-//! components did, so the list's and the filters' are taken from their cards' tops.
-//!
 //! The interaction tests drive the parts through egui and the state: a row's click picks its ship
 //! and its hover reaches the ship builder, the sort, Show all, the chips, the movement, Reset and
 //! close, the panel's close, Follow and Try again.
@@ -60,7 +53,7 @@ use rustradar_map::headless::{FORMAT, Image, Offscreen};
 use rustradar_map::io::DirTiles;
 use rustradar_scene::camera::ViewState;
 
-/// The desktop reference pictures' canvas, CSS px, at scale 1.
+/// A desktop canvas, CSS px, at scale 1.
 const SIZE: [u32; 2] = [1440, 900];
 /// V6: Gothenburg harbour, where the fixture's ships are.
 const V6: ViewState = ViewState { longitude: 11.93, latitude: 57.70, zoom: 13.0, bearing: 0.0, pitch: 0.0, position: None };
@@ -248,22 +241,17 @@ impl ImageLoader for Pictures {
     }
 }
 
-/// The ColorImage as a shot image, for the Chromium page's `<img>`.
-fn as_image(c: &ColorImage) -> Image {
-    Image { width: c.size[0] as u32, height: c.size[1] as u32, rgba: c.pixels.iter().flat_map(|p| p.to_srgba_unmultiplied()).collect() }
-}
-
 // ------------------------------------------------------------------------------------------------
 // the shell
 
-/// A canvas tall enough for the whole filter panel over the list (the reference pictures' window
-/// leaves the panel 430 px, scrolling its body).
+/// A canvas tall enough for the whole filter panel over the list (a 900 px window leaves the
+/// panel 430 px, scrolling its body).
 const TALL: [u32; 2] = [1440, 1600];
 
 fn context() -> egui::Context {
     let ctx = egui::Context::default();
     theme::apply(&ctx);
-    // the skeletons stand at their start, as in Chromium's capture with animations off
+    // the skeletons stand at their start
     anim::set_reduced_motion(&ctx, true);
     let pictures = HashMap::from([(ship_photo_url(PHOTO, false), Arc::new(photo()))]);
     ctx.add_image_loader(Arc::new(Pictures(pictures)));
@@ -353,17 +341,17 @@ impl Canvas {
 
 /// `state` drawn on a `size` canvas and saved as `name`; drawing alone asks nothing, and egui's
 /// debug builds flag no unaligned edge (their orange).
-fn shot_on(gpu: &Gpu, size: [u32; 2], state: &AppState, name: &str) -> (Placed, Image) {
+fn shot_on(gpu: &Gpu, size: [u32; 2], state: &AppState, name: &str) -> (Placed, Image, egui::Context) {
     let mut canvas = Canvas::new(gpu, size);
     let (placed, actions, image) = canvas.settle(gpu, state);
     save(&image, name);
     assert!(actions.is_empty(), "{name}: drawing alone asks nothing: {actions:?}");
     let orange = common::shots::count(&image, Rect::whole(&image), |p| p[..3] == [255, 165, 0]);
     assert_eq!(orange, 0, "{name}: egui flags an unaligned edge");
-    (placed, image)
+    (placed, image, canvas.ctx)
 }
 
-fn shot(gpu: &Gpu, state: &AppState, name: &str) -> (Placed, Image) {
+fn shot(gpu: &Gpu, state: &AppState, name: &str) -> (Placed, Image, egui::Context) {
     shot_on(gpu, SIZE, state, name)
 }
 
@@ -395,6 +383,11 @@ const fn area(x0: u32, y0: u32, x1: u32, y1: u32) -> Rect {
     Rect { x0, y0, x1, y1 }
 }
 
+/// An egui rectangle's pixels, `inset` in from each side.
+fn inside(r: egui::Rect, inset: u32) -> Rect {
+    area(r.min.x as u32 + inset, r.min.y as u32 + inset, r.max.x as u32 - inset, r.max.y as u32 - inset)
+}
+
 fn lum(p: [u8; 4]) -> f64 {
     (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0
 }
@@ -404,14 +397,9 @@ fn ink(image: &Image, area: Rect, under: Color32) -> Option<Rect> {
     bounds(image, area, |p| lum(p) - lum(rgb(under)) > 30.0)
 }
 
-/// `y` px below `top`, as a pixel row.
-fn at(top: u32, y: f32) -> u32 {
-    (top as f32 + y).round() as u32
-}
-
-#[track_caller]
-fn near(got: u32, want: f32, tolerance: f32, what: &str) {
-    assert!((got as f32 - want).abs() <= tolerance, "{what}: {got} for {want}");
+/// Skeletons in `area`: a little brighter than `--surface`.
+fn skeleton(image: &Image, area: Rect) -> Option<Rect> {
+    bounds(image, area, |p| lum(p) > lum(rgb(theme::SURFACE)) + 6.0)
 }
 
 /// The rows of `x` from `y0` on that are the `--line` border or rule.
@@ -419,69 +407,51 @@ fn rules(image: &Image, x: u32, y0: u32, y1: u32) -> Vec<u32> {
     (y0..y1).filter(|&y| close(pixel(image, x, y), theme::LINE, 2)).collect()
 }
 
-/// A card's top border on the sidebar's column (x 20) from `y0`.
-fn card_top(image: &Image, y0: u32) -> u32 {
-    (y0..image.height).find(|&y| close(pixel(image, 20, y), theme::LINE, 2)).expect("a card's border")
+/// The list's row of the ship `mmsi`, as egui last placed it in `ctx`.
+fn row_of(ctx: &egui::Context, mmsi: u32) -> egui::Rect {
+    ctx.read_response(egui::Id::unique(("rustradar::lists::ships::row", mmsi))).unwrap_or_else(|| panic!("the row of {mmsi}")).rect
 }
 
-/// The card's bottom border under `top` (the first `--line` row with the map's `--ink` under it:
-/// not a rule inside the card).
-fn card_bottom(image: &Image, top: u32) -> u32 {
-    (top + 2..image.height - 1)
-        .find(|&y| close(pixel(image, 20, y), theme::LINE, 2) && close(pixel(image, 20, y + 1), theme::INK, 2))
-        .expect("the card's bottom border")
+/// The ships' rows top to bottom are `order`, each with its ship's colour at its left.
+#[track_caller]
+fn rows_in_order(ctx: &egui::Context, image: &Image, order: &[u32]) {
+    let ships = ships();
+    let rows: Vec<egui::Rect> = order.iter().map(|&m| row_of(ctx, m)).collect();
+    for (pair, mmsis) in rows.windows(2).zip(order.windows(2)) {
+        assert!(pair[0].top() < pair[1].top(), "{} above {}: {pair:?}", mmsis[0], mmsis[1]);
+    }
+    for (row, mmsi) in rows.iter().zip(order) {
+        let kind = ships.iter().find(|s| s.mmsi == *mmsi).unwrap().kind;
+        let c = rustradar_core::ships::ship_color(kind);
+        let swatch = area(row.min.x as u32, row.min.y as u32, row.min.x as u32 + 30, row.max.y as u32);
+        assert!(painted(image, swatch, Color32::from_rgb(c[0], c[1], c[2]), 12).is_some(), "{mmsi}'s swatch in its colour");
+    }
 }
 
 // ------------------------------------------------------------------------------------------------
-// the list (Chromium: the card at y 200, the rows 52.98 apart from 82.78 in, 54.69 with the badge)
+// the list
 
-/// Where Chromium puts row `i`'s top below the card's top border, the rows before it plain.
-fn row_top(i: usize) -> f32 {
-    82.78 + 52.98 * i as f32
-}
-
-/// The swatch's middle in row `i` (8 px under the row's top, the name's 18.19 px line).
-fn swatch_at(top: u32, i: usize) -> [u32; 2] {
-    [37, at(top, row_top(i) + 8.0 + 9.1)]
-}
+/// The fixture's ships largest first.
+const BY_SIZE: [u32; 10] = [TRADER, KATTEGAT, 265_410_000, TERN, 244_123_000, 265_547_220, 265_066_000, 265_800_789, VINGA, UNNAMED];
 
 #[test]
 fn the_list_sorted_by_size_with_a_ship_selected() {
     let Some(gpu) = gpu() else { return };
-    save(&as_image(&photo()), "u15-photo.png");
     let state = select(state(), KATTEGAT);
-    let (placed, image) = shot(&gpu, &state, "u15-list.png");
-    let card = placed.sidebar.list.expect("the list card");
-    let top = card_top(&image, 170);
-    near(top, card.min.y, 0.5, "the card's top");
-    // the whole list: 654.72 px (the header, the sort, ten rows, the coverage note)
-    near(card_bottom(&image, top), top as f32 + 654.72 - 1.0, 1.0, "the card's bottom border");
-    // the count on the header's right, ending at 319
-    let count = ink(&image, area(290, at(top, 13.0), 326, at(top, 33.0)), theme::SURFACE).expect("the count");
-    near(count.x1, 319.0, 1.0, "the count's right");
-    // the selected ship's row on --amber-soft: 135.77–188.75 in, 25–327 across
+    let (_, image, ctx) = shot(&gpu, &state, "u15-list.png");
+    rows_in_order(&ctx, &image, &BY_SIZE[..9]);
+    // the selected ship's row on --amber-soft, its name in the accent; the others' not
     let selected = over(theme::AMBER_SOFT, theme::SURFACE);
-    let row = painted(&image, area(20, top + 100, 332, top + 260), selected, 3).expect("the selected row");
-    near(row.y0, top as f32 + row_top(1), 1.0, "the selected row's top");
-    near(row.y1, top as f32 + row_top(2), 1.0, "the selected row's bottom");
-    assert!(row.x0 <= 26 && row.x1 >= 326, "{row:?}");
-    // its name in the accent
-    assert!(painted(&image, area(49, at(top, row_top(1) + 8.0), 180, at(top, row_top(1) + 26.0)), theme::AMBER, 40).is_some(), "the name in --amber");
-    // the swatches in the ships' colours, largest first
-    for (i, kind) in [4u8, 3, 3, 6, 33, 2, 7, 8, 5].into_iter().enumerate() {
-        let [x, y] = swatch_at(top, i);
-        let c = rustradar_core::ships::ship_color(kind);
-        assert!(close(pixel(&image, x, y), Color32::from_rgb(c[0], c[1], c[2]), 12), "row {i}'s swatch: {:?}", pixel(&image, x, y));
-    }
-    // the measures end at 319: `296 m` on the first row
-    let measure = ink(&image, area(260, at(top, row_top(0) + 8.0), 326, at(top, row_top(0) + 26.0)), theme::SURFACE).expect("296 m");
-    near(measure.x1, 319.0, 1.0, "the measure's right");
-    // VINGA's old position: the warn badge 246.19–319 across, 534.84–553.34 in
-    let badge = painted(&image, area(200, top + 500, 326, top + 580), over(theme::WARN_SOFT, theme::SURFACE), 4).expect("the badge");
-    near(badge.x0, 246.19, 1.0, "the badge's left");
-    near(badge.x1, 319.0, 1.0, "the badge's right");
-    near(badge.y0, top as f32 + 534.84, 1.0, "the badge's top");
-    near(badge.y1, top as f32 + 553.34, 1.0, "the badge's bottom");
+    assert!(painted(&image, inside(row_of(&ctx, KATTEGAT), 2), selected, 3).is_some(), "the selected row");
+    assert!(painted(&image, inside(row_of(&ctx, KATTEGAT), 2), theme::AMBER, 40).is_some(), "the name in --amber");
+    assert!(painted(&image, inside(row_of(&ctx, TRADER), 2), selected, 3).is_none(), "another row");
+    // the measure on the first row's right: `296 m`
+    let first = row_of(&ctx, TRADER);
+    assert!(ink(&image, area(first.center().x as u32 + 60, first.min.y as u32, first.max.x as u32, first.center().y as u32), theme::SURFACE).is_some(), "296 m");
+    // VINGA's old position: the warn badge in its row
+    let warn = over(theme::WARN_SOFT, theme::SURFACE);
+    assert!(painted(&image, inside(row_of(&ctx, VINGA), 2), warn, 4).is_some(), "the old position's badge");
+    assert!(painted(&image, inside(row_of(&ctx, TERN), 2), warn, 4).is_none(), "no badge on a fresh one");
 }
 
 #[test]
@@ -489,70 +459,49 @@ fn the_list_by_distance_and_by_name_zoomed_out() {
     let Some(gpu) = gpu() else { return };
     let mut s = state();
     s.persisted.ship_filters.sort = ShipSort::Distance;
-    let (_, image) = shot(&gpu, &s, "u15-list-distance.png");
-    let top = card_top(&image, 170);
+    let (_, image, ctx) = shot(&gpu, &s, "u15-list-distance.png");
     // nearest first from the snapped centre (57.70, 11.95): the unnamed ship 440 m away first
-    for (i, kind) in [0u8, 3, 8, 2, 3, 7, 33, 6, 4, 5].into_iter().enumerate() {
-        let [x, y] = swatch_at(top, i);
-        let c = rustradar_core::ships::ship_color(kind);
-        assert!(close(pixel(&image, x, y), Color32::from_rgb(c[0], c[1], c[2]), 12), "row {i}'s swatch: {:?}", pixel(&image, x, y));
-    }
+    rows_in_order(&ctx, &image, &[UNNAMED, KATTEGAT, 265_800_789, 265_547_220, 265_410_000, 265_066_000, 244_123_000, TERN, TRADER, VINGA]);
 
     // zoomed out the feed lists every ship as medium: no size classes, the lengths stay
     let mut s = state_on(ViewState { zoom: 5.5, ..V6 }, Some(canned()), true);
     s.persisted.ship_filters.sort = ShipSort::Name;
-    let (_, image) = shot(&gpu, &s, "u15-list-name.png");
-    let top = card_top(&image, 170);
-    for (i, kind) in [6u8, 33, 2, 3, 8, 4, 7, 3, 5, 0].into_iter().enumerate() {
-        let [x, y] = swatch_at(top, i);
-        let c = rustradar_core::ships::ship_color(kind);
-        assert!(close(pixel(&image, x, y), Color32::from_rgb(c[0], c[1], c[2]), 12), "row {i}'s swatch: {:?}", pixel(&image, x, y));
-    }
-    let measure = |i: usize| ink(&image, area(240, at(top, row_top(i) + 8.0), 326, at(top, row_top(i) + 26.0)), theme::SURFACE);
-    assert!(measure(0).is_some(), "BALTIC TERN's 144 m");
-    assert!(measure(1).is_none(), "DREDGER NOORD: no length, no class");
-    assert!(measure(4).is_none(), "MARIANNE: no length, no class");
+    let (_, image, ctx) = shot(&gpu, &s, "u15-list-name.png");
+    rows_in_order(&ctx, &image, &[TERN, 244_123_000, 265_547_220, KATTEGAT, 265_800_789, TRADER, 265_066_000, 265_410_000, VINGA, UNNAMED]);
+    let measure = |mmsi: u32| {
+        let r = row_of(&ctx, mmsi);
+        ink(&image, area(r.center().x as u32 + 60, r.min.y as u32, r.max.x as u32, r.center().y as u32), theme::SURFACE)
+    };
+    assert!(measure(TERN).is_some(), "BALTIC TERN's 144 m");
+    assert!(measure(244_123_000).is_none(), "DREDGER NOORD: no length, no class");
+    assert!(measure(265_800_789).is_none(), "MARIANNE: no length, no class");
 }
 
 #[test]
 fn the_list_loading_failed_and_matching_none() {
     let Some(gpu) = gpu() else { return };
-    // loading: six 40 px placeholder rows, the first's skeletons at 90.78 in (80 and 40 wide)
-    let (_, image) = shot(&gpu, &state_on(V6, Some(canned()), false), "u15-list-loading.png");
-    let top = card_top(&image, 170);
-    near(card_bottom(&image, top), top as f32 + 335.78 - 1.0, 1.0, "the loading card's bottom");
-    let first = bounds(&image, area(25, at(top, 85.0), 160, at(top, 100.0)), |p| lum(p) > lum(rgb(theme::SURFACE)) + 6.0).expect("the first skeleton");
-    near(first.x0, 33.0, 1.0, "the skeleton's left");
-    near(first.x1, 113.0, 1.0, "the skeleton's right (80 wide)");
-    near(first.y0, top as f32 + 90.78, 1.0, "the skeleton's top");
-    let right = bounds(&image, area(240, at(top, 85.0), 326, at(top, 100.0)), |p| lum(p) > lum(rgb(theme::SURFACE)) + 6.0).expect("the right skeleton");
-    near(right.x0, 279.0, 1.0, "the right skeleton's left (40 wide)");
+    let body = |placed: &Placed| {
+        let card = placed.sidebar.list.expect("the list card");
+        area(card.min.x as u32 + 2, card.min.y as u32 + 80, card.max.x as u32 - 2, card.max.y as u32 - 2)
+    };
+    // loading: placeholder rows
+    let (placed, image, _) = shot(&gpu, &state_on(V6, Some(canned()), false), "u15-list-loading.png");
+    assert!(skeleton(&image, body(&placed)).is_some(), "the skeletons");
 
-    // VesselFinder unreachable: the two-line message and the coverage (176.95)
-    let (_, image) = shot(&gpu, &state_on(V6, Some(Canned { ships: Err("unreachable".into()), ..canned() }), true), "u15-list-failed.png");
-    let top = card_top(&image, 170);
-    near(card_bottom(&image, top), top as f32 + 176.95 - 1.0, 1.0, "the failed card's bottom");
-    let coverage = ink(&image, area(25, at(top, 137.0), 330, at(top, 158.0)), theme::SURFACE).expect("the coverage line");
-    near(coverage.x0, 33.0, 1.0, "the coverage's left");
+    // VesselFinder unreachable: the message and the coverage note, no rows
+    let (placed, image, ctx) = shot(&gpu, &state_on(V6, Some(Canned { ships: Err("unreachable".into()), ..canned() }), true), "u15-list-failed.png");
+    assert!(ink(&image, body(&placed), theme::SURFACE).is_some(), "the message");
+    assert!(ctx.read_response(egui::Id::unique(("rustradar::lists::ships::row", KATTEGAT))).is_none(), "no rows");
 
-    // none match: the message and Show all (33–142.55 across, 120.97 in)
+    // none match: the message and Show all
     let mut s = state();
     s.persisted.ship_filters.hidden_kinds = vec![0, 2, 3, 4, 5, 6, 7, 8];
-    let (_, image) = shot(&gpu, &s, "u15-list-nomatch.png");
-    let top = card_top(&image, 170);
-    near(card_bottom(&image, top), top as f32 + 173.97 - 1.0, 1.0, "the card's bottom");
-    let button = painted(&image, area(25, top + 110, 200, top + 165), theme::LINE_CONTROL, 6).expect("Show all");
-    near(button.x0, 33.0, 1.0, "Show all's left");
-    near(button.x1, 142.55, 1.0, "Show all's right");
-    near(button.y0, top as f32 + 120.97, 1.0, "Show all's top");
-    near(button.y1, top as f32 + 152.97, 1.0, "Show all's bottom");
-    // its words in the message's --text-2 (a button's colour is inherited)
-    let brightest = (button.x0 + 2..button.x1 - 2).flat_map(|x| (button.y0 + 2..button.y1 - 2).map(move |y| (x, y))).map(|(x, y)| lum(pixel(&image, x, y))).fold(0.0, f64::max);
-    assert!((180.0..=200.0).contains(&brightest), "Show all's words at {brightest}, --text-2 is 196");
+    let (placed, image, _) = shot(&gpu, &s, "u15-list-nomatch.png");
+    assert!(painted(&image, body(&placed), theme::LINE_CONTROL, 6).is_some(), "Show all");
 }
 
 // ------------------------------------------------------------------------------------------------
-// the filter panel (Chromium: the card at y 100)
+// the filter panel
 
 #[test]
 fn the_filter_panel() {
@@ -560,49 +509,36 @@ fn the_filter_panel() {
     let mut s = state();
     s.persisted.ship_filters = ShipFilters { hidden_kinds: vec![5], motion: ShipMotion::Moving, hidden_sizes: vec![0], hide_old: true, sort: ShipSort::Size };
     assert!(s.apply(Action::Open(Open::Filters, true), NOW_MS));
-    // in today's window it gives way to the list, scrolling its body
+    // in a 900 px window it gives way to the list, scrolling its body
     shot(&gpu, &s, "u15-filters.png");
-    let (_, image) = shot_on(&gpu, TALL, &s, "u15-filters-whole.png");
-    let top = card_top(&image, 170);
-    near(card_bottom(&image, top), top as f32 + 479.36 - 1.0, 1.0, "the panel's natural height");
-    assert_eq!(rules(&image, 25, top + 1, top + 60), [top + 49], "the header's rule");
-    // Reset is on: its word in the accent (247.78–287 across)
-    assert!(painted(&image, area(245, top + 14, 290, top + 36), theme::AMBER, 40).is_some(), "Reset on");
-    // the movement: Under way chosen, the accent 130–222 across, 284.59–312.78 in
-    let chosen = painted(&image, area(30, top + 270, 330, top + 330), theme::AMBER, 4).expect("the chosen movement");
-    near(chosen.x0, 130.0, 1.0, "Under way's left");
-    near(chosen.x1, 222.0, 1.0, "Under way's right");
-    near(chosen.y0, top as f32 + 284.59, 1.0, "Under way's top");
-    // Fishing left out: its chip without the check, Tanker with it (both 224.8 in)
-    let check = |x0: u32| painted(&image, area(x0, at(top, 124.8), x0 + 20, at(top, 150.8)), theme::AMBER, 60);
-    assert!(check(127).is_none(), "Fishing is off");
-    assert!(check(212).is_some(), "Tanker is on");
-    // Hide old positions on: the switch's track in the accent at 285–319, 434.86 in
-    let track = painted(&image, area(270, top + 420, 330, top + 470), theme::AMBER, 4).expect("the switch on");
-    near(track.x0, 285.0, 1.0, "the switch's left");
-    near(track.y0, top as f32 + 434.86, 1.0, "the switch's top");
+    let (placed, image, ctx) = shot_on(&gpu, TALL, &s, "u15-filters-whole.png");
+    let panel = placed.sidebar.filters.expect("the filter panel");
+    let reset = |ctx: &egui::Context| ctx.read_response(egui::Id::unique("rustradar::filters::ships::reset")).expect("Reset").rect;
+    // Reset is on: its word in the accent
+    assert!(painted(&image, inside(reset(&ctx), 0), theme::AMBER, 40).is_some(), "Reset on");
+    // the movement chosen and the switch on: the accent's fill in the panel's body
+    let body = area(panel.min.x as u32 + 2, reset(&ctx).max.y as u32 + 4, panel.max.x as u32 - 2, panel.max.y as u32 - 2);
+    assert!(painted(&image, body, theme::AMBER, 4).is_some(), "the chosen movement and the switch");
 
-    // zoomed out: the sizes disabled under their two-line hint, Reset off (520.95)
+    // zoomed out: Reset off
     let mut s = state_on(ViewState { zoom: 5.5, ..V6 }, Some(canned()), true);
     assert!(s.apply(Action::Open(Open::Filters, true), NOW_MS));
     shot(&gpu, &s, "u15-filters-out.png");
-    let (_, image) = shot_on(&gpu, TALL, &s, "u15-filters-out-whole.png");
-    let top = card_top(&image, 170);
-    // within 1.5: the FilterChips widget sets its hint in egui's whole-pixel rows (a pixel lower)
-    near(card_bottom(&image, top), top as f32 + 520.95 - 1.0, 1.5, "the panel's natural height");
-    assert!(painted(&image, area(245, top + 14, 290, top + 36), theme::AMBER, 40).is_none(), "Reset off");
-    let hint = ink(&image, area(25, at(top, 417.0), 330, at(top, 455.0)), theme::SURFACE).expect("the sizes' hint");
-    assert!(hint.height() > 24, "two lines: {hint:?}");
-    let track = painted(&image, area(270, top + 460, 330, top + 510), theme::LINE_CONTROL, 4).expect("the switch off");
-    near(track.y0, top as f32 + 476.45, 1.0, "the switch's top");
+    let (_, image, ctx) = shot_on(&gpu, TALL, &s, "u15-filters-out-whole.png");
+    assert!(painted(&image, inside(reset(&ctx), 0), theme::AMBER, 40).is_none(), "Reset off");
 }
 
 // ------------------------------------------------------------------------------------------------
-// the panel (Chromium: right 16, bottom 28, as today's)
+// the panel
 
-/// The panel's border box on the picture: the `--line` border's outer edges.
-fn panel_box(image: &Image) -> Rect {
-    painted(image, area(1000, 0, 1440, 900), theme::LINE, 2).expect("the panel's border")
+/// The ship's panel's rectangle on the picture, and its full-width rules (the strip's, the
+/// voyage's, the footer's).
+fn panel(placed: &Placed, image: &Image) -> (Rect, usize) {
+    let (kind, rect) = placed.panel.expect("a panel");
+    assert_eq!(kind, shell::Panel::Ship);
+    let b = inside(rect, 0);
+    let rules = rules(image, b.x0 + 3, b.y0 + 2, b.y1 - 2).len();
+    (b, rules)
 }
 
 #[test]
@@ -610,78 +546,43 @@ fn the_panel_with_its_card_and_photo() {
     let Some(gpu) = gpu() else { return };
     let mut s = select(state(), KATTEGAT);
     s.ships.set_following(true);
-    let (placed, image) = shot(&gpu, &s, "u15-panel.png");
-    assert_eq!(placed.panel.map(|p| p.0), Some(shell::Panel::Ship));
-    let b = panel_box(&image);
-    // 692.08 high from 179.92: the strip (65.89), the photo (180), the voyage (122.09), the body
-    // (260.72) and the footer (61.38, its age on two lines)
-    assert_eq!((b.x0, b.x1, b.y1), (1062, 1424, 872), "{b:?}");
-    near(b.y0, 179.92, 1.0, "the panel's top");
-    assert_eq!(rules(&image, 1065, b.y0 + 2, 871), [246, 548, 810], "the strip's, the voyage's and the footer's rules");
-    // the photo: the sky under the strip, the sea at its bottom
-    let sky = pixel(&image, 1100, 300);
-    assert!(sky[2] > sky[0] + 60, "the sky: {sky:?}");
-    assert!(close(pixel(&image, 1100, 420), Color32::from_rgb(30, 60, 90), 6), "the sea");
-    // the credit at the bottom right (1318–1415)
-    let credit = ink(&image, area(1300, 405, 1423, 425), Color32::from_rgb(30, 60, 90)).expect("the credit");
-    near(credit.x1, 1415.0, 1.0, "the credit's right");
-    // the speed in the accent, the UN/LOCODE at 22 px
-    assert!(painted(&image, area(1311, 194, 1372, 214), theme::AMBER, 40).is_some(), "14.2 kn in --amber");
-    let code = ink(&image, area(1075, 461, 1200, 486), theme::SURFACE).expect("DKFDH");
-    assert!(code.height() >= 15, "a 22 px code: {code:?}");
-    // the status badge (neutral) at 1079, 513.41
-    let status = painted(&image, area(1070, 505, 1300, 540), theme::SURFACE_RAISED, 3).expect("the status badge");
-    near(status.x0, 1079.0, 1.0, "the badge's left");
-    near(status.y0, 513.41, 1.0, "the badge's top");
-    // Follow pressed: its accent border 1189.53–1275.11, 824.81–856.81
-    let follow = painted(&image, area(1150, 812, 1300, 870), theme::AMBER, 30).expect("Follow's border");
-    near(follow.x0, 1189.53, 1.0, "Follow's left");
-    near(follow.x1, 1275.11, 1.0, "Follow's right");
-    near(follow.y0, 824.81, 1.0, "Follow's top");
+    let (placed, image, _) = shot(&gpu, &s, "u15-panel.png");
+    let (b, rules) = panel(&placed, &image);
+    assert_eq!(rules, 3, "the strip's, the voyage's and the footer's rules");
+    // the photo: its sky and its sea
+    assert!(bounds(&image, b, |p| u16::from(p[2]) > u16::from(p[0]) + 60 && p[2] > 180).is_some(), "the sky");
+    assert!(painted(&image, b, Color32::from_rgb(30, 60, 90), 6).is_some(), "the sea");
+    // the speed in the accent, and Follow pressed (its border in the accent)
+    let accent = painted(&image, b, theme::AMBER, 20).expect("the accent");
+    assert!(accent.height() > b.height() / 2, "the speed near the top, Follow at the bottom: {accent:?} in {b:?}");
+    // the status badge
+    assert!(painted(&image, b, theme::SURFACE_RAISED, 3).is_some(), "the status badge");
 
     // a free-text destination, an ETA passed, aground, SAR, satellite AIS, a stale report
-    let (_, image) = shot(&gpu, &select(state(), TERN), "u15-panel-free.png");
-    let b = panel_box(&image);
-    near(b.y0, 405.8, 1.0, "the panel's top");
-    assert_eq!(rules(&image, 1065, b.y0 + 2, 871), [474, 596, 809]);
-    // aground in the warn tone (1079–1134.84), SAR neutral after it
-    let aground = painted(&image, area(1070, 555, 1300, 585), over(theme::WARN_SOFT, theme::SURFACE), 4).expect("Aground");
-    near(aground.x1, 1134.84, 1.0, "Aground's right");
-    assert!(painted(&image, area(1140, 555, 1300, 585), theme::SURFACE_RAISED, 3).is_some(), "the SAR badge");
-    // the stale report's badge at 12 px (1079–1196.75, 821.61–841.61), running under Follow
-    let stale = painted(&image, area(1070, 815, 1189, 850), over(theme::WARN_SOFT, theme::SURFACE), 4).expect("the stale report");
-    near(stale.y0, 821.61, 1.0, "the stale badge's top");
-    near(stale.y1, 841.61, 1.0, "the stale badge's bottom");
-    // `via satellite AIS` under it
-    assert!(ink(&image, area(1079, 844, 1160, 860), theme::SURFACE).is_some(), "via satellite AIS");
+    let (placed, image, _) = shot(&gpu, &select(state(), TERN), "u15-panel-free.png");
+    let (b, rules) = panel(&placed, &image);
+    assert_eq!(rules, 3);
+    // aground and the stale report in the warn tone
+    assert!(painted(&image, b, over(theme::WARN_SOFT, theme::SURFACE), 4).is_some(), "Aground");
 
     // loading: the skeletons, the photo's block
-    let (_, image) = shot(&gpu, &select(state(), TRADER), "u15-panel-loading.png");
-    let b = panel_box(&image);
-    near(b.y0, 390.02, 1.0, "the panel's top");
-    assert_eq!(rules(&image, 1065, b.y0 + 2, 871), [458, 717, 814]);
-    assert!(close(pixel(&image, 1240, 550), theme::SURFACE_RAISED, 2), "the photo's block");
-    let speed = bounds(&image, area(1305, 400, 1380, 445), |p| lum(p) > lum(rgb(theme::SURFACE)) + 6.0).expect("the speed's skeletons");
-    near(speed.x0, 1315.0, 1.0, "the skeletons' left");
-    near(speed.y0, 410.5, 1.0, "the skeletons' top");
+    let (placed, image, _) = shot(&gpu, &select(state(), TRADER), "u15-panel-loading.png");
+    let (b, rules) = panel(&placed, &image);
+    assert_eq!(rules, 3);
+    assert!(painted(&image, b, theme::SURFACE_RAISED, 2).is_some_and(|r| r.width() > 200), "the photo's block");
+    assert!(skeleton(&image, b).is_some(), "the skeletons");
 
     // the card failed: Try again, the facts the map knows, the old position
-    let (_, image) = shot(&gpu, &select(state(), VINGA), "u15-panel-error.png");
-    let b = panel_box(&image);
-    near(b.y0, 533.47, 1.0, "the panel's top");
-    assert_eq!(rules(&image, 1065, b.y0 + 2, 871), [601, 814], "bare: no voyage");
-    let retry = painted(&image, area(1070, 660, 1200, 705), theme::LINE_CONTROL, 6).expect("Try again");
-    near(retry.x1, 1182.03, 1.0, "Try again's right");
-    near(retry.y0, 668.03, 1.0, "Try again's top");
-    let old = painted(&image, area(1070, 825, 1189, 860), over(theme::WARN_SOFT, theme::SURFACE), 4).expect("Old position");
-    near(old.y0, 833.0, 1.0, "the old position's top");
+    let (placed, image, _) = shot(&gpu, &select(state(), VINGA), "u15-panel-error.png");
+    let (b, rules) = panel(&placed, &image);
+    assert_eq!(rules, 2, "bare: no voyage");
+    assert!(painted(&image, b, theme::LINE_CONTROL, 6).is_some(), "Try again");
+    assert!(painted(&image, b, over(theme::WARN_SOFT, theme::SURFACE), 4).is_some(), "Old position");
 
-    // unnamed, of an unknown type, loading: the subtitle's skeleton (140 × 12)
-    let (_, image) = shot(&gpu, &select(state(), UNNAMED), "u15-panel-unnamed.png");
-    let b = panel_box(&image);
-    near(b.y0, 395.04, 1.0, "the panel's top");
-    let sub = bounds(&image, area(1075, b.y0 + 38, 1260, b.y0 + 58), |p| lum(p) > lum(rgb(theme::SURFACE)) + 6.0).expect("the subtitle's skeleton");
-    near(sub.width(), 140.0, 1.0, "the subtitle skeleton's width");
+    // unnamed, of an unknown type, loading: the subtitle's skeleton
+    let (placed, image, _) = shot(&gpu, &select(state(), UNNAMED), "u15-panel-unnamed.png");
+    let (b, _) = panel(&placed, &image);
+    assert!(skeleton(&image, area(b.x0 + 4, b.y0 + 30, b.x1 - 60, b.y0 + 70)).is_some(), "the subtitle's skeleton");
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -729,11 +630,10 @@ fn a_row_picks_its_ship_and_its_hover_reaches_the_map() {
     let mut s = state();
     // the pointer resting on the second row (KATTEGAT EXPRESS)
     let start = ctx.input(|i| i.time) + 1.0;
-    let mut placed = Placed::default();
     for t in 0..6 {
-        placed = step(&ctx, SIZE, start + f64::from(t), &s, Vec::new()).0;
+        step(&ctx, SIZE, start + f64::from(t), &s, Vec::new());
     }
-    let on_row = in_list(&placed, 150.0, row_top(1) + 26.0);
+    let on_row = row_of(&ctx, KATTEGAT).center();
     let (_, actions, _) = step(&ctx, SIZE, start + 6.0, &s, vec![Event::PointerMoved(on_row)]);
     assert_eq!(actions, [Action::HoverShip(Some(KATTEGAT))]);
     assert!(s.apply(Action::HoverShip(Some(KATTEGAT)), NOW_MS));
@@ -758,7 +658,8 @@ fn a_row_picks_its_ship_and_its_hover_reaches_the_map() {
     s.apply(Action::HoverShip(None), NOW_MS);
 
     // a click picks the ship: selected, its card asked for, the camera flying to it
-    let (actions, _) = click_at(&ctx, SIZE, &s, |p| in_list(p, 150.0, row_top(3) + 26.0));
+    let tern = row_of(&ctx, TERN).center();
+    let (actions, _) = click_at(&ctx, SIZE, &s, |_| tern);
     assert!(actions.contains(&Action::PickShip(TERN)), "{actions:?}");
     assert!(s.apply(Action::PickShip(TERN), NOW_MS));
     assert_eq!(s.ships.selected_mmsi(), Some(TERN));

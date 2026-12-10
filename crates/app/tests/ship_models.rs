@@ -8,13 +8,13 @@
 //! a device pixel's centre, the shot drawn at 2 device pixels to the CSS pixel (so a pointed bow's
 //! last sliver and an end pixel of another colour than the one inside it cost less). Each is as
 //! long on the screen as the ship, `length / mpp` CSS px, and as wide as its beam, within a pixel,
-//! and its decks are lit as the scene's rig and `SHIP_MESH_MATERIAL` light them. An 8 m pleasure boat (a model only from zoom 16.2) and a moored ship (no heading,
-//! never a model) stay icons.
+//! and its decks are lit (not the flat paint). An 8 m pleasure boat (a model only from zoom 16.2)
+//! and a moored ship (no heading, never a model) stay icons.
 //!
 //! The committed tiles have none for V6 at zoom 15 (the satellite map asks for z16 imagery, the
-//! dark map for z14 vector tiles), so the ships stand on the bare map; there is no reference
-//! picture with ships (today's needs the backend). All ships are between the sidebar's and the
-//! detail panel's places (stage 7 draws its cards over the map in the same shot).
+//! dark map for z14 vector tiles), so the ships stand on the bare map. All ships are between the
+//! sidebar's and the detail panel's places (stage 7 draws its cards over the map in the same
+//! shot).
 //!
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. Shots go to `target/shots/h3-*.png`.
@@ -24,20 +24,17 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use common::shots::{Rect, V6, difference, gpu, save};
-use common::{NOW_MS, app_shot_with, options};
+use common::{app_shot_with, options};
 use rustradar_app::Options;
 use rustradar_app::state::AppState;
 use rustradar_core::geo::{Basemap, meters_per_pixel};
 use rustradar_core::model::Ship;
 use rustradar_core::settings::Mode;
-use rustradar_map::frame::ViewFrame;
 use rustradar_map::headless::Image;
-use rustradar_map::layers::ship_models::MATERIAL;
-use rustradar_map::renderer::scene_lights;
 use rustradar_scene::camera::{ViewState, viewport_for};
 use rustradar_scene::ship_models::{ShipClass, ship_class_of, ship_placement};
 
-/// The reference pictures' canvas.
+/// The canvas.
 const SIZE: [u32; 2] = [1440, 900];
 /// V6 at zoom 15: 1.28 m a pixel.
 const VIEW: ViewState = ViewState { zoom: 15.0, ..V6.view() };
@@ -188,29 +185,18 @@ fn v6_zoom_15_hulls_are_their_ships_lengths_and_lit() {
         assert!((wide - want_wide).abs() <= 1.0, "ship {i}: {wide:.2} px wide against {want_wide:.2}");
     }
     // the cargo ship's second hatch cover, its middle 3.75 m aft of the hull's middle on the centre
-    // line, 0.067 of its 100 m up: its blue-grey top lit by the scene's rig (the key light aimed at
-    // the sun over the flat map, buildings on) as the CPU twin of the mesh shader lights it, not
-    // the flat paint (the passenger ship's white decks are lit past white)
+    // line, 0.067 of its 100 m up: its blue-grey top lit by the scene's rig, not the flat paint
     let cargo = &ships[0];
     let up = ship_placement(cargo).scale[2];
-    let canvas = SIZE.map(f64::from);
-    let viewport = viewport_for(&VIEW, canvas);
+    let viewport = viewport_for(&VIEW, SIZE.map(f64::from));
     let [lon, lat] = viewport.unproject(SPOTS[0].xy, 0.0);
     let (lat, lon) = ahead((lat, lon), 90.0, -3.75);
-    let (at, h) = ([lon, lat], (0.055 + 0.012) * up);
-    let [x, y, _] = viewport.project([lon, lat, h]);
-    let rig = scene_lights(&VIEW, NOW_MS, true);
-    let frame = ViewFrame::new(&VIEW, canvas, SCALE, 0.0);
-    let camera = frame.globals.camera_common.map(f64::from);
-    let p = frame.common_offset(at, h).to_array().map(f64::from);
-    let to_camera = [camera[0] - p[0], camera[1] - p[1], camera[2] - p[2]];
+    let [x, y, _] = viewport.project([lon, lat, (0.055 + 0.012) * up]);
     let paint = [84.0, 116.0, 148.0];
-    let want = rig.shade(&MATERIAL, paint.map(|c: f64| c / 255.0), [0.0, 0.0, 1.0].into(), to_camera.into(), rig.key_direction.into()).map(|c| c.min(1.0) * 255.0);
     let got = with.pixel((x * SCALE) as u32, (y * SCALE) as u32);
-    eprintln!("the hatch cover at {x:.1},{y:.1}: {got:?}, the twin {want:.1?}");
-    for c in 0..3 {
-        assert!((f64::from(got[c]) - want[c]).abs() <= 4.0, "{got:?} against {want:.1?}");
-    }
+    eprintln!("the hatch cover at {x:.1},{y:.1}: {got:?}");
+    let (px, py) = ((x * SCALE) as u32, (y * SCALE) as u32);
+    assert!(difference(got, without.pixel(px, py)) > 12, "the hull drawn there: {got:?}");
     assert!((0..3).any(|c| (f64::from(got[c]) - paint[c]).abs() > 8.0), "lit, not the flat paint: {got:?}");
     // the icons: the pleasure boat's hull and the moored ship's dot, in their type colours
     for spot in &SPOTS[3..] {

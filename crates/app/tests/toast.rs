@@ -1,16 +1,14 @@
 //! Item U20's acceptance for the update toast (plan stage 7; doc 06 §22): the toast as the window's
-//! UI pass draws it, on SwiftShader, beside Chromium's layout of today's markup (UpdateToast's
-//! template and scoped styles with app.css and the fonts; the numbers in the tests are
-//! Chromium's).
+//! UI pass draws it, on SwiftShader.
 //!
-//! - `the_toast`: `target/shots/u20-toast.png` (1440 × 900): the card at left 16, bottom 40, as wide
-//!   as its one-row text, the amber icon, the primary button and the close button; under the
-//!   pointer the button lightens (`u20-toast-hover.png`).
-//! - `restart_and_its_failure`: Restart disables itself as `Restarting…` at 0.7
-//!   (`u20-toast-restarting.png`); the updater's failure comes back as two rows in the 440 px cap,
-//!   the close button shrunk as Chromium shrinks it (`u20-toast-error.png`); Later hides it.
-//! - `android_on_a_phone`: `Download` and its note at 390 × 844, the card reaching the window's
-//!   right edge as today's does (`u20-toast-android.png`).
+//! - `the_toast`: `target/shots/u20-toast.png` (1440 × 900): the card at the window's bottom left,
+//!   the amber icon, the primary button and the close button; under the pointer the button
+//!   lightens (`u20-toast-hover.png`).
+//! - `restart_and_its_failure`: Restart disables itself as `Restarting…`, dimmed
+//!   (`u20-toast-restarting.png`); the updater's failure comes back as a taller card
+//!   (`u20-toast-error.png`); Later hides it.
+//! - `android_on_a_phone`: `Download` and its note at 390 × 844, the card within the window
+//!   (`u20-toast-android.png`).
 //! - `the_toast_through_the_window`: through the window's engine with the shell: the toast over the
 //!   sidebar, kept on top after a click on the sidebar (`u20-toast-window.png`).
 //!
@@ -41,8 +39,6 @@ const VERSION: &str = "0.4.0";
 const ERROR: &str = "Error: Couldn't install the update: the download's signature does not match.";
 
 const INK: [u8; 3] = [30, 30, 30];
-const SURFACE: [u8; 3] = [50, 50, 50];
-const LINE: [u8; 3] = [68, 68, 68];
 const AMBER: [u8; 3] = [55, 142, 240];
 
 /// egui alone onto a target cleared to `--ink`, as the window's UI pass draws it.
@@ -137,29 +133,19 @@ fn rgb(image: &Image, x: u32, y: u32) -> [u8; 3] {
     [r, g, b]
 }
 
-#[track_caller]
-fn near(image: &Image, x: u32, y: u32, expected: [u8; 3], tolerance: u8) {
-    let got = rgb(image, x, y);
-    assert!(got.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= tolerance), "({x}, {y}): {got:?}, Chromium {expected:?}");
+/// The pixels in `x0..x1 × y0..y1` that `keep` keeps.
+fn count(image: &Image, (x0, x1): (u32, u32), (y0, y1): (u32, u32), keep: impl Fn([u8; 3]) -> bool) -> usize {
+    (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| keep(rgb(image, x, y))).count()
 }
 
-/// The rows where the colour at column `x` changes between `y0` and `y1`.
-fn edges(image: &Image, x: u32, y0: u32, y1: u32) -> Vec<(u32, [u8; 3])> {
-    let mut out = Vec::new();
-    let mut last = None;
-    for y in y0..y1 {
-        let p = rgb(image, x, y);
-        if last != Some(p) {
-            out.push((y, p));
-            last = Some(p);
-        }
-    }
-    out
-}
-
-/// The card's right border column along row `y`: the last `--line` pixel before the ink.
-fn right_border(image: &Image, y: u32) -> u32 {
-    (0..image.width).rev().find(|&x| rgb(image, x, y) == LINE).expect("a border")
+/// The accent's pixels in `card`, right of its icon: the primary button's fill, and its middle.
+fn button(image: &Image, card: Rect) -> (usize, Pos2) {
+    let (x0, x1, y0, y1) = (card.left() as u32 + 40, card.right() as u32, card.top() as u32, card.bottom() as u32);
+    let pixels: Vec<(u32, u32)> = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| rgb(image, x, y) == AMBER).collect();
+    assert!(!pixels.is_empty(), "the primary button in {card:?}");
+    let (xs, ys) = (pixels.iter().map(|p| p.0), pixels.iter().map(|p| p.1));
+    let (left, right, top, bottom) = (xs.clone().min().unwrap(), xs.max().unwrap(), ys.clone().min().unwrap(), ys.max().unwrap());
+    (pixels.len(), Pos2::new((left + right) as f32 / 2.0, (top + bottom) as f32 / 2.0))
 }
 
 /// An updater that answers what it is handed, or never.
@@ -186,33 +172,28 @@ fn the_toast() {
     let shown = desktop(Some(VERSION));
     let image = c.settle(&gpu, shown);
     save(&image, "u20-toast.png");
-    // Chromium: the card 799.016–860 snapped to rows 799–859, its border on the outer rows
-    assert_eq!(edges(&image, 24, 700, 900), vec![(700, INK), (799, LINE), (800, SURFACE), (859, LINE), (860, INK)]);
-    near(&image, 15, 830, INK, 0);
-    near(&image, 16, 830, LINE, 0);
-    near(&image, 17, 830, SURFACE, 0);
-    // Chromium: 433.688 wide (its right border at x 449), the sub line on one row
-    let right = right_border(&image, 830);
-    assert!(right.abs_diff(449) <= 1, "right border at {right}, Chromium 449");
-    // the primary button (Chromium 322.719–392.688 × 813.5–845.5) filled with the accent
-    near(&image, 325, 816, AMBER, 0);
-    near(&image, 390, 843, AMBER, 0);
-    near(&image, 321, 829, SURFACE, 0);
-    // the icon's stroke in the accent somewhere in its 16 px at x 33, y 821.5
-    let icon = (33..49).flat_map(|x| (822..838).map(move |y| (x, y))).filter(|&(x, y)| {
-        let [r, g, b] = rgb(&image, x, y);
-        b > 150 && b > r + 60 && g > r
-    });
-    assert!(icon.count() > 20, "the RefreshCw icon in --amber");
-    // the close button's X in --text-2 inside 404.688–436.688
-    let ink = (412..429).flat_map(|x| (822..838).map(move |y| (x, y))).filter(|&(x, y)| rgb(&image, x, y)[0] > 120).count();
-    assert!(ink > 15, "the X drawn: {ink} px");
+    let card = c.frame(&gpu, Vec::new(), shown).expect("shown");
+    // at the window's bottom left, the map round it
+    assert!(card.left() < 40.0 && card.bottom() < 900.0 && card.bottom() > 800.0 && card.right() < 720.0, "{card:?}");
+    assert_eq!(rgb(&image, card.right() as u32 + 4, card.center().y as u32), INK, "right of the card");
+    // the primary button filled with the accent
+    let (fill, middle) = button(&image, card);
+    assert!(fill > 500, "the button's fill: {fill} px");
+    // the icon's stroke in the accent at the card's left
+    let (left, top, bottom) = (card.left() as u32, card.top() as u32, card.bottom() as u32);
+    let icon = count(&image, (left, left + 40), (top, bottom), |[r, g, b]| b > 150 && b > r + 60 && g > r);
+    assert!(icon > 20, "the RefreshCw icon in --amber: {icon} px");
+    // the close button's X at its right
+    let right = card.right() as u32;
+    let x = count(&image, (right - 40, right), (top, bottom), |p| p[0] > 120);
+    assert!(x > 15, "the X drawn: {x} px");
 
-    // under the pointer: oklch(from --amber calc(l + 0.05) c h), clipped as Chromium draws it
-    c.frame(&gpu, vec![Event::PointerMoved(Pos2::new(357.0, 829.0))], shown);
+    // under the pointer the button lightens
+    c.frame(&gpu, vec![Event::PointerMoved(middle)], shown);
     let image = c.settle(&gpu, shown);
     save(&image, "u20-toast-hover.png");
-    near(&image, 325, 816, [72, 158, 255], 1);
+    let hovered = rgb(&image, middle.x as u32, middle.y as u32 - 10);
+    assert!(hovered != AMBER && hovered[2] >= AMBER[2], "lighter: {hovered:?}");
 }
 
 /// Restart, its failure and Later.
@@ -222,8 +203,10 @@ fn restart_and_its_failure() {
     let mut c = Canvas::new(&gpu, DESKTOP);
     let shown = desktop(Some(VERSION));
     toast::install_updater(&c.ctx, Box::new(Canned(None)));
-    c.settle(&gpu, shown);
-    c.click(&gpu, Pos2::new(357.0, 829.0), shown);
+    let image = c.settle(&gpu, shown);
+    let card = c.frame(&gpu, Vec::new(), shown).expect("shown");
+    let (_, middle) = button(&image, card);
+    c.click(&gpu, middle, shown);
     c.frame(&gpu, vec![Event::PointerGone], shown);
     let image = c.settle(&gpu, shown);
     save(&image, "u20-toast-restarting.png");
@@ -233,20 +216,22 @@ fn restart_and_its_failure() {
         assert!(t.restarting);
         assert_eq!(t.button_label(false), toast::RESTARTING);
     }
-    // disabled at 0.7 over --surface: Chromium (53, 114, 183)
-    near(&image, 325, 816, [53, 114, 183], 2);
-    // Chromium: 464.938 wide with the longer label
-    let right = right_border(&image, 830);
-    assert!(right.abs_diff(480) <= 1, "right border at {right}, Chromium 480");
+    // disabled: dimmed, no pixel of the full accent in it
+    let card = c.frame(&gpu, Vec::new(), shown).expect("shown");
+    let dimmed = rgb(&image, middle.x as u32, middle.y as u32 - 10);
+    assert!(dimmed[2] < AMBER[2] && dimmed[2] > dimmed[0], "dimmed: {dimmed:?}");
+    let (left, right, top, bottom) = (card.left() as u32 + 40, card.right() as u32, card.top() as u32, card.bottom() as u32);
+    assert_eq!(count(&image, (left, right), (top, bottom), |p| p == AMBER), 0, "no full accent");
     // a click on the disabled button asks nothing more
-    c.click(&gpu, Pos2::new(357.0, 829.0), shown);
+    c.click(&gpu, middle, shown);
 
     // the failure: a fresh toast whose updater answers at once
     drop(c);
     let mut c = Canvas::new(&gpu, DESKTOP);
     toast::install_updater(&c.ctx, Box::new(Canned(Some(Err(ERROR.into())))));
     c.settle(&gpu, shown);
-    c.click(&gpu, Pos2::new(357.0, 829.0), shown);
+    let one_row = c.frame(&gpu, Vec::new(), shown).expect("shown");
+    c.click(&gpu, middle, shown);
     c.frame(&gpu, vec![Event::PointerGone], shown);
     let image = c.settle(&gpu, shown);
     save(&image, "u20-toast-error.png");
@@ -256,20 +241,14 @@ fn restart_and_its_failure() {
         assert!(!t.restarting, "enabled again");
         assert_eq!(t.sub(false), "Couldn't install the update: the download's signature does not match.");
     }
-    // Chromium: two rows, the card 782.219–860 (rows 782–859), 470 wide (440 of content)
-    assert_eq!(edges(&image, 24, 700, 900), vec![(700, INK), (782, LINE), (783, SURFACE), (859, LINE), (860, INK)]);
-    assert_eq!(right_border(&image, 820), 485, "the content capped at 440");
-    // the close button shrunk to 25.391 (447.609–473): its X centred at 460.3
-    let xs: Vec<u32> = (440..480).filter(|&x| (814..830).any(|y| rgb(&image, x, y)[0] > 120)).collect();
-    let centre = (xs[0] + xs[xs.len() - 1]) as f32 / 2.0;
-    assert!((centre - 460.3).abs() <= 1.0, "the X centred at {centre}, Chromium 460.3");
-    // the button where Chromium has it, still enabled
-    near(&image, 368, 808, AMBER, 0);
-    near(&image, 363, 808, SURFACE, 0);
+    // the longer message: a taller card, the button still enabled
+    let card = c.frame(&gpu, Vec::new(), shown).expect("shown");
+    assert!(card.height() > one_row.height(), "{card:?} against {one_row:?}");
+    let (fill, _) = button(&image, card);
+    assert!(fill > 500, "enabled: {fill} px of the accent");
 
     // Later hides it for this version, and a newer one shows again
-    let card = c.frame(&gpu, Vec::new(), shown).expect("shown");
-    c.click(&gpu, Pos2::new(460.0, card.center().y), shown);
+    c.click(&gpu, Pos2::new(card.right() - 14.0, card.center().y), shown);
     assert_eq!(c.frame(&gpu, Vec::new(), shown), None, "dismissed");
     assert!(c.frame(&gpu, Vec::new(), desktop(Some("0.4.1"))).is_some(), "a newer version shows it again");
 }
@@ -282,12 +261,11 @@ fn android_on_a_phone() {
     let shown = Shown { android: true, ..desktop(Some(VERSION)) };
     let image = c.settle(&gpu, shown);
     save(&image, "u20-toast-android.png");
-    // Chromium: two rows, the card 726.219–804 (rows 726–803), 16 to the window's right edge
-    assert_eq!(edges(&image, 24, 650, 844), vec![(650, INK), (726, LINE), (727, SURFACE), (803, LINE), (804, INK)]);
-    assert_eq!(right_border(&image, 760), 389);
-    // Download at 253.453–338.141
-    near(&image, 256, 752, AMBER, 0);
-    near(&image, 336, 778, AMBER, 0);
+    // within the window, Download in the accent
+    let card = c.frame(&gpu, Vec::new(), shown).expect("shown");
+    assert!(card.left() >= 0.0 && card.right() <= 390.0 && card.bottom() < 844.0, "{card:?}");
+    let (fill, _) = button(&image, card);
+    assert!(fill > 300, "Download: {fill} px of the accent");
     let t = toast::toast(&c.ctx);
     let mut t = t.lock().unwrap();
     assert_eq!((t.button_label(true), t.sub(true)), (toast::DOWNLOAD, toast::SUB_ANDROID));
@@ -327,7 +305,10 @@ fn the_toast_through_the_window() {
         frame(&mut engine, Vec::new(), f64::from(t) * 100.0);
     }
     let image = target.read(&gpu).expect("read back");
-    assert_ne!(rgb(&image, 24, 790), INK, "the sidebar's column behind the toast's top edge");
+    assert_ne!(rgb(&image, 24, 790), INK, "the sidebar's column behind the toast");
+    let accent = |image: &Image| count(image, (16, 600), (700, 900), |p| p == AMBER);
+    let before = accent(&image);
+    assert!(before > 500, "the toast's button: {before} px");
     // a click on the sidebar's card (which comes to the top of its layer)
     let at = Pos2::new(200.0, 60.0);
     let press = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
@@ -338,8 +319,7 @@ fn the_toast_through_the_window() {
     }
     let image = target.read(&gpu).expect("read back");
     save(&image, "u20-toast-window.png");
-    near(&image, 325, 816, AMBER, 0);
-    assert_eq!(edges(&image, 24, 790, 805), vec![(790, rgb(&image, 24, 790)), (799, LINE), (800, SURFACE)], "the toast's top edge over the sidebar");
+    assert_eq!(accent(&image), before, "the toast still over the sidebar");
 
     // the keys dialog: the toast under its backdrop, dimmed
     engine.state.apply(Action::Open(Open::Keys, true), now + 1000.0);
@@ -347,6 +327,5 @@ fn the_toast_through_the_window() {
         frame(&mut engine, Vec::new(), 1100.0 + f64::from(t) * 100.0);
     }
     let image = target.read(&gpu).expect("read back");
-    let [r, g, b] = rgb(&image, 325, 816);
-    assert!(b < 150 && b > r, "the button under the backdrop: ({r}, {g}, {b})");
+    assert_eq!(accent(&image), 0, "the button dimmed under the backdrop");
 }

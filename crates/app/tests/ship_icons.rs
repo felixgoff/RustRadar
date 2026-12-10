@@ -7,9 +7,8 @@
 //! heading: each small enough (its AIS length under 72 m) to be an icon at zoom 13, sized as a
 //! large ship (22 px). A twelfth, a 190 m tanker, is long enough on the screen to be drawn as a model from zoom 12.5
 //! (item H3): it has no icon. So: hulls in their type colours pointing along their headings, the
-//! moored ones as dots, the old position faded, nothing where the tanker is. There is no reference
-//! picture with ships (today's needs the backend); the map under them is
-//! `docs/port/reference/satellite-v6-1440x900.png`'s, the shot without ships the comparison.
+//! moored ones as dots, the old position faded, nothing where the tanker is. The map under them is view
+//! V6 on satellite, the shot without ships the comparison.
 //!
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. Shots go to `target/shots/h2-*.png`.
@@ -29,7 +28,7 @@ use rustradar_core::ships::ship_color;
 use rustradar_map::headless::Image;
 use rustradar_scene::camera::viewport_for;
 
-/// The reference picture's canvas.
+/// The canvas.
 const SIZE: [u32; 2] = [1440, 900];
 
 /// One ship of the fixture: where it stands on the canvas, its type, heading, whether old, and

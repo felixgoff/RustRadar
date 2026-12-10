@@ -5,9 +5,8 @@
 //! The six demo trains stand within 140 m of the view centre, one per car shape: Skånetrafiken's
 //! purple, SJ's silver twice, Öresundståg's lavender, Snälltåget's green and Inlandsbanan, which has
 //! no colour of its own, in its kind's mint (regional). The shot's clock stands still, so they stand
-//! at the start of their frames, turned to their headings. Today's `#demo` draws nothing (no key in
-//! a plain browser), so there is no reference picture with trains; the map under them is
-//! `docs/port/reference/dark-v3-1440x900.png`'s.
+//! at the start of their frames, turned to their headings. The map under them is view V3
+//! (`docs/port/reference/README.md`).
 //!
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. Shots go to `target/shots/t2-*.png`.
@@ -23,7 +22,7 @@ use rustradar_core::trains::train_color_of;
 use rustradar_map::headless::Image;
 use rustradar_scene::camera::{ViewState, viewport_for};
 
-/// The reference pictures' canvas.
+/// The canvas.
 const SIZE: [u32; 2] = [1440, 900];
 /// The trains' alpha (`TRAIN_ALPHA`).
 const ALPHA: f64 = 240.0 / 255.0;

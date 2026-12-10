@@ -185,9 +185,8 @@ pub const SCROLLBAR_WIDTH: f32 = 6.0;
 /// Room beside the scroll thumb, inside the scrolled area's edge.
 pub const SCROLLBAR_MARGIN: f32 = 2.0;
 
-/// The gamma egui applies to glyph coverage (`alpha = coverage^0.8`): measured against today's
-/// sidebar texts in `docs/port/reference/dark-v1-1440x900.png` (the wordmark, Filters, the
-/// alert), whose ink it matches within 5 % (`tests/type_specimen.rs`).
+/// The gamma egui applies to glyph coverage (`alpha = coverage^0.8`): chosen so the sidebar's
+/// small text reads as heavy as the old app's.
 pub const GLYPH_GAMMA: f32 = 0.8;
 
 /// `.surface` (app.css:140-145): the opaque `--surface` panel with a 1 px `--line` border and

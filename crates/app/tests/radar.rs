@@ -16,8 +16,7 @@
 //!   as without the volume.
 //!
 //! The night is off in these shots: drawn over the radar (row 6 after rows 5a and 5b) it would
-//! tint the bands. There is no reference picture with the radar on; the map under it is
-//! `docs/port/reference/dark-v2-1440x900.png`'s. Needs a wgpu adapter (SwiftShader or lavapipe
+//! tint the bands. The map under it is view V2. Needs a wgpu adapter (SwiftShader or lavapipe
 //! through `VK_ICD_FILENAMES`); without one it prints `skipped: …` and passes. Shots go to
 //! `target/shots/w5-*.png`.
 

@@ -9,7 +9,9 @@
 //!   flushed to the disk, and is renamed over the old file, so a crash or a full disk mid-write
 //!   leaves the old settings whole (`persist`'s `localStorage.setItem` could not half-write either).
 //! - [`Writer`] does the writing on a thread of its own, so the frame loop never waits on the disk
-//!   (plan 2.1); a burst of saves writes only the newest text.
+//!   (plan 2.1); a burst of saves writes only the newest text. A text that failed to write (the
+//!   file held by an antivirus, a full disk) is written again at the next flush unless a newer
+//!   one came, so the flush before the app ends still stores the last change.
 //!
 //! The text is what `JSON.stringify` writes ([`rustradar_core::settings::persisted_json`]). When
 //! the settings are saved, and what is written while `--basemap` or a canned session is on, is
@@ -135,7 +137,9 @@ impl Writer {
                     save_now(&self.path, &text);
                 }
             }
-            None => save_now(&self.path, &text),
+            None => {
+                save_now(&self.path, &text);
+            }
         }
     }
 
@@ -159,9 +163,10 @@ impl Drop for Writer {
     }
 }
 
-/// The writer's thread: each round takes everything queued, writes the newest text, then answers
-/// the flushes of that round.
+/// The writer's thread: each round takes everything queued, writes the newest text (or, at a
+/// flush, the one whose write failed last), then answers the flushes of that round.
 fn run(path: &Path, jobs: Receiver<Job>) {
+    let mut failed: Option<String> = None;
     while let Ok(first) = jobs.recv() {
         let mut text = None;
         let mut flushes = Vec::new();
@@ -171,8 +176,9 @@ fn run(path: &Path, jobs: Receiver<Job>) {
                 Job::Flush(done) => flushes.push(done),
             }
         }
+        let text = if text.is_none() && !flushes.is_empty() { failed.take() } else { text };
         if let Some(text) = text {
-            save_now(path, &text);
+            failed = (!save_now(path, &text)).then_some(text);
         }
         for done in flushes {
             let _ = done.send(());
@@ -181,11 +187,9 @@ fn run(path: &Path, jobs: Receiver<Job>) {
 }
 
 /// [`write()`], a failure logged: as today, settings that cannot be stored just won't survive a
-/// restart.
-fn save_now(path: &Path, text: &str) {
-    if let Err(e) = write(path, text) {
-        log::warn!("couldn't save the settings to {}: {e}", path.display());
-    }
+/// restart. Returns whether it was written.
+fn save_now(path: &Path, text: &str) -> bool {
+    write(path, text).inspect_err(|e| log::warn!("couldn't save the settings to {}: {e}", path.display())).is_ok()
 }
 
 #[cfg(test)]
@@ -324,6 +328,22 @@ pub(crate) mod tests {
         drop(writer);
         assert_eq!(load(&file).persisted, changed());
         assert_eq!(dir.files(), [FILE]);
+    }
+
+    #[test]
+    fn a_failed_write_is_tried_again_at_the_next_flush() {
+        let dir = TempDir::new("retry");
+        let file = dir.0.join(FILE);
+        // a folder in the file's place: the write fails (as a file an antivirus holds)
+        fs::create_dir_all(file.join("inside")).unwrap();
+        let writer = Writer::new(file.clone());
+        writer.save(persisted_json(&changed()));
+        writer.flush();
+        assert!(file.is_dir());
+        // the folder is gone; the exit flush sends no new text, the failed one is written
+        fs::remove_dir_all(&file).unwrap();
+        writer.flush();
+        assert_eq!(load(&file).persisted, changed());
     }
 
     #[test]

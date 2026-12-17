@@ -17,7 +17,8 @@
 //!   a picture that did not load stays out without flickering; one not asked for
 //!   [`FORGET_FAILED`] is forgotten, so a component that shows it again later (a card or a panel
 //!   mounted again) tries again, as a new `<img>` does: the backend's memo answers at once for its
-//!   two minutes;
+//!   two minutes; one not yet uploaded and not asked for [`FORGET_UNASKED`] (the card that asked
+//!   is gone) is forgotten too, so its decoded pixels do not stay in memory;
 //! - the textures together are kept under [`TEXTURE_CAP`]: past it, the least recently asked go
 //!   first, never one asked in this pass or the one before (it is still on screen). One asked
 //!   again after that loads again, from the disk cache.
@@ -58,6 +59,9 @@ pub const LOADER_ID: &str = concat!(module_path!(), "::Loader");
 pub const TEXTURE_CAP: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 16 << 20 } else { 32 << 20 };
 /// How long a failed URI that nobody asks for is remembered here.
 pub const FORGET_FAILED: Duration = Duration::from_secs(5);
+/// How long a URI not yet uploaded (on its way, or its decoded answer in but never asked for again)
+/// is kept when nobody asks for it: its pixels would otherwise stay in memory for good.
+pub const FORGET_UNASKED: Duration = Duration::from_secs(30);
 
 /// The `--fixture` folder's pictures: `images/<host>/<path>` ([`fixture_file`]).
 pub const FIXTURE_IMAGES: &str = "images";
@@ -149,6 +153,7 @@ pub struct Loader {
     source: Source,
     texture_cap: usize,
     forget_failed: Duration,
+    forget_unasked: Duration,
     state: Mutex<State>,
 }
 
@@ -171,7 +176,7 @@ impl Loader {
 
     /// A loader on `source` with its own texture cap and failure time.
     pub fn with_source(source: Source, texture_cap: usize, forget_failed: Duration) -> Self {
-        Loader { source, texture_cap, forget_failed, state: Mutex::new(State::default()) }
+        Loader { source, texture_cap, forget_failed, forget_unasked: FORGET_UNASKED, state: Mutex::new(State::default()) }
     }
 
     /// Installs `self` on `ctx`, unless a loader of this kind is there already.
@@ -288,8 +293,12 @@ impl TextureLoader for Loader {
     fn end_pass(&self, pass_index: u64) {
         let mut state = self.state.lock().unwrap();
         state.pass = pass_index;
-        let forget_failed = self.forget_failed;
-        state.entries.retain(|_, e| !matches!(e.slot, Slot::Failed(_)) || e.at.elapsed() < forget_failed);
+        let (forget_failed, forget_unasked) = (self.forget_failed, self.forget_unasked);
+        state.entries.retain(|_, e| match e.slot {
+            Slot::Ready(..) => true,
+            Slot::Failed(_) => e.at.elapsed() < forget_failed,
+            Slot::Loading(_) => e.at.elapsed() < forget_unasked,
+        });
         // past the cap, the least recently asked go first; none still on screen
         let bytes = |e: &Entry| match &e.slot {
             Slot::Ready(handle, _) => handle.byte_size(),
@@ -545,6 +554,28 @@ mod tests {
         assert_eq!(ui.loader.counts(), (0, 0, 0));
         assert_eq!(ui.settled(&uri), Remote::Failed, "the backend's memo answered");
         assert_eq!(server.hits(), 1, "without asking the server");
+    }
+
+    #[test]
+    fn an_answer_nobody_asks_for_again_is_dropped() {
+        let cache = TempCache::new("unasked");
+        let body = png(64, 64, [1, 2, 3, 255]);
+        let server = Server::start(move |_| (200, body.clone()));
+        let rt = requests::runtime().expect("runtime");
+        let images = Images::new(&cache.0).unwrap();
+        let loader = Arc::new(Loader {
+            forget_unasked: Duration::from_millis(200),
+            ..Loader::with_limits(images, rt.handle().clone(), None, TEXTURE_CAP, FORGET_FAILED)
+        });
+        let ctx = Context::default();
+        Arc::clone(&loader).install(&ctx);
+        let uri = server.url("/hovered.png");
+        assert_eq!(pass(&ctx, &[&uri]), [Remote::Loading]);
+        // the answer comes in, but the card that asked is gone: its pixels go with the entry
+        std::thread::sleep(Duration::from_millis(300));
+        pass(&ctx, &[]);
+        assert_eq!(server.hits(), 1);
+        assert_eq!(loader.counts(), (0, 0, 0));
     }
 
     #[test]

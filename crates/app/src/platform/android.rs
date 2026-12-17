@@ -689,9 +689,18 @@ mod glue {
         };
         match sync {
             Sync::Start(keyboard) => {
-                // a plain text keyboard with a Done key, never full screen over the app
+                // a plain text keyboard with a Done key, never full screen over the app; for a
+                // password field (an API key) one that hides it and neither suggests nor learns it
+                let password = output.ime.as_ref().is_some_and(|ime| ime.purpose == egui::IMEPurpose::Password);
+                let input_type = if password {
+                    InputType::TYPE_CLASS_TEXT
+                        | InputType::TYPE_TEXT_VARIATION_PASSWORD
+                        | InputType::TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                } else {
+                    InputType::TYPE_CLASS_TEXT
+                };
                 app.set_ime_editor_info(
-                    InputType::TYPE_CLASS_TEXT,
+                    input_type,
                     TextInputAction::Done,
                     ImeOptions::IME_FLAG_NO_FULLSCREEN | ImeOptions::IMG_FLAG_NO_EXTRACT_UI,
                 );

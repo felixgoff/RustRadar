@@ -32,13 +32,13 @@
 //! - [`verify_signature`]: the public key and the signature are base64 of minisign's text files
 //!   (Tauri's encoding); both pre-hashed and legacy signatures verify (`allow_legacy`, as the
 //!   plugin); then the version in the signed trusted comment (`version:x.y.z`, written by the
-//!   Tauri CLI since 2.x, absent in older signatures) must equal the announced one, compared as
-//!   semver, so a forged manifest cannot pair a new version number with an older signed artifact.
+//!   Tauri CLI since 2.x; a signature without one is refused) must equal the announced one, compared
+//!   as semver, so a forged manifest cannot pair a new version number with an older signed artifact.
 //!
 //! Deviations from the plugin: the user agent is the app's (`RustRadar/{version} (+repository)`)
 //! instead of `tauri-plugin-updater/2.13.2`; the endpoint's `{{current_version}}`-style variables,
 //! extra headers, the proxy settings and the `requireSignedVersion`/`allowDowngrades` options are
-//! left out (today's config uses none of them, so both stay off); the `https` rule for endpoints is
+//! left out (a signed version is always required, downgrades never allowed); the `https` rule for endpoints is
 //! the compiled-in endpoint's; an unknown architecture is refused by `check` rather than when the
 //! updater is built; downloads have no time limit unless [`Updater::timeout`] sets one (the
 //! plugin's default).
@@ -154,9 +154,14 @@ impl From<reqwest::Error> for Error {
     }
 }
 
-/// The updater's HTTP client: `fr24::client_builder()` (doc 07 §2.3) with the app's user agent.
+/// The updater's HTTP client: `fr24::client_builder()` (doc 07 §2.3) with the app's user agent and
+/// connect/read timeouts, so a half-open connection fails instead of hanging the hourly watch for
+/// good. The read timeout is per read, so a large download on a slow line still finishes.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    fr24::client_builder().user_agent(USER_AGENT)
+    fr24::client_builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
 }
 
 /// The version of this build, the release version (`crates/app/Cargo.toml`, kept with
@@ -376,9 +381,11 @@ pub fn signed_version(trusted_comment: &str) -> Option<&str> {
 }
 
 fn verify_signed_version(trusted_comment: &str, announced: &str) -> Result<(), Error> {
-    // signatures made before the Tauri CLI recorded the version carry none; today's config does not
-    // require one (`requireSignedVersion` off)
-    let Some(signed) = signed_version(trusted_comment) else { return Ok(()) };
+    // a signature without a version (made before the Tauri CLI recorded it) is refused: taking it
+    // for any announced version would let a forged manifest serve an old signed artifact
+    let Some(signed) = signed_version(trusted_comment) else {
+        return Err(Error::SignedVersionMismatch { signed: "none".to_owned(), announced: announced.to_owned() });
+    };
     let matches = match (Version::parse(signed.trim_start_matches('v')), Version::parse(announced.trim_start_matches('v'))) {
         (Ok(s), Ok(a)) => s == a,
         _ => signed == announced,
@@ -620,10 +627,11 @@ mod tests {
         let update = server.updater("/latest.json").check().await.unwrap().unwrap();
         let e = update.download(|_, _| {}, || {}).await.unwrap_err();
         assert!(matches!(&e, Error::SignedVersionMismatch { signed, announced } if signed == "9.0.0" && announced == "9.0.1"), "{e:?}");
-        // a signature that names no version is taken for any (today's config)
+        // a signature that names no version is refused: it could be an old artifact
         server.manifest("/old.json", "9.0.1", &[(&this_key(), "/a", SIG_NO_VERSION)]);
         let update = server.updater("/old.json").check().await.unwrap().unwrap();
-        assert_eq!(update.download(|_, _| {}, || {}).await.unwrap(), payload());
+        let e = update.download(|_, _| {}, || {}).await.unwrap_err();
+        assert!(matches!(&e, Error::SignedVersionMismatch { signed, .. } if signed == "none"), "{e:?}");
     }
 
     #[tokio::test]
@@ -685,7 +693,10 @@ mod tests {
     fn signatures_verify_as_the_plugin_verifies_them() {
         verify_signature(&payload(), SIG_9, TEST_PUBKEY, "9.0.0").unwrap();
         verify_signature(&payload(), SIG_9, TEST_PUBKEY, "v9.0.0").unwrap();
-        verify_signature(&payload(), SIG_NO_VERSION, TEST_PUBKEY, "1.2.3").unwrap();
+        assert!(matches!(
+            verify_signature(&payload(), SIG_NO_VERSION, TEST_PUBKEY, "1.2.3"),
+            Err(Error::SignedVersionMismatch { .. })
+        ));
         assert!(matches!(
             verify_signature(&tampered(), SIG_9, TEST_PUBKEY, "9.0.0"),
             Err(Error::Minisign(minisign_verify::Error::InvalidSignature))
@@ -711,7 +722,11 @@ mod tests {
         let signature = BASE64.encode(
             "untrusted comment: signature from minisign secret key\nRWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=\ntrusted comment: timestamp:1555779966\tfile:test\nQtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==\n",
         );
-        verify_signature(b"test", &signature, &pubkey, "0.0.1").unwrap();
+        // the signature verifies; it names no version, so it is then refused as one
+        assert!(matches!(
+            verify_signature(b"test", &signature, &pubkey, "0.0.1"),
+            Err(Error::SignedVersionMismatch { signed, .. }) if signed == "none"
+        ));
         assert!(matches!(
             verify_signature(b"Test", &signature, &pubkey, "0.0.1"),
             Err(Error::Minisign(minisign_verify::Error::InvalidSignature))
@@ -744,6 +759,7 @@ mod tests {
         // not semver on either side: compared as text
         assert!(verify_signed_version("version:next", "next").is_ok());
         assert!(verify_signed_version("version:next", "1.2.3").is_err());
+        assert!(verify_signed_version("timestamp:1794385017\tfile:a", "1.2.3").is_err(), "no version is a mismatch");
     }
 
     #[test]

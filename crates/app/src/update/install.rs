@@ -779,53 +779,44 @@ mod linux {
     }
 
     /// Replaces the AppImage at `path` with `bytes` (an AppImage, or a `.tar.gz` holding one).
+    ///
+    /// The new AppImage is written in full to a temp folder on the same device, then renamed over
+    /// `path` in one step, so a crash mid-write leaves the old app in place, never a truncated one.
     pub fn install_appimage(path: &Path, bytes: &[u8], locations: &[Option<PathBuf>]) -> Result<(), Error> {
         let path_dev = path.metadata()?.dev();
         for location in locations.iter().flatten() {
-            let tmp_dir = TempDir::new_in(location, "tauri_current_app")?;
+            // a location that cannot hold a temp folder is skipped, as one on another device
+            let Ok(tmp_dir) = TempDir::new_in(location, "tauri_current_app") else { continue };
             if tmp_dir.path().metadata()?.dev() != path_dev {
                 continue;
             }
             fs::set_permissions(tmp_dir.path(), fs::Permissions::from_mode(0o700))?;
-            let tmp_app_image = tmp_dir.path().join("current_app.AppImage");
-            let permissions = fs::metadata(path)?.permissions();
-            // the current AppImage kept aside until the new one is in place
-            fs::rename(path, &tmp_app_image)?;
+            let new_app_image = tmp_dir.path().join("new_app.AppImage");
 
             if magic::is_gz(bytes) {
                 log::debug!("extracting AppImage");
                 let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
-                let entries = match archive.entries() {
-                    Ok(entries) => entries,
-                    Err(err) => {
-                        fs::rename(&tmp_app_image, path)?;
-                        return Err(err.into());
-                    }
-                };
-                for mut entry in entries.flatten() {
+                let mut found = false;
+                for mut entry in archive.entries()?.flatten() {
                     if let Ok(entry_path) = entry.path()
                         && entry_path.extension() == Some(OsStr::new("AppImage"))
                     {
-                        // a failed extraction puts the old one back
-                        if let Err(err) = entry.unpack(path) {
-                            fs::rename(&tmp_app_image, path)?;
-                            return Err(err.into());
-                        }
-                        return Ok(());
+                        // keeps the archive's mode
+                        entry.unpack(&new_app_image)?;
+                        found = true;
+                        break;
                     }
                 }
-                fs::rename(&tmp_app_image, path)?;
-                return Err(Error::BinaryNotFoundInArchive);
-            }
-
-            log::debug!("rewriting AppImage");
-            return match fs::write(path, bytes).and_then(|()| fs::set_permissions(path, permissions)) {
-                Err(err) => {
-                    fs::rename(&tmp_app_image, path)?;
-                    Err(err.into())
+                if !found {
+                    return Err(Error::BinaryNotFoundInArchive);
                 }
-                Ok(()) => Ok(()),
-            };
+            } else {
+                log::debug!("rewriting AppImage");
+                fs::write(&new_app_image, bytes)?;
+                fs::set_permissions(&new_app_image, fs::metadata(path)?.permissions())?;
+            }
+            fs::rename(&new_app_image, path)?;
+            return Ok(());
         }
         Err(Error::TempDirNotOnSameMountPoint)
     }
@@ -1620,7 +1611,17 @@ pub(super) mod tests {
         }
 
         #[test]
-        fn a_failed_replace_puts_the_old_appimage_back() {
+        fn a_location_without_room_for_a_temp_folder_is_skipped() {
+            let dir = scratch();
+            let path = installed(dir.path());
+            let tmp = TempDir::new_in(dir.path(), "tmp").unwrap();
+            let locations = [Some(dir.path().join("missing")), Some(tmp.path().to_path_buf())];
+            linux::install_appimage(&path, b"new AppImage", &locations).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new AppImage");
+        }
+
+        #[test]
+        fn a_failed_replace_keeps_the_old_appimage() {
             let dir = scratch();
             let path = installed(dir.path());
             let tmp = TempDir::new_in(dir.path(), "tmp").unwrap();

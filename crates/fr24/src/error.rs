@@ -4,7 +4,7 @@ use std::fmt;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
 
     #[error("http request failed with status {0}")]
     HttpStatus(reqwest::StatusCode),
@@ -23,6 +23,14 @@ pub enum Error {
 
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+}
+
+/// The URL is dropped: the JSON API carries the subscription key as
+/// `token=` in the query, and reqwest's message would show it to the user.
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Error::Http(e.without_url())
+    }
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -94,3 +102,19 @@ impl fmt::Display for GrpcError {
 }
 
 impl std::error::Error for GrpcError {}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn http_errors_hide_the_query() {
+        // nothing listens on port 9 of the loopback; connecting fails at once
+        let e = reqwest::Client::new()
+            .get("http://127.0.0.1:9/x?token=SECRET")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("SECRET"), "reqwest shows the URL: {e}");
+        let e = super::Error::from(e);
+        assert!(!e.to_string().contains("SECRET"), "{e}");
+    }
+}

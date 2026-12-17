@@ -1,4 +1,4 @@
-//! Reference data: airlines, airports, aircraft families and countries.
+//! Reference data: airlines and airports.
 //!
 //! Port of upstream `fr24/static`. These lists change rarely; callers should
 //! cache them rather than fetching on every start.
@@ -63,21 +63,6 @@ pub struct Airport {
     pub country_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AircraftModel {
-    #[serde(rename = "Name")]
-    pub name: String,
-    /// ICAO type designator, e.g. `A20N`.
-    #[serde(rename = "Code")]
-    pub code: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AircraftFamily {
-    pub description: String,
-    pub models: Vec<AircraftModel>,
-}
-
 fn lenient_i64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     Ok(match value {
@@ -90,8 +75,6 @@ fn lenient_i64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error>
 
 pub(crate) const AIRLINES_URL: &str = "https://www.flightradar24.com/mobile/airlines";
 pub(crate) const AIRPORTS_URL: &str = "https://www.flightradar24.com/mobile/airports/format/4";
-pub(crate) const AIRCRAFT_FAMILY_URL: &str = "https://www.flightradar24.com/mobile/aircraft-family";
-pub(crate) const COUNTRIES_URL: &str = "https://www.flightradar24.com/mobile/countries";
 
 #[cfg(test)]
 mod tests {

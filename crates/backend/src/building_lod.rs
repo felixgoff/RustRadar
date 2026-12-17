@@ -204,6 +204,7 @@ fn cache_dir() -> &'static OnceLock<PathBuf> {
 
 /// Where grids are kept between runs (the app's cache directory).
 pub fn set_cache_dir(dir: PathBuf) {
+    crate::tiles::trim_at_start(dir.join("building-lod"));
     let _ = cache_dir().set(dir.join("building-lod"));
 }
 
@@ -224,13 +225,11 @@ fn from_disk(key: Key) -> Option<Grid> {
 
 fn to_disk(key: Key, grid: &Grid) {
     let Some(path) = disk_path(key) else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(file) = std::fs::File::create(path) {
-        let mut writer = flate2::write::DeflateEncoder::new(file, flate2::Compression::fast());
-        let _ = writer.write_all(grid);
-        let _ = writer.finish();
+    let mut writer = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+    if writer.write_all(grid).is_ok()
+        && let Ok(bytes) = writer.finish()
+    {
+        let _ = crate::tiles::write_file(&path, &bytes);
     }
 }
 

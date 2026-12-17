@@ -18,8 +18,6 @@ image = { workspace = true }
 bzip2-rs = { workspace = true }
 contour = { workspace = true }
 pmtiles = { workspace = true }
-jiff = { workspace = true }
-regex = { workspace = true }
 indexmap = { workspace = true }
 dirs = { workspace = true }
 log = { workspace = true }

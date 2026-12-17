@@ -7,16 +7,10 @@
 //! Methods:
 //!
 //! - `LiveFeed`
-//! - `Playback`
 //! - `NearestFlights`
-//! - `LiveFlightsStatus`
 //! - `FollowFlight` (server streaming)
 //! - `TopFlights`
-//! - `LiveTrail` (unstable: returns empty `DATA` frame as of Sep 2024)
-//! - `HistoricTrail` (unstable: returns empty `DATA` frame)
-//! - `FetchSearchIndex` (unstable: gateway timeout)
 //! - `FlightDetails`
-//! - `PlaybackFlight`
 
 use futures_util::{Stream, StreamExt};
 use prost::Message;
@@ -24,16 +18,14 @@ use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GrpcError, GrpcErrorKind, Result};
-use crate::headers::now_s;
 use crate::proto::v1::common::{
-    self, DataSource, DelayStatus, FlightStage, Icon, RestrictionVisibility, Service, Status,
+    self, DataSource, DelayStatus, FlightStage, Icon, RestrictionVisibility, Service,
     TrafficType,
 };
 use crate::proto::v1::{
     FlightDetailsRequest, FlightDetailsResponse, FollowFlightRequest, FollowFlightResponse,
-    FollowedFlight, Geolocation, LiveFeedRequest, LiveFlightStatus, LiveFlightsStatusRequest,
-    LocationBoundaries, NearbyFlight, NearestFlightsRequest, PlaybackFlightRequest,
-    PlaybackFlightResponse, PlaybackRequest, TopFlightsRequest, VisibilitySettings,
+    FollowedFlight, Geolocation, LiveFeedRequest, LocationBoundaries, NearestFlightsRequest,
+    TopFlightsRequest, VisibilitySettings,
 };
 use crate::proto::{self, Frame, FrameDecoder};
 
@@ -149,22 +141,6 @@ fn enum_name<E: TryFrom<i32>>(value: i32, name: impl Fn(&E) -> &'static str) -> 
     E::try_from(value)
         .map(|e| name(&e).to_owned())
         .unwrap_or_else(|_| value.to_string())
-}
-
-/// Converts a hex flight ID (e.g. `"3962fcd2"` or `"0x3962fcd2"`) to an integer.
-pub fn parse_flight_id(flight_id: &str) -> Result<u32> {
-    let s = flight_id.trim();
-    let s = s
-        .strip_prefix("0x")
-        .or_else(|| s.strip_prefix("0X"))
-        .unwrap_or(s);
-    u32::from_str_radix(s, 16)
-        .map_err(|e| crate::Error::InvalidArgument(format!("invalid flight id {flight_id:?}: {e}")))
-}
-
-/// Converts a flight ID to its lowercase hex representation, as used in URLs.
-pub fn flight_id_hex(flight_id: u32) -> String {
-    format!("{flight_id:x}")
 }
 
 //
@@ -287,42 +263,6 @@ impl LiveFeedParams {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LiveFeedPlaybackParams {
-    pub live_feed: LiveFeedParams,
-    /// Start timestamp, Unix seconds. `None` means "now".
-    pub timestamp: Option<i64>,
-    /// Duration of prefetch, `floor(7.5*(multiplier))` seconds.
-    ///
-    /// For 1x playback, this should be 7 seconds.
-    pub duration: i32,
-    /// High frequency mode
-    pub hfreq: Option<i32>,
-}
-
-impl LiveFeedPlaybackParams {
-    pub fn new(bounding_box: BoundingBox, timestamp: Option<i64>) -> Self {
-        Self {
-            live_feed: LiveFeedParams::new(bounding_box),
-            timestamp,
-            duration: 7,
-            hfreq: None,
-        }
-    }
-
-    pub fn to_proto(&self) -> PlaybackRequest {
-        let timestamp = self
-            .timestamp
-            .unwrap_or_else(|| now_s() - i64::from(self.duration)) as i32;
-        PlaybackRequest {
-            live_feed_request: Some(self.live_feed.to_proto()),
-            timestamp,
-            prefetch: timestamp + self.duration,
-            hfreq: self.hfreq,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NearestFlightsParams {
     /// Latitude, degrees, -90 to 90
@@ -353,19 +293,6 @@ impl NearestFlightsParams {
             }),
             radius: self.radius,
             limit: self.limit,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LiveFlightsStatusParams {
-    pub flight_ids: Vec<u32>,
-}
-
-impl LiveFlightsStatusParams {
-    pub fn to_proto(&self) -> LiveFlightsStatusRequest {
-        LiveFlightsStatusRequest {
-            flight_ids_list: self.flight_ids.clone(),
         }
     }
 }
@@ -436,24 +363,6 @@ impl FlightDetailsParams {
             flight_id: self.flight_id,
             restriction_mode: self.restriction_mode,
             verbose: self.verbose,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlaybackFlightParams {
-    /// Must not be live, or the response will contain an empty `DATA` frame error.
-    pub flight_id: u32,
-    /// Actual time of departure (ATD) of the historic flight, Unix seconds.
-    pub timestamp: u64,
-}
-
-impl PlaybackFlightParams {
-    pub fn to_proto(&self) -> PlaybackFlightRequest {
-        PlaybackFlightRequest {
-            flight_id: self.flight_id,
-            timestamp: self.timestamp,
-            restriction_mode: RestrictionVisibility::NotVisible as i32,
         }
     }
 }
@@ -541,49 +450,6 @@ impl From<&common::Flight> for FlightRecord {
             squawk: extra.squawk,
             vertical_speed: extra.vspeed,
             position_buffer: position_buffer(f.position_buffer.as_ref()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct NearbyFlightRecord {
-    #[serde(flatten)]
-    pub flight: FlightRecord,
-    /// Distance from the location, metres
-    pub distance: u32,
-}
-
-impl From<&NearbyFlight> for NearbyFlightRecord {
-    fn from(nf: &NearbyFlight) -> Self {
-        Self {
-            flight: nf
-                .flight
-                .as_ref()
-                .map(FlightRecord::from)
-                .unwrap_or_else(|| FlightRecord::from(&common::Flight::default())),
-            distance: nf.distance,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LiveFlightStatusRecord {
-    pub flight_id: u32,
-    pub latitude: f32,
-    pub longitude: f32,
-    pub status: String,
-    pub squawk: u32,
-}
-
-impl From<&LiveFlightStatus> for LiveFlightStatusRecord {
-    fn from(fs: &LiveFlightStatus) -> Self {
-        let data = fs.data.unwrap_or_default();
-        Self {
-            flight_id: fs.flight_id,
-            latitude: data.lat,
-            longitude: data.lon,
-            status: enum_name(data.status, Status::as_str_name),
-            squawk: data.squawk,
         }
     }
 }
@@ -917,7 +783,7 @@ impl FlightPlanRecord {
     }
 }
 
-/// Details of a flight, from `FlightDetails`, `FollowFlight` or `PlaybackFlight`.
+/// Details of a flight, from `FlightDetails` or `FollowFlight`.
 ///
 /// Sections are `None` when absent from the message: subsequent `FollowFlight`
 /// messages only contain `schedule`, `progress` and `flight`.
@@ -962,20 +828,6 @@ impl From<&FollowFlightResponse> for FlightDetailsRecord {
                 .and_then(FlightPlanRecord::from_proto),
             trail: r.flight_trail_list.iter().map(Into::into).collect(),
             position_buffer: position_buffer(r.position_buffer.as_ref()),
-        }
-    }
-}
-
-impl From<&PlaybackFlightResponse> for FlightDetailsRecord {
-    fn from(r: &PlaybackFlightResponse) -> Self {
-        Self {
-            aircraft: r.aircraft_info.as_ref().map(Into::into),
-            schedule: r.schedule_info.as_ref().map(Into::into),
-            progress: r.flight_progress.as_ref().map(Into::into),
-            flight: r.flight_info.as_ref().map(Into::into),
-            flight_plan: None,
-            trail: r.flight_trail_list.iter().map(Into::into).collect(),
-            position_buffer: Vec::new(),
         }
     }
 }
@@ -1035,14 +887,6 @@ impl FlightDetailsRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flight_ids() {
-        assert_eq!(parse_flight_id("3962fcd2").unwrap(), 962788562);
-        assert_eq!(parse_flight_id("0x3962FCD2").unwrap(), 962788562);
-        assert!(parse_flight_id("nope").is_err());
-        assert_eq!(flight_id_hex(962788562), "3962fcd2");
-    }
 
     #[test]
     fn live_feed_request() {

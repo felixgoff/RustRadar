@@ -135,6 +135,8 @@ fn cache_dir() -> &'static OnceLock<PathBuf> {
 
 /// Where tiles are kept between runs (the app's cache directory).
 pub fn set_cache_dir(dir: PathBuf) {
+    crate::tiles::trim_at_start(dir.join("rail-tiles"));
+    crate::tiles::trim_at_start(dir.join("rail-signals"));
     let _ = cache_dir().set(dir.join("rail-tiles"));
 }
 
@@ -297,11 +299,9 @@ fn from_disk(z: u32, x: u32, y: u32) -> Option<(Vec<u8>, bool)> {
 }
 
 fn to_disk(z: u32, x: u32, y: u32, bytes: &[u8]) {
+    // whole or not at all: a cut file would read as "no rail here" for DISK_FRESH
     if let Some(path) = disk_path(z, x, y) {
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let _ = std::fs::write(path, bytes);
+        let _ = crate::tiles::write_file(&path, bytes);
     }
 }
 
@@ -383,14 +383,25 @@ async fn fetch_bytes(z: u32, x: u32, y: u32) -> Result<Arc<Vec<u8>>, String> {
 
 fn remember(z: u32, x: u32, y: u32, bytes: Vec<u8>) -> Arc<Vec<u8>> {
     let bytes = Arc::new(bytes);
-    let mut s = store().lock().unwrap();
-    if s.bytes.len() >= MAX_BYTES
-        && let Some(oldest) = s.bytes.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k)
-    {
-        s.bytes.remove(&oldest);
-    }
-    s.bytes.insert((z, x, y), (Instant::now(), bytes.clone()));
+    insert_capped(&mut store().lock().unwrap().bytes, MAX_BYTES, (z, x, y), bytes.clone());
     bytes
+}
+
+/// Puts `value` in `map`, the oldest entry out first when it holds `cap` already.
+fn insert_capped<K: Copy + Eq + std::hash::Hash, V>(map: &mut HashMap<K, (Instant, V)>, cap: usize, key: K, value: V) {
+    if map.len() >= cap
+        && !map.contains_key(&key)
+        && let Some(oldest) = map.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k)
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key, (Instant::now(), value));
+}
+
+/// Notes that `key` failed now, forgetting failures old enough to be asked again.
+fn note_failed<K: Eq + std::hash::Hash>(failed: &mut HashMap<K, Instant>, key: K) {
+    failed.retain(|_, at| at.elapsed() < RETRY);
+    failed.insert(key, Instant::now());
 }
 
 /// One tile of the network for the map to draw, as a vector tile (and at
@@ -415,17 +426,10 @@ async fn fetch(key: Key) {
     let mut s = store().lock().unwrap();
     s.loading.remove(&key);
     match tracks {
-        Ok(tracks) => {
-            if s.tracks.len() >= MAX_TILES
-                && let Some(oldest) = s.tracks.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k)
-            {
-                s.tracks.remove(&oldest);
-            }
-            s.tracks.insert(key, (Instant::now(), Arc::new(tracks)));
-        }
+        Ok(tracks) => insert_capped(&mut s.tracks, MAX_TILES, key, Arc::new(tracks)),
         Err(e) => {
             eprintln!("rail tile {key:?}: {e}");
-            s.failed.insert(key, Instant::now());
+            note_failed(&mut s.failed, key);
         }
     }
 }
@@ -2651,5 +2655,24 @@ mod tests {
             let e = if forward { g.edge(a, b) } else { g.edge(b, a) };
             assert_eq!(e.and_then(|e| e.flow), Some(true), "going {heading}°: {p:?}");
         }
+    }
+
+    #[test]
+    fn the_oldest_goes_first_past_the_cap() {
+        let mut map = HashMap::new();
+        for k in 0..3 {
+            insert_capped(&mut map, 2, k, k);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut kept: Vec<_> = map.keys().copied().collect();
+        kept.sort();
+        assert_eq!(kept, [1, 2]);
+        // one already in is replaced, nothing else goes
+        insert_capped(&mut map, 2, 2, 9);
+        assert_eq!(map.len(), 2);
+
+        let mut failed = HashMap::from([(0, Instant::now() - RETRY - Duration::from_secs(1))]);
+        note_failed(&mut failed, 1);
+        assert_eq!(failed.keys().copied().collect::<Vec<_>>(), [1], "an old failure is forgotten");
     }
 }

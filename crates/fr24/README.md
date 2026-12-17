@@ -15,14 +15,14 @@ compiled at build time with [`protox`](https://crates.io/crates/protox), so no
 | `proto/headers.py` (headers, device id)    | `headers`                                                |
 | `authentication.py` (env/config, login)    | `auth`                                                   |
 | `grpc.py` params + `*_dict` conversions    | `grpc::*Params`, `grpc::*Record`                         |
-| `json.py` (flight list, airports, find...) | `json`, `Fr24::{flight_list, airport_list, playback, find}` |
+| `json.py` (flight list, airports, find)    | `json`, `Fr24::{flight_list, airport_list, find}`        |
 | `static/bbox.py`                           | `bbox`                                                   |
 | `FR24` service facade                      | `Fr24`                                                   |
 
-gRPC methods: `LiveFeed`, `Playback`, `NearestFlights`, `LiveFlightsStatus`,
-`FollowFlight` (server streaming, parsed incrementally), `TopFlights`,
-`LiveTrail`, `HistoricTrail`, `FetchSearchIndex`, `FlightDetails` and
-`PlaybackFlight`.
+gRPC methods: `LiveFeed`, `NearestFlights`, `FollowFlight` (server streaming,
+parsed incrementally), `TopFlights` and `FlightDetails`. Upstream's other
+methods (`Playback`, `LiveFlightsStatus`, `LiveTrail`, `HistoricTrail`,
+`FetchSearchIndex`, `PlaybackFlight`) and their protos were dropped as unused.
 
 Additions over upstream:
 
@@ -39,7 +39,7 @@ Additions over upstream:
   category (passenger, cargo, military, ...) and data source on the server.
 - `json::FlightListRecord` flattens the flight list (one aircraft's or one
   flight number's past and scheduled flights).
-- `static_data` and `Fr24::{airlines, airports, aircraft_family, countries}`
+- `static_data` and `Fr24::{airlines, airports}`
   fetch the reference lists the mobile apps use (airline ICAO/IATA codes,
   airports with FR24 ids, coordinates and IANA timezones).
 

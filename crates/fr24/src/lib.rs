@@ -34,15 +34,13 @@ pub use error::{Error, GrpcError, GrpcErrorKind, Result};
 
 use auth::{Authentication, Credentials};
 use grpc::{
-    BoundingBox, FlightDetailsParams, FollowFlightParams, LiveFeedParams, LiveFeedPlaybackParams,
-    LiveFlightsStatusParams, NearestFlightsParams, PlaybackFlightParams, TopFlightsParams,
+    BoundingBox, FlightDetailsParams, FollowFlightParams, LiveFeedParams, NearestFlightsParams,
+    TopFlightsParams,
 };
-use json::{AirportListParams, Find, FindParams, FlightListParams, PlaybackParams};
+use json::{AirportListParams, Find, FindParams, FlightListParams};
 use proto::v1::{
-    FetchSearchIndexRequest, FetchSearchIndexResponse, FlightDetailsResponse, FollowFlightResponse,
-    HistoricTrailRequest, HistoricTrailResponse, LiveFeedResponse, LiveFlightsStatusResponse,
-    LiveTrailRequest, LiveTrailResponse, NearestFlightsResponse, PlaybackFlightResponse,
-    PlaybackResponse, TopFlightsResponse,
+    FlightDetailsResponse, FollowFlightResponse, LiveFeedResponse, NearestFlightsResponse,
+    TopFlightsResponse,
 };
 
 /// Maximum number of times a saturated slice is halved by [`Fr24::live_feed_world`].
@@ -231,25 +229,11 @@ impl Fr24 {
         world
     }
 
-    pub async fn live_feed_playback(
-        &self,
-        params: &LiveFeedPlaybackParams,
-    ) -> Result<PlaybackResponse> {
-        self.unary("Playback", &params.to_proto()).await
-    }
-
     pub async fn nearest_flights(
         &self,
         params: &NearestFlightsParams,
     ) -> Result<NearestFlightsResponse> {
         self.unary("NearestFlights", &params.to_proto()).await
-    }
-
-    pub async fn live_flights_status(
-        &self,
-        params: &LiveFlightsStatusParams,
-    ) -> Result<LiveFlightsStatusResponse> {
-        self.unary("LiveFlightsStatus", &params.to_proto()).await
     }
 
     /// Follow a live flight. The first message contains the full details
@@ -271,38 +255,12 @@ impl Fr24 {
         self.unary("TopFlights", &params.to_proto()).await
     }
 
-    /// Unstable: returns an empty `DATA` frame as of Sep 2024.
-    pub async fn live_trail(&self, flight_id: u32) -> Result<LiveTrailResponse> {
-        self.unary("LiveTrail", &LiveTrailRequest { flight_id })
-            .await
-    }
-
-    /// Unstable: returns an empty `DATA` frame.
-    pub async fn historic_trail(&self, flight_id: u32) -> Result<HistoricTrailResponse> {
-        self.unary("HistoricTrail", &HistoricTrailRequest { flight_id })
-            .await
-    }
-
-    /// Unstable: gateway timeout.
-    pub async fn search_index(&self) -> Result<FetchSearchIndexResponse> {
-        self.unary("FetchSearchIndex", &FetchSearchIndexRequest {})
-            .await
-    }
-
     /// Returns an empty `DATA` frame error if the flight is not live.
     pub async fn flight_details(
         &self,
         params: &FlightDetailsParams,
     ) -> Result<FlightDetailsResponse> {
         self.unary("FlightDetails", &params.to_proto()).await
-    }
-
-    /// Returns an empty `DATA` frame error if the flight is live.
-    pub async fn playback_flight(
-        &self,
-        params: &PlaybackFlightParams,
-    ) -> Result<PlaybackFlightResponse> {
-        self.unary("PlaybackFlight", &params.to_proto()).await
     }
 
     async fn unary<Resp: prost::Message + Default>(
@@ -335,15 +293,6 @@ impl Fr24 {
         .await
     }
 
-    /// Fetch historical track playback data for a given flight.
-    pub async fn playback(&self, params: &PlaybackParams) -> Result<serde_json::Value> {
-        self.get_json(
-            "https://api.flightradar24.com/common/v1/flight-playback.json",
-            params.query_pairs(),
-        )
-        .await
-    }
-
     /// General search.
     pub async fn find(&self, params: &FindParams) -> Result<Find> {
         self.get_json(
@@ -366,15 +315,6 @@ impl Fr24 {
     pub async fn airports(&self) -> Result<static_data::Rows<static_data::Airport>> {
         self.get_static(static_data::AIRPORTS_URL, &[("version", "0")])
             .await
-    }
-
-    /// Aircraft families and the type designators in each.
-    pub async fn aircraft_family(&self) -> Result<static_data::Rows<static_data::AircraftFamily>> {
-        self.get_static(static_data::AIRCRAFT_FAMILY_URL, &[]).await
-    }
-
-    pub async fn countries(&self) -> Result<serde_json::Value> {
-        self.get_static(static_data::COUNTRIES_URL, &[]).await
     }
 
     async fn get_static<T: serde::de::DeserializeOwned>(

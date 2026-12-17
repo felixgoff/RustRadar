@@ -84,11 +84,6 @@ fn slices(knots: &[f32]) -> Vec<BoundingBox> {
         .collect()
 }
 
-/// Static bounding boxes covering the entire world.
-pub fn world_static() -> Vec<BoundingBox> {
-    slices(LNGS_WORLD_STATIC)
-}
-
 /// Bounding boxes covering the entire world, tuned for the given Unix
 /// timestamp (seconds) so that each slice stays well under the flight limit.
 pub fn world_at(timestamp_s: i64) -> Vec<BoundingBox> {

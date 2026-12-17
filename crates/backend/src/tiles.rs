@@ -428,8 +428,9 @@ fn decode(mut bytes: Vec<u8>) -> Option<Entry> {
     Some(Entry { body, expires_ms, url_hash })
 }
 
-/// Writes `bytes` to `file` through a temporary file in its folder. The bytes the folder grew by.
-fn write_file(file: &Path, bytes: &[u8]) -> std::io::Result<i64> {
+/// Writes `bytes` to `file` through a temporary file in its folder, so a run killed mid-write
+/// leaves the old file or none, never a cut one. The bytes the folder grew by.
+pub(crate) fn write_file(file: &Path, bytes: &[u8]) -> std::io::Result<i64> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
         return Err(std::io::Error::other("no folder"));
@@ -449,6 +450,12 @@ fn write_file(file: &Path, bytes: &[u8]) -> std::io::Result<i64> {
 /// Marks a file used now.
 fn touch(file: &Path) {
     let _ = fs::File::options().append(true).open(file).and_then(|f| f.set_modified(SystemTime::now()));
+}
+
+/// Keeps one of the other caches (rail tiles, signals, building grids, platforms) under a quarter
+/// of [`CAP_BYTES`]: trimmed once at start, on a thread of its own (they write little in a run).
+pub(crate) fn trim_at_start(dir: PathBuf) {
+    std::thread::spawn(move || trim_dir(&dir, CAP_BYTES / 4));
 }
 
 /// Counts the files under `root`; past `cap`, removes the least recently used down to nine tenths
@@ -968,5 +975,19 @@ mod tests {
         assert!(planet.template.starts_with("https://tiles.openfreemap.org/planet/"), "{}", planet.template);
         let world = tiles.tile(&planet, 0, 0, 0).await.unwrap().unwrap();
         assert!(world.len() > 1000);
+    }
+
+    #[test]
+    fn files_are_written_whole_through_a_temporary() {
+        let dir = std::env::temp_dir().join(format!("rustradar-write-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("12/34/56.pbf");
+        write_file(&file, b"old").unwrap();
+        write_file(&file, b"new").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new");
+        // the temporary was renamed into place: nothing else is left beside it
+        let names: Vec<_> = fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names, ["56.pbf"]);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

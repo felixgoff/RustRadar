@@ -17,6 +17,8 @@ const MAX_BLOCK_M: f64 = 8_000.0;
 const MAX_SIGNAL_LOADING: usize = 8;
 /// At most this many signal tiles for one view (close in only).
 const MAX_SIGNAL_TILES: usize = 240;
+/// Signal tiles kept in memory.
+const MAX_SIGNAL_STORE: usize = 2000;
 
 /// A signal: where it is, the way the trains it is for go (degrees), and
 /// whether it is a main signal (one a block starts at).
@@ -66,7 +68,7 @@ type SignalKey = (u32, u32);
 
 #[derive(Default)]
 struct SignalStore {
-    tiles: HashMap<SignalKey, Arc<Vec<Signal>>>,
+    tiles: HashMap<SignalKey, (Instant, Arc<Vec<Signal>>)>,
     loading: HashSet<SignalKey>,
     failed: HashMap<SignalKey, Instant>,
 }
@@ -102,10 +104,7 @@ async fn fetch_signals(key: SignalKey) {
             match (fetched, stale) {
                 (Ok(b), _) => {
                     if let Some(p) = signal_path(key) {
-                        if let Some(dir) = p.parent() {
-                            let _ = std::fs::create_dir_all(dir);
-                        }
-                        let _ = std::fs::write(p, &b);
+                        let _ = crate::tiles::write_file(&p, &b);
                     }
                     Ok(b)
                 }
@@ -117,12 +116,10 @@ async fn fetch_signals(key: SignalKey) {
     let mut s = signal_store().lock().unwrap();
     s.loading.remove(&key);
     match bytes {
-        Ok(b) => {
-            s.tiles.insert(key, Arc::new(decode_signals(&b, SIGNAL_ZOOM, x, y)));
-        }
+        Ok(b) => insert_capped(&mut s.tiles, MAX_SIGNAL_STORE, key, Arc::new(decode_signals(&b, SIGNAL_ZOOM, x, y))),
         Err(e) => {
             eprintln!("signal tile {key:?}: {e}");
-            s.failed.insert(key, Instant::now());
+            note_failed(&mut s.failed, key);
         }
     }
 }
@@ -134,7 +131,7 @@ fn signals_of(keys: &[SignalKey]) -> Option<Vec<Signal>> {
     let mut missing = false;
     for key in keys {
         match s.tiles.get(key) {
-            Some(t) => out.extend(t.iter().cloned()),
+            Some((_, t)) => out.extend(t.iter().cloned()),
             None => {
                 missing = true;
                 let recent = s.failed.get(key).is_some_and(|at| at.elapsed() < RETRY);
@@ -156,7 +153,7 @@ pub fn load_signal_tiles_for_tests(dir: &str) {
         let Some((x, y)) = name.strip_suffix(".pbf").and_then(|n| n.split_once('_')) else { continue };
         let (x, y) = (x.parse().unwrap(), y.parse().unwrap());
         let signals = decode_signals(&std::fs::read(format!("{dir}/{name}")).unwrap_or_default(), SIGNAL_ZOOM, x, y);
-        s.tiles.insert((x, y), Arc::new(signals));
+        s.tiles.insert((x, y), (Instant::now(), Arc::new(signals)));
     }
 }
 

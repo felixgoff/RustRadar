@@ -1,12 +1,11 @@
-//! JSON API: flight list, airport list, playback and search.
+//! JSON API: flight list, airport list and search.
 //!
-//! The flight list, airport list and playback responses are large and loosely
+//! The flight list and airport list responses are large and loosely
 //! structured, so they are returned as [`serde_json::Value`]. See upstream
 //! `fr24/types/json.py` for their full shape. Search results are typed.
 
 use serde::{Deserialize, Serialize};
 
-use crate::grpc::flight_id_hex;
 use crate::headers::now_s;
 
 /// Parameters to fetch metadata/history of flights for *either* a given
@@ -120,25 +119,6 @@ impl AirportListParams {
                 self.timestamp.unwrap_or_else(now_s).to_string(),
             ),
         ]
-    }
-}
-
-/// Fetch historical track playback data for a given flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlaybackParams {
-    pub flight_id: u32,
-    /// Actual time of departure (ATD) of the historic flight, Unix seconds.
-    /// Optional, but it is recommended to include it.
-    pub timestamp: Option<i64>,
-}
-
-impl PlaybackParams {
-    pub(crate) fn query_pairs(&self) -> Vec<(&'static str, String)> {
-        let mut q = vec![("flightId", flight_id_hex(self.flight_id))];
-        if let Some(ts) = self.timestamp {
-            q.push(("timestamp", ts.to_string()));
-        }
-        q
     }
 }
 

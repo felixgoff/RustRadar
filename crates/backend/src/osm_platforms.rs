@@ -55,6 +55,7 @@ fn cache_dir() -> &'static OnceLock<PathBuf> {
 
 /// Where stations' platforms are kept between runs (the app's cache directory).
 pub fn set_cache_dir(dir: PathBuf) {
+    crate::tiles::trim_at_start(dir.join("osm-platforms"));
     let _ = cache_dir().set(dir.join("osm-platforms"));
 }
 
@@ -117,11 +118,8 @@ fn from_disk(k: Key) -> Option<(Vec<Platform>, bool)> {
 
 fn to_disk(k: Key, platforms: &[Platform]) {
     let Some(path) = disk_path(k) else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     if let Ok(json) = serde_json::to_vec(platforms) {
-        let _ = std::fs::write(path, json);
+        let _ = crate::tiles::write_file(&path, &json);
     }
 }
 

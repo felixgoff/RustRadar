@@ -69,24 +69,29 @@ pub fn default_config_file() -> Option<PathBuf> {
 /// `fr24_password`, `fr24_subscription_key`, `fr24_token`), overriding them
 /// with the `[global]` section of the config file if it exists.
 pub fn get_credentials(config_file: Option<&Path>) -> Option<Credentials> {
-    let env = |k: &str| std::env::var(k).ok();
+    let text = config_file.and_then(|p| std::fs::read_to_string(p).ok());
+    credentials_from(|k| std::env::var(k).ok(), text.as_deref())
+}
+
+fn credentials_from(env: impl Fn(&str) -> Option<String>, config: Option<&str>) -> Option<Credentials> {
     let mut username = env("fr24_username");
     let mut password = env("fr24_password");
     let mut subscription_key = env("fr24_subscription_key");
     let mut token = env("fr24_token");
 
-    if let Some(text) = config_file.and_then(|p| std::fs::read_to_string(p).ok()) {
-        let global = parse_ini_section(&text, "global");
+    if let Some(text) = config {
+        let global = parse_ini_section(text, "global");
         let get = |k: &str| {
             global
                 .iter()
                 .find(|(key, _)| key == k)
                 .map(|(_, v)| v.clone())
         };
-        username = get("username");
-        password = get("password");
-        subscription_key = get("subscription_key");
-        token = get("token");
+        // a key the file leaves out keeps its environment value
+        username = get("username").or(username);
+        password = get("password").or(password);
+        subscription_key = get("subscription_key").or(subscription_key);
+        token = get("token").or(token);
     }
 
     let non_empty = |v: Option<String>| v.filter(|s| !s.is_empty());
@@ -236,6 +241,19 @@ mod tests {
                 ("password".into(), "hunter2".into()),
                 ("token".into(), "".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn config_file_keeps_env_keys_it_lacks() {
+        let env = |k: &str| (k == "fr24_password").then(|| "from-env".to_owned());
+        let creds = credentials_from(env, Some("[global]\nusername = me@example.com\n"));
+        assert_eq!(
+            creds,
+            Some(Credentials::UsernamePassword {
+                username: "me@example.com".into(),
+                password: "from-env".into(),
+            })
         );
     }
 

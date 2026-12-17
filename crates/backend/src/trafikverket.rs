@@ -1397,12 +1397,12 @@ pub fn start_operator_streams(notifier: Notifier) {
                 }
                 let (notifier, query, key) = (notifier.clone(), trains_query(&numbers), key.clone());
                 let task = crate::rt().spawn(async move {
-                    loop {
+                    reconnect(|| {
                         let still = || crate::keys::current().trafikverket == key;
                         let heard = |_: usize| STREAMS_AT.store(crate::now_ms(), Relaxed);
-                        stream_positions(&notifier, &key, &query, &label, still, heard).await;
-                        tokio::time::sleep(RECONNECT).await;
-                    }
+                        stream_positions(&notifier, &key, &query, &label, still, heard)
+                    })
+                    .await;
                 });
                 running.insert(k, (numbers, Instant::now(), task));
             }
@@ -1419,21 +1419,22 @@ async fn stream_positions(
     label: &str,
     wanted: impl Fn() -> bool,
     heard: impl Fn(usize),
-) {
-    let Ok(http) = stream_client() else { return };
+) -> Ended {
+    let Ok(http) = stream_client() else { return Ended::Quiet };
     let url = match sse_url(http, key, query).await {
         Ok(url) => url,
         Err(e) => {
             eprintln!("trafikverket: {label} stream: {e}");
-            return;
+            return if e == REFUSED { Ended::Stop } else { Ended::Quiet };
         }
     };
+    let any = std::sync::atomic::AtomicBool::new(false);
     if crate::devlog::ENABLED {
         eprintln!("[stream] {label}: open");
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u8, String)>();
     let read = async {
-        if let Err(e) = read_stream(&url, 2, &tx).await {
+        if let Err(e) = read_stream(&url, 2, &tx, &mut 0).await {
             eprintln!("trafikverket: {label} stream: {e}");
         }
     };
@@ -1455,6 +1456,7 @@ async fn stream_positions(
                         continue;
                     }
                     heard(reports.len());
+                    any.store(true, std::sync::atomic::Ordering::Relaxed);
                     if first && crate::devlog::ENABLED {
                         eprintln!("[stream] {label}: live");
                     }
@@ -1479,6 +1481,40 @@ async fn stream_positions(
         _ = read => {}
         _ = still_wanted => {}
         _ = handle => {}
+    }
+    if any.into_inner() { Ended::Heard } else { Ended::Quiet }
+}
+
+/// How a stream ended, for [`reconnect`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ended {
+    /// Events came: the next stream is opened soon.
+    Heard,
+    /// It failed or ended without an event: the next waits longer.
+    Quiet,
+    /// The key was refused, or nobody listens: no next stream (a new key starts one).
+    Stop,
+}
+
+/// The wait before opening a stream again after `quiet` streams in a row
+/// failed or ended without an event: [`RECONNECT`], doubling each time, at
+/// most [`RECONNECT_MAX`]. An outage or a dead key mustn't have every stream
+/// knocking every few seconds.
+fn backoff(quiet: u32) -> Duration {
+    RECONNECT.saturating_mul(1 << quiet.min(16)).min(RECONNECT_MAX)
+}
+
+/// Opens a stream (`open` runs one until it ends) again whenever it ends,
+/// after [`backoff`], until one ends with [`Ended::Stop`].
+async fn reconnect<F: Future<Output = Ended>>(mut open: impl FnMut() -> F) {
+    let mut quiet = 0;
+    loop {
+        match open().await {
+            Ended::Stop => return,
+            Ended::Heard => quiet = 0,
+            Ended::Quiet => quiet += 1,
+        }
+        tokio::time::sleep(backoff(quiet)).await;
     }
 }
 
@@ -1539,11 +1575,11 @@ pub fn start_view_streams(notifier: Notifier) {
             }
             let (notifier, query, stream_key) = (notifier.clone(), trains_query(&wanted), key.clone());
             let task = crate::rt().spawn(async move {
-                loop {
+                reconnect(|| {
                     let still = || crate::keys::current().trafikverket == stream_key;
-                    stream_positions(&notifier, &stream_key, &query, "view", still, |_| {}).await;
-                    tokio::time::sleep(RECONNECT).await;
-                }
+                    stream_positions(&notifier, &stream_key, &query, "view", still, |_| {})
+                })
+                .await;
             });
             running = Some((wanted, key, task));
         }
@@ -1610,6 +1646,8 @@ fn operational_numbers() -> &'static Mutex<HashMap<String, String>> {
 const STALE_REPORT_MS: i64 = 15 * 60_000;
 /// Waiting before opening a stream again after it closed or failed.
 const RECONNECT: Duration = Duration::from_secs(3);
+/// The longest wait before opening a failing stream again ([`backoff`]).
+const RECONNECT_MAX: Duration = Duration::from_secs(5 * 60);
 /// A stream quiet this long (a train standing for a long time sends nothing) is opened again.
 const STREAM_IDLE: Duration = Duration::from_secs(10 * 60);
 
@@ -1655,11 +1693,12 @@ pub fn take_events(buf: &mut String) -> Vec<String> {
     out
 }
 
-/// Reads a stream until it ends, sending each event's data on.
+/// Reads a stream until it ends, sending each event's data on and counting them in `sent`.
 async fn read_stream(
     url: &str,
     kind: u8,
     tx: &tokio::sync::mpsc::UnboundedSender<(u8, String)>,
+    sent: &mut usize,
 ) -> Result<(), String> {
     use futures_util::StreamExt;
     let response =
@@ -1681,6 +1720,7 @@ async fn read_stream(
             if tx.send((kind, data)).is_err() {
                 return Ok(());
             }
+            *sent += 1;
         }
     }
     Ok(())
@@ -1718,22 +1758,25 @@ pub async fn follow(http: reqwest::Client, key: String, id: String, channel: Fol
     // each stream, opened again whenever it closes
     let stream = |kind: u8, query: String| {
         let (http, key, tx) = (http.clone(), key.clone(), tx.clone());
-        async move {
-            loop {
-                match sse_url(&http, &key, &query).await {
+        reconnect(move || {
+            let (http, key, query, tx) = (http.clone(), key.clone(), query.clone(), tx.clone());
+            async move {
+                let ended = match sse_url(&http, &key, &query).await {
                     Ok(url) => {
-                        if let Err(e) = read_stream(&url, kind, &tx).await {
+                        let mut sent = 0;
+                        if let Err(e) = read_stream(&url, kind, &tx, &mut sent).await {
                             eprintln!("trafikverket: train stream: {e}");
                         }
+                        if sent > 0 { Ended::Heard } else { Ended::Quiet }
                     }
-                    Err(e) => eprintln!("trafikverket: train stream: {e}"),
-                }
-                if tx.is_closed() {
-                    return;
-                }
-                tokio::time::sleep(RECONNECT).await;
+                    Err(e) => {
+                        eprintln!("trafikverket: train stream: {e}");
+                        if e == REFUSED { Ended::Stop } else { Ended::Quiet }
+                    }
+                };
+                if tx.is_closed() { Ended::Stop } else { ended }
             }
-        }
+        })
     };
     let streams = futures_util::future::join(stream(0, positions), stream(1, announcements));
     let handle = async {
@@ -2607,5 +2650,12 @@ mod tests {
             .map(|s| serde_json::to_value(s).unwrap())
             .collect();
         assert_eq!(names, ["none", "invalid", "ok"]);
+    }
+
+    #[test]
+    fn backoff_doubles_to_a_cap() {
+        let secs: Vec<u64> = (0..10).map(|n| backoff(n).as_secs()).collect();
+        assert_eq!(secs, [3, 6, 12, 24, 48, 96, 192, 300, 300, 300]);
+        assert_eq!(backoff(u32::MAX), RECONNECT_MAX);
     }
 }

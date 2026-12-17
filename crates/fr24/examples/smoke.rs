@@ -10,7 +10,7 @@ use fr24::Fr24;
 use fr24::bbox::FRANCE_UIR;
 use fr24::grpc::{
     FlightDetailsParams, FlightDetailsRecord, FlightRecord, FollowFlightParams, LiveFeedParams,
-    NearbyFlightRecord, NearestFlightsParams, TopFlightRecord, TopFlightsParams,
+    NearestFlightsParams, TopFlightRecord, TopFlightsParams,
 };
 use fr24::json::{FindParams, FlightListParams, FlightListQuery};
 use futures_util::StreamExt;
@@ -50,11 +50,8 @@ async fn main() -> fr24::Result<()> {
         .await?;
     println!("\n# nearest flights (LHR): {}", nearest.flights_list.len());
     if let Some(nf) = nearest.flights_list.first() {
-        let r = NearbyFlightRecord::from(nf);
-        println!(
-            "{} {} {}m",
-            r.flight.callsign, r.flight.typecode, r.distance
-        );
+        let f = FlightRecord::from(&nf.flight.clone().unwrap_or_default());
+        println!("{} {} {}m", f.callsign, f.typecode, nf.distance);
     }
 
     let top = fr24.top_flights(&TopFlightsParams::default()).await?;

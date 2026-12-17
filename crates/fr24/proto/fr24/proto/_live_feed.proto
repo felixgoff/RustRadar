@@ -82,17 +82,3 @@ message LiveFeedResponse {
     repeated _common.Flight selected_flight_list = 3;
     uint64 server_time_ms = 4;
 }
-
-message PlaybackRequest {
-    LiveFeedRequest live_feed_request = 1;
-    int32 timestamp = 2; // Start timestamp
-    // End timestamp, should be timestamp + floor(7.5*(multiplier)) seconds
-    // 
-    // For 1x playback, it should be timestamp + 7 seconds.
-    int32 prefetch = 3;
-    optional int32 hfreq = 4; // High frequency mode, likely used to return granular data (?)
-}
-
-message PlaybackResponse {
-    LiveFeedResponse live_feed_response = 1; // NOTE: position buffer is not included in the response.
-}

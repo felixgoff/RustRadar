@@ -64,7 +64,7 @@ use crate::pick::{DepthTest, OrientedBox, PickList};
 use crate::screen::screen_angle;
 
 /// The size floor on the whole globe, px (`MIN_PX_GLOBE`).
-pub const MIN_PX_GLOBE: f64 = 8.0;
+pub const MIN_PX_GLOBE: f64 = 12.0;
 /// The size floor at city level, px (`MIN_PX_CITY`).
 pub const MIN_PX_CITY: f64 = 24.0;
 /// Up to this tilt (degrees) the view reads as a flat map, where silhouettes belong (`FLAT_PITCH`).
@@ -109,7 +109,7 @@ fn js_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
 }
 
-/// The size floor at `zoom`, px (`minPxAt`, G:339): 8 at zoom ≤ 3 rising to 24 at zoom ≥ 10.
+/// The size floor at `zoom`, px (`minPxAt`, G:339): 12 at zoom ≤ 3 rising to 24 at zoom ≥ 10.
 pub fn min_px_at(zoom: f64) -> f64 {
     MIN_PX_GLOBE + (MIN_PX_CITY - MIN_PX_GLOBE) * clamp01((zoom - 3.0) / 7.0)
 }
@@ -893,10 +893,10 @@ mod tests {
 
     #[test]
     fn the_size_floor_at_zoom_3_6_9_10_11() {
-        assert_eq!(min_px_at(1.9), 8.0);
-        assert_eq!(min_px_at(3.0), 8.0);
-        assert_close!(min_px_at(6.0), 8.0 + 16.0 * 3.0 / 7.0, 12);
-        assert_close!(min_px_at(9.0), 8.0 + 16.0 * 6.0 / 7.0, 12);
+        assert_eq!(min_px_at(1.9), 12.0);
+        assert_eq!(min_px_at(3.0), 12.0);
+        assert_close!(min_px_at(6.0), 12.0 + 12.0 * 3.0 / 7.0, 12);
+        assert_close!(min_px_at(9.0), 12.0 + 12.0 * 6.0 / 7.0, 12);
         assert_eq!(min_px_at(10.0), 24.0);
         assert_eq!(min_px_at(11.0), 24.0);
         assert_eq!(min_px_at(16.0), 24.0);
@@ -975,14 +975,14 @@ mod tests {
     #[test]
     fn screen_size_floors_and_true_size() {
         let far = Frame::new(&view(0.0, 0.0, 3.0, 0.0), [1100.0, 720.0], 1.0, true);
-        assert_eq!(far.min_px, 8.0);
+        assert_eq!(far.min_px, 12.0);
         // an A320-class at the floor; an A380 about 1.81 times it; a PA-28 at the 0.6 clamp; the
         // An-225 at the 2 clamp would need 89.4 m
-        assert_close!(far.screen_px(38.0), 8.0, 12);
-        assert_close!(far.screen_px(79.8), 8.0 * (79.8f64 / 38.0).powf(0.8), 12);
+        assert_close!(far.screen_px(38.0), 12.0, 12);
+        assert_close!(far.screen_px(79.8), 12.0 * (79.8f64 / 38.0).powf(0.8), 12);
         assert_close!(far.screen_px(79.8) / far.screen_px(38.0), 1.81, 3);
-        assert_close!(far.screen_px(10.55), 8.0 * 0.6, 12);
-        assert_close!(far.screen_px(200.0), 16.0, 12);
+        assert_close!(far.screen_px(10.55), 12.0 * 0.6, 12);
+        assert_close!(far.screen_px(200.0), 24.0, 12);
         // close in: true size, no ceiling
         let close = Frame::new(&view(59.33, 18.07, 16.0, 0.0), [1100.0, 720.0], 1.0, true);
         assert_eq!(close.min_px, 24.0);
@@ -990,7 +990,7 @@ mod tests {
         assert!(close.screen_px(38.0) > 60.0);
         // a published model's scale is 1 at true size, more below it
         assert_eq!(close.mesh_scale(38.0, 38.0), 1.0);
-        assert_close!(far.mesh_scale(38.0, 38.0), 8.0 * far.mpp / 38.0, 12);
+        assert_close!(far.mesh_scale(38.0, 38.0), 12.0 * far.mpp / 38.0, 12);
         // a built-in model of nominal size 38 m stretched for a 32.3 m aircraft (B736's 0.85)
         assert_close!(close.mesh_scale(32.3, 38.0), 0.85, 12);
     }

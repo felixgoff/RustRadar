@@ -165,9 +165,14 @@ fn vs(@location(0) positions: vec2<f32>, icon: Icon) -> Varyings {
     return out;
 }
 
+/// How many mip levels sharper than the screen's footprint the atlas is read.
+const ICON_MIP_BIAS: f32 = -0.5;
+
 @fragment
 fn fs(in: Varyings) -> @location(0) vec4<f32> {
-    let tex_color = textureSample(atlas, atlas_sampler, in.tex);
+    // icons are drawn about a tenth of their atlas size: a mip half a step sharper than the screen
+    // asks for keeps their edges crisp instead of smeared (a slight shimmer at most while moving)
+    let tex_color = textureSampleBias(atlas, atlas_sampler, in.tex, ICON_MIP_BIAS);
     let color = mix(tex_color.rgb, in.color.rgb, in.color_mode);
     let a = tex_color.a * style.opacity * in.color.a;
     if (a < style.alpha_cutoff) {

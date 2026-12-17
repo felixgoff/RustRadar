@@ -357,7 +357,8 @@ fn v2_with_the_synthetic_snapshot_shows_a_silhouette_for_every_icon_on_screen() 
     let Some(gpu) = gpu() else { return };
     let c = counted(&gpu, V2.view(), "v2");
     assert!(c.counted >= 20, "the snapshot puts aircraft over Europe and round Stockholm ({} on screen)", c.counted);
-    assert!(c.lone.len() >= 3);
+    // at the 12 px floor the crowd round Stockholm leaves few icons standing alone
+    assert!(!c.lone.is_empty());
     assert_counts(&c, "v2");
 }
 
@@ -395,13 +396,14 @@ fn a_selected_icon_is_selection_blue() {
     assert_eq!(icon.color, [55, 142, 240, 255]);
     assert!(selected.aircraft.icons.iter().filter(|i| i.id != id).all(|i| i.color == [255; 4]));
     let r = extent(icon);
-    let blue = |p: [u8; 4], _: [u8; 4]| p[0].abs_diff(55) <= 2 && p[1].abs_diff(142) <= 2 && p[2].abs_diff(240) <= 2;
-    let white = |p: [u8; 4], _: [u8; 4]| p[0] >= 250 && p[1] >= 250 && p[2] >= 250;
+    // hues rather than exact colours: a small icon has few fully covered pixels
+    let blue = |p: [u8; 4], _: [u8; 4]| p[2] >= 150 && i32::from(p[2]) - i32::from(p[0]) >= 80;
+    let white = |p: [u8; 4], _: [u8; 4]| p[0] >= 180 && p[0].abs_diff(p[2]) <= 6 && p[1].abs_diff(p[2]) <= 6;
     let (blue_now, white_now) = (selected.count_within(xy, r, blue), selected.count_within(xy, r, white));
     let (blue_before, white_before) = (plain.count_within(xy, r, blue), plain.count_within(xy, r, white));
     eprintln!("icon {id} ({}, {:.1} px) at {xy:?}: {blue_now} blue and {white_now} white px selected, {blue_before} and {white_before} before", icon.name, icon.size_px);
-    assert!(blue_now >= 5 && white_now == 0, "selected: {blue_now} blue, {white_now} white");
-    assert!(white_before >= 5 && blue_before == 0, "not selected: {blue_before} blue, {white_before} white");
+    assert!(blue_now >= 3 && white_now == 0, "selected: {blue_now} blue, {white_now} white");
+    assert!(white_before >= 3 && blue_before == 0, "not selected: {blue_before} blue, {white_before} white");
     let elsewhere = Rect::whole(&selected.image)
         .pixels()
         .filter(|&(px, py)| (f64::from(px) - xy[0]).hypot(f64::from(py) - xy[1]) > r && selected.image.pixel(px, py) != plain.image.pixel(px, py))

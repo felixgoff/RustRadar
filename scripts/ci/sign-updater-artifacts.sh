@@ -7,7 +7,7 @@
 # the deb and the rpm, as today. The dmgs get none, as today.
 #
 # Each .app.tar.gz is signed under the name tauri-bundler gave it, RustRadar.app.tar.gz, which
-# v0.3.16's .sig files name in their trusted comment (as `cargo xtask package app --sign` does), and
+# v0.3.16's .sig files name in their trusted comment, and
 # its .sig is put beside it under its asset name.
 #
 #   XTASK=target/debug/xtask scripts/ci/sign-updater-artifacts.sh DIR VERSION

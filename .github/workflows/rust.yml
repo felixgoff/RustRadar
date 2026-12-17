@@ -2,7 +2,7 @@ name: Build
 
 # The app's one workflow (docs/port; doc 07 sections 9 and 14):
 #
-# - A push to main or a v* tag publishes the release: package (every desktop package through
+# - A push to main publishes the release: package (every desktop package through
 #   `cargo xtask package`), updater (their .sig files through `cargo xtask sign` and one latest.json
 #   through `cargo xtask latest-json`), release (the GitHub release, created once), android-release
 #   and ios-release (through `cargo xtask android-release` and `ios-release`), testflight and
@@ -13,12 +13,13 @@ name: Build
 #   would carry and kept as workflow artifacts, the packages are signed with a throwaway key and
 #   latest.json is written and checked, the .deb is installed in ubuntu:22.04 and started, the
 #   AppImage started, the APK's badging read. Nothing is published: the publishing jobs run only for
-#   a push to main or a v* tag, and the signing and store secrets reach only those runs.
+#   a push to main, and the signing and store secrets reach only those runs. (No v* tag trigger:
+#   a tag would publish its files' version, which lags the releases, so an older version as
+#   "latest". The release job creates the tags.)
 
 on:
   push:
     branches: ["main", "rust-port"]
-    tags: ["v*"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
@@ -37,13 +38,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # A push to main (or a v* tag) publishes a release the installed apps update from.
-  RELEASE: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+  # A push to main publishes a release the installed apps update from.
+  RELEASE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 jobs:
   # Whether this run publishes. Outputs:
   #   native   the packages and phone release builds are made (always)
-  #   publish  they are published (a push to main or a v* tag; never rust-port)
+  #   publish  they are published (a push to main; never rust-port)
   tree:
     name: Release gate
     runs-on: ubuntu-latest
@@ -54,11 +55,8 @@ jobs:
       - id: tree
         run: |
           publish="$RELEASE"
-          # belt and braces: nothing is published from anywhere but main and v* tags
-          case "$GITHUB_REF" in
-            refs/heads/main | refs/tags/v*) ;;
-            *) publish=false ;;
-          esac
+          # belt and braces: nothing is published from anywhere but main
+          [ "$GITHUB_REF" = refs/heads/main ] || publish=false
           {
             echo "native=true"
             echo "publish=$publish"
@@ -68,26 +66,24 @@ jobs:
   # The version a release publishes, worked out once for every platform: the
   # files' version, or the next patch after the latest release if that one is
   # already out (installed apps only update to a newer version).
-  #   version  that version (scripts/release-version.sh), as today
-  #   package  the version the native packages carry: on a v* tag the files' (a tag publishes the
-  #            version it holds), else `version` (written into the files by `cargo xtask bump`)
-  #   tag      the release's tag: the pushed tag, else v<version>
+  #   version  that version (scripts/release-version.sh), as today; the packages carry it (written
+  #            into the files by `cargo xtask bump`)
+  #   tag      the release's tag: v<version>
   version:
     name: Release version
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.pick.outputs.version }}
-      package: ${{ steps.pick.outputs.package }}
       tag: ${{ steps.pick.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
       # release-version.sh reads the files' version through `cargo xtask version`
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: xtask
@@ -96,20 +92,11 @@ jobs:
         run: |
           version="$(bash scripts/release-version.sh)"
           files="$(cargo --quiet xtask version)"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            package="$files" tag="$GITHUB_REF_NAME"
-            if [ "$tag" != "v$files" ]; then
-              echo "::warning::The tag $tag is not v$files, the version its files hold: the release is $files under $tag."
-            fi
-          else
-            package="$version" tag="v$version"
-          fi
           {
             echo "version=$version"
-            echo "package=$package"
-            echo "tag=$tag"
+            echo "tag=v$version"
           } >> "$GITHUB_OUTPUT"
-          echo "Release version: $version (files say $files); the native packages: $package, tag $tag" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release version: $version (files say $files), tag v$version" >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------------------------
   # The jobs use the Rust its engineers check it with, not the newest stable: each release's clippy adds lints, and -D warnings would turn them red with no change on
@@ -144,12 +131,12 @@ jobs:
           # fails unless the driver loads and lists a device
           VK_ICD_FILENAMES="$swiftshader" vulkaninfo --summary | grep -E "deviceName|driverInfo"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
           components: clippy
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: native
@@ -220,11 +207,11 @@ jobs:
           } >> "$GITHUB_ENV"
           VK_ICD_FILENAMES="${lavapipe[0]}" vulkaninfo --summary | grep -E "deviceName|driverInfo"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: native
@@ -265,7 +252,7 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
         if: ${{ matrix.target == 'aarch64-linux-android' }}
         with:
           packages: platform-tools
@@ -276,12 +263,12 @@ jobs:
           sdkmanager "ndk;28.2.13676358"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
           targets: ${{ matrix.target }}
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: check-${{ matrix.target }}
@@ -350,7 +337,7 @@ jobs:
       run:
         shell: bash
     env:
-      VERSION: ${{ needs.version.outputs.package }}
+      VERSION: ${{ needs.version.outputs.version }}
       XTASK: target/debug/xtask${{ matrix.exe }}
       # The Windows runner has no NASM (read only for x86_64 Windows)
       AWS_LC_SYS_PREBUILT_NASM: "1"
@@ -364,12 +351,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
           targets: ${{ matrix.target }}
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: package-${{ matrix.name }}
@@ -385,8 +372,7 @@ jobs:
         run: cargo build -p xtask --locked
 
       # The release's version into the version files (nothing is committed): the next patch after
-      # the latest release on a push to main, the tag's on a tag, and on a dry run what a push to
-      # main would publish.
+      # the latest release on a push to main, and on a dry run what a push to main would publish.
       - name: Release version
         run: '"$XTASK" bump "$VERSION"'
 
@@ -416,18 +402,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      VERSION: ${{ needs.version.outputs.package }}
+      VERSION: ${{ needs.version.outputs.version }}
       TAG: ${{ needs.version.outputs.tag }}
       PUBLISH: ${{ needs.tree.outputs.publish }}
       XTASK: target/debug/xtask
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: xtask
@@ -501,7 +487,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      VERSION: ${{ needs.version.outputs.package }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -531,7 +517,7 @@ jobs:
 
   # The GitHub release, created once with every desktop package, its .sig and latest.json (doc 07
   # §14.1; tauri-action created it from whichever leg came first), after the tests and the install
-  # check. Only for a push to main or a v* tag.
+  # check. Only for a push to main.
   release:
     name: Publish the release
     needs: [tree, version, native, package, updater, linux-install]
@@ -540,15 +526,14 @@ jobs:
     permissions:
       contents: write
     env:
-      VERSION: ${{ needs.version.outputs.package }}
+      VERSION: ${{ needs.version.outputs.version }}
       TAG: ${{ needs.version.outputs.tag }}
     steps:
-      - name: Only main and v* tags publish
+      - name: Only main publishes
         run: |
-          case "$GITHUB_REF" in
-            refs/heads/main | refs/tags/v*) ;;
-            *) echo "::error::$GITHUB_REF publishes nothing"; exit 1 ;;
-          esac
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::$GITHUB_REF publishes nothing"; exit 1
+          fi
 
       - uses: actions/download-artifact@v4
         with:
@@ -594,7 +579,7 @@ jobs:
     # four LTO release builds of the app
     timeout-minutes: 180
     env:
-      VERSION: ${{ needs.version.outputs.package }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -604,7 +589,7 @@ jobs:
           java-version: "17"
           cache: gradle
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
         with:
           packages: platform-tools
 
@@ -618,12 +603,12 @@ jobs:
           sdkmanager "ndk;28.2.13676358"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: android-release
@@ -676,7 +661,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      VERSION: ${{ needs.version.outputs.package }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -705,18 +690,18 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 150
     env:
-      VERSION: ${{ needs.version.outputs.package }}
+      VERSION: ${{ needs.version.outputs.version }}
     outputs:
       signed: ${{ steps.store.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
           targets: aarch64-apple-ios
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: ios-release
@@ -738,7 +723,7 @@ jobs:
           ls -l dist
 
       # (the xtask writes the key only after the archive, keeps the secrets out of every child
-      # process, and refuses an App Store build anywhere but main and v* tags)
+      # process, and refuses an App Store build anywhere but main)
       - name: App Store build
         id: store
         if: needs.tree.outputs.publish == 'true'
@@ -766,7 +751,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     env:
-      VERSION: ${{ needs.version.outputs.package }}
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -848,7 +833,7 @@ jobs:
           java-version: "17"
           cache: gradle
 
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
         with:
           packages: platform-tools
 
@@ -857,12 +842,12 @@ jobs:
           sdkmanager "ndk;28.2.13676358"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
           targets: aarch64-linux-android
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: phone-android
@@ -899,12 +884,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: phone-ios

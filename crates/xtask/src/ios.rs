@@ -9,13 +9,13 @@
 //! ```
 //!
 //! 1. **Which build** ([`choose`]). Without `--unsigned` or `--app-store` it is today's `ios` job's
-//!    choice: on a release (a push to `main` or of a `v*` tag, today's `RELEASE`) with the four App Store
+//!    choice: on a release (a push to `main`, today's `RELEASE`) with the four App Store
 //!    Connect secrets ([`SECRETS`], by today's names) the App Store build, with only some of them a
 //!    warning naming the missing ones and an unsigned IPA (today's words), otherwise (pull requests,
 //!    `rust-port`, manual runs) the unsigned IPA. `--app-store` (testflight-refresh) insists on the App
 //!    Store build and `--upload` uploads it to TestFlight; both are refused unless `GITHUB_REF` is
-//!    `refs/heads/main` or a `refs/tags/v*` tag ([`may_publish`]), so nothing reaches App Store Connect
-//!    from `rust-port`, a pull request or a run by hand.
+//!    `refs/heads/main` ([`may_publish`]), so nothing reaches App Store Connect from `rust-port`, a tag,
+//!    a pull request or a run by hand.
 //! 2. **Version** ([`bundle_versions`]): the one the version files agree on (`cargo xtask version`, the
 //!    app crate's `CARGO_PKG_VERSION`), which `--version` must equal (run `cargo xtask bump <version>`
 //!    first, as for Android). CFBundleShortVersionString is its `x.y.z` and CFBundleVersion, the build
@@ -153,16 +153,17 @@ pub fn ipa_name(version: &str, signed: bool) -> String {
     format!("{PRODUCT}_{version}{}.ipa", if signed { "" } else { "_unsigned" })
 }
 
-/// Whether `git_ref` may reach App Store Connect: `main` and `v*` tags, as today's releases.
+/// Whether `git_ref` may reach App Store Connect: only `main`, where releases are published (a pushed
+/// tag's code never gets the key).
 pub fn may_publish(git_ref: Option<&str>) -> bool {
-    matches!(git_ref, Some(r) if r == "refs/heads/main" || r.starts_with("refs/tags/v"))
+    git_ref == Some("refs/heads/main")
 }
 
 /// What the release reads from its environment: a variable's value, `None` when unset or empty (the
 /// process's own in [`run`], a made-up one in the tests).
 type Env = dyn Fn(&str) -> Option<String>;
 
-/// Today's `RELEASE`: a push to `main` or of a `v*` tag.
+/// Today's `RELEASE`: a push to `main`.
 pub fn is_release(env: &Env) -> bool {
     env("GITHUB_EVENT_NAME").as_deref() == Some("push") && may_publish(env("GITHUB_REF").as_deref())
 }
@@ -251,7 +252,7 @@ pub fn choose(wanted: Wanted, upload: bool, env: &Env) -> Result<Build, String> 
     let git_ref = env("GITHUB_REF");
     let refused = |what: &str| {
         format!(
-            "{what} only from main or a v* tag (GITHUB_REF is {}): nothing reaches App Store Connect from another branch, \
+            "{what} only from main (GITHUB_REF is {}): nothing reaches App Store Connect from another branch, \
              a pull request or a run by hand",
             git_ref.as_deref().unwrap_or("unset")
         )
@@ -883,7 +884,7 @@ fn release(root: &Path, args: &Args, env: &Env, tools: &Tools) -> Result<Option<
             fs::copy(&exported, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
             if *upload {
                 if !may_publish(env("GITHUB_REF").as_deref()) {
-                    return Err("TestFlight uploads go out only from main or a v* tag".to_owned());
+                    return Err("TestFlight uploads go out only from main".to_owned());
                 }
                 run_command(tools.prepare(altool(&dest, credentials, keys_dir.as_deref())), "xcrun altool --upload-app")?;
                 uploaded = true;
@@ -996,11 +997,9 @@ mod tests {
     }
 
     #[test]
-    fn only_main_and_v_tags_may_publish() {
-        for yes in ["refs/heads/main", "refs/tags/v0.3.16", "refs/tags/v1.0.0"] {
-            assert!(may_publish(Some(yes)), "{yes}");
-        }
-        for no in ["refs/heads/rust-port", "refs/pull/12/merge", "refs/heads/main-old", "refs/tags/0.3.16", "refs/heads/feature/v1", "main", ""] {
+    fn only_main_may_publish() {
+        assert!(may_publish(Some("refs/heads/main")));
+        for no in ["refs/heads/rust-port", "refs/pull/12/merge", "refs/heads/main-old", "refs/tags/v0.3.16", "refs/tags/0.3.16", "refs/heads/feature/v1", "main", ""] {
             assert!(!may_publish(Some(no)), "{no}");
         }
         assert!(!may_publish(None));
@@ -1008,10 +1007,10 @@ mod tests {
 
     #[test]
     fn a_release_is_todays_release() {
-        // RELEASE: github.event_name == 'push' && (main || startsWith(ref, 'refs/tags/v'))
+        // RELEASE: github.event_name == 'push' && github.ref == 'refs/heads/main'
         let release = |event: &str, git_ref: &str| is_release(&env_of(&[("GITHUB_EVENT_NAME", event), ("GITHUB_REF", git_ref)]));
         assert!(release("push", "refs/heads/main"));
-        assert!(release("push", "refs/tags/v0.3.17"));
+        assert!(!release("push", "refs/tags/v0.3.17"));
         assert!(!release("push", "refs/heads/rust-port"));
         assert!(!release("pull_request", "refs/pull/3/merge"));
         assert!(!release("workflow_dispatch", "refs/heads/main"));
@@ -1024,8 +1023,6 @@ mod tests {
         // a release with the four secrets: the App Store build, uploaded when asked
         let build = choose(Wanted::Auto, true, &release_env("push", "refs/heads/main")).unwrap();
         assert_eq!(build, Build::AppStore { credentials: creds(), upload: true });
-        let build = choose(Wanted::Auto, true, &release_env("push", "refs/tags/v0.3.17")).unwrap();
-        assert!(matches!(build, Build::AppStore { upload: true, .. }));
         // a key already written to a file counts for APPLE_API_KEY
         let env = env_of(&[
             ("GITHUB_EVENT_NAME", "push"),
@@ -1064,7 +1061,7 @@ mod tests {
         for git_ref in ["refs/heads/rust-port", "refs/pull/3/merge", "refs/heads/other"] {
             for event in ["push", "workflow_dispatch", "schedule"] {
                 let err = choose(Wanted::AppStore, true, &release_env(event, git_ref)).unwrap_err();
-                assert!(err.contains("only from main or a v* tag") && err.contains(git_ref), "{err}");
+                assert!(err.contains("only from main") && err.contains(git_ref), "{err}");
                 assert!(choose(Wanted::AppStore, false, &release_env(event, git_ref)).is_err());
             }
         }
@@ -1810,13 +1807,13 @@ echo 'Mach-O' > "$app/RustRadar"; echo 'car' > "$app/Assets.car"; echo 'nib' > "
 
     #[cfg(unix)]
     #[test]
-    fn a_v_tag_builds_for_the_app_store_and_uploads_with_the_key_on_disk_only_after_the_rust_build() {
-        let tree = stage("tag");
+    fn a_main_push_builds_for_the_app_store_and_uploads_with_the_key_on_disk_only_after_the_rust_build() {
+        let tree = stage("main-push");
         let dir = &tree.0;
         let tools = Tools(Some(dir.join("tools")));
         let pairs = [
             ("GITHUB_EVENT_NAME", "push"),
-            ("GITHUB_REF", "refs/tags/v0.3.17"),
+            ("GITHUB_REF", "refs/heads/main"),
             ("APPLE_API_ISSUER", ISSUER),
             ("APPLE_API_KEY_ID", KEY_ID),
             ("APPLE_API_KEY", "test key contents"),
@@ -1879,7 +1876,7 @@ echo 'Mach-O' > "$app/RustRadar"; echo 'car' > "$app/Assets.car"; echo 'nib' > "
         by_hand[0] = ("GITHUB_EVENT_NAME", "workflow_dispatch");
         by_hand[1] = ("GITHUB_REF", "refs/heads/rust-port");
         let err = release(dir, &args, &staged_env(dir, &by_hand), &tools).unwrap_err();
-        assert!(err.contains("only from main or a v* tag"), "{err}");
+        assert!(err.contains("only from main"), "{err}");
         assert_eq!(staged_log(dir), "");
 
         // an export that fails: the key written for it and the options go with the failure

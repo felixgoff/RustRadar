@@ -1,14 +1,15 @@
 //! `cargo xtask package <format>...`: the desktop packages (plan stage 11, rows P5–P7; doc 07 §13).
 //!
 //! ```text
-//! cargo xtask package <deb|rpm|appimage|nsis|msi|app|dmg>... [--target TRIPLE] [--binary FILE] [--out DIR] [--sign]
+//! cargo xtask package <deb|rpm|appimage|nsis|msi|app|dmg>... [--target TRIPLE] [--binary FILE] [--out DIR]
 //! ```
 //!
 //! Builds the app's release binary (`cargo build --release --locked -p rustradar`; `--binary` packs one
 //! built before instead), then for each format: copies it as `rustradar`, writes the format's installer kind
 //! into the copy (below), packs the copy with the format's tool, and moves the package to `--out`
-//! (default `<target dir>/package`) under the name today's release gives it. `--sign` then signs each
-//! package as `cargo xtask sign` does, with `TAURI_SIGNING_PRIVATE_KEY` and its password: today's
+//! (default `<target dir>/package`) under the name today's release gives it. Unsigned: the updater's
+//! `.sig` files are made apart, by `cargo xtask sign` (scripts/ci/sign-updater-artifacts.sh), so the
+//! signing key never sits in the environment of this build's dependency build scripts. Today's
 //! release has a `.sig` beside each Linux package, and its `latest.json` points `linux-x86_64` and
 //! `linux-x86_64-appimage` at the AppImage, `linux-x86_64-deb` and `linux-x86_64-rpm` at the others
 //! (`cargo xtask latest-json` reads these names back).
@@ -94,8 +95,9 @@
 //! The updater's archive is `RustRadar.app` in a `.tar.gz` as tauri-bundler 2.10.1's `create_tar` makes
 //! it ([`app_archive`]: the tar crate's `append_dir_all` under the bundle's own name, symlinks kept,
 //! flate2's default gzip), which the old Tauri updater and the app's (P3) unpack with the top folder
-//! dropped. With `--sign` it is signed as `RustRadar.app.tar.gz`, the name tauri-bundler gave it and
-//! v0.3.16's `.sig` files name in their trusted comment, then moved to its asset name with its `.sig`.
+//! dropped, then moved to its asset name (scripts/ci/sign-updater-artifacts.sh signs it under
+//! `RustRadar.app.tar.gz`, the name tauri-bundler gave it and v0.3.16's `.sig` files name in their
+//! trusted comment).
 //! The disk image is made on macOS only (`hdiutil`, and the Finder through `osascript` for its layout):
 //! tauri-bundler's script and AppleScript, byte for byte, with tauri-bundler's arguments for today's
 //! configuration ([`dmg_args`]: `Packager.toml`'s `[dmg]` layout, the volume named after the product
@@ -105,7 +107,6 @@
 //! dmg is not used: it makes its own unsealed `.app` and passes `--skip-jenkins` on CI.
 
 use crate::bump;
-use crate::sign;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::fs;
@@ -826,10 +827,9 @@ pub struct Args {
     pub target: Option<String>,
     pub binary: Option<PathBuf>,
     pub out: Option<PathBuf>,
-    pub sign: bool,
 }
 
-pub const USAGE: &str = "usage: cargo xtask package <deb|rpm|appimage|nsis|msi|app|dmg>... [--target TRIPLE] [--binary FILE] [--out DIR] [--sign]";
+pub const USAGE: &str = "usage: cargo xtask package <deb|rpm|appimage|nsis|msi|app|dmg>... [--target TRIPLE] [--binary FILE] [--out DIR]";
 
 pub fn parse(args: &[String]) -> Result<Args, String> {
     let mut parsed = Args::default();
@@ -840,7 +840,6 @@ pub fn parse(args: &[String]) -> Result<Args, String> {
             "--target" => parsed.target = Some(value("--target")?),
             "--binary" => parsed.binary = Some(PathBuf::from(value("--binary")?)),
             "--out" => parsed.out = Some(PathBuf::from(value("--out")?)),
-            "--sign" => parsed.sign = true,
             name => {
                 let format = Format::parse(name).ok_or_else(|| format!("no package format `{name}`\n{USAGE}"))?;
                 if !parsed.formats.contains(&format) {
@@ -1027,13 +1026,8 @@ fn pack(root: &Path, work: &Path, format: Format, binary: &[u8], version: &str, 
                 let sealed = sign_app(&app)?;
                 check_app_bundle(&app, &plist, sealed)?;
                 if format == Format::App {
-                    // named and signed as tauri-bundler named it (the .sig's trusted comment says
-                    // RustRadar.app.tar.gz, as v0.3.16's), moved to the asset's name with its .sig below
-                    let archive = out_dir.join(format!("{product}.app.tar.gz"));
-                    app_archive(&app, &archive)?;
-                    if args.sign {
-                        sign::run(&[archive.display().to_string()])?;
-                    }
+                    // named as tauri-bundler named it, moved to the asset's name below
+                    app_archive(&app, &out_dir.join(format!("{product}.app.tar.gz")))?;
                 } else {
                     let icns = config["icons"]
                         .as_array()
@@ -1065,11 +1059,6 @@ fn pack(root: &Path, work: &Path, format: Format, binary: &[u8], version: &str, 
     let made = the_output(&out_dir, format.extension())?;
     let to = out.join(&name);
     move_file(&made, &to)?;
-    // the .app.tar.gz's signature, made before the move
-    let sig = PathBuf::from(format!("{}.sig", made.display()));
-    if sig.is_file() {
-        move_file(&sig, &out.join(format!("{name}.sig")))?;
-    }
     let _ = fs::remove_dir_all(work);
     Ok(to)
 }
@@ -1110,21 +1099,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let out = args.out.clone().unwrap_or_else(|| target_dir.join("package"));
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
 
-    let mut made = Vec::new();
     for format in &args.formats {
         let work = target_dir.join("package-work").join(format.name());
         let package = pack(&root, &work, *format, &bytes, &version, &args, &out)?;
         println!("packed {}", package.display());
-        // the .app.tar.gz was signed as it was packed, under tauri-bundler's name; the dmg has no .sig
-        // (as today)
-        if !format.macos() {
-            made.push(package.display().to_string());
-        }
     }
     let _ = fs::remove_dir(target_dir.join("package-work"));
-    if args.sign && !made.is_empty() {
-        sign::run(&made)?;
-    }
     Ok(())
 }
 
@@ -1208,14 +1188,14 @@ mod tests {
     #[test]
     fn the_command_line() {
         let args = |a: &[&str]| parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        let parsed = args(&["deb", "rpm", "appimage", "deb", "--target", "x86_64-unknown-linux-gnu", "--out", "dist", "--sign"]).unwrap();
+        let parsed = args(&["deb", "rpm", "appimage", "deb", "--target", "x86_64-unknown-linux-gnu", "--out", "dist"]).unwrap();
         assert_eq!(parsed.formats, Format::LINUX);
         assert_eq!(parsed.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
         assert_eq!(parsed.out, Some(PathBuf::from("dist")));
-        assert!(parsed.sign && parsed.binary.is_none());
+        assert!(parsed.binary.is_none());
         assert_eq!(args(&["rpm", "--binary", "target/release/rustradar"]).unwrap().binary, Some(PathBuf::from("target/release/rustradar")));
         assert!(args(&[]).unwrap_err().starts_with("usage"));
-        assert!(args(&["--sign"]).unwrap_err().starts_with("usage"));
+        assert!(args(&["deb", "--sign"]).unwrap_err().contains("no package format `--sign`"));
         assert!(args(&["snap"]).unwrap_err().contains("no package format `snap`"));
         assert!(args(&["deb", "--target"]).unwrap_err().contains("--target needs a value"));
     }
@@ -2055,7 +2035,6 @@ mod tests {
         let version = bump::current().unwrap();
         let archive = out.join(Format::App.asset_name(&version, arch).unwrap());
         assert!(archive.is_file(), "{}", archive.display());
-        assert!(!out.join(format!("{}.sig", archive.file_name().unwrap().to_str().unwrap())).exists(), "no --sign, no .sig");
         let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&archive).unwrap()));
         tar.unpack(dir.join("unpacked")).unwrap();
         let app = dir.join("unpacked/RustRadar.app");

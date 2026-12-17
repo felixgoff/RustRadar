@@ -6,8 +6,7 @@ name: TestFlight refresh
 # so testers always have one that works. Run it by hand to upload one now.
 #
 # The latest release is built with `cargo xtask ios-release` (doc 07 §9.4,
-# §14.2). A tag of the Tauri app (src-tauri/tauri.conf.json) is skipped: its
-# tooling is gone, and the next release replaces it.
+# §14.2).
 
 on:
   schedule:
@@ -32,22 +31,22 @@ env:
 jobs:
   check:
     name: Newest build's age
-    # Only from main (the schedule's branch) or a v* tag, as rust.yml publishes: a run by hand from
-    # another branch (rust-port) would hand the App Store Connect key to that branch's code and
-    # upload to TestFlight. `upload` follows this job through `needs`.
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    # Only from main (the schedule's branch), as rust.yml publishes: a run by hand from another
+    # branch or a tag would hand the App Store Connect key to that ref's code and upload to
+    # TestFlight. `upload` follows this job through `needs`.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       due: ${{ steps.due.outputs.due }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
 
       # the release workflow's cache of xtask (rust.yml, job `version`)
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: xtask
@@ -90,64 +89,51 @@ jobs:
   upload:
     name: Upload a new build
     needs: check
-    if: needs.check.outputs.due == 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    if: needs.check.outputs.due == 'true' && github.ref == 'refs/heads/main'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      # TREE: native, or tauri for a tag of the Tauri app (skipped)
       - name: The latest release
         run: |
           tag="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)"
           [ -n "$tag" ] || { echo "::error::no release tag to build"; exit 1; }
           git checkout --quiet "$tag"
-          tree=native
-          if [ -f src-tauri/tauri.conf.json ]; then
-            tree=tauri
-            echo "::warning::$tag is a Tauri release; nothing to rebuild until the next release"
-          fi
           {
             echo "TAG=$tag"
-            echo "TREE=$tree"
             echo "BUILD_NUMBER=$(date -u +%Y%m%d%H)"
           } >> "$GITHUB_ENV"
-          echo "Building $tag ($tree app)" >> "$GITHUB_STEP_SUMMARY"
+          echo "Building $tag" >> "$GITHUB_STEP_SUMMARY"
 
       # rust.yml's ios-release job, with the build number
 
-      - uses: dtolnay/rust-toolchain@master
-        if: env.TREE == 'native'
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
           targets: aarch64-apple-ios
 
-      - uses: swatinem/rust-cache@v2
-        if: env.TREE == 'native'
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
           key: ios-release
 
       - name: xcodegen
-        if: env.TREE == 'native'
         run: brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
 
       # built in a step without the secrets: its dependencies' build scripts are third-party code
       - name: xtask
-        if: env.TREE == 'native'
         run: cargo build -p xtask --locked
 
       # the release's version, as rust.yml writes it before the release build (a main push's
       # release carries a version its files do not), and the build number of its own
       - name: Version
-        if: env.TREE == 'native'
         run: target/debug/xtask bump "${TAG#v}"
 
       # the App Store build and its upload (the xtask writes the key only after the archive and
       # removes it at the end)
       - name: Build for the App Store and upload to TestFlight
-        if: env.TREE == 'native'
         env:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}

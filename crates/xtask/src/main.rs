@@ -26,7 +26,7 @@ release (run by CI):
   bump [patch|minor|major|x.y.z|--check]   show, change or check the app's version
   version        print the app's version
   latest-json    write the updater manifest for a folder of signed artifacts
-  package        build and pack the desktop packages (deb, rpm, appimage), --sign to sign them
+  package        build and pack the desktop packages (deb, rpm, appimage), unsigned
   sign           sign updater artifacts (TAURI_SIGNING_PRIVATE_KEY, ..._PASSWORD)
   testflight-age days since the newest TestFlight build (APPLE_API_*)
   android-release  build, check and name the release APK (ANDROID_KEYSTORE, ..._PASSWORD, ANDROID_KEY_ALIAS)

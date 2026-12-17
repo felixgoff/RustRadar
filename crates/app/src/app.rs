@@ -263,7 +263,9 @@ impl Engine {
 
         // 4 scene: on its interval, or now when something changed
         let view = self.state.controller.view();
-        let locked = self.state.locked_steady(local_ms);
+        // every frame close in while the camera follows a vehicle or an aircraft drawn moves
+        // visibly between refreshes: smooth motion
+        let locked = self.state.locked_steady(local_ms) || self.scene.aircraft.moving();
         let built_for = (scale_factor, self.state.basemap());
         if wants.scene || self.built_for != Some(built_for) {
             self.pacer.force();
@@ -324,7 +326,7 @@ impl Engine {
 
         // 7 schedule
         let view = self.state.controller.view();
-        let locked = self.state.locked_steady(local_ms);
+        let locked = self.state.locked_steady(local_ms) || self.scene.aircraft.moving();
         let mut at_ms = self.pacer.next_due_ms(view.zoom, locked);
         if let Some(t) = wants.wake_at {
             at_ms = at_ms.min(t);

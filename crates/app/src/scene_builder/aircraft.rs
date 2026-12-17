@@ -27,6 +27,8 @@
 //! The result is [`Aircraft::latest`], handed to the aircraft layers as `SceneInput`'s
 //! `aircraft.scene` (`rustradar_map::layers::aircraft::Input`, item A4).
 
+use std::collections::HashMap;
+
 use rustradar_core::settings::shown_kinds;
 use rustradar_map::SceneInput;
 use rustradar_map::layers::aircraft::assets;
@@ -43,7 +45,16 @@ pub struct Aircraft {
     pub latest: AircraftScene,
     /// The aircraft labels' set across refreshes (item A7).
     labels: Labeller,
+    /// The feed clock of the latest refresh and where each aircraft drawn then was (lon, lat).
+    drawn_at: (f64, HashMap<u32, [f64; 2]>),
+    /// Some aircraft drawn moves visibly between two refreshes on the interval: refresh every frame.
+    moving: bool,
 }
+
+/// How far an aircraft may move on the screen between two refreshes before its steps show, px.
+const SMOOTH_STEP_PX: f64 = 0.5;
+/// Metres per degree of latitude.
+const M_PER_DEG: f64 = 111_320.0;
 
 impl Aircraft {
     /// What the drawing reads of the state and of the scene being built.
@@ -77,6 +88,7 @@ impl Aircraft {
             |f| motion.pose(f, feed_now),
             |f| liveries.for_flight(f, reference, local_now),
         );
+        self.track_motion(inputs.view.zoom, feed_now);
         // the taxiway networks of the airports aircraft are on the ground at, close in (A11)
         taxiways.taxiways_for(&self.latest.taxi_wanted, motion, local_now);
         // what the aircraft layers draw until the next refresh
@@ -84,6 +96,37 @@ impl Aircraft {
         // their labels (A7), laid out again only when the feed, the height line or the aircraft
         // labelled change
         scene.aircraft.labels = self.labels.build(&self.latest, inputs.labelling, aircraft.generation(), |row| shown.get(row), label_scale);
+    }
+
+    /// Whether some aircraft drawn moves visibly between refreshes on the interval, so the scene
+    /// should be refreshed every frame for smooth motion (as when the camera follows one).
+    pub fn moving(&self) -> bool {
+        self.moving
+    }
+
+    /// Works out [`Self::moving`] from how far the aircraft drawn moved since the last refresh.
+    /// Zoomed out (7 and below) their motion is invisible and nothing is tracked.
+    fn track_motion(&mut self, zoom: f64, feed_now: f64) {
+        let (then, before) = &mut self.drawn_at;
+        let elapsed = feed_now - *then;
+        let interval = super::refresh_interval_ms(zoom, false);
+        let mpp = self.latest.frame.mpp;
+        let mut fastest = 0.0f64; // px per ms
+        let mut now = HashMap::with_capacity(before.len());
+        if zoom > 7.0 && mpp > 0.0 {
+            let icons = self.latest.icons.iter().map(|i| (i.id, i.position));
+            let meshes = self.latest.groups.iter().flat_map(|g| g.instances.iter().map(|m| (m.id, m.position)));
+            for (id, [lon, lat, _]) in icons.chain(meshes) {
+                if let (Some(&[lon0, lat0]), true) = (before.get(&id), elapsed > 0.0) {
+                    let dx = (lon - lon0) * M_PER_DEG * lat.to_radians().cos();
+                    let dy = (lat - lat0) * M_PER_DEG;
+                    fastest = fastest.max(dx.hypot(dy) / mpp / elapsed);
+                }
+                now.insert(id, [lon, lat]);
+            }
+        }
+        self.moving = fastest * interval >= SMOOTH_STEP_PX;
+        self.drawn_at = (feed_now, now);
     }
 }
 
@@ -94,7 +137,8 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     use rustradar_core::model::{BoundingBox, LiveSnapshot, SessionInfo, TopFlight};
-    use rustradar_scene::aircraft::GroupModel;
+    use rustradar_scene::aircraft::{GroupModel, ICON_FILL};
+    use rustradar_scene::aircraft_models::{ModelKind, model_size};
     use rustradar_scene::camera::ViewState;
     use serde_json::Value;
 
@@ -151,6 +195,32 @@ mod tests {
         let mut builder = SceneBuilder::default();
         builder.build(&mut state, clocks, 1.0);
         std::mem::take(&mut builder.aircraft.latest)
+    }
+
+    /// Whether the aircraft at `at` move visibly between refreshes, from two refreshes 50 ms
+    /// apart on the feed clock, as the pacer reads it after the second.
+    fn moving_at((latitude, longitude, zoom, pitch, bearing): At) -> bool {
+        let view = ViewState { longitude, latitude, zoom, bearing, pitch, position: None };
+        let mut state = AppState::new(Startup::default(), None, None, None, view, [1100.0, 720.0]);
+        state.aircraft = aircraft::Aircraft::with_feeds(Some(Box::new(Synthetic(fixtures::synthetic_snapshot(NOW_MS)))));
+        state.poll(NOW_MS);
+        let mut builder = SceneBuilder::default();
+        let clocks = state.clocks(NOW_MS);
+        builder.build(&mut state, clocks, 1.0);
+        assert!(!builder.aircraft.moving(), "one refresh shows no motion yet");
+        let clocks = state.clocks(NOW_MS + 50.0);
+        builder.build(&mut state, clocks, 1.0);
+        builder.aircraft.moving()
+    }
+
+    #[test]
+    fn close_in_moving_aircraft_ask_for_every_frame() {
+        // Arlanda at zoom 13.5: the arrival overhead moves pixels per refresh on the interval
+        assert!(moving_at(V4));
+        // zoom 9 over Stockholm: airliners move a tenth of a pixel or so per 50 ms
+        assert!(!moving_at(V3));
+        // zoomed out nothing is tracked
+        assert!(!moving_at(V1));
     }
 
     /// `(group id, instances, gear)` of each mesh group, in order.
@@ -251,8 +321,15 @@ mod tests {
                 let what = format!("{name} icon {}", icon.id);
                 assert_eq!(u64::from(icon.id), want["id"].as_u64().unwrap(), "{what}");
                 assert_eq!(icon.name, want["name"].as_str().unwrap(), "{what}");
-                close(icon.size_px, &want["size"], 1e-12, &what);
-                close(icon.outline_size_px, &want["outline"], 1e-12, &what);
+                // today's floor was 8 px zoomed out (rising to 24 at zoom 10); ours is 12: the
+                // record is checked under its floor, our size under ours
+                let ratio = (icon.size_m / model_size(ModelKind::Narrow)).powf(0.8).clamp(0.6, 2.0);
+                let size = |floor: f64| ICON_FILL * (floor * ratio).max(icon.size_m / f.mpp);
+                let todays_floor = 8.0 + 16.0 * ((at("zoom") - 3.0) / 7.0).clamp(0.0, 1.0);
+                close(size(todays_floor), &want["size"], 1e-12, &what);
+                let outline_scale = want["outline"].as_f64().unwrap() / want["size"].as_f64().unwrap();
+                assert!((icon.size_px - size(f.min_px)).abs() <= 1e-9, "{what}: {} against {}", icon.size_px, size(f.min_px));
+                assert!((icon.outline_size_px - icon.size_px * outline_scale).abs() <= 1e-9, "{what} outline");
                 close(icon.angle, &want["angle"], 1e-9, &what);
             }
 
@@ -262,7 +339,10 @@ mod tests {
                 let what = format!("{name} {}", g.id());
                 assert_eq!(g.instances.iter().map(|m| m.id).collect::<Vec<_>>(), ids(&want["ids"]), "{what}");
                 for (m, z) in g.instances.iter().zip(want["z"].as_array().unwrap()) {
-                    close(m.position[2], z, 1e-9, &format!("{what} {} height", m.id));
+                    // raised onto its wheels at its drawn size, which the 12 px floor (today's 8)
+                    // makes a little bigger far out: less extra lift than half its size
+                    let today = z.as_f64().unwrap();
+                    assert!((m.position[2] - today).abs() <= m.size_m / 2.0, "{what} {} height: {} against today's {today}", m.id, m.position[2]);
                 }
                 assert_eq!(g.gear.iter().map(|gear| g.instances[gear.instance].id).collect::<Vec<_>>(), ids(&want["gear"]), "{what} gear");
             }
@@ -271,7 +351,9 @@ mod tests {
             assert_eq!(scene.labelled.iter().map(|l| l.id).collect::<Vec<_>>(), labelled.iter().map(|l| l["id"].as_u64().unwrap() as u32).collect::<Vec<_>>(), "{name}: labelled");
             for (l, want) in scene.labelled.iter().zip(labelled) {
                 let what = format!("{name} label {}", l.id);
-                close(l.position[2], &want["z"], 1e-9, &what);
+                // above the aircraft at its drawn size (see the heights above)
+                let today = want["z"].as_f64().unwrap();
+                assert!((l.position[2] - today).abs() <= l.size_m / 2.0, "{what}: {} against today's {today}", l.position[2]);
                 close(l.size_m, &want["size"], 1e-12, &what);
             }
             assert_eq!(scene.taxi_wanted.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids(&r["taxi"]), "{name}: taxiways");

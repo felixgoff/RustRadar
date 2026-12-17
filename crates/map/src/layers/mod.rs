@@ -19,6 +19,7 @@
 //! | [`imagery::Imagery`] | 3a `imagery` | B6 |
 //! | [`ground::land::GroundLand`] | 3 `ground-land` (realistic) | R1 |
 //! | [`ground::Ground`] | 3c–3f realistic land, land cover, city ground or ground, rail ground | R1–R3, R8–R10 |
+//! | [`airport_paint::AirportPaint`] | the realistic runways' and taxiways' paint, over the ground | — |
 //! | [`ground::rails::GroundRails`] | 3f `ground-rails-*`, `ground-platforms` (realistic) | R9 |
 //! | [`earth::Land`] | 3i `land` | E5 |
 //! | [`hillshade::Hillshade`] | 3b, 3g, 3j shaded relief | R12 |
@@ -65,6 +66,7 @@
 //! scene refresh, G:2723) and hands it to its mesh pipelines with [`PrepareCx::set_lights`].
 
 pub mod aircraft;
+pub mod airport_paint;
 pub mod blocks;
 pub mod building_shadows;
 pub mod buildings;
@@ -359,6 +361,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(ground::land::GroundLand::new(init)),
         Box::new(ground::landcover::GroundLandCover::new(init)),
         Box::new(ground::Ground::new(init)),
+        Box::new(airport_paint::AirportPaint::new(init)),
         Box::new(ground::rails::GroundRails::new(init)),
         Box::new(earth::Land::new(init)),
         Box::new(hillshade::Hillshade::new(init)),

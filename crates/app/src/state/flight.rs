@@ -84,7 +84,7 @@ use std::sync::{Arc, OnceLock};
 
 use rustradar_backend::{Backend, FollowEvent, Following, adsblol};
 use rustradar_core::adsb::{FlightKey, match_adsb};
-use rustradar_core::model::{AdsbAircraft, AdsbSnapshot, FlightDetails, LiveFlight, OpenSkyPoint, ReferenceData, Runway, f32_as_js};
+use rustradar_core::model::{AdsbAircraft, AdsbSnapshot, Airport, FlightDetails, LiveFlight, OpenSkyPoint, ReferenceData, Runway, f32_as_js};
 use rustradar_core::motion::aircraft::{Measured, Motion};
 use rustradar_core::reference::{Reference, Runways};
 use rustradar_core::routes::{Route, merge_trail, route_for};
@@ -990,20 +990,39 @@ impl Flight {
                 route_for(selected, self.merged.as_ref(), aircraft.flights(), reference, &mut self.runways, now as i64)
             });
             self.route_for = route_key;
-            for code in self.runways.take_wanted() {
-                match &mut self.source {
-                    Source::On(feeds) => {
-                        let request = feeds.airport_runways(vec![code.clone()]);
-                        self.runway_requests.push((code, request));
-                    }
-                    // outside Tauri no runways are known
-                    Source::Auto | Source::Off => {
-                        self.runways.settled(&code, Some(&HashMap::new()), now as i64);
-                        self.runways_version += 1;
-                    }
+            self.ask_runways(now);
+        }
+    }
+
+    /// Asks for the runways [`Runways::get`] queued.
+    fn ask_runways(&mut self, now: f64) {
+        for code in self.runways.take_wanted() {
+            match &mut self.source {
+                Source::On(feeds) => {
+                    let request = feeds.airport_runways(vec![code.clone()]);
+                    self.runway_requests.push((code, request));
+                }
+                // outside Tauri no runways are known
+                Source::Auto | Source::Off => {
+                    self.runways.settled(&code, Some(&HashMap::new()), now as i64);
+                    self.runways_version += 1;
                 }
             }
         }
+    }
+
+    /// The runways of `airport` for the realistic map's paint: `None` until they have loaded (they
+    /// are asked for, as the route asks; their arrival refreshes the scene). Nothing is asked
+    /// before the first poll has chosen the feeds.
+    pub fn field_runways(&mut self, airport: &Airport, now: f64) -> Option<&[Runway]> {
+        if matches!(self.source, Source::Auto) {
+            return None;
+        }
+        if self.runways.get(Some(airport), now as i64).is_none() {
+            self.ask_runways(now);
+            return None;
+        }
+        self.runways.get(Some(airport), now as i64)
     }
 }
 

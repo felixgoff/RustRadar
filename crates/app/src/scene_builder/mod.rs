@@ -15,8 +15,10 @@
 //! | [`ships`] | ship icons, models, the selection | H2, H4 |
 //! | [`radar`] | the weather radar | W5 |
 //! | [`realistic`] | the realistic map's ground, buildings, trees, sky | stage 8 |
+//! | [`airfields`] | the realistic map's painted runways and taxiways | — |
 
 pub mod aircraft;
+pub mod airfields;
 pub mod base;
 pub mod flight;
 pub mod radar;
@@ -88,6 +90,7 @@ pub struct SceneBuilder {
     pub ships: ships::Ships,
     pub radar: radar::Radar,
     pub realistic: realistic::Realistic,
+    pub airfields: airfields::Airfields,
     /// The ship hovered in the ships list as last handed to [`ships::Ships::hovered`] (U15).
     ship_list_hover: Option<u32>,
 }
@@ -105,6 +108,7 @@ impl SceneBuilder {
         // layer works out from the view and the basemap whether it draws
         scene.earth = earth::Input::SHOWN;
         self.realistic.build(state, &mut scene);
+        self.airfields.build(state, &mut scene);
         self.base.build(state, &mut scene);
         // the rail map (T4; G:2679) on every basemap, coloured by speed unless it shows the blocks
         let settings = &state.persisted.settings;

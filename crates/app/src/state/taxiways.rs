@@ -152,6 +152,8 @@ pub struct Taxiways {
     pending: Vec<(String, Answer<LinesAnswer>)>,
     /// When each airport was last asked for (local ms, `triedAt`).
     tried_at: HashMap<String, f64>,
+    /// The loaded networks' lines, for the realistic map's paint.
+    lines: HashMap<String, Arc<Vec<TaxiLine>>>,
 }
 
 impl Default for Taxiways {
@@ -178,7 +180,7 @@ impl std::fmt::Debug for Taxiways {
 
 impl Taxiways {
     fn with(source: Source) -> Self {
-        Taxiways { source, loaded: Vec::new(), pending: Vec::new(), tried_at: HashMap::new() }
+        Taxiways { source, loaded: Vec::new(), pending: Vec::new(), tried_at: HashMap::new(), lines: HashMap::new() }
     }
 
     /// The networks from `source` instead of the fixture folder or the backend; `None`: from
@@ -246,6 +248,7 @@ impl Taxiways {
             match result {
                 Ok(lines) if !lines.is_empty() => {
                     cx.motion.set_taxiways(&code, Some(&lines));
+                    self.lines.insert(code.clone(), lines);
                     self.set_loaded(code, now);
                     self.evict(cx.motion);
                     changed = true;
@@ -281,6 +284,7 @@ impl Taxiways {
             }
             let Some(i) = oldest else { return };
             let (code, _) = self.loaded.remove(i);
+            self.lines.remove(&code);
             motion.set_taxiways(&code, None);
         }
     }
@@ -288,6 +292,11 @@ impl Taxiways {
     /// The loaded networks' ICAO codes, in the order they loaded.
     pub fn loaded(&self) -> impl Iterator<Item = &str> + '_ {
         self.loaded.iter().map(|(code, _)| code.as_str())
+    }
+
+    /// The loaded network of `code` (trimmed, upper case).
+    pub fn lines(&self, code: &str) -> Option<&Arc<Vec<TaxiLine>>> {
+        self.lines.get(code)
     }
 
     /// Whether the network of `code` (trimmed, upper case) is loaded.

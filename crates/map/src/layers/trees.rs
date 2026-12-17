@@ -22,7 +22,8 @@
 //!   too) and its canopy heights ([`CANOPY`], `backend::canopy`); and the towns' registered trees
 //!   in it (`assets/street-trees`, embedded). Each of those may be missing (an answer of nothing or
 //!   a failure), and the tile is planted without it; a tile whose own bytes can't be had (a
-//!   failure, or nothing there) is failed and asked again only once it is forgotten. At
+//!   failure, or nothing there) is failed and asked again once it is wanted
+//!   [`RETRY_FAILED_AFTER`] after failing (or once forgotten). At
 //!   most [`MAX_LOADING`] tiles load at once (a tile left out waits for a later frame); past
 //!   [`MAX_CACHED`] tiles the ones used longest ago are forgotten. The planting runs on the worker
 //!   pool.
@@ -62,6 +63,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use rustradar_core::geo::Basemap;
@@ -93,6 +95,7 @@ use crate::pipelines::{Desc, build};
 use crate::shaders;
 use crate::state::DrawState;
 use crate::textures::Sampling;
+use crate::tiles::RETRY_FAILED_AFTER;
 
 /// `shaders/tree.wgsl`.
 pub const SHADER: &str = include_str!("../shaders/tree.wgsl");
@@ -429,7 +432,8 @@ impl Loading {
 enum TileState {
     Loading(Box<Loading>),
     Planted(Arc<Planted>),
-    Failed,
+    /// Since when.
+    Failed(Instant),
 }
 
 struct Entry {
@@ -447,12 +451,19 @@ pub struct Around {
 }
 
 /// The planted tiles (`tree-layer.ts`'s `cache` and `loading`): see the module docs. No GPU.
-#[derive(Default)]
 pub struct TreeTiles {
     cache: HashMap<TileIndex, Entry>,
     loading: usize,
     frame: u64,
     seq: u64,
+    /// How long after failing a wanted tile is asked again ([`RETRY_FAILED_AFTER`]).
+    retry_after: Duration,
+}
+
+impl Default for TreeTiles {
+    fn default() -> Self {
+        TreeTiles { cache: HashMap::new(), loading: 0, frame: 0, seq: 0, retry_after: RETRY_FAILED_AFTER }
+    }
 }
 
 impl TreeTiles {
@@ -471,7 +482,7 @@ impl TreeTiles {
                 Ok(planted) => TileState::Planted(Arc::new(planted)),
                 Err(e) => {
                     log::debug!("trees {tile:?}: {e}");
-                    TileState::Failed
+                    TileState::Failed(Instant::now())
                 }
             };
             self.loading -= 1;
@@ -488,6 +499,12 @@ impl TreeTiles {
         self.frame += 1;
         let mut around = Around::default();
         for t in tiles {
+            // a failure a while ago (a network drop, a paused host): ask again
+            if let Some(Entry { state: TileState::Failed(at), .. }) = self.cache.get(&t.tile)
+                && at.elapsed() >= self.retry_after
+            {
+                self.cache.remove(&t.tile);
+            }
             if !self.cache.contains_key(&t.tile) {
                 if self.loading >= MAX_LOADING {
                     around.waiting = true;
@@ -505,7 +522,7 @@ impl TreeTiles {
                     }
                     Some(Err(_)) => {
                         self.loading -= 1;
-                        TileState::Failed
+                        TileState::Failed(Instant::now())
                     }
                 };
                 self.cache.insert(t.tile, Entry { used: 0, seq: self.seq, state });
@@ -515,7 +532,7 @@ impl TreeTiles {
             match &entry.state {
                 TileState::Loading(_) => around.waiting = true,
                 TileState::Planted(planted) => around.planted.push((t.tile, Arc::clone(planted))),
-                TileState::Failed => {}
+                TileState::Failed(_) => {}
             }
         }
         // forget the tiles used longest ago
@@ -540,9 +557,9 @@ impl TreeTiles {
         }
     }
 
-    /// Whether a tile failed (asked again only once it is forgotten).
+    /// Whether a tile failed (asked again [`RETRY_FAILED_AFTER`] later, or once forgotten).
     pub fn failed(&self, tile: TileIndex) -> bool {
-        matches!(self.cache.get(&tile).map(|e| &e.state), Some(TileState::Failed))
+        matches!(self.cache.get(&tile).map(|e| &e.state), Some(TileState::Failed(_)))
     }
 
     /// The tiles kept (loading, planted or failed).
@@ -1346,7 +1363,7 @@ mod tests {
     /// `treeLayers`' tile runtime: at most four tiles load at once (the rest wait for a later
     /// frame), each asking for its tile (Streets GL's at 16, OpenFreeMap's at 14), its land cover
     /// and its canopy, planted once all three have answered (the land cover and the canopy may
-    /// have nothing); a tile that can't be had fails and is not asked again while it is kept.
+    /// have nothing); a tile that can't be had fails and is asked again only after the retry delay.
     #[test]
     fn four_tiles_load_at_once_each_asking_for_its_ground() {
         let pool = Pool::new(2);
@@ -1376,6 +1393,14 @@ mod tests {
         let asked = held.waiting();
         assert!(asked.iter().all(|(_, t)| tiles[4..8].iter().any(|a| a.tile == *t)), "{asked:?}");
         assert_eq!(set.loading(), 4);
+        // ... until the retry delay has passed: then it is asked again
+        held.answer(|_, _| Ok(None));
+        settle(&held, &pool, &mut set, &tiles[4..8], true, MIDSUMMER);
+        set.retry_after = Duration::from_millis(50);
+        std::thread::sleep(set.retry_after);
+        set.around(&held, &pool, &tiles[..1], true, MIDSUMMER);
+        assert!(!set.failed(first) && set.loading() == 1);
+        assert!(held.waiting().contains(&(io::STREETS_GL.to_owned(), first)));
         // OpenFreeMap's zoom-14 tiles below Streets GL's zoom
         let mut set = TreeTiles::new();
         let held = Held::default();

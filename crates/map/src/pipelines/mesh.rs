@@ -321,7 +321,7 @@ impl LightRig {
         self.key_direction = d.map(|c| c / n);
     }
 
-    /// The colour the shader gives a fragment (f64, 0–1), the CPU twin of `mesh.wgsl`'s `shade`:
+    /// The colour the shader gives a fragment (f64, 0–1), the CPU twin of `lib/mesh_light.wgsl`'s `shade`:
     /// `surface` (0–1, highlight already mixed in) with unit `normal`, `to_camera` the vector from
     /// the fragment to the camera, and the key light's direction, all in one space (common space
     /// for the instanced entry; the render frame's key direction for the local entry).
@@ -376,7 +376,7 @@ fn js_min(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() { f64::NAN } else { a.min(b) }
 }
 
-/// `mesh.wgsl`'s `Lights`: the rig for one frame (std140; the layout test compares the offsets).
+/// `lib/mesh_light.wgsl`'s `Lights`: the rig for one frame (std140; the layout test compares the offsets).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct LightsUniform {
@@ -425,7 +425,7 @@ fn f32s(v: [f64; 3]) -> [f32; 3] {
     v.map(|c| c as f32)
 }
 
-/// `mesh.wgsl`'s `Style`: one draw's material, opacity and (local entry) colour.
+/// `lib/mesh_light.wgsl`'s `Style`: one draw's material, opacity and (local entry) colour.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct StyleUniform {

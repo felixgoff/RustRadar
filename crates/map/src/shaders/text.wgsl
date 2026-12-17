@@ -1,4 +1,5 @@
 //!include lib/project.wgsl
+//!include lib/deck.wgsl
 // text.wgsl: deck.gl 9.4's TextLayer: its characters (MultiIconLayer: `multi-icon-layer-vertex.glsl`
 // and `multi-icon-layer-fragment.glsl` with the `sdf` uniforms, the WebGL path the app runs on) and
 // its background box (TextBackgroundLayer: `text-background-layer-vertex.glsl`, `-fragment.glsl`).
@@ -90,13 +91,6 @@ struct BackgroundStyle {
 // the background pipeline's group 2 holds only this (binding 3, so it never meets `style`)
 @group(2) @binding(3) var<uniform> background: BackgroundStyle;
 
-const UNIT_COMMON: u32 = 0u;
-const UNIT_METERS: u32 = 1u;
-const UNIT_PIXELS: u32 = 2u;
-
-// deck's `SMOOTH_EDGE_RADIUS`
-const SMOOTH_EDGE_RADIUS: f32 = 0.5;
-
 // `rotate_by_angle`: GLSL's `mat2(cos, -sin, sin, cos) * vertex`, anticlockwise on the screen for
 // a vertex with y down; the angle brought into ±180° and `sin_vers` used, as in `icon.wgsl`.
 fn rotate_by_angle(vertex: vec2<f32>, angle: f32) -> vec2<f32> {
@@ -105,17 +99,6 @@ fn rotate_by_angle(vertex: vec2<f32>, angle: f32) -> vec2<f32> {
     let cos_angle = 1.0 - sv.y;
     let sin_angle = sv.x;
     return mat2x2<f32>(vec2<f32>(cos_angle, -sin_angle), vec2<f32>(sin_angle, cos_angle)) * vertex;
-}
-
-// `project_size_to_pixel(size, unit)`, metres at the view centre's scale (as `icon.wgsl`).
-fn project_size_to_pixel(size: f32, unit: u32) -> f32 {
-    if (unit == UNIT_METERS) {
-        return size * globals.centre.z * globals.pixels_per_unit;
-    }
-    if (unit == UNIT_COMMON) {
-        return size * globals.pixels_per_unit;
-    }
-    return size;
 }
 
 // East, north and up at a point of common space, as the columns of a matrix (as `icon.wgsl`).
@@ -252,11 +235,6 @@ fn vs_background(@location(0) positions: vec2<f32>, b: Box) -> BoxVaryings {
     out.fill_color = vec4<f32>(b.fill_color.rgb, b.fill_color.a * background.opacity);
     out.line_color = vec4<f32>(b.line_color.rgb, b.line_color.a * background.opacity);
     return out;
-}
-
-// `smoothedge(edge, x)`
-fn smoothedge(edge: f32, x: f32) -> f32 {
-    return smoothstep(edge - SMOOTH_EDGE_RADIUS, edge + SMOOTH_EDGE_RADIUS, x);
 }
 
 // `round_rect(p, size, radii)`: the distance inside the rounded box, pixels.

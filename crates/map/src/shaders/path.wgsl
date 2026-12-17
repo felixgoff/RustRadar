@@ -1,4 +1,5 @@
 //!include lib/project.wgsl
+//!include lib/deck.wgsl
 // path.wgsl: deck.gl 9.4's PathLayer (`path-layer-vertex.glsl`, `path-layer-fragment.glsl`) as the
 // app draws it (`billboard: false`, no antialiasing), with PathStyleExtension's dashes
 // (`path-style/shaders.glsl`: `dashUnits: 'widths'`, per segment or along the whole path
@@ -42,10 +43,6 @@ struct PathStyle {
 @group(2) @binding(0) var<uniform> style: PathStyle;
 
 const EPSILON: f32 = 0.001;
-// deck's `UNIT`
-const UNIT_COMMON: u32 = 0u;
-const UNIT_METERS: u32 = 1u;
-const UNIT_PIXELS: u32 = 2u;
 // no PathStyleExtension; `dash: true` (dashes restart at each segment); `highPrecisionDash: true`
 const DASH_NONE: u32 = 0u;
 const DASH_SEGMENT: u32 = 1u;
@@ -53,8 +50,6 @@ const DASH_PATH: u32 = 2u;
 // `PathSegment::types`
 const START_CAP: u32 = 1u;
 const END_CAP: u32 = 2u;
-// deck's `geometry` module
-const SMOOTH_EDGE_RADIUS: f32 = 0.5;
 
 struct Segment {
     @location(1) left: vec3<f32>,
@@ -82,30 +77,9 @@ struct Varyings {
     @location(8) dash_path_length: f32,
 }
 
-// -(float(flag) * 2. - 1.)
-fn flip_if_true(flag: bool) -> f32 {
-    return select(1.0, -1.0, flag);
-}
-
 // GLSL's `mod`
 fn glsl_mod(x: f32, y: f32) -> f32 {
     return x - y * floor(x / y);
-}
-
-fn smoothedge(edge: f32, x: f32) -> f32 {
-    return smoothstep(edge - SMOOTH_EDGE_RADIUS, edge + SMOOTH_EDGE_RADIUS, x);
-}
-
-// `project_size_to_pixel(size, unit)`; deck's `project_size()` factor is 1 on the globe and on the
-// flat map above zoom 12 (its auto-offset mode): metres use the view centre's scale.
-fn project_size_to_pixel(size: f32, unit: u32) -> f32 {
-    if (unit == UNIT_METERS) {
-        return size * globals.centre.z * globals.pixels_per_unit;
-    }
-    if (unit == UNIT_COMMON) {
-        return size * globals.pixels_per_unit;
-    }
-    return size;
 }
 
 @vertex

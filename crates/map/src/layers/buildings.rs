@@ -146,7 +146,7 @@ fn vs_building(v: BuildingVertex) -> BuildingVaryings {
     let normal = unit(local_basis(v.position.xy) * v.normal);
     var out: BuildingVaryings;
     out.clip = p.clip;
-    out.color = vec4<f32>(shade(style.color.rgb, globals.camera_render, p.rel, normal, lights.key_render), style.color.a * style.opacity);
+    out.color = vec4<f32>(shade(lights, style, style.color.rgb, globals.camera_render, p.rel, normal, lights.key_render), style.color.a * style.opacity);
     out.tile = v.position.xy;
     return out;
 }

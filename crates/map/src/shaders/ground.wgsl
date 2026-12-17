@@ -1,4 +1,5 @@
 //!include lib/rlight.wgsl
+//!include lib/deck.wgsl
 // ground.wgsl: the realistic map's ground (doc 04 §6.8; `realistic-ground.ts`'s `GroundExtension`,
 // `RG:463-624`): areas and lines in Streets GL's ground textures, procedural water and fields,
 // snow, wetness and, far out, the Earth's own colours, lit by `lib/rlight.wgsl`. The Rust side is
@@ -226,11 +227,6 @@ struct Segment {
     @location(5) width: f32,
     @location(6) paint: vec4<u32>,
     @location(7) types: u32,
-}
-
-// -(float(flag) * 2. - 1.)
-fn flip_if_true(flag: bool) -> f32 {
-    return select(1.0, -1.0, flag);
 }
 
 // deck 9.4's `path-layer-vertex.glsl` (not billboarded, no dashes, no antialiasing) with the

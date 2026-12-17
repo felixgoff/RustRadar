@@ -16,7 +16,8 @@
 //!   Overture building or part whose outline holds the point gives its height, else its floors
 //!   as `levels` ([`Overture::heights_at`], `heightsAt`). Overture's tiles are kept as
 //!   `tileBuildings` keeps them: the last [`overture::TILES_CACHED`] asked for, first in first
-//!   out, a tile that could not be had as one with no buildings. Once any building has been given
+//!   out. A tile that could not be had has no buildings for the tile that asked, but is not kept
+//!   (`tileBuildings` keeps it so): a network drop must not flatten a city for good. Once any building has been given
 //!   a height, every building's `height` and `levels` read as the `Float32Array`s
 //!   `withOvertureHeights` writes them into (`f32`; 0 where the column was not numeric).
 //! - **Pitched roofs** (`tileRoofs`, only in Streets GL's tiles, which stand: zoom 16): for each
@@ -156,6 +157,24 @@ impl std::fmt::Debug for Overture {
     }
 }
 
+/// Forgets an Overture tile still loading when dropped, and wakes whoever waits for it.
+struct ForgetLoading<'a> {
+    overture: &'a Overture,
+    key: (u32, u32),
+    generation: u64,
+}
+
+impl Drop for ForgetLoading<'_> {
+    fn drop(&mut self) {
+        let mut store = self.overture.lock();
+        if store.generation == self.generation && matches!(store.tiles.get(&self.key), Some(Kept::Loading)) {
+            store.remove(self.key);
+        }
+        drop(store);
+        self.overture.0.1.notify_all();
+    }
+}
+
 /// The work stopped: its tile was cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Cancelled;
@@ -208,38 +227,22 @@ impl Overture {
         store.insert_loading(key);
         let generation = store.generation;
         drop(store);
-        let answer = self.fetch(x, y, cancel);
-        let mut store = self.lock();
-        let still_ours = store.generation == generation && matches!(store.tiles.get(&key), Some(Kept::Loading));
-        let result = match answer {
-            None => {
-                // nobody waits for this one: the next to need it asks again
-                if still_ours {
-                    store.remove(key);
-                }
-                Err(Cancelled)
-            }
-            Some(Err(FetchError::Cancelled)) => {
-                if still_ours {
-                    store.remove(key);
-                }
-                Ok(Arc::new(Vec::new()))
-            }
-            Some(answer) => {
-                // `.catch(() => [])`: a tile that can't be had is kept as one without buildings
-                let buildings = Arc::new(match answer {
-                    Ok(Some(bytes)) => tall_buildings_of(&bytes, x, y),
-                    _ => Vec::new(),
-                });
-                if still_ours {
+        // from here on, however this ends (a panic included), a tile left loading is forgotten and
+        // the jobs waiting for it woken: the next to need it asks again
+        let _forget = ForgetLoading { overture: self, key, generation };
+        match self.fetch(x, y, cancel) {
+            None => Err(Cancelled),
+            Some(Ok(bytes)) => {
+                let buildings = Arc::new(bytes.map_or_else(Vec::new, |bytes| tall_buildings_of(&bytes, x, y)));
+                let mut store = self.lock();
+                if store.generation == generation && matches!(store.tiles.get(&key), Some(Kept::Loading)) {
                     store.tiles.insert(key, Kept::Ready(Arc::clone(&buildings)));
                 }
                 Ok(buildings)
             }
-        };
-        drop(store);
-        self.0.1.notify_all();
-        result
+            // `.catch(() => [])`: no buildings for this tile, but not kept
+            Some(Err(_)) => Ok(Arc::new(Vec::new())),
+        }
     }
 
     /// Asks the fetcher for tile `x`/`y` and waits for the answer; `None` once `cancel` is set.
@@ -913,7 +916,7 @@ pub fn archive_tile(path: &Path, tile: TileIndex) -> FetchResult {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::Receiver;
 
     use rustradar_core::geo::Basemap;
@@ -926,7 +929,7 @@ mod tests {
     use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
     use crate::headless::{FORMAT, Image, render_with};
-    use crate::io::{self, DirTiles, TileFetcher};
+    use crate::io::{self, DirTiles, FnFetcher, TileFetcher};
     use crate::layers::{buildings, earth, ground, sky};
     use crate::renderer::{MapRenderer, SceneInput};
 
@@ -1148,6 +1151,43 @@ mod tests {
         std::thread::sleep(Duration::from_millis(120));
         cancel.cancel();
         assert_eq!(waiting.join().expect("joined").map(|b| b.len()), Err(Cancelled));
+        assert!(overture.is_empty());
+    }
+
+    /// A tile whose fetch failed has no buildings, but is not kept: the next to need it asks
+    /// again (a network drop must not flatten its city until it falls out of the store).
+    #[test]
+    fn a_failed_overture_tile_is_asked_again() {
+        let failing = Arc::new(AtomicBool::new(true));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let tiles = Arc::new(DirTiles::fixtures());
+        let fetcher = {
+            let (failing, asked) = (failing.clone(), asked.clone());
+            FnFetcher(move |source: &str, tile| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                if failing.load(Ordering::SeqCst) { Err(FetchError::Failed("429".into())) } else { tiles.read(source, tile) }
+            })
+        };
+        let runtime = TileRuntime::new(Arc::new(fetcher), Arc::new(crate::jobs::Pool::new(1)));
+        let overture = Overture::new(&runtime);
+        assert!(overture.tile(9014, 4818, &Cancel::new()).expect("not cancelled").is_empty());
+        assert!(overture.is_empty());
+        failing.store(false, Ordering::SeqCst);
+        assert!(overture.tile(9014, 4818, &Cancel::new()).expect("not cancelled").len() > 500);
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// A job that panics while it fetches a tile leaves nothing loading for the others to wait on.
+    #[test]
+    fn a_panic_while_fetching_leaves_no_tile_loading() {
+        let fetcher = FnFetcher(|_: &str, _| -> FetchResult { panic!("the fetcher broke") });
+        let runtime = TileRuntime::new(Arc::new(fetcher), Arc::new(crate::jobs::Pool::new(1)));
+        let overture = Overture::new(&runtime);
+        let panicked = {
+            let overture = overture.clone();
+            std::thread::spawn(move || overture.tile(1, 1, &Cancel::new()))
+        };
+        assert!(panicked.join().is_err());
         assert!(overture.is_empty());
     }
 

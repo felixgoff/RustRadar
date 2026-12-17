@@ -1,4 +1,5 @@
 //!include lib/rlight.wgsl
+//!include lib/deck.wgsl
 // overlay.wgsl: what the realistic map lays on its ground under each tile's buildings (item R5;
 // doc 04 §7.4, §7.6, §12): `building-layer.ts`'s `-foot` and `-shadow` sublayers with
 // `realistic.ts`'s `FootShadeExtension` and `HazeFadeExtension` (R:921-965). The Rust side is
@@ -102,11 +103,6 @@ struct FootOut {
     @location(5) joint_type: f32,
     // `rl_eye`
     @location(6) eye: vec3<f32>,
-}
-
-// -(float(flag) * 2. - 1.)
-fn flip_if_true(flag: bool) -> f32 {
-    return select(1.0, -1.0, flag);
 }
 
 @vertex

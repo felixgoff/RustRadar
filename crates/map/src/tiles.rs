@@ -52,6 +52,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 
 use rustradar_scene::camera::Viewport;
 use rustradar_scene::lod::{self, AHEAD_PRIORITY, Lod, LodTileset, Selection, keep_coarser_until_in};
@@ -70,6 +71,10 @@ pub const DEFAULT_CACHE_SCALE: usize = 5;
 pub const UPLOAD_TILES_PER_FRAME: usize = 4;
 /// Bytes uploaded per frame, over all tile sets (plan 1.4.4).
 pub const UPLOAD_BYTES_PER_FRAME: usize = 8 << 20;
+/// A tile that failed is asked again this long after, if it is still selected: a brief network
+/// drop, or a host the backend pauses after a 429, must not leave holes until the user pans away
+/// (deck never asks again).
+pub const RETRY_FAILED_AFTER: Duration = Duration::from_secs(30);
 
 /// What every tile set fetches and decodes with: the app's [`TileFetcher`] and the worker pool.
 /// Cheap to clone; every clone shares the fetcher and the pool, so [`TileRuntime::set_fetcher`]
@@ -292,6 +297,8 @@ pub struct TileSetOptions {
     /// Bytes of content kept ([`ByteSize`]); `None`: no limit (deck's `maxCacheByteSize`).
     pub max_cache_bytes: Option<usize>,
     pub refinement: Refinement,
+    /// How long after failing a selected tile is asked again ([`RETRY_FAILED_AFTER`]).
+    pub retry_failed_after: Duration,
 }
 
 impl Default for TileSetOptions {
@@ -301,6 +308,7 @@ impl Default for TileSetOptions {
             max_cache_size: None,
             max_cache_bytes: None,
             refinement: Refinement::BestAvailable,
+            retry_failed_after: RETRY_FAILED_AFTER,
         }
     }
 }
@@ -369,8 +377,8 @@ pub enum TileState {
     Loaded,
     /// Loaded, with nothing to draw (the source has no tile there, or nothing in it).
     Empty,
-    /// The request or the decoding failed ([`TileSet::error`] says why). It is not asked again
-    /// while it stays cached.
+    /// The request or the decoding failed ([`TileSet::error`] says why). It is asked again
+    /// [`TileSetOptions::retry_failed_after`] later if it is selected then.
     Failed,
     /// Its request was cancelled; it is requested again when it is selected again.
     Cancelled,
@@ -410,6 +418,8 @@ struct Tile<D, T> {
     /// deck's `needsReload`: its request was cancelled.
     needs_reload: bool,
     error: Option<String>,
+    /// When its last request failed.
+    failed_at: Option<Instant>,
     is_selected: bool,
     is_visible: bool,
     /// The update it was last selected, visible or ahead in.
@@ -519,8 +529,9 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
             }
             self.selected = tiles;
             self.mark_selected();
-        } else if self.selected.iter().any(|t| self.at.get(t).is_some_and(|&i| self.tiles[i].needs_reload)) {
-            // a selected tile was cancelled: ask again (deck's `needsReload` branch)
+        } else if self.selected.iter().any(|t| self.at.get(t).is_some_and(|&i| self.wants_request(i))) {
+            // a selected tile was cancelled, or failed a while ago: ask again (deck's `needsReload`
+            // branch)
             for index in self.selected.clone() {
                 self.get_tile(index);
             }
@@ -708,12 +719,20 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         self.at.get(&index).map(|&i| &self.tiles[i])
     }
 
+    /// Whether a cached tile is to be requested again: it was cancelled, or failed
+    /// [`TileSetOptions::retry_failed_after`] ago.
+    fn wants_request(&self, i: usize) -> bool {
+        let tile = &self.tiles[i];
+        tile.needs_reload
+            || (matches!(tile.load, Load::Idle) && tile.failed_at.is_some_and(|at| at.elapsed() >= self.options.retry_failed_after))
+    }
+
     /// `_getTile(index, true)`: the tile, created and requested if it is new, requested again if
-    /// it was cancelled.
+    /// it was cancelled or failed a while ago.
     fn get_tile(&mut self, index: TileIndex) {
         let i = match self.at.get(&index) {
             Some(&i) => {
-                if !self.tiles[i].needs_reload {
+                if !self.wants_request(i) {
                     return;
                 }
                 i
@@ -729,6 +748,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
                     settled: false,
                     needs_reload: true,
                     error: None,
+                    failed_at: None,
                     is_selected: false,
                     is_visible: false,
                     last_used: self.clock,
@@ -752,6 +772,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         tile.needs_reload = false;
         tile.settled = false;
         tile.error = None;
+        tile.failed_at = None;
         if self.sources.iter().any(|s| s.serves(tile.index.z)) {
             tile.load = Load::Queued;
             self.queue.push(tile.index);
@@ -766,6 +787,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         self.cache_bytes = self.cache_bytes - tile.bytes + bytes;
         tile.content = content;
         tile.bytes = bytes;
+        tile.failed_at = error.is_some().then(Instant::now);
         tile.error = error;
         tile.settled = true;
         tile.load = Load::Idle;
@@ -1442,8 +1464,9 @@ mod tests {
     }
 
     #[test]
-    fn a_request_the_fetcher_gives_up_on_fails_and_is_not_asked_again() {
-        let mut h = harness(TileSetOptions::default());
+    fn a_request_the_fetcher_gives_up_on_fails_and_is_asked_again_only_after_the_retry_delay() {
+        let retry = Duration::from_millis(200);
+        let mut h = harness(TileSetOptions { retry_failed_after: retry, ..Default::default() });
         let tile = tile_at(10.0, 52.0, 5);
         h.choose(&[tile]);
         h.update();
@@ -1453,6 +1476,16 @@ mod tests {
         assert_eq!(h.set.error(tile), Some("the request was dropped"));
         assert_eq!(h.fake.asked(), [tile]);
         assert!(h.set.is_loaded() && !h.set.pending());
+        // reselecting at once does not ask again either
+        h.choose(&[tile]);
+        h.settle();
+        assert_eq!(h.fake.asked(), [tile]);
+        std::thread::sleep(retry);
+        h.update();
+        assert_eq!(h.fake.asked(), [tile, tile]);
+        h.fake.answer_text(tile, "ok");
+        h.settle();
+        assert_eq!(h.set.state(tile), Some(TileState::Loaded));
     }
 
     #[test]

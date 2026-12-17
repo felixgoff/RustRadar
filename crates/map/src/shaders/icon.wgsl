@@ -1,4 +1,5 @@
 //!include lib/project.wgsl
+//!include lib/deck.wgsl
 // icon.wgsl: deck.gl 9.4's IconLayer (`icon-layer-vertex.glsl`, `icon-layer-fragment.glsl`, the
 // WebGL path the app runs on) with the picking module's hover highlight. One instance per icon,
 // the layout of `pipelines::icon::Instance`; `pipelines::icon` holds the Rust side.
@@ -54,11 +55,6 @@ struct IconStyle {
 @group(2) @binding(1) var atlas: texture_2d<f32>;
 @group(2) @binding(2) var atlas_sampler: sampler;
 
-// deck's `UNIT`
-const UNIT_COMMON: u32 = 0u;
-const UNIT_METERS: u32 = 1u;
-const UNIT_PIXELS: u32 = 2u;
-
 struct Icon {
     // the common offset of the icon's position (`instancePositions`)
     @location(1) position: vec3<f32>,
@@ -99,18 +95,6 @@ fn rotate_by_angle(vertex: vec2<f32>, angle: f32) -> vec2<f32> {
     let sin_angle = sv.x;
     let rotation_matrix = mat2x2<f32>(vec2<f32>(cos_angle, -sin_angle), vec2<f32>(sin_angle, cos_angle));
     return rotation_matrix * vertex;
-}
-
-// `project_size_to_pixel(size, unit)`; deck's `project_size()` factor is 1 on the globe and on the
-// flat map above zoom 12 (its auto-offset mode): metres use the view centre's scale.
-fn project_size_to_pixel(size: f32, unit: u32) -> f32 {
-    if (unit == UNIT_METERS) {
-        return size * globals.centre.z * globals.pixels_per_unit;
-    }
-    if (unit == UNIT_COMMON) {
-        return size * globals.pixels_per_unit;
-    }
-    return size;
 }
 
 // `project_pixel_size_to_clipspace`: CSS pixels to a clip-space offset at the view centre's depth.

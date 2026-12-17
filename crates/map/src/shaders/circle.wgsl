@@ -1,4 +1,5 @@
 //!include lib/project.wgsl
+//!include lib/deck.wgsl
 // circle.wgsl: deck.gl 9.4's ScatterplotLayer (`scatterplot-layer-vertex.glsl`,
 // `scatterplot-layer-fragment.glsl`, the WebGL path the app runs on). One instance per circle, the
 // layout of `pipelines::circle::Instance`; `pipelines::circle` holds the Rust side.
@@ -52,14 +53,6 @@ struct CircleStyle {
 
 @group(2) @binding(0) var<uniform> style: CircleStyle;
 
-// deck's `UNIT`
-const UNIT_COMMON: u32 = 0u;
-const UNIT_METERS: u32 = 1u;
-const UNIT_PIXELS: u32 = 2u;
-
-// deck's `SMOOTH_EDGE_RADIUS` (shaderlib/misc/geometry), CSS pixels
-const SMOOTH_EDGE_RADIUS: f32 = 0.5;
-
 struct Circle {
     // the common offset of the centre (`instancePositions`)
     @location(0) position: vec3<f32>,
@@ -82,23 +75,6 @@ struct Varyings {
     @location(2) unit_position: vec2<f32>,
     @location(3) inner_unit_radius: f32,
     @location(4) outer_radius_pixels: f32,
-}
-
-// `smoothedge`
-fn smoothedge(edge: f32, x: f32) -> f32 {
-    return smoothstep(edge - SMOOTH_EDGE_RADIUS, edge + SMOOTH_EDGE_RADIUS, x);
-}
-
-// `project_size_to_pixel(size, unit)`; deck's `project_size()` factor is 1 on the globe and on the
-// flat map above zoom 12 (its auto-offset mode): metres use the view centre's scale.
-fn project_size_to_pixel(size: f32, unit: u32) -> f32 {
-    if (unit == UNIT_METERS) {
-        return size * globals.centre.z * globals.pixels_per_unit;
-    }
-    if (unit == UNIT_COMMON) {
-        return size * globals.pixels_per_unit;
-    }
-    return size;
 }
 
 // `project_pixel_size_to_clipspace`: CSS pixels to a clip-space offset at the view centre's depth,

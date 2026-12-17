@@ -8,15 +8,25 @@
 // are snapped to a grid, merged, and the surviving triangles re-normalled.
 // Shape and silhouette survive that; surface detail does not, which is the
 // right trade for aircraft a few dozen pixels tall.
+//
+// Close up, though, decimation shows. Where the Bluebell CSL package has the type, the near
+// level of detail is its hand-built low-poly airframe instead, authored normals and all
+// (geometry from github.com/oktal3700/bluebell, CC0; see bluebell.mjs).
+//
+// `OUT_DIR=/some/dir node scripts/aircraft/build.mjs` writes everything there instead, the
+// silhouette PNGs included, leaving assets/ and textures/ alone.
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { deflateSync } from "node:zlib";
+import { pathToFileURL } from "node:url";
 import { readTriangles } from "./gltf1.mjs";
+import { readBluebell } from "./bluebell.mjs";
 
 const SOURCE = "https://raw.githubusercontent.com/Flightradar24/fr24-3d-models/master/models";
 const CACHE = new URL("../../.cache/fr24-models/", import.meta.url);
-const OUT = new URL("../../assets/aircraft/", import.meta.url);
+const SCRATCH = process.env.OUT_DIR && pathToFileURL(`${process.env.OUT_DIR.replace(/\/?$/, "/")}`);
+const OUT = SCRATCH || new URL("../../assets/aircraft/", import.meta.url);
 // the icon atlases, which scripts/compress-textures.mjs makes assets/aircraft/*.ktx2
-const ATLASES = new URL("../../textures/aircraft/", import.meta.url);
+const ATLASES = SCRATCH || new URL("../../textures/aircraft/", import.meta.url);
 
 /** Triangle budget per level of detail. */
 const LODS = [220, 2600];
@@ -48,43 +58,77 @@ const MODELS = {
   B39M: "b739", B37M: "b737", B744: "b744", B748: "b748", B741: "b744",
   B742: "b744", B743: "b744", B74S: "b744", B752: "b752", B753: "b753",
   B762: "b762", B763: "b763", B764: "b764", B772: "b772", B77L: "b772",
-  B773: "b773", B77W: "b773", B778: "b773", B779: "b773", B788: "b788",
+  B773: "b773", B788: "b788",
   B789: "b789", B78X: "b789",
   // regional and turboprop
   BA46: "bae146", B461: "bae146", B462: "bae146", B463: "bae146",
   RJ1H: "bae146", RJ85: "bae146", RJ70: "bae146",
-  CRJ7: "crj700", CRJ9: "crj900", CRJX: "crj900", CRJ2: "crj700", CRJ1: "crj700",
+  CRJ7: "crj700", CRJ9: "crj900", CRJX: "crj900",
   BCS1: "cs100", BCS3: "cs300", E170: "e170", E75L: "e170", E75S: "e170",
   E190: "e190", E195: "e190", E290: "e190", E295: "e190",
   DH8D: "q400", DH8A: "q400", DH8B: "q400", DH8C: "q400",
-  AT43: "atr42", AT45: "atr42", AT46: "atr42", AT72: "atr42", AT75: "atr42", AT76: "atr42",
+  AT43: "atr42", AT45: "atr42", AT46: "atr42",
   // light, business and other
   C25A: "citation", C25B: "citation", C25C: "citation", C500: "citation",
   C510: "citation", C525: "citation", C550: "citation", C560: "citation",
   C56X: "citation", C650: "citation", C680: "citation", C68A: "citation",
-  C700: "citation", C750: "citation", LJ60: "citation", LJ45: "citation",
-  P28A: "pa28", P28B: "pa28", PA28: "pa28", C172: "pa28", C152: "pa28",
-  C182: "pa28", C206: "pa28", SR20: "pa28", SR22: "pa28", DA40: "pa28",
+  C700: "citation", C750: "citation",
+  P28A: "pa28", P28B: "pa28", PA28: "pa28", C206: "pa28", SR20: "pa28", SR22: "pa28", DA40: "pa28",
   A225: "an225", AN22: "an225",
-  // rear-engined T-tails: the CRJ is the nearest published shape
-  B712: "crj900", MD82: "crj900", MD83: "crj900", MD87: "crj900", MD88: "crj900",
-  MD90: "crj900", E135: "crj700", E145: "crj700", E45X: "crj700", E170: "e170",
   // four-engined types with no model of their own
   IL76: "a343", IL96: "a343", K35R: "a343", E3TF: "b744", E6: "a343", C135: "a343",
   GL5T: "citation", GL7T: "citation", GLEX: "citation", GLF4: "citation",
   GLF5: "citation", GLF6: "citation", CL60: "citation", CL35: "citation",
-  FA7X: "citation", FA8X: "citation", F2TH: "citation", H25B: "citation",
-  PC12: "pa28", TBM9: "pa28", BE20: "atr42", B350: "atr42", C208: "pa28",
+  FA7X: "citation", FA8X: "citation", F2TH: "citation",
+  PC12: "pa28", TBM9: "pa28", C208: "pa28",
+  // types with a Bluebell model of their own and none from Flightradar24
+  B77W: "b77w", B778: "b77w", B779: "b77w", B712: "b712",
+  MD81: "md83", MD82: "md83", MD83: "md83", MD87: "md83", MD88: "md83", MD90: "md90",
+  E135: "e145", E145: "e145", E45X: "e145", CRJ1: "crj200", CRJ2: "crj200",
+  MD11: "md11", DC10: "md11", F100: "f100", F70: "f100", F28: "f100",
+  A306: "a306", A30B: "a306", A310: "a310", B733: "b733", B734: "b733", B735: "b733",
+  AT72: "at72", AT75: "at72", AT76: "at72", BE20: "be20", B350: "be20", B190: "be20",
+  C172: "c172", C152: "c172", C150: "c172", C182: "c172", C421: "c421", C414: "c421",
+  LJ35: "lj45", LJ40: "lj45", LJ45: "lj45", LJ60: "lj45", LJ75: "lj45", H25B: "h25b", H25C: "h25b",
+  C130: "c130", C30J: "c130", C17: "c17", SF34: "sf34", SB20: "sf34", D328: "d328", J328: "j328",
+  F50: "f50", F27: "f50", JS41: "js41", JS31: "js41", JS32: "js41", L410: "l410",
 };
+
+/**
+ * Bluebell CSL type directories (under its checkout) for the models it has. These give the
+ * near level of detail; the names in `BLUEBELL_ONLY` have no Flightradar24 model, so Bluebell
+ * gives them everything.
+ */
+const BLUEBELL = {
+  a318: "BB_Airbus/A318", a319: "BB_Airbus/A319", a320: "BB_Airbus/A320", a321: "BB_Airbus/A321",
+  a332: "BB_Airbus/A332", a333: "BB_Airbus/A333", a343: "BB_Airbus/A343", a346: "BB_Airbus/A346",
+  a380: "BB_Airbus/A388", b737: "BB_Boeing/B737", b738: "BB_Boeing/B738", b739: "BB_Boeing/B739",
+  b744: "BB_Boeing/B744", b752: "BB_Boeing/B752", b763: "BB_Boeing/B763", b772: "BB_Boeing/B772",
+  b773: "BB_Boeing/B773", b788: "BB_Boeing/B788", bae146: "BB_Jets/B462", crj700: "BB_Jets/CRJ7",
+  crj900: "BB_Jets/CRJ9", e170: "BB_Jets/E170", e190: "BB_Jets/E190", q400: "BB_Props/DH8D",
+  atr42: "BB_Props/AT42",
+  b77w: "BB_Boeing/B77W", b712: "BB_Boeing/B717", md83: "BB_Jets/MD83", md90: "BB_Jets/MD90",
+  e145: "BB_Jets/E145", crj200: "BB_Jets/CRJ2", md11: "BB_Jets/MD11", f100: "BB_Jets/F100",
+  a306: "BB_Airbus/A306", a310: "BB_Airbus/A310", b733: "BB_Boeing/B733", at72: "BB_Props/AT72",
+  be20: "BB_GA/BE20", c172: "BB_GA/C172", c421: "BB_GA/C421", lj45: "BB_GA/LJ45", h25b: "BB_GA/H25B",
+  c130: "BB_Mil/C130", c17: "BB_Mil/C17", sf34: "BB_Props/SF34", d328: "BB_Props/D328",
+  j328: "BB_Jets/J328/J328_SUS.obj", f50: "BB_Props/F50", js41: "BB_Props/JS41", l410: "BB_Props/L410",
+};
+const BLUEBELL_ONLY = new Set([
+  "b77w", "b712", "md83", "md90", "e145", "crj200", "md11", "f100", "a306", "a310", "b733", "at72",
+  "be20", "c172", "c421", "lj45", "h25b", "c130", "c17", "sf34", "d328", "j328", "f50", "js41", "l410",
+]);
+/** Above this many triangles a Bluebell airframe is decimated to the near budget after all. */
+const BLUEBELL_MAX = 5000;
 
 /** Icon class (Flightradar24's own grouping) to model, used when the type is unknown. */
 const ICON_MODELS = {
   A320: "a320", B738: "b738", B736: "b736", B757: "b752", B777: "b772",
   B747: "b744", A330: "a332", A340: "a343", A343: "a343", A380: "a380",
-  A3ST: "beluga", A225: "an225", MD11: "b763", Q300: "q400", LJ60: "citation",
+  A3ST: "beluga", A225: "an225", MD11: "md11", Q300: "q400", LJ60: "citation",
   C206: "pa28", C303: "pa28", EC: "heli",
   // the live feed spells a few of these out in full
-  F100: "bae146", FOKKER100: "bae146", RJ85: "bae146",
+  F100: "f100", FOKKER100: "f100", RJ85: "bae146",
   AS20: "ask21", ASW20: "ask21", GLID: "ask21",
 };
 
@@ -179,8 +223,9 @@ function partOf(cx, cy, cz, span, length, waist) {
   const above = cz - waist.centre;
   // anything well off the centreline is wing, stabiliser or engine
   if (Math.abs(cx) > 0.1 * span) return "wings";
-  // the fin: on the centreline, aft, and clear of the top of the fuselage
-  if (cy < -0.1 * length && above > 0.8 * waist.radius) return "tail";
+  // the fin: on the centreline, aft, and clear of the top of the fuselage (whose crown, in
+  // long strips on the Bluebell models, sits at about one radius)
+  if (cy < -0.1 * length && above > 1.05 * waist.radius) return "tail";
   return above < 0 ? "belly" : "top";
 }
 
@@ -282,7 +327,7 @@ const LIGHT_SPAN = 20;
 /** Above this span the main gear rides on four-wheel bogies. */
 const WIDE_SPAN = 45;
 /** Narrow-span types that nonetheless have bogies. */
-const BOGIES = new Set(["b752", "b753"]);
+const BOGIES = new Set(["b752", "b753", "a306"]);
 
 /**
  * Named parts that say where a model's gear is. Most airliners retract their
@@ -330,6 +375,8 @@ const TRACK = {
   a359: 10.6, a380: 12.5, b736: 5.7, b737: 5.7, b738: 5.7, b739: 5.7, b744: 11, b748: 11,
   b752: 7.3, b753: 7.3, b762: 9.3, b763: 9.3, b764: 9.3, b772: 11, b773: 11, b788: 9.8,
   b789: 9.8, bae146: 4.7, beluga: 9.6, q400: 7.9, pa28: 3.1,
+  a306: 9.6, a310: 9.6, b712: 5, b733: 5.2, b77w: 11, md11: 10.6, md83: 5.1, md90: 5.1,
+  f100: 5, e145: 4.1, crj200: 3.2, at72: 4.1, c130: 4.4, c17: 10.3,
 };
 const TRACK_SHARE = { light: 0.29, narrow: 0.17, wide: 0.18 };
 
@@ -341,6 +388,7 @@ const TRACK_SHARE = { light: 0.29, narrow: 0.17, wide: 0.18 };
 const BODY_GEAR = {
   a343: { track: 0, axles: 1, aft: 0.01 },
   a346: { track: 0, axles: 2, aft: 0.04 },
+  md11: { track: 0, axles: 1, aft: 0.02 },
   a380: { track: 5.3, axles: 3, aft: 0.06 },
   b744: { track: 3.8, axles: 2, aft: 0.05 },
   b748: { track: 3.8, axles: 2, aft: 0.05 },
@@ -728,22 +776,8 @@ function append({ points, normals, indices }) {
 
 const range = (lo, hi) => `${lo.toFixed(1)}..${hi.toFixed(1)}`.padEnd(12);
 
-for (const name of ALL) {
-  let triangles;
-  let normals;
-  let nodes;
-  let place;
-  try {
-    const read = readTriangles(await source(name));
-    ({ positions: triangles, normals, place } = orient(read.positions, read.normals));
-    nodes = read.nodes;
-  } catch (e) {
-    console.warn(`skipped ${name}: ${e.message}`);
-    continue;
-  }
-  const { size } = bounds(triangles);
-  const [span, length] = size;
-  const waist = waistline(triangles, span, length);
+/** Per-triangle livery parts for a flat triangle list. */
+function partsOf(triangles, span, length, waist) {
   const parts = [];
   for (let t = 0; t < triangles.length; t += 9) {
     let cx = 0, cy = 0, cz = 0;
@@ -754,17 +788,77 @@ for (const name of ALL) {
     }
     parts.push(partOf(cx, cy, cz, span, length, waist));
   }
+  return parts;
+}
+
+/**
+ * A Bluebell airframe in the model frame, centred on its bounding box like `orient`. It is
+ * already in metres, and truer to the type than a few of Flightradar24's (whose A340-300 is 5 %
+ * too long and ATR 42 has the ATR 72's wings), so it keeps its own size.
+ */
+function bluebellAirframe(read) {
+  const { lo, hi, size } = bounds(read.points);
+  const points = Float32Array.from(read.points, (v, i) => v - (lo[i % 3] + hi[i % 3]) / 2);
+  const normals = Float32Array.from(read.normals);
+  const triangles = new Float32Array(read.triangles.length * 9);
+  const cornerNormals = new Float32Array(read.triangles.length * 9);
+  read.triangles.forEach((f, t) =>
+    f.forEach((v, c) => {
+      for (let k = 0; k < 3; k++) {
+        triangles[t * 9 + c * 3 + k] = points[v * 3 + k];
+        cornerNormals[t * 9 + c * 3 + k] = normals[v * 3 + k];
+      }
+    }),
+  );
+  return { points, normals, faces: read.triangles, triangles, cornerNormals, size };
+}
+
+const report = [];
+for (const name of ALL) {
+  let fr24 = null;
+  let bb = null;
+  try {
+    if (!BLUEBELL_ONLY.has(name)) {
+      const read = readTriangles(await source(name));
+      fr24 = { ...orient(read.positions, read.normals), nodes: read.nodes };
+    }
+    const raw = BLUEBELL[name] && readBluebell(BLUEBELL[name]);
+    if (raw) bb = { raw, ...bluebellAirframe(raw) };
+  } catch (e) {
+    console.warn(`skipped ${name}: ${e.message}`);
+    continue;
+  }
+  if (!fr24 && !bb) {
+    console.warn(`skipped ${name}: no source`);
+    continue;
+  }
+  // the airframe drawn: Bluebell's where it has one
+  const triangles = bb ? bb.triangles : fr24.positions;
+  const normals = bb ? bb.cornerNormals : fr24.normals;
+  const { size } = bounds(triangles);
+  const [span, length] = size;
+  // Flightradar24's named gear parts, moved onto a Bluebell airframe of another size
+  const fr24Size = fr24 && bounds(fr24.positions).size;
+  const place = fr24 && ((p) => fr24.place(p).map((v, c) => (v * size[c]) / fr24Size[c]));
+  const waist = waistline(triangles, span, length);
+  const parts = partsOf(triangles, span, length, waist);
 
   const tally = parts.reduce((n, p) => ({ ...n, [p]: (n[p] ?? 0) + 1 }), {});
   const model = { size: Number(Math.max(span, length).toFixed(2)), span: Number(span.toFixed(2)), length: Number(length.toFixed(2)), lods: [] };
-  for (const target of LODS) {
-    const { points, normals: merged, faces } = decimate(triangles, normals, parts, target);
-    const packed = pack(points, merged, faces);
+  LODS.forEach((target, lod) => {
+    let packed;
+    if (bb && lod === LODS.length - 1 && bb.faces.length <= BLUEBELL_MAX) {
+      // the near level is Bluebell's own mesh, as authored
+      packed = pack(bb.points, bb.normals, bb.faces.map((v, t) => ({ v, part: parts[t] })));
+    } else {
+      const { points, normals: merged, faces } = decimate(triangles, normals, parts, target);
+      packed = pack(points, merged, faces);
+    }
     model.lods.push({ ...append(packed), parts: packed.ranges });
-  }
+  });
   // the gear goes after the model's levels of detail, so adding it moves no
   // offsets but those of the models after it
-  const layout = gearLayout(name, triangles, nodes, place, span, length, waist);
+  const layout = gearLayout(name, triangles, fr24?.nodes ?? {}, place, span, length, waist);
   if (layout) {
     const mesh = gearMesh(layout);
     model.gear = { ...append(mesh), attachZ: Number(layout.attachZ.toFixed(3)) };
@@ -790,6 +884,17 @@ for (const name of ALL) {
       `   ${span.toFixed(1)} x ${length.toFixed(1)} m   ` +
       PARTS.filter((p) => tally[p]).map((p) => `${p}:${Math.round((tally[p] / parts.length) * 100)}%`).join(" "),
   );
+  report.push({
+    name,
+    source: bb ? (fr24 ? "bluebell+fr24" : "bluebell") : "fr24",
+    file: bb?.raw.file,
+    lods: model.lods.map((l) => l.triangles),
+    span: model.span,
+    length: model.length,
+    fr24: fr24Size && [Number(fr24Size[0].toFixed(2)), Number(fr24Size[1].toFixed(2))],
+    gearDropped: bb?.raw.gearTriangles,
+    hiddenDropped: bb?.raw.hiddenTriangles,
+  });
 }
 console.log(`\nlanding gear (model frame, metres):\n${gearRows.join("\n")}`);
 
@@ -815,13 +920,22 @@ icons.forEach((mask, i) => {
 });
 index.icon.outline = { cell: OUTLINE_CELL, pad: OUTLINE_PAD };
 
+/** Writes a file only if it changed, so an unchanged atlas leaves its .ktx2 current. */
+const update = (url, bytes) => {
+  if (existsSync(url) && Buffer.compare(readFileSync(url), bytes) === 0) return;
+  if (url.href.startsWith(ATLASES.href) && !SCRATCH) {
+    console.warn(`${url.pathname} changed: run scripts/compress-textures.mjs to remake its .ktx2`);
+  }
+  writeFileSync(url, bytes);
+};
 mkdirSync(OUT, { recursive: true });
 mkdirSync(ATLASES, { recursive: true });
-writeFileSync(new URL("meshes.bin", OUT), Buffer.concat(meshes));
-writeFileSync(new URL("icons.png", ATLASES), png(columns * ICON, rows * ICON, atlas));
+update(new URL("meshes.bin", OUT), Buffer.concat(meshes));
+update(new URL("icons.png", ATLASES), png(columns * ICON, rows * ICON, atlas));
 const outlinePng = png(columns * OUTLINE_CELL, rows * OUTLINE_CELL, outlines);
-writeFileSync(new URL("icons-outline.png", ATLASES), outlinePng);
-writeFileSync(new URL("index.json", OUT), JSON.stringify(index));
+update(new URL("icons-outline.png", ATLASES), outlinePng);
+update(new URL("index.json", OUT), Buffer.from(JSON.stringify(index)));
+if (SCRATCH) writeFileSync(new URL("report.json", OUT), JSON.stringify(report, null, 1));
 console.log(
   `\n${index.icon.names.length} models · meshes.bin ${(Buffer.concat(meshes).length / 1024).toFixed(0)} KB · ` +
     `icons.png ${(png(columns * ICON, rows * ICON, atlas).length / 1024).toFixed(0)} KB (${columns}x${rows}) · ` +

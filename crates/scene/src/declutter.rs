@@ -2,16 +2,11 @@
 //! kept when its claimed rectangle meets no rectangle kept before it, so kept labels never overlap.
 //! Between equal priorities the label already shown wins, then the one given first, so labels hold
 //! still as the camera moves. Place labels (`crate::labels_map`) and aircraft labels
-//! (`crate::aircraft_labels`) each keep a [`Group`]. A [`Placement`] also carries each label's
-//! fade over [`FADE_MS`] for a caller that eases labels in and out.
+//! (`crate::aircraft_labels`) each keep a [`Group`]: shown or hidden at once, no fade.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-use rustradar_core::num::smoothstep;
-
-/// How long a label takes to fade all the way in or out, ms.
-pub const FADE_MS: f64 = 150.0;
 /// Where the aircraft labels' "crisp" curve starts to show a label: alpha ×
 /// `smoothstep(CRISP_FROM, CRISP_TO, fade)` (G:795).
 pub const CRISP_FROM: f64 = 0.3;
@@ -97,8 +92,8 @@ pub fn claim(anchor: [f64; 2], offset: [f64; 2], text: Rect, scale: f64, padding
 /// One label offered to a placement.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Label<K = u64> {
-    /// Stays the same while the same thing is labelled, so its fade carries over from one
-    /// placement to the next (a flight id, a place's key). Unique within one placement.
+    /// Stays the same while the same thing is labelled, so a label shown in one placement keeps
+    /// its place in the next (a flight id, a place's key). Unique within one placement.
     pub id: K,
     /// Higher wins (deck's `getCollisionPriority`, -1000 to 1000).
     pub priority: f64,
@@ -106,159 +101,37 @@ pub struct Label<K = u64> {
     pub claim: Rect,
 }
 
-/// How a label's fade becomes its alpha.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Curve {
-    /// Alpha is the fade (deck's stock `color.a *= collision_fade`): place labels.
-    #[default]
-    Linear,
-    /// `smoothstep(0.3, 0.65, fade)`: aircraft labels snap between shown and hidden, so a label
-    /// on its way out does not linger as a faint ghost.
-    Crisp,
-}
-
-impl Curve {
-    /// The alpha factor for a fade of 0 (hidden) to 1 (shown).
-    pub fn alpha(self, fade: f64) -> f64 {
-        match self {
-            Curve::Linear => fade,
-            // GLSL's smoothstep(edge0, edge1, x) clamps (x - edge0) / (edge1 - edge0) to [0, 1]
-            Curve::Crisp => smoothstep((fade - CRISP_FROM) / (CRISP_TO - CRISP_FROM)),
-        }
-    }
-}
-
-/// One label's fade: where it started easing from, when, and towards which end.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Fade {
-    from: f64,
-    since_ms: f64,
-    shown: bool,
-}
-
-impl Fade {
-    /// At rest: fully shown or fully hidden.
-    fn settled(shown: bool, now_ms: f64) -> Self {
-        Fade { from: if shown { 1.0 } else { 0.0 }, since_ms: now_ms, shown }
-    }
-
-    /// Turned towards `shown` at `now_ms`, from wherever it is then.
-    fn toward(self, shown: bool, now_ms: f64) -> Self {
-        if self.shown == shown {
-            self
-        } else {
-            Fade { from: self.value(now_ms), since_ms: now_ms, shown }
-        }
-    }
-
-    /// 0 (hidden) to 1 (shown) at `now_ms`, moving by 1 every [`FADE_MS`] towards the verdict.
-    /// A clock that runs backwards (or NaN) holds the fade where it started.
-    pub fn value(&self, now_ms: f64) -> f64 {
-        // f64::max drops a NaN step
-        let step = ((now_ms - self.since_ms) / FADE_MS).max(0.0);
-        if self.shown { (self.from + step).min(1.0) } else { (self.from - step).max(0.0) }
-    }
-
-    /// The placement's verdict: kept, so fading in or shown.
-    pub fn shown(&self) -> bool {
-        self.shown
-    }
-
-    /// When the fade reaches its end, ms.
-    pub fn settles_at(&self) -> f64 {
-        let left = if self.shown { 1.0 - self.from } else { self.from };
-        self.since_ms + left * FADE_MS
-    }
-}
-
-/// The outcome of one [`Group::place`], indexed like the labels given to it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Placement {
-    fades: Vec<Fade>,
-    curve: Curve,
-}
-
-impl Placement {
-    pub fn len(&self) -> usize {
-        self.fades.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.fades.is_empty()
-    }
-
-    /// Whether label `i` won its place.
-    pub fn kept(&self, i: usize) -> bool {
-        self.fades[i].shown
-    }
-
-    /// Label `i`'s fade at `now_ms`, 0 to 1.
-    pub fn fade(&self, i: usize, now_ms: f64) -> f64 {
-        self.fades[i].value(now_ms)
-    }
-
-    /// The factor label `i`'s alpha is multiplied by at `now_ms`, through the group's curve.
-    pub fn alpha(&self, i: usize, now_ms: f64) -> f64 {
-        self.curve.alpha(self.fade(i, now_ms))
-    }
-
-    /// Whether label `i` is drawn (and so pickable) at `now_ms`: deck drops a label whose fade is
-    /// under [`DRAWN_MIN_FADE`].
-    pub fn drawn(&self, i: usize, now_ms: f64) -> bool {
-        self.fade(i, now_ms) >= DRAWN_MIN_FADE
-    }
-
-    /// Whether some fade is still running at `now_ms`: the frame loop keeps redrawing until none is.
-    pub fn animating(&self, now_ms: f64) -> bool {
-        self.fades.iter().any(|f| f.settles_at() > now_ms)
-    }
-
-    pub fn fades(&self) -> &[Fade] {
-        &self.fades
-    }
-
-    pub fn curve(&self) -> Curve {
-        self.curve
-    }
-}
-
-/// One collision group: its curve and the fade of every label of its last placement.
+/// One collision group: the labels its last placement kept.
 #[derive(Clone, Debug)]
 pub struct Group<K = u64> {
-    curve: Curve,
-    fades: HashMap<K, Fade>,
+    shown: HashSet<K>,
+}
+
+impl<K> Default for Group<K> {
+    fn default() -> Self {
+        Group { shown: HashSet::new() }
+    }
 }
 
 impl<K: Eq + Hash + Clone> Group<K> {
-    pub fn new(curve: Curve) -> Self {
-        Group { curve, fades: HashMap::new() }
-    }
-
-    /// The `"labels"` group: place names and airport codes, linear fade.
+    /// The `"labels"` group: place names and airport codes.
     pub fn labels() -> Self {
-        Group::new(Curve::Linear)
+        Self::default()
     }
 
-    /// The `"aircraft-labels"` group: callsigns and height lines, crisp fade.
+    /// The `"aircraft-labels"` group: callsigns and height lines.
     pub fn aircraft_labels() -> Self {
-        Group::new(Curve::Crisp)
+        Self::default()
     }
 
-    pub fn curve(&self) -> Curve {
-        self.curve
-    }
-
-    /// Places `labels` at `now_ms`.
+    /// Places `labels`: whether each is kept, indexed like `labels`.
     ///
     /// Highest priority first (between equals: the label already shown, then the one given
     /// first), a label is kept when its claim overlaps no claim kept before it. A claim that is
-    /// not [`Rect::is_valid`] is never kept and hides nothing. A label kept now and hidden before,
-    /// or the other way round, starts fading from where its fade stands at `now_ms`; a label this
-    /// group has not seen before starts at its end, fully shown or fully hidden. Labels missing
-    /// from `labels` are forgotten: if one comes back, it is new again.
-    pub fn place(&mut self, labels: &[Label<K>], now_ms: f64) -> Placement {
-        let was_shown: Vec<bool> =
-            labels.iter().map(|l| self.fades.get(&l.id).is_some_and(|f| f.shown)).collect();
+    /// not [`Rect::is_valid`] is never kept and hides nothing. Labels missing from `labels` are
+    /// forgotten: if one comes back, it is new again.
+    pub fn place(&mut self, labels: &[Label<K>]) -> Vec<bool> {
+        let was_shown: Vec<bool> = labels.iter().map(|l| self.shown.contains(&l.id)).collect();
         let mut order: Vec<usize> = (0..labels.len()).collect();
         // `+ 0.0` turns -0 into +0, which total_cmp would otherwise rank below it; the sort is
         // stable, so input order settles what is left
@@ -276,32 +149,8 @@ impl<K: Eq + Hash + Clone> Group<K> {
                 kept[i] = true;
             }
         }
-        let mut next = HashMap::with_capacity(labels.len());
-        let fades = labels
-            .iter()
-            .zip(kept)
-            .map(|(label, kept)| {
-                let fade = match self.fades.get(&label.id) {
-                    Some(old) => old.toward(kept, now_ms),
-                    None => Fade::settled(kept, now_ms),
-                };
-                next.insert(label.id.clone(), fade);
-                fade
-            })
-            .collect();
-        self.fades = next;
-        Placement { fades, curve: self.curve }
-    }
-
-    /// The fade of label `id` at `now_ms` as its last placement left it; 0 for a label that was
-    /// not in it.
-    pub fn fade(&self, id: &K, now_ms: f64) -> f64 {
-        self.fades.get(id).map_or(0.0, |f| f.value(now_ms))
-    }
-
-    /// Forgets every label (labelling turned off, the label set emptied).
-    pub fn clear(&mut self) {
-        self.fades.clear();
+        self.shown = labels.iter().zip(&kept).filter(|(_, k)| **k).map(|(l, _)| l.id.clone()).collect();
+        kept
     }
 }
 
@@ -367,10 +216,6 @@ mod tests {
         Label { id, priority, claim: Rect::new(x - w / 2.0, y - h / 2.0, x + w / 2.0, y + h / 2.0) }
     }
 
-    fn kept(p: &Placement) -> Vec<bool> {
-        (0..p.len()).map(|i| p.kept(i)).collect()
-    }
-
     #[test]
     fn the_higher_priority_wins_an_overlap() {
         let low = label(1, 100.0, [100.0, 100.0], [60.0, 14.0]);
@@ -378,9 +223,9 @@ mod tests {
         // whichever order they come in
         for labels in [vec![low.clone(), high.clone()], vec![high.clone(), low.clone()]] {
             let mut group = Group::labels();
-            let p = group.place(&labels, 0.0);
+            let p = group.place(&labels);
             for (i, l) in labels.iter().enumerate() {
-                assert_eq!(p.kept(i), l.id == 2, "label {}", l.id);
+                assert_eq!(p[i], l.id == 2, "label {}", l.id);
             }
         }
         // a negative priority loses to zero, and the lowest of a chain is placed against what was
@@ -391,7 +236,7 @@ mod tests {
             label(4, 0.0, [150.0, 0.0], [60.0, 14.0]),
             label(3, 450.0, [100.0, 0.0], [60.0, 14.0]),
         ];
-        assert_eq!(kept(&group.place(&chain, 0.0)), [true, false, true]);
+        assert_eq!(group.place(&chain), [true, false, true]);
         // the selected aircraft's label outranks any other
         let mut group = Group::aircraft_labels();
         let p = group.place(
@@ -399,139 +244,8 @@ mod tests {
                 label(7, 450.0, [0.0, 0.0], [80.0, 30.0]),
                 label(8, rustradar_core::labels::SELECTED_LABEL_PRIORITY, [10.0, 10.0], [80.0, 30.0]),
             ],
-            0.0,
         );
-        assert_eq!(kept(&p), [false, true]);
-    }
-
-    #[test]
-    fn groups_do_not_affect_each_other() {
-        // the same ids and the same boxes in both groups
-        let a = label(1, 900.0, [100.0, 100.0], [80.0, 20.0]);
-        let b = label(2, 100.0, [110.0, 100.0], [80.0, 20.0]);
-        let mut places = Group::labels();
-        let mut aircraft = Group::aircraft_labels();
-        assert_eq!(kept(&places.place(std::slice::from_ref(&a), 0.0)), [true]);
-        assert_eq!(kept(&aircraft.place(std::slice::from_ref(&b), 0.0)), [true]);
-        // b, alone in its group, is never hidden by a in the other
-        let p = places.place(std::slice::from_ref(&a), 50.0);
-        let q = aircraft.place(std::slice::from_ref(&b), 50.0);
-        assert!(p.kept(0) && q.kept(0));
-        assert_eq!(q.alpha(0, 50.0), 1.0);
-        // within one group the same pair collides; the other group's fades stay where they were
-        let p = places.place(&[a.clone(), b.clone()], 100.0);
-        assert_eq!(kept(&p), [true, false]);
-        assert_eq!(places.fade(&2, 100.0), 0.0);
-        assert_eq!(aircraft.fade(&2, 100.0), 1.0);
-        assert_eq!(aircraft.fade(&1, 100.0), 0.0);
-        let q = aircraft.place(&[a, b], 100.0);
-        // in this group b was shown and a is new: a still wins on priority, and b fades out here
-        assert_eq!(kept(&q), [true, false]);
-        assert_eq!(q.fade(1, 100.0), 1.0);
-        assert_eq!(places.fade(&1, 175.0), 1.0);
-    }
-
-    #[test]
-    fn a_label_that_loses_fades_out_over_150_ms() {
-        let mut group = Group::labels();
-        let shown = label(1, 100.0, [100.0, 100.0], [60.0, 14.0]);
-        let p = group.place(std::slice::from_ref(&shown), 1000.0);
-        assert!(p.kept(0));
-        assert_eq!(p.alpha(0, 1000.0), 1.0);
-        assert!(!p.animating(1000.0));
-        // something more important arrives on top of it
-        let p = group.place(&[shown, label(2, 900.0, [110.0, 100.0], [60.0, 14.0])], 2000.0);
-        assert!(!p.kept(0) && p.kept(1));
-        // the newcomer shows at once; the loser eases out, linearly for place labels
-        assert_eq!(p.alpha(1, 2000.0), 1.0);
-        let steps = [(1990.0, 1.0), (2000.0, 1.0), (2030.0, 0.8), (2075.0, 0.5), (2120.0, 0.2), (2150.0, 0.0), (2400.0, 0.0)];
-        for (t, fade) in steps {
-            assert!((p.fade(0, t) - fade).abs() < 1e-12, "at {t}: {} != {fade}", p.fade(0, t));
-            assert_eq!(p.alpha(0, t), p.fade(0, t));
-        }
-        assert!(p.drawn(0, 2149.0));
-        assert!(!p.drawn(0, 2150.0));
-        assert!(p.animating(2149.0));
-        assert!(!p.animating(2150.0));
-        assert_eq!(p.fades()[0].settles_at(), 2150.0);
-        // the group answers the same between placements
-        assert!((group.fade(&1, 2075.0) - 0.5).abs() < 1e-12);
-    }
-
-    #[test]
-    fn a_label_turned_round_mid_fade_eases_back_from_where_it_was() {
-        let mut group = Group::labels();
-        let a = label(1, 100.0, [0.0, 0.0], [60.0, 14.0]);
-        let b = label(2, 900.0, [20.0, 0.0], [60.0, 14.0]);
-        group.place(std::slice::from_ref(&a), 0.0);
-        let p = group.place(&[a.clone(), b], 1000.0);
-        assert!((p.fade(0, 1060.0) - 0.6).abs() < 1e-12);
-        // the cover moves away at 1060: back in from 0.6, done 60 ms later
-        let p = group.place(std::slice::from_ref(&a), 1060.0);
-        assert!(p.kept(0));
-        assert!((p.fade(0, 1060.0) - 0.6).abs() < 1e-12);
-        assert!((p.fade(0, 1090.0) - 0.8).abs() < 1e-12);
-        assert!((p.fades()[0].settles_at() - 1120.0).abs() < 1e-9);
-        assert_eq!(p.fade(0, 1200.0), 1.0);
-        // placing again with the same verdict leaves a running fade alone
-        let p = group.place(std::slice::from_ref(&a), 1090.0);
-        assert!((p.fade(0, 1090.0) - 0.8).abs() < 1e-12);
-    }
-
-    #[test]
-    fn a_new_label_shows_or_hides_at_once() {
-        let mut group = Group::labels();
-        let p = group.place(
-            &[label(1, 800.0, [0.0, 0.0], [50.0, 14.0]), label(2, 400.0, [10.0, 5.0], [50.0, 14.0])],
-            500.0,
-        );
-        assert_eq!((p.fade(0, 500.0), p.fade(1, 500.0)), (1.0, 0.0));
-        assert!(!p.drawn(1, 500.0));
-        assert!(!p.animating(500.0));
-        // one that left the input is forgotten: when it comes back losing, it is hidden at once
-        group.place(&[label(1, 800.0, [0.0, 0.0], [50.0, 14.0])], 600.0);
-        assert_eq!(group.fade(&2, 600.0), 0.0);
-        let pair = [label(3, 900.0, [0.0, 0.0], [50.0, 14.0]), label(1, 800.0, [0.0, 0.0], [50.0, 14.0])];
-        let p = group.place(&pair, 700.0);
-        assert!(p.kept(0) && !p.kept(1));
-        assert_eq!(p.fade(1, 700.0), 1.0, "1 was shown, so it fades");
-        group.clear();
-        let p = group.place(&pair, 710.0);
-        assert_eq!(p.fade(1, 710.0), 0.0, "after clear 1 is new");
-    }
-
-    #[test]
-    fn aircraft_labels_fade_through_the_crisp_curve() {
-        assert_eq!(Curve::Crisp.alpha(0.0), 0.0);
-        assert_eq!(Curve::Crisp.alpha(0.3), 0.0);
-        assert_eq!(Curve::Crisp.alpha(0.65), 1.0);
-        assert_eq!(Curve::Crisp.alpha(1.0), 1.0);
-        // GLSL: t = (0.475 - 0.3) / 0.35 = 0.5, t·t·(3 − 2t) = 0.5
-        assert!((Curve::Crisp.alpha(0.475) - 0.5).abs() < 1e-12);
-        let t: f64 = (0.4 - 0.3) / (0.65 - 0.3);
-        assert_eq!(Curve::Crisp.alpha(0.4), t * t * (3.0 - 2.0 * t));
-        let mut last = 0.0;
-        for i in 0..=100 {
-            let a = Curve::Crisp.alpha(f64::from(i) / 100.0);
-            assert!(a >= last);
-            last = a;
-        }
-        assert_eq!(Curve::Linear.alpha(0.42), 0.42);
-        // in the group: losing at 0, the fade is 0.65 at 52.5 ms and 0.3 at 105 ms
-        let mut group = Group::aircraft_labels();
-        let a = label(1, 0.0, [0.0, 0.0], [100.0, 40.0]);
-        group.place(std::slice::from_ref(&a), -10.0);
-        let p = group.place(&[a, label(2, 1000.0, [0.0, 0.0], [100.0, 40.0])], 0.0);
-        assert_eq!(p.curve(), Curve::Crisp);
-        assert_eq!(p.alpha(0, 30.0), 1.0);
-        assert!((p.fade(0, 52.5) - 0.65).abs() < 1e-12);
-        assert!((p.alpha(0, 52.5) - 1.0).abs() < 1e-9);
-        assert!((p.alpha(0, 78.75) - 0.5).abs() < 1e-9);
-        assert!(p.alpha(0, 105.0) < 1e-9);
-        assert_eq!(p.alpha(0, 120.0), 0.0);
-        // invisible, but deck still draws it until the fade itself is gone
-        assert!(p.drawn(0, 120.0));
-        assert!(!p.drawn(0, 150.0));
+        assert_eq!(p, [false, true]);
     }
 
     #[test]
@@ -565,9 +279,8 @@ mod tests {
                 Label { id: 3, priority: 1.0, claim: Rect::new(0.0, 10.0, 10.0, 20.0) },
                 Label { id: 4, priority: 0.0, claim: Rect::new(9.999, 9.999, 10.001, 10.001) },
             ],
-            0.0,
         );
-        assert_eq!(kept(&p), [true, true, true, false]);
+        assert_eq!(p, [true, true, true, false]);
     }
 
     #[test]
@@ -576,16 +289,16 @@ mod tests {
         let a = label(1, 500.0, [0.0, 0.0], [60.0, 14.0]);
         let b = label(2, 500.0, [30.0, 0.0], [60.0, 14.0]);
         // first come, first kept
-        assert_eq!(kept(&group.place(&[a.clone(), b.clone()], 0.0)), [true, false]);
+        assert_eq!(group.place(&[a.clone(), b.clone()]), [true, false]);
         // b first now, but a holds its place, so it does not flicker
-        assert_eq!(kept(&group.place(&[b.clone(), a.clone()], 50.0)), [false, true]);
+        assert_eq!(group.place(&[b.clone(), a.clone()]), [false, true]);
         // -0 and +0 tie too
         let mut group = Group::labels();
-        let p = group.place(&[Label { priority: -0.0, ..a.clone() }, Label { priority: 0.0, ..b.clone() }], 0.0);
-        assert_eq!(kept(&p), [true, false]);
+        let p = group.place(&[Label { priority: -0.0, ..a.clone() }, Label { priority: 0.0, ..b.clone() }]);
+        assert_eq!(p, [true, false]);
         // a higher priority still beats a label already shown
-        let p = group.place(&[Label { priority: -0.0, ..a }, Label { priority: 1.0, ..b }], 10.0);
-        assert_eq!(kept(&p), [false, true]);
+        let p = group.place(&[Label { priority: -0.0, ..a }, Label { priority: 1.0, ..b }]);
+        assert_eq!(p, [false, true]);
     }
 
     #[test]
@@ -598,21 +311,10 @@ mod tests {
                 Label { id: 3, priority: 700.0, claim: Rect::new(0.0, 0.0, f64::INFINITY, 10.0) },
                 Label { id: 4, priority: 600.0, claim: Rect::new(0.0, 0.0, 10.0, 10.0) },
             ],
-            0.0,
         );
-        assert_eq!(kept(&p), [false, false, false, true]);
+        assert_eq!(p, [false, false, false, true]);
         assert!(Rect::new(5.0, 5.0, 5.0, 5.0).is_valid());
         assert!(!Rect::new(0.0, 1.0, 0.0, 0.0).is_valid());
-    }
-
-    #[test]
-    fn a_clock_running_backwards_holds_the_fade() {
-        let mut group = Group::labels();
-        let a = label(1, 1.0, [0.0, 0.0], [10.0, 10.0]);
-        group.place(std::slice::from_ref(&a), 0.0);
-        let p = group.place(&[a, label(2, 2.0, [0.0, 0.0], [10.0, 10.0])], 100.0);
-        assert_eq!(p.fade(0, 50.0), 1.0);
-        assert_eq!(p.fade(0, f64::NAN), 1.0);
     }
 
     #[test]
@@ -651,8 +353,8 @@ mod tests {
                 want[i] = true;
             }
         }
-        let p = Group::labels().place(&labels, 0.0);
-        assert_eq!(kept(&p), want);
+        let p = Group::labels().place(&labels);
+        assert_eq!(p, want);
         let count = want.iter().filter(|&&k| k).count();
         assert!(count > 50 && count < 2000, "{count} kept");
         // and no two kept claims overlap

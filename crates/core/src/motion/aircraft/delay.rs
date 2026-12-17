@@ -11,7 +11,7 @@
 use super::consts::*;
 use super::track::{State, Track};
 use super::{Motion, clamp};
-use crate::trains::js_max;
+use crate::num::js_max;
 
 /// Keeps the latest report's state (replacing an earlier snapshot of the same report), at most
 /// MAX_STATES of them.
@@ -357,7 +357,7 @@ mod tests {
             assert!(delay <= 12_000.0 + 1e-6, "{delay}");
             assert!(drawn > prev_t); // never runs backwards
             if !prev_delay.is_nan() {
-                worst_rate = crate::trains::js_max(worst_rate, (delay - prev_delay).abs() / 16.0);
+                worst_rate = crate::num::js_max(worst_rate, (delay - prev_delay).abs() / 16.0);
             }
             prev_delay = delay;
             prev_t = drawn;

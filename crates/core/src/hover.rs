@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 
 use crate::geo::sphere::LonLat;
 use crate::model::{AircraftImage, FlightDetails, is_rate_limited};
-use crate::trains::{js_max, js_min};
+use crate::num::{js_max, js_min};
 
 /// The few fields of a flight's details the hover card shows.
 #[derive(Debug, Clone, Default, PartialEq)]

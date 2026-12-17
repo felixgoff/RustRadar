@@ -11,7 +11,7 @@
 //! largest image first (none: no canopy); [`pick_image`]; then the [`window`] of that image,
 //! its first sample, as the [`CanopyGrid`].
 
-use crate::landcover::{grid_value, js_max, js_min};
+use crate::landcover::{js_max, js_min};
 use rustradar_core::num::js_round;
 
 /// Where the files are, each `<quadkey>.tif`.
@@ -31,12 +31,6 @@ pub const MAX_CACHED: usize = 96;
 pub struct CanopyGrid {
     pub size: usize,
     pub heights: Vec<u8>,
-}
-
-/// The height at a tile's `x, y` (0 to 1, y down); 0 where the TypeScript reads `undefined`
-/// (a NaN place).
-pub fn height_at(g: &CanopyGrid, x: f64, y: f64) -> u8 {
-    grid_value(g.size, &g.heights, x, y)
 }
 
 /// The tallest within `r` pixels of a tile's `x, y` (a box of `2r + 1` pixels a side, cut by the
@@ -174,8 +168,6 @@ mod tests {
         heights[4 + 2] = 9;
         heights[15] = 3;
         let g = CanopyGrid { size: 4, heights };
-        assert_eq!(height_at(&g, 0.6, 0.3), 9);
-        assert_eq!(height_at(&g, 0.1, 0.1), 0);
         assert_eq!(tallest_near(&g, 0.1, 0.1, 0), 0);
         assert_eq!(tallest_near(&g, 0.1, 0.1, 1), 0);
         assert_eq!(tallest_near(&g, 0.3, 0.1, 1), 9);
@@ -183,7 +175,6 @@ mod tests {
         assert_eq!(tallest_near(&g, 0.99, 0.99, 1), 3);
         assert_eq!(tallest_near(&g, 0.99, 0.99, 3), 9);
         assert_eq!(tallest_near(&g, f64::NAN, 0.5, 3), 0);
-        assert_eq!(height_at(&g, f64::NAN, 0.5), 0);
     }
 
     #[test]

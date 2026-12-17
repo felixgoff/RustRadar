@@ -34,6 +34,9 @@ pub const JUMP_LOOKAHEAD_MS: f64 = 4_000.0;
 pub const MIN_SAMPLE_GAP_MS: f64 = 200.0;
 /// How far before the first sample we run the track backwards (clock skew), seconds.
 pub const BACKWARD_LIMIT_S: f64 = 30.0;
+/// A report stamped further ahead of the (server-synced) feed clock than this (ms) is bad data and
+/// is not taken in: only newer reports are, so one stamped a day ahead would freeze the aircraft.
+pub const MAX_REPORT_AHEAD_MS: f64 = 60_000.0;
 /// FR24 buffer offsets are in 1e-5 degrees, back from the report: a point is at `lat/lon - d * this`.
 pub const BUFFER_SCALE: f64 = 1e-5;
 

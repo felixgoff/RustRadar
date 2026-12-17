@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 pub use crate::geo::sphere::LonLat;
 use crate::model::TrainRoute;
-use crate::trains::{Frame, js_max, js_min};
+use crate::num::{js_max, js_min};
+use crate::trains::Frame;
 
 /// Within this of its route (metres), a drawn train is on the track it runs along.
 pub const ON_TRACK_M: f64 = 40.0;

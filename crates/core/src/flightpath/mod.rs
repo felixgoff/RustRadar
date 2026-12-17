@@ -36,7 +36,7 @@ pub use crate::geo::sphere::{
     DEFAULT_STEP_KM, LonLat, PathPoint, bearing, destination, distance_km, distance_m, great_circle,
 };
 use crate::geo::sphere::intermediate;
-use crate::num::wrap180;
+use crate::num::{js_max, js_min, wrap180};
 use dubins::{Plan, dubins_plan, sample_plan, turn_then_straight_plan};
 pub use estimate::{
     DEFAULT_NEAR_M, DEFAULT_SEARCH_M, Estimate, EstimateInput, RouteKind, RunwayGuess, arrival_path,
@@ -104,27 +104,7 @@ const LINE_STEP_M: f64 = 2_000.0;
 /// Great circles are sampled about this often.
 const GREAT_CIRCLE_STEP_KM: f64 = 25.0;
 
-/// `Math.min(a, b)`: NaN when either is NaN, and -0 below +0 (`f64::min` drops a NaN instead).
-fn js_min(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else if a < b || (a == b && a.is_sign_negative()) {
-        a
-    } else {
-        b
-    }
-}
 
-/// `Math.max(a, b)`: NaN when either is NaN, and +0 above -0 (`f64::max` drops a NaN instead).
-fn js_max(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else if a > b || (a == b && a.is_sign_positive()) {
-        a
-    } else {
-        b
-    }
-}
 
 /// `Math.min(hi, Math.max(lo, v))`.
 fn clamp(v: f64, lo: f64, hi: f64) -> f64 {

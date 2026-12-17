@@ -18,7 +18,7 @@ use super::consts::*;
 use super::{Measured, Phase, clamp};
 use crate::model::Airport;
 use crate::taxinet::TaxiNetwork;
-use crate::trains::{js_max, js_min};
+use crate::num::{js_max, js_min};
 
 /// What a report said and predicted, kept so that it takes over only when the drawn time reaches
 /// it: the drawn aircraft is a few seconds in the past, and its phase, gear and height have to be

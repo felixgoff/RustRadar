@@ -4,13 +4,36 @@
 //! | JavaScript | here |
 //! |---|---|
 //! | `Math.round(x)` | [`js_round`] |
+//! | `Math.min(a, b)`, `Math.max(a, b)` | [`js_min`], [`js_max`] |
 //! | `Math.sign(x)` | [`sign0`] |
 //! | `x.toFixed(n)` | [`to_fixed`] |
 //! | `Number(x.toFixed(n))` | [`fixed_number`] |
 //! | `String(x)`, `JSON.stringify(x)` of a number | [`js_string`] |
 //! | `x \| 0` | [`to_int32`] |
 //! | `Uint8ClampedArray[i] = x` | [`clamp_u8`] |
-//! | `motion.ts` `wrap180`, `wrap360`, `wrapLon`, `smoothstep`; `weather.ts` `clamp01` | same names |
+//! | `motion.ts` `wrap180` (and `wrapLon`, the same), `wrap360`, `smoothstep`; `weather.ts` `clamp01` | same names |
+
+/// `Math.min(a, b)`: NaN when either is NaN, and -0 below +0.
+pub fn js_min(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a < b || (a == b && a.is_sign_negative()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// `Math.max(a, b)`: NaN when either is NaN, and +0 above -0.
+pub fn js_max(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a > b || (a == b && a.is_sign_positive()) {
+        a
+    } else {
+        b
+    }
+}
 
 /// `Math.round`: the nearest integer, a half rounding towards +infinity (`-2.5 → -2`, `2.5 → 3`).
 /// `f64::round` rounds a half away from zero instead.
@@ -143,10 +166,6 @@ pub fn clamp_u8(x: f64) -> u8 {
     x.clamp(0.0, 255.0).round_ties_even() as u8
 }
 
-/// A longitude brought into [-180, 180) (`motion.ts` `wrapLon`).
-pub fn wrap_lon(lon: f64) -> f64 {
-    ((((lon + 180.0) % 360.0) + 360.0) % 360.0) - 180.0
-}
 
 /// An angle difference brought into [-180, 180) (`motion.ts`, `flightpath.ts` `wrap180`).
 pub fn wrap180(deg: f64) -> f64 {
@@ -347,6 +366,20 @@ mod tests {
     }
 
     #[test]
+    fn js_min_and_max_follow_javascript() {
+        assert!(js_min(f64::NAN, 1.0).is_nan());
+        assert!(js_min(1.0, f64::NAN).is_nan());
+        assert!(js_max(f64::NAN, 1.0).is_nan());
+        assert!(js_max(1.0, f64::NAN).is_nan());
+        assert!(js_min(0.0, -0.0).is_sign_negative());
+        assert!(js_min(-0.0, 0.0).is_sign_negative());
+        assert!(js_max(0.0, -0.0).is_sign_positive());
+        assert!(js_max(-0.0, 0.0).is_sign_positive());
+        assert_eq!(js_min(2.0, 3.0), 2.0);
+        assert_eq!(js_max(2.0, 3.0), 3.0);
+    }
+
+    #[test]
     fn wrap180_is_half_open_at_plus_180() {
         assert_eq!(wrap180(180.0), -180.0);
         assert_eq!(wrap180(-180.0), -180.0);
@@ -359,19 +392,6 @@ mod tests {
         assert_eq!(wrap180(0.0), 0.0);
         assert_eq!(wrap180(-900.0), -180.0);
         assert!(wrap180(f64::NAN).is_nan());
-    }
-
-    #[test]
-    fn wrap_lon_brings_a_longitude_into_range() {
-        assert_eq!(wrap_lon(181.0), -179.0);
-        assert_eq!(wrap_lon(-181.0), 179.0);
-        assert_eq!(wrap_lon(180.0), -180.0);
-        assert_eq!(wrap_lon(24.5), 24.5);
-        // the detour through +180 costs the last bits, as it does in JavaScript
-        assert_eq!(wrap_lon(24.95), 24.950000000000045);
-        assert_eq!(wrap_lon(360.0), 0.0);
-        assert_eq!(wrap_lon(-360.0), 0.0);
-        assert_eq!(wrap_lon(540.5), -179.5);
     }
 
     #[test]

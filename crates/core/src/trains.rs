@@ -17,29 +17,7 @@ use regex::Regex;
 use crate::freshness::{Freshness, age_label};
 use crate::geo::Rgb;
 use crate::model::{Train, TrainBlock, TrainKind, TrainSource, TrainStop, f32_as_js};
-use crate::num::js_round;
-
-/// `Math.min(a, b)`: NaN when either is NaN, and -0 below +0.
-pub(crate) fn js_min(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else if a < b || (a == b && a.is_sign_negative()) {
-        a
-    } else {
-        b
-    }
-}
-
-/// `Math.max(a, b)`: NaN when either is NaN, and +0 above -0.
-pub(crate) fn js_max(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else if a > b || (a == b && a.is_sign_positive()) {
-        a
-    } else {
-        b
-    }
-}
+use crate::num::{js_max, js_min, js_round};
 
 /// JavaScript's `\s` (and what `trim()` removes): Unicode white space without U+0085, plus the
 /// byte-order mark U+FEFF. `char::is_whitespace` has U+0085 and not U+FEFF.

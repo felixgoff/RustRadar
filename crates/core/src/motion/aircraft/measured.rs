@@ -19,8 +19,8 @@ use super::delay::note_arrival;
 use super::phase::{decide_phase, measured_rates};
 use super::samples::merge_measured;
 use super::track::Track;
-use super::{Measured, Motion, World, clamp, field_fade, push_series, same_airport, wrap_lon, wrap180, wrap360};
-use crate::trains::js_max;
+use super::{Measured, Motion, World, clamp, field_fade, push_series, same_airport, wrap180, wrap360};
+use crate::num::js_max;
 
 /// Whether an optional measured value is there and finite (`Number.isFinite(m.x)`).
 fn finite(x: Option<f64>) -> Option<f64> {
@@ -100,7 +100,7 @@ impl World {
                 let prev_speed = tr.speed_kt;
                 tr.report_ms = t;
                 tr.lat0 = clamp(lat, -90.0, 90.0);
-                tr.lon0 = wrap_lon(lon);
+                tr.lon0 = wrap180(lon);
                 self.select_field(tr, None);
                 if !same_airport(tr.field.as_ref(), tr.qnh_own_field.as_ref()) {
                     tr.qnh_own = f64::NAN;
@@ -163,7 +163,7 @@ mod tests {
     use super::*;
     use crate::assert_close;
     use crate::model::{LiveFlight, f32_as_js};
-    use crate::trains::js_min;
+    use crate::num::js_min;
 
     /// `measuredAt(path, t)`: a measured state at `t` for a flight following `path`, east/north
     /// metres from 45N 10E (position and values at `t`, airborne).

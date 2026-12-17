@@ -12,7 +12,7 @@ use crate::freshness::{Freshness, age_label};
 use crate::model::NavStatus;
 use crate::num::{js_round, to_fixed};
 use crate::text::group_thousands;
-use crate::trains::js_max;
+use crate::num::js_max;
 
 /// AIS reports come every few seconds to a few minutes; past this (seconds) a position is worth
 /// flagging as old.

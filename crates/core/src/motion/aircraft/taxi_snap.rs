@@ -20,9 +20,9 @@ use std::sync::Arc;
 use super::consts::*;
 use super::evaluate::evaluate;
 use super::track::{Raw, Track};
-use super::{Phase, World, clamp, smoothstep, spring, wrap_lon, wrap180, wrap360};
+use super::{Phase, World, clamp, smoothstep, spring, wrap180, wrap360};
 use crate::taxinet::{TaxiNetwork, project};
-use crate::trains::js_max;
+use crate::num::js_max;
 
 impl World {
     /// Draws a slow aircraft on the ground on the airport's taxiway centrelines: moves `raw`'s
@@ -217,7 +217,7 @@ impl World {
             return;
         }
         raw.lat = clamp(raw.lat + (g * n) / M_PER_DEG, -90.0, 90.0);
-        raw.lon = wrap_lon(raw.lon + (g * e) / (M_PER_DEG * js_max((raw.lat * DEG).cos(), 1e-3)));
+        raw.lon = wrap180(raw.lon + (g * e) / (M_PER_DEG * js_max((raw.lat * DEG).cos(), 1e-3)));
         raw.heading = wrap360(raw.heading + g * h);
         raw.track = wrap360(raw.track + g * h);
     }
@@ -230,7 +230,7 @@ mod tests {
     use super::*;
     use crate::assert_close;
     use crate::model::{LiveFlight, TaxiKind, TaxiLine};
-    use crate::trains::js_min;
+    use crate::num::js_min;
 
     /// `taxiLine`: a taxiway line through local [east, north] metre points around 45°N 10°E, as
     /// OpenStreetMap gives it ([lon, lat]).

@@ -16,9 +16,9 @@ use super::delay::note_arrival;
 use super::evaluate::evaluate;
 use super::samples::{buffer_acceleration, buffer_turn_rate, merge_report};
 use super::track::Track;
-use super::{Phase, World, clamp, field_fade, meas_fresh, same_airport, wrap_lon, wrap180, wrap360};
+use super::{Phase, World, clamp, field_fade, meas_fresh, same_airport, wrap180, wrap360};
 use crate::model::{LiveFlight, f32_as_js};
-use crate::trains::js_max;
+use crate::num::js_max;
 
 /// Flight phase for the latest report, with hysteresis from the previous one (`None` on a first
 /// sighting).
@@ -160,7 +160,7 @@ impl World {
             // older than measured state already taken in: only its samples and route are news
             self.select_field(tr, Some(f));
             let lat0 = if f_lat.is_finite() { clamp(f_lat, -90.0, 90.0) } else { 0.0 };
-            let lon0 = if f_lon.is_finite() { wrap_lon(f_lon) } else { 0.0 };
+            let lon0 = if f_lon.is_finite() { wrap180(f_lon) } else { 0.0 };
             if merge_report(tr, &mut self.scratch.samples, &f.positions, t, lat0, lon0, true).is_some() {
                 self.refresh(tr);
                 note_arrival(tr, now_ms);
@@ -189,7 +189,7 @@ impl World {
         tr.speed_kt = js_max(0.0, f.speed as f64);
         tr.track_deg = wrap360(f.track as f64);
         tr.lat0 = if f_lat.is_finite() { clamp(f_lat, -90.0, 90.0) } else { 0.0 };
-        tr.lon0 = if f_lon.is_finite() { wrap_lon(f_lon) } else { 0.0 };
+        tr.lon0 = if f_lon.is_finite() { wrap180(f_lon) } else { 0.0 };
 
         self.select_field(tr, Some(f));
         // (a newer report is never dropped)

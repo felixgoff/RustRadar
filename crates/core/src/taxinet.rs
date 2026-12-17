@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use crate::model::TaxiLine;
-use crate::trains::{js_max, js_min};
+use crate::num::{js_max, js_min};
 
 const DEG: f64 = std::f64::consts::PI / 180.0;
 const M_PER_DEG: f64 = 6_371_000.0 * DEG;

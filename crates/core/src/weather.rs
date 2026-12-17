@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 pub use crate::model::Weather;
-use crate::num::clamp01;
+use crate::num::{clamp01, js_max};
 
 /// The realistic map's weather setting: live where the map is looking, or one chosen
 /// (`weather.ts:23`). The settings' default is [`Sky::Live`].
@@ -109,16 +109,6 @@ pub const PRESETS: Presets = Presets {
     snow: conditions(0.0, 1.0, 1.4e-4, 0.0, 1.0, 0.0, 0.0),
 };
 
-/// `Math.max(a, b)`: NaN when either is, and +0 over -0, where `f64::max` drops a NaN.
-fn js_max(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else if a > b || (a == b && a.is_sign_positive()) {
-        a
-    } else {
-        b
-    }
-}
 
 /// Between two weathers: `a` at 0, `b` at 1, `t` clamped to that (`weather.ts:55`).
 pub fn mix_conditions(a: Conditions, b: Conditions, t: f64) -> Conditions {

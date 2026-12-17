@@ -6,6 +6,7 @@
 //! the TypeScript did not know never deserialises.
 
 use crate::model::{Place, PlaceKind};
+use crate::num::{js_max, js_min};
 
 /// How close to fly to each kind of place when it has no extent to fit (`KIND_ZOOM`).
 pub fn kind_zoom(kind: PlaceKind) -> f64 {
@@ -34,15 +35,7 @@ const FILL: f64 = 0.7;
 /// deck.gl draws the world 512 px wide at zoom 0.
 const WORLD_PX: f64 = 512.0;
 
-/// `Math.min` of two: NaN if either is.
-fn js_min(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() { f64::NAN } else { a.min(b) }
-}
 
-/// `Math.max` of two: NaN if either is.
-fn js_max(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
-}
 
 fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
     js_min(hi, js_max(lo, x))

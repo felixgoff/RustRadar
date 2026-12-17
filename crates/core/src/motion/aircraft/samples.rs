@@ -10,8 +10,8 @@
 use super::consts::*;
 use super::fit::hermite;
 use super::track::Track;
-use super::{clamp, distance_km, wrap_lon, wrap180};
-use crate::trains::{js_max, js_min};
+use super::{clamp, distance_km, wrap180};
+use crate::num::{js_max, js_min};
 
 /// Scratch for merging: a report's own samples, oldest first, and the merged result (reports are
 /// merged for every aircraft in every snapshot).
@@ -56,7 +56,7 @@ pub fn report_points(sc: &mut Scratch, positions: &[[i32; 3]], t: f64, lat0: f64
         }
         sc.new_t.insert(j, time);
         sc.new_lat.insert(j, lat);
-        sc.new_lon.insert(j, wrap_lon(lon));
+        sc.new_lon.insert(j, wrap180(lon));
     }
     sc.new_t.push(t);
     sc.new_lat.push(lat0);
@@ -305,7 +305,7 @@ pub fn merge_measured(tr: &mut Track, t: f64, lat: f64, lon: f64, src: u8) -> bo
         clear_samples(tr);
     }
     start_mixing(tr);
-    let inserted = insert_sample(tr, t, clamp(lat, -90.0, 90.0), wrap_lon(lon), src);
+    let inserted = insert_sample(tr, t, clamp(lat, -90.0, 90.0), wrap180(lon), src);
     finish_samples(tr);
     inserted
 }

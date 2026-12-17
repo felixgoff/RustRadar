@@ -14,7 +14,7 @@ use super::consts::*;
 use super::track::Track;
 use super::{AirportKey, Motion, QnhAround, QnhReading, World, distance_km, meas_fresh, same_airport};
 use crate::model::Airport;
-use crate::trains::js_max;
+use crate::num::js_max;
 
 impl World {
     /// The QNH (hPa) learned for a field from the traffic at `now_ms`: its own, else interpolated

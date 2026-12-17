@@ -107,13 +107,7 @@ pub fn unwrap<const N: usize>(points: &[[f64; N]]) -> Vec<[f64; N]> {
     points
         .iter()
         .map(|p| {
-            let mut lon = p[0];
-            while lon - previous > 180.0 {
-                lon -= 360.0;
-            }
-            while lon - previous < -180.0 {
-                lon += 360.0;
-            }
+            let lon = super::unwrap_longitude(previous, p[0]);
             previous = lon;
             let mut q = *p;
             q[0] = lon;

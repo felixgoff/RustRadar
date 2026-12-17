@@ -15,7 +15,8 @@ use crate::geo::cos_angle;
 use crate::model::{Train, TrainKind};
 use crate::num::{js_round, js_string};
 use crate::text::{group_thousands, locale_cmp, natural_cmp};
-use crate::trains::{LatLon, is_js_space, js_max, js_min, train_kind_named};
+use crate::num::{js_max, js_min};
+use crate::trains::{LatLon, is_js_space, train_kind_named};
 
 /// Lower case without accents, so "helsinki" finds "Helsinki" and "oslo s" finds "Oslo S".
 pub use crate::text::fold;

@@ -382,17 +382,6 @@ pub const RAIL_SPEED_ATTRIBUTION: &str = "Rail: OpenRailwayMap, © OpenStreetMap
 /// The speed tiles' layer.
 pub const SPEED_TILE_LAYER: &str = "railway_line_high";
 
-/// The webview's tile URL: Windows and Android webviews reach custom protocols as
-/// `http://<scheme>.localhost`. The native map calls the backend's tile function instead (doc 02
-/// §8.2); kept for its test.
-pub fn rail_tiles_url(user_agent: &str) -> &'static str {
-    if user_agent.contains("Windows") || user_agent.contains("Android") {
-        "http://railtiles.localhost/{z}/{x}/{y}"
-    } else {
-        "railtiles://localhost/{z}/{x}/{y}"
-    }
-}
-
 /// A speed band: each limit up to `up_to` km/h gets the band's colour.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpeedBand {
@@ -1270,12 +1259,6 @@ mod tests {
         texts.sort_unstable();
         assert_eq!(texts, ["160", "80"]);
         assert_eq!(labels.iter().find(|l| l.text == "160").expect("a 160 label").position, [0.5, 0.5]);
-    }
-
-    #[test]
-    fn the_tiles_come_through_the_apps_protocol() {
-        assert_eq!(rail_tiles_url("Mozilla/5.0 (Macintosh)"), "railtiles://localhost/{z}/{x}/{y}");
-        assert_eq!(rail_tiles_url("Mozilla/5.0 (Linux; Android 14)"), "http://railtiles.localhost/{z}/{x}/{y}");
     }
 
     // --- new tests: what the TypeScript's tests leave implicit -------------------

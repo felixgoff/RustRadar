@@ -474,8 +474,7 @@ pub fn collision_fades(group: &mut Group<u64>, canvas: [f64; 2], labels: &[Placi
             Label { id: l.key, priority: l.priority, claim }
         })
         .collect();
-    let placed = group.place(&offered, 0.0);
-    (0..labels.len()).map(|i| if placed.kept(i) { 1.0 } else { 0.0 }).collect()
+    group.place(&offered).into_iter().map(|kept| if kept { 1.0 } else { 0.0 }).collect()
 }
 
 /// Whether a label of `fade` is drawn (and pickable): deck throws a vertex under a fade of 0.0001

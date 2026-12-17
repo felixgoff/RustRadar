@@ -16,7 +16,7 @@ use super::evaluate::measured_attitude;
 use super::fit::{fit_track, turn_nodes};
 use super::track::{Track, profile, ramp};
 use super::{Phase, World, air_pitch, clamp, meas_fresh, sign0, wrap180};
-use crate::trains::{js_max, js_min};
+use crate::num::{js_max, js_min};
 
 /// Extrapolation start (`v0`, `h0`, `kappa`), speed profile and touchdown / lift-off predictions,
 /// the turn's end and the level-off altitude, from the smoothed path's end and the estimates.

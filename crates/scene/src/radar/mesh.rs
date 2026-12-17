@@ -270,12 +270,6 @@ pub struct MergedMesh {
     pub indices: Vec<u32>,
 }
 
-/// The mesh, or only its bands from `from_band` up, as one drawable; `None` when that is nothing
-/// (`polygonData`). Only the vertices those bands use are kept.
-pub fn polygon_data(mesh: &RadarMesh, from_band: usize) -> Option<MergedMesh> {
-    merge_meshes(&[(mesh, from_band)])
-}
-
 /// Several meshes (of the same `size`), each from its own `from_band` up, as one drawable, in
 /// the order given (`mergeMeshes`). `None` when there is nothing.
 pub fn merge_meshes(parts: &[(&RadarMesh, usize)]) -> Option<MergedMesh> {
@@ -927,8 +921,6 @@ mod tests {
         assert!(merged.indices[6..].iter().all(|&i| (4..8).contains(&i)));
         assert_eq!(merged.colors[..4], band_color(2));
         assert_eq!(merged.colors[16..20], band_color(3));
-        assert_eq!(polygon_data(&a, 0).unwrap().indices, a.indices);
-        assert!(polygon_data(&a, 3).is_none());
         assert!(merge_meshes(&[]).is_none());
     }
 

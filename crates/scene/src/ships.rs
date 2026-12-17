@@ -189,11 +189,6 @@ impl Drawn {
         self.by_mmsi.get(&mmsi).copied()
     }
 
-    /// Whether the ship at `i` moves at each refresh.
-    pub fn moving(&self, i: usize) -> bool {
-        self.moving.contains(&i)
-    }
-
     /// The easing of the ship at `i`, if it has one.
     pub fn blend(&self, i: usize) -> Option<&Ease> {
         self.blends.get(i).and_then(Option::as_ref)
@@ -255,17 +250,6 @@ pub struct ShipsScene {
 }
 
 impl ShipsScene {
-    /// Highlights the model of the ship at list index `index`, if it is drawn as one: deck's
-    /// `autoHighlight` on the model under the pointer (the icons have none). The app marks the
-    /// model its pick landed on by its layer and place instead, as deck keeps it
-    /// ([`Self::highlight`], item H4).
-    pub fn hover_model(&mut self, index: usize) {
-        for m in self.models.iter_mut().flat_map(|g| g.models.iter_mut()) {
-            if m.index == index {
-                m.highlighted = true;
-            }
-        }
-    }
 }
 
 /// The icons' angles on the screen, kept while neither the camera nor the list changes
@@ -672,7 +656,7 @@ mod tests {
         assert_eq!(d.positions[1], [HARBOUR.1, HARBOUR.0, 0.0]);
         assert_eq!(d.index_of(4), Some(3));
         assert_eq!(d.index_of(9), None);
-        assert!((0..5).all(|i| !d.moving(i) && d.blend(i).is_none()), "nothing moves, nothing eases");
+        assert!((0..5).all(|i| d.blend(i).is_none()), "nothing eases");
         // models for the ships with a heading only, grouped by class in order of first sight:
         // the passenger ships (1, 5), the tanker, the unlisted kind as generic
         let groups = d.models();
@@ -708,12 +692,13 @@ mod tests {
     }
 
     #[test]
-    fn a_new_report_eases_on_and_one_ahead_holds() {
+    fn a_new_report_eases_on_even_one_behind_without_frames() {
         let first = [ship(1, HARBOUR, 4, Some(90.0)), ship(2, HARBOUR, 4, Some(90.0)), ship(3, HARBOUR, 4, Some(90.0))];
         let mut b = ShipBuilder::new();
         b.set_list(&first, NOW);
         // the next answer: ship 1 reported 40 m on east (drawn behind it: eases on), ship 2 40 m
-        // back west (drawn ahead of it going east: holds), ship 3 jumped 0.2° (no easing), ship 4
+        // back west (drawn ahead of it going east, but without frames nothing would come past a
+        // hold: eases back too), ship 3 jumped 0.2° (no easing), ship 4
         // new
         let next = [
             ship(1, ahead(HARBOUR, 90.0, 40.0), 4, Some(90.0)),
@@ -723,9 +708,9 @@ mod tests {
         ];
         b.set_list(&next, NOW + 5000);
         let d = b.drawn();
-        assert!(d.moving(0) && d.moving(1), "both have a blend to work through");
-        assert!(!d.moving(2) && !d.moving(3), "a jump and a new ship are drawn at their reports");
-        assert_eq!(d.blend(1).unwrap().hold.map(|h| h.heading), Some(90.0));
+        assert!(d.blend(0).is_some() && d.blend(1).is_some(), "both have a blend to work through");
+        assert!(d.blend(2).is_none() && d.blend(3).is_none(), "a jump and a new ship are drawn at their reports");
+        assert_eq!(d.blend(1).unwrap().hold, None);
         // at first ship 1 is still where it was drawn; half way through the 2 s it is half way
         // (the smoothstep's middle); at the end, at its report
         let at = |b: &ShipBuilder, i: usize| b.drawn().positions[i];
@@ -737,8 +722,7 @@ mod tests {
         b.step(&next, NOW + 7000);
         assert_eq!(at(&b, 0), [next[0].lon, next[0].lat, 0.0]);
         assert!(b.drawn().blend(0).is_none(), "done");
-        // ship 2 never goes back: it holds where it was drawn while its report is behind it
-        assert_eq!(at(&b, 1), [HARBOUR.1, HARBOUR.0, 0.0]);
+        assert_eq!(at(&b, 1), [next[1].lon, next[1].lat, 0.0]);
         assert_eq!(at(&b, 2), [next[2].lon, next[2].lat, 0.0]);
         // an empty list forgets them: the same ships after it are not eased
         b.set_list(&[], NOW + 8000);
@@ -752,7 +736,6 @@ mod tests {
         let list = [s.clone(), ship(2, HARBOUR, 0, None)];
         let mut b = ShipBuilder::new();
         let scene = b.build(&list, true, &view(11.0), SIZE, None, NOW + 30_000);
-        assert!(b.drawn().moving(0) && !b.drawn().moving(1));
         let start = [s.lon, s.lat, 0.0];
         assert!((metres(start, b.drawn().positions[0]) - 150.0).abs() < 0.05, "{}", metres(start, b.drawn().positions[0]));
         // its icon is where it is drawn
@@ -949,14 +932,8 @@ mod tests {
         // the old one's icon would be faded too, but it is a model: only the moored ship is an icon
         assert_eq!(scene.icons.iter().map(|i| i.index).collect::<Vec<_>>(), [3]);
         // the hover moves on: the highlight follows it, the kept split is not marked
-        let mut scene = b.build(&list, false, &view(15.0), SIZE, None, NOW);
+        let scene = b.build(&list, false, &view(15.0), SIZE, None, NOW);
         assert!(scene.models.iter().flat_map(|g| &g.models).all(|m| !m.highlighted));
-        // under the pointer
-        scene.hover_model(2);
-        scene.hover_model(3);
-        let lit: Vec<usize> = scene.models.iter().flat_map(|g| &g.models).filter(|m| m.highlighted).map(|m| m.index).collect();
-        assert_eq!(lit, [2]);
-        assert!(scene.icons.iter().all(|i| !i.highlighted), "a moored ship's icon is not lit by the pointer");
     }
 
     // --- Pick records and the ring (H4) ---

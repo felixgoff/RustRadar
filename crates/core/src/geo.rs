@@ -13,7 +13,7 @@ pub mod sphere;
 
 use serde::{Deserialize, Serialize};
 
-use crate::num::{clamp01, js_round};
+use crate::num::{clamp01, js_max, js_min, js_round};
 
 /// An 8-bit colour (`geo.ts` `RGB`).
 pub type Rgb = [u8; 3];
@@ -70,27 +70,7 @@ pub const ALTITUDE_STOPS: [(f64, Rgb); 7] = [
     (45_000.0, [205, 85, 255]),
 ];
 
-/// `Math.min(a, b)`: NaN when either is NaN, and -0 below +0.
-fn js_min(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else if a < b || (a == b && a.is_sign_negative()) {
-        a
-    } else {
-        b
-    }
-}
 
-/// `Math.max(a, b)`: NaN when either is NaN, and +0 above -0.
-fn js_max(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else if a > b || (a == b && a.is_sign_positive()) {
-        a
-    } else {
-        b
-    }
-}
 
 /// The trail colour at `alt_ft`: linear between [`ALTITUDE_STOPS`], each channel rounded as
 /// `Math.round` does, held at the first stop below it and at the last above it (and for NaN).
@@ -208,20 +188,26 @@ pub fn view_area(view: View, width_px: f64, height_px: f64) -> Option<Area> {
     if d_lon >= 180.0 {
         return Some(Area { south, north, west: -180.0, east: 180.0 });
     }
-    // not `num::wrap_lon`: this form is the TypeScript's; it rounds differently in the last bits,
+    // not `num::wrap180`: this form is the TypeScript's; it rounds differently in the last bits,
     // and below -540 it does not reach [-180, 180)
     let wrap = |lon: f64| ((lon + 540.0) % 360.0) - 180.0;
     Some(Area { south, north, west: wrap(view.longitude - d_lon), east: wrap(view.longitude + d_lon) })
 }
 
 /// Shortest-path longitude for animating from `from` to `to`: `to` moved by whole turns to within
-/// 180° of `from`.
+/// 180° of `from` (down into `(from − 180, from + 180]` from above, up into `[from − 180, from +
+/// 180)` from below). Constant time: the turns are counted, not stepped (stepping by 360 never
+/// ends on an infinity); a difference that is not finite leaves `to` as it is.
 pub fn unwrap_longitude(from: f64, to: f64) -> f64 {
-    let mut lon = to;
-    while lon - from > 180.0 {
-        lon -= 360.0;
+    let d = to - from;
+    if d.abs() <= 180.0 || !d.is_finite() {
+        return to;
     }
-    while lon - from < -180.0 {
+    let mut lon = to - 360.0 * (d / 360.0).round();
+    // the rounding of the count can leave it a turn out, or on the wrong side of exactly 180
+    if lon - from > 180.0 || (d < 0.0 && lon - from == 180.0) {
+        lon -= 360.0;
+    } else if lon - from < -180.0 || (d > 0.0 && lon - from == -180.0) {
         lon += 360.0;
     }
     lon
@@ -447,6 +433,10 @@ mod tests {
         assert_eq!(unwrap_longitude(179.0, 179.0), 179.0);
         // exactly half a turn stays
         assert_eq!(unwrap_longitude(0.0, -180.0), -180.0);
+        // constant time: no stepping by 360
+        assert_eq!(unwrap_longitude(0.0, 1e12), -80.0);
+        assert_eq!(unwrap_longitude(0.0, f64::INFINITY), f64::INFINITY);
+        assert!(unwrap_longitude(0.0, f64::NAN).is_nan());
     }
 
     #[test]
@@ -458,20 +448,6 @@ mod tests {
         }
         assert_eq!(Basemap::default(), Basemap::Dark);
         assert!(serde_json::from_str::<Basemap>("\"Dark\"").is_err());
-    }
-
-    #[test]
-    fn js_min_and_max_follow_javascript() {
-        assert!(js_min(f64::NAN, 1.0).is_nan());
-        assert!(js_min(1.0, f64::NAN).is_nan());
-        assert!(js_max(f64::NAN, 1.0).is_nan());
-        assert!(js_max(1.0, f64::NAN).is_nan());
-        assert!(same(js_min(0.0, -0.0), -0.0));
-        assert!(same(js_min(-0.0, 0.0), -0.0));
-        assert!(same(js_max(0.0, -0.0), 0.0));
-        assert!(same(js_max(-0.0, 0.0), 0.0));
-        assert_eq!(js_min(2.0, 3.0), 2.0);
-        assert_eq!(js_max(2.0, 3.0), 3.0);
     }
 
     fn flight(lat: f32, lon: f32, track: i32, speed: i32, on_ground: bool) -> LiveFlight {

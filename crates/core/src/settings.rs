@@ -115,6 +115,13 @@ pub struct Settings {
     pub exaggeration: f64,
 }
 
+/// The place-name sizes the menu offers (`Settings::label_size`); a stored size not among them
+/// is the default.
+pub const LABEL_SIZE_CHOICES: [f64; 4] = [0.85, 1.0, 1.25, 1.5];
+/// The exaggeration the menu's slider spans (`Settings::exaggeration`): a stored one is held to it
+/// (below 1 would put aircraft underground).
+pub const EXAGGERATION_RANGE: (f64, f64) = (1.0, 40.0);
+
 pub const DEFAULT_SETTINGS: Settings = Settings {
     mode: Mode::Aircraft,
     also_show: Vec::new(),
@@ -181,6 +188,10 @@ pub fn merge_settings(saved: Option<&Value>) -> Settings {
     };
     number("labelSize", &mut merged.label_size);
     number("exaggeration", &mut merged.exaggeration);
+    if !LABEL_SIZE_CHOICES.contains(&merged.label_size) {
+        merged.label_size = DEFAULT_SETTINGS.label_size;
+    }
+    merged.exaggeration = merged.exaggeration.clamp(EXAGGERATION_RANGE.0, EXAGGERATION_RANGE.1);
     let name = |key: &str| old.get(key).and_then(Value::as_str);
     if let Some(basemap) = name("basemap").and_then(basemap_named) {
         merged.basemap = basemap;
@@ -587,11 +598,16 @@ mod tests {
                 assert_eq!(field(&merge(json!({ key: wrong }))), default, "{key}: {wrong}");
             }
         }
-        // numbers take any number, whole or not, and nothing else
+        // numbers take a number, whole or not, and nothing else: a size on offer, an exaggeration
+        // held to the slider's range
         let s = merge(json!({ "labelSize": 1.5, "exaggeration": 40 }));
         assert_eq!((s.label_size, s.exaggeration), (1.5, 40.0));
         assert_eq!(merge(json!({ "labelSize": 0.85, "exaggeration": 2.5 })).label_size, 0.85);
         assert_eq!(merge(json!({ "exaggeration": 2.5 })).exaggeration, 2.5);
+        let s = merge(json!({ "labelSize": 0, "exaggeration": -5 }));
+        assert_eq!((s.label_size, s.exaggeration), (1.0, 1.0));
+        let s = merge(json!({ "labelSize": 1.1, "exaggeration": 1e9 }));
+        assert_eq!((s.label_size, s.exaggeration), (1.0, 40.0));
         for wrong in [json!("1.5"), json!(true), json!(null), json!([2])] {
             let s = merge(json!({ "labelSize": wrong, "exaggeration": wrong }));
             assert_eq!((s.label_size, s.exaggeration), (1.0, 10.0), "{wrong}");

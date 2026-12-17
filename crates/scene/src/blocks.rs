@@ -364,13 +364,6 @@ impl BlocksScene {
         }
     }
 
-    /// The signals whose names are drawn (`train-signal-names`' data): with a name, from zoom
-    /// [`SIGNAL_NAMES_ZOOM`].
-    pub fn named_signals(&self) -> impl Iterator<Item = (&BlockSignal, &str)> {
-        let shown = self.names;
-        self.runs.signals.iter().filter(move |_| shown).filter_map(|s| s.name.as_deref().filter(|n| !n.is_empty()).map(|n| (s, n)))
-    }
-
     /// The signals' pick records, in draw order (`train-signals`, `pickable: true`, depth always):
     /// each a disc of its outer radius (the radius and half the outline), keyed by its index in
     /// [`BlockRuns::signals`].
@@ -769,11 +762,6 @@ mod tests {
         assert_eq!(Aspect::Caution.color(), [250, 196, 40, 255]);
         // the label halfway along `b`'s first line (its second point of two: index 1)
         assert_eq!(scene.labels, [BlockLabel { text: "Pendeltåg 2245, Snälltåget 74".into(), at: spot(2000.0, 0.0), height: 0.0 }]);
-        // the names of the signals that have one
-        let names: Vec<&str> = scene.named_signals().map(|(_, n)| n).collect();
-        assert_eq!(names, ["101", "103"]);
-        let further = b.build(Some(set), &trains, &view(15.0), SIZE, 5000.0);
-        assert_eq!(further.named_signals().count(), 0);
     }
 
     #[test]

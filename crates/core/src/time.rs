@@ -264,16 +264,16 @@ impl Clocks {
     }
 
     /// `Today`, `Yesterday`, `Tomorrow` or `Mon 6 Oct`, in an IANA zone (`dayAt`). Calendar days
-    /// are compared at `now_ms` and 24 hours either side of it; the fallback is written as
-    /// `en-GB` writes it (`Sept` for September).
+    /// are compared with today's date in the zone and the dates either side of it (not the dates
+    /// 24 hours away, which a 23- or 25-hour day around a clock change gets wrong); the fallback is
+    /// written as `en-GB` writes it (`Sept` for September).
     pub fn day_at(&self, unix: f64, time_zone: Option<&str>, now_ms: i64) -> String {
         let tz = self.zone(time_zone);
         let target = wall(&tz, unix * 1000.0);
-        let offsets = [(0, "Today"), (-1, "Yesterday"), (1, "Tomorrow")];
-        for (offset, label) in offsets {
-            if wall(&tz, now_ms as f64 + f64::from(offset) * 86_400_000.0).date() == target.date() {
-                return label.to_string();
-            }
+        let today = wall(&tz, now_ms as f64).date();
+        let days = [(Some(today), "Today"), (today.yesterday().ok(), "Yesterday"), (today.tomorrow().ok(), "Tomorrow")];
+        if let Some((_, label)) = days.into_iter().find(|(day, _)| *day == Some(target.date())) {
+            return label.to_string();
         }
         const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
         const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sept", "Oct", "Nov", "Dec"];
@@ -282,14 +282,16 @@ impl Clocks {
     }
 }
 
-/// `5 h 10 min`, `45 min` (`duration`). Minutes round, so `3599` reads `60 min`, as today.
+/// `5 h 10 min`, `45 min` (`duration`). The total rounds to whole minutes before it is split, so
+/// `3599` reads `1 h 00 min` (not `60 min`, nor `7170` `1 h 60 min`).
 pub fn duration(seconds: f64) -> String {
-    let h = (seconds / 3600.0).floor();
-    let m = js_round((seconds % 3600.0) / 60.0);
+    let total = js_round(seconds / 60.0);
+    let h = (total / 60.0).trunc();
+    let m = (total - h * 60.0).abs();
     if h != 0.0 && !h.is_nan() {
         format!("{} h {:0>2} min", js_string(h), js_string(m))
     } else {
-        format!("{} min", js_string(m))
+        format!("{} min", js_string(total))
     }
 }
 
@@ -607,17 +609,25 @@ mod tests {
         assert_eq!(c.day_at(at("2026-07-15T23:30:00Z"), Some("UTC"), now), "Today");
         assert_eq!(c.day_at(at("2026-07-15T23:30:00Z"), Some("Mars/x"), now), "Tomorrow");
         assert_eq!(c.day_at(at("2026-07-15T23:30:00Z"), None, now), "Tomorrow");
+        // a 25-hour day: 00:30 on the day the clocks go back, 24 hours on is still that day
+        let now = (at("2026-10-24T22:30:00Z") * 1000.0) as i64;
+        assert_eq!(c.day_at(at("2026-10-26T09:00:00Z"), Some("Europe/Stockholm"), now), "Tomorrow");
+        let now = (at("2026-10-26T09:00:00Z") * 1000.0) as i64;
+        assert_eq!(c.day_at(at("2026-10-24T22:30:00Z"), Some("Europe/Stockholm"), now), "Yesterday");
     }
 
     #[test]
     fn durations_round_to_minutes() {
         let cases = [
-            (3599.0, "60 min"),
+            (3599.0, "1 h 00 min"),
+            (3569.0, "59 min"),
             (18_600.0, "5 h 10 min"),
             (2700.0, "45 min"),
-            (7199.0, "1 h 60 min"),
+            (7170.0, "2 h 00 min"),
+            (7199.0, "2 h 00 min"),
             (90.0, "2 min"),
-            (-90.0, "-1 h -1 min"),
+            (-90.0, "-1 min"),
+            (-3720.0, "-1 h 02 min"),
             (0.0, "0 min"),
             (59.4, "1 min"),
             (29.0, "0 min"),

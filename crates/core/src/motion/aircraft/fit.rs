@@ -11,7 +11,7 @@ use super::consts::*;
 use super::spline::{EndSlope, Series, smooth_spline};
 use super::track::Track;
 use super::{Phase, clamp, wrap180};
-use crate::trains::{js_max, js_min};
+use crate::num::{js_max, js_min};
 
 /// Scratch for the fits, grown as needed and reused: they run for every aircraft in every
 /// snapshot.

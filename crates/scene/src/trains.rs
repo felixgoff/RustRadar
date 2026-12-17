@@ -183,7 +183,9 @@ pub fn ahead_of(p: LatLon, from: LatLon, heading: f64) -> f64 {
 /// The offset from where a vehicle is now expected to be (`to` at `now_ms`) to where it was drawn
 /// (`was`, `[lon, lat]`; none for a vehicle not drawn before), to ease away (`easeFrom`): none for
 /// a new one, one that hasn't moved, or one that jumped further than it could have gone. Never
-/// back: drawn ahead of where its new frames have it, it holds there.
+/// back: drawn ahead of where its new frames have it, it holds there, but only while those frames
+/// still run on past `now_ms` (else nothing ever comes past the hold, and a stopped train, rebuilt
+/// from where it is held at every new list, would wait off its platform for good: it eases back).
 pub fn ease_from(was: Option<[f64; 2]>, to: Way<'_>, now_ms: i64) -> Option<Ease> {
     let [lon, lat] = was?;
     let target = to.position_at(now_ms);
@@ -192,7 +194,9 @@ pub fn ease_from(was: Option<[f64; 2]>, to: Way<'_>, now_ms: i64) -> Option<Ease
     if !(truthy(d_lat) || truthy(d_lon)) || d_lat.abs() >= JUMP_LAT_DEG || d_lon.abs() >= JUMP_LON_DEG {
         return None;
     }
-    if let Some(heading) = to.heading_at(now_ms)
+    let runs_on = to.frames.len() > 1 && to.frames.last().is_some_and(|f| f.2 > now_ms);
+    if runs_on
+        && let Some(heading) = to.heading_at(now_ms)
         && ahead_of(LatLon { lat, lon }, target, heading) > HOLD_AHEAD_M
     {
         return Some(Ease { d_lat: 0.0, d_lon: 0.0, from: now_ms, hold: Some(Hold { lat, lon, heading }) });
@@ -261,11 +265,6 @@ impl Drawn {
     /// Where the train with `id` is in the list (`byId`).
     pub fn index_of(&self, id: &str) -> Option<usize> {
         self.by_id.get(id).copied()
-    }
-
-    /// Whether the train at `i` moves at each refresh.
-    pub fn moving(&self, i: usize) -> bool {
-        self.moving.contains(&i)
     }
 
     /// The easing of the train at `i`, if it has one.
@@ -894,13 +893,20 @@ mod tests {
         let e = ease_from(Some([behind.1, behind.0]), way, NOW).expect("eased");
         assert_eq!(e.hold, None);
         assert_eq!((e.d_lat, e.d_lon, e.from), (behind.0 - STOCKHOLM.0, wrap_lon(behind.1 - STOCKHOLM.1), NOW));
-        // drawn 30 m ahead: it holds there, facing the way it goes
+        // drawn 30 m ahead of frames running on: it holds there, facing the way it goes
         let before = ahead(STOCKHOLM, 90.0, 30.0);
-        let e = ease_from(Some([before.1, before.0]), way, NOW).expect("held");
-        assert_eq!(e, Ease { d_lat: 0.0, d_lon: 0.0, from: NOW, hold: Some(Hold { lat: before.0, lon: before.1, heading: 90.0 }) });
+        let t = running("r", STOCKHOLM, 90.0, 10.0, NOW);
+        let run = Way::of_train(&t);
+        let e = ease_from(Some([before.1, before.0]), run, NOW).expect("held");
+        let hold = e.hold.expect("held");
+        assert_eq!((e.d_lat, e.d_lon, e.from, hold.lat, hold.lon), (0.0, 0.0, NOW, before.0, before.1));
+        assert!((hold.heading - 90.0).abs() < 1e-3, "{}", hold.heading);
         // 4 cm ahead is not ahead
         let close = ahead(STOCKHOLM, 90.0, 0.04);
-        assert_eq!(ease_from(Some([close.1, close.0]), way, NOW).expect("eased").hold, None);
+        assert_eq!(ease_from(Some([close.1, close.0]), run, NOW).expect("eased").hold, None);
+        // without frames, or past their end, nothing would come past a hold: it eases back
+        assert_eq!(ease_from(Some([before.1, before.0]), way, NOW).expect("eased").hold, None);
+        assert_eq!(ease_from(Some([before.1, before.0]), run, NOW + 60_000).expect("eased").hold, None);
         // without a heading nothing is ahead: it eases back
         let t = train("b", STOCKHOLM, None);
         assert_eq!(ease_from(Some([before.1, before.0]), Way::of_train(&t), NOW).expect("eased").hold, None);
@@ -965,6 +971,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_train_drawn_past_its_platform_comes_back_to_it() {
+        // drawn 1 km on from where it has stopped (no frames), with a new list every second
+        let platform = train("a", STOCKHOLM, Some(90.0));
+        let past = train("a", ahead(STOCKHOLM, 90.0, 1000.0), Some(90.0));
+        let mut motion = TrainMotion::new();
+        motion.set_list(&[&past], NOW);
+        for s in 1..=5 {
+            motion.set_list(&[&platform], NOW + s * 1000);
+            motion.step(&[&platform], NOW + s * 1000 + 999);
+        }
+        motion.step(&[&platform], NOW + 10_000);
+        assert_eq!(motion.drawn().positions[0], [STOCKHOLM.1, STOCKHOLM.0, 0.0]);
+    }
+
+    #[test]
     fn a_new_list_eases_each_train_from_where_the_old_one_drew_it() {
         let mut motion = TrainMotion::new();
         // first list: a train running east from Stockholm, one standing still
@@ -974,7 +995,6 @@ mod tests {
         let d = motion.drawn();
         assert_eq!(d.len(), 2);
         assert_eq!(d.positions[0], [a.lon, a.lat, 0.0]);
-        assert!(d.moving(0) && !d.moving(1));
         assert_eq!(d.blend(0), None, "nothing drawn before");
         motion.step(&[&a, &still], NOW + 10_000);
         let at = motion.drawn().positions[0];
@@ -1105,7 +1125,6 @@ mod tests {
         let mut motion = TrainMotion::new();
         motion.set_list(&list, NOW);
         motion.step(&list, NOW + 1000);
-        assert!(!motion.drawn().moving(0));
         assert_eq!(motion.drawn().positions[0], [STOCKHOLM.1, STOCKHOLM.0, 0.0]);
         assert_eq!(motion.drawn().headings[0], Some(45.0));
         // eased onto it from elsewhere, it moves until the easing is done, then stays
@@ -1115,7 +1134,7 @@ mod tests {
         let mut motion = TrainMotion::new();
         motion.set_list(&[&first], NOW);
         motion.set_list(&list, NOW);
-        assert!(motion.drawn().moving(0));
+        assert!(motion.drawn().blend(0).is_some());
         motion.step(&list, NOW + 2000);
         // the single frame is where it is drawn once the easing ends
         assert_eq!(motion.drawn().positions[0], [STOCKHOLM.1, STOCKHOLM.0 + 0.001, 0.0]);

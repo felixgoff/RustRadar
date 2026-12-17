@@ -27,7 +27,6 @@ use rustradar_core::num::{js_round, to_int32};
 use serde_json::Value;
 
 use crate::bridges::TileIndex;
-use crate::building_shadow::shadow_step;
 use crate::canopy::{CanopyGrid, tallest_near};
 use crate::geom::{js_hypot2, js_max, js_min};
 use crate::landcover::{LandGrid, class_at, lc, wooded};
@@ -1014,29 +1013,6 @@ pub const TREE_MATERIAL: Material = Material { ambient: 0.55, diffuse: 0.55, shi
 
 // --------------------------------------------------------------- shadows
 
-/// Each tree's shadow with the sun towards `sun` (east, north, up): its cards laid flat on the
-/// ground away from the sun, each point as far along as its height throws it (as a building's,
-/// [`shadow_step`]), just over the ground. The layer cuts them to the pictures' shapes
-/// (realistic.ts's `TreeShadowExtension`), so a tree's shadow is its own, from its trunk out.
-/// None with the sun down. The conifers come first, then the broadleaves.
-pub fn tree_shadows(trees: &TileTrees, sun: [f64; 3]) -> Option<Instances> {
-    let step = shadow_step(sun)?;
-    let mut out = Instances::with_capacity(trees.conifers.len() + trees.broadleaves.len());
-    for kind in [&trees.conifers, &trees.broadleaves] {
-        out.positions.extend_from_slice(&kind.positions);
-        out.colors.extend_from_slice(&kind.colors);
-        for m in kind.matrices.chunks_exact(12) {
-            let m: [f64; 12] = std::array::from_fn(|k| f64::from(m[k]));
-            // [x, y, z] to [x + z·east, y + z·north, 0] after the tree's own transform
-            let flat = |c: usize| [m[c] + m[c + 2] * step[0], m[c + 1] + m[c + 2] * step[1], 0.0];
-            let ([a, b, c], [d, e, f], [g, h, i]) = (flat(0), flat(3), flat(6));
-            let sheared = [a, b, c, d, e, f, g, h, i, m[9] + m[11] * step[0], m[10] + m[11] * step[1], 0.05];
-            out.matrices.extend(sheared.map(|v| v as f32));
-        }
-    }
-    Some(out)
-}
-
 /// Which sun a tile's shadows were cast for (`treeLayers`' `"az,alt"`: azimuth and altitude to
 /// half a degree); none when the sun is too low for them (`sun[2]` at most 0.02).
 pub fn shadow_key(sun: [f64; 3]) -> Option<(i64, i64)> {
@@ -1596,23 +1572,6 @@ mod tests {
         check("I broadleaves", &i.broadleaves, &d(1431, -74531.29996855614, 8315.723505958915, 809245,
             ([-15.203061175636464, -36.882750255626796], [1.882406234741211, 3.9705944061279297, 3.3997130393981934], [202, 155, 47, 245]),
             ([-15.200887316393391, -36.88179214506008], [-3.9679017066955566, 2.2060587406158447, 4.044647693634033], [154, 142, 53, 235])));
-    }
-
-    #[test]
-    fn shadows_lay_the_cards_down_away_from_the_sun_as_the_typescript_does() {
-        let a = plant_tile(&malmo_wood(), TILE, summer(), &Surroundings::default());
-        let s = tree_shadows(&a, [0.3, -0.5, 0.6]).unwrap();
-        assert_eq!(s.len(), 7151);
-        assert_eq!(s.matrices.iter().map(|&v| f64::from(v)).sum::<f64>(), 55747.68181364238);
-        let first = [-2.8413171768188477, 20.3322811126709, 0.0, -20.3322811126709, -2.8413171768188477, 0.0, -10.486642837524414, 17.477737426757812, 0.0, 0.0, 0.0, 0.05000000074505806];
-        assert_eq!(s.matrices[..12], first.map(|v: f64| v as f32));
-        let last = [17.03611183166504, 2.4341628551483154, 0.0, -2.4341628551483154, 17.03611183166504, 0.0, -7.922036647796631, 13.203394889831543, 0.0, 0.0, 0.0, 0.05000000074505806];
-        assert_eq!(s.matrices[s.matrices.len() - 12..], last.map(|v: f64| v as f32));
-        // the conifers first, then the broadleaves, positions and colours as they are
-        assert_eq!(s.positions[..a.conifers.positions.len()], a.conifers.positions[..]);
-        assert_eq!(s.colors[a.conifers.colors.len()..], a.broadleaves.colors[..]);
-        assert_eq!(tree_shadows(&a, [0.3, -0.5, -0.1]), None);
-        assert_eq!(tree_shadows(&TileTrees::default(), [0.0, 0.0, 1.0]), Some(Instances::default()));
     }
 
     #[test]

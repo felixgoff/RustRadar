@@ -5,7 +5,8 @@
 
 use std::f64::consts::PI;
 
-use crate::trains::{Frame, js_min};
+use crate::num::js_min;
+use crate::trains::Frame;
 
 /// How long a car is drawn, metres (a coach with its coupling); as `CAR_M` in the backend.
 pub const CAR_M: f64 = 26.0;

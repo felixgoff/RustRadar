@@ -15,9 +15,9 @@ use super::consts::*;
 use super::delay::{delay_slope, draw_time, state_index};
 use super::evaluate::evaluate;
 use super::track::{Raw, Track, blend};
-use super::{Motion, World, smoothstep, wrap_lon, wrap180, wrap360};
+use super::{Motion, World, smoothstep, wrap180, wrap360};
 use crate::model::LiveFlight;
-use crate::trains::{js_max, js_min};
+use crate::num::{js_max, js_min};
 
 /// The model at drawn time `t` as it moves in real time at `now_ms`: its velocities scaled by the
 /// playback rate (the delay may be easing), and with the correction being blended out if
@@ -39,7 +39,7 @@ pub fn drawn(tr: &mut Track, now_ms: f64, t: f64, state: usize, with_offsets: bo
     let d_n = fast.py + gentle.py;
     if d_e != 0.0 || d_n != 0.0 {
         out.lat += d_n / M_PER_DEG;
-        out.lon = wrap_lon(out.lon + d_e / (M_PER_DEG * js_max((out.lat * DEG).cos(), 1e-3)));
+        out.lon = wrap180(out.lon + d_e / (M_PER_DEG * js_max((out.lat * DEG).cos(), 1e-3)));
         out.v_e += fast.pvx + gentle.pvx;
         out.v_n += fast.pvy + gentle.pvy;
     }
@@ -184,9 +184,17 @@ impl Motion {
         let Motion { tracks, world } = self;
         let tr = tracks.entry(f.id).or_insert_with(|| Track::new(f.id));
         tr.touched = now_ms;
+        let report_ms = f.timestamp_ms as f64;
+        let ahead = report_ms > now_ms + MAX_REPORT_AHEAD_MS;
+        if tr.n > 0 && !ahead && tr.fr24_ms > now_ms + MAX_REPORT_AHEAD_MS {
+            // the track began from a report stamped far ahead (its first, which had to be drawn):
+            // start over from this sane one, or nothing older than that stamp is ever taken in
+            *tr = Track::new(f.id);
+            tr.touched = now_ms;
+        }
         if tr.n == 0 {
             world.ingest(tr, f, now_ms);
-        } else if f.timestamp_ms as f64 > tr.fr24_ms {
+        } else if report_ms > tr.fr24_ms && !ahead {
             // a snapshot brings every aircraft's report at once: take in at most so many a frame
             // (one frame being one `now_ms`); the rest are drawn as they were for a frame or two,
             // which changes nothing on screen, since the drawn time is seconds behind anyway
@@ -429,7 +437,7 @@ pub(crate) mod testing {
 
     /// Largest change of the drawn height between frames, ft.
     pub fn worst_step(frames: &[Frame]) -> f64 {
-        frames.windows(2).fold(0.0, |w, p| crate::trains::js_max(w, (p[1].alt_ft - p[0].alt_ft).abs()))
+        frames.windows(2).fold(0.0, |w, p| crate::num::js_max(w, (p[1].alt_ft - p[0].alt_ft).abs()))
     }
 
     /// Drawn time at which the aircraft first comes within a foot of the ground after `from`
@@ -466,8 +474,8 @@ pub(crate) mod testing {
         let north = |s: f64| {
             if s <= td_s { v0 * (s - td_s) } else { v0 * (s - td_s) - (2.5 * KT * (s - td_s) * (s - td_s)) / 2.0 }
         };
-        let speed = |s: f64| if s <= td_s { 140.0 } else { crate::trains::js_max(20.0, 140.0 - 2.5 * (s - td_s)) };
-        let agl = |s: f64| crate::trains::js_max(0.0, ((td_s - s) * v0 * (3.0 * DEG).tan()) / 0.3048);
+        let speed = |s: f64| if s <= td_s { 140.0 } else { crate::num::js_max(20.0, 140.0 - 2.5 * (s - td_s)) };
+        let agl = |s: f64| crate::num::js_max(0.0, ((td_s - s) * v0 * (3.0 * DEG).tan()) / 0.3048);
         let mut reports = Vec::new();
         let mut s = 0.0;
         while s <= td_s + 40.0 {
@@ -477,7 +485,7 @@ pub(crate) mod testing {
                 let alt = if on_ground {
                     0.0
                 } else {
-                    crate::trains::js_max(0.0, js_round((elev + agl(s) + bias_ft) / 25.0) * 25.0)
+                    crate::num::js_max(0.0, js_round((elev + agl(s) + bias_ft) / 25.0) * 25.0)
                 };
                 let f = flight_with_history(lat, lon, |d| offset(45.0, 10.0, 0.0, north(s - d)), &BUFFER);
                 reports.push(LiveFlight {
@@ -627,6 +635,29 @@ mod tests {
         let p = pose(&mut m, &b, t);
         let truth = truth_at(&m, 1, t, |s| off(s - 10.0), T0);
         assert!(metres(&p, &truth) < 2.0, "{}", metres(&p, &truth));
+    }
+
+    #[test]
+    fn a_report_stamped_far_ahead_does_not_freeze_the_aircraft() {
+        let mut m = Motion::new();
+        let report = |i: u64, ahead: u64| LiveFlight {
+            lat: 45.0 + i as f32 * 0.01,
+            timestamp_ms: T0 as u64 + i * 10_000 + ahead,
+            ..flight()
+        };
+        let mut now = T0;
+        for i in 0..5 {
+            pose(&mut m, &report(i, 0), now);
+            now += 10_000.0;
+        }
+        pose(&mut m, &report(5, 86_400_000), now);
+        let mut p = pose(&mut m, &report(5, 0), now);
+        for i in 6..12 {
+            now += 10_000.0;
+            p = pose(&mut m, &report(i, 0), now);
+        }
+        // it follows the normal reports: drawn a few seconds behind the last (45.11N)
+        assert!(p.lat > 45.09, "{}", p.lat);
     }
 
     #[test]

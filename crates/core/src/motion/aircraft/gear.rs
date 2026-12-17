@@ -101,7 +101,7 @@ pub(crate) mod testing {
     use super::super::{Motion, Pose};
     use crate::model::LiveFlight;
     use crate::num::js_round;
-    use crate::trains::js_max;
+    use crate::num::js_max;
 
     /// `poseAt`: the pose `f` is drawn with at the moment its drawn time is `t` (a few
     /// fixed-point steps; the delay changes slowly). `f` must have been taken in already.
@@ -214,7 +214,7 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::assert_close;
-    use crate::trains::js_min;
+    use crate::num::js_min;
 
     fn raw(phase: Phase, ground: bool, has_field: bool, agl: f64, alt_msl: f64, speed_kt: f64, vs_fpm: f64) -> Raw {
         Raw { phase, ground, has_field, agl, alt_msl, speed_ms: speed_kt * KNOTS_TO_MS, vs_fpm, ..Raw::default() }

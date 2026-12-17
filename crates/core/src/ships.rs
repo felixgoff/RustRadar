@@ -10,7 +10,7 @@
 use crate::geo::Rgb;
 use crate::geo::sphere::LonLat;
 use crate::model::Ship;
-use crate::trains::js_max;
+use crate::num::js_max;
 
 /// VesselFinder's type colours, in calm tones that read on the dark map and stay clear of the
 /// amber reserved for aircraft and selection: `(kind, label, colour)`, in the TypeScript

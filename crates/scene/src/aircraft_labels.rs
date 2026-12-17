@@ -466,8 +466,7 @@ pub fn collision_fades(group: &mut Group<u64>, labels: &AircraftLabels, placings
             Label { id: u64::from(labels.set.ids[i]), priority: labels.priority(i), claim: claim.unwrap_or(Rect::new(f64::NAN, f64::NAN, f64::NAN, f64::NAN)) }
         })
         .collect();
-    let placed = group.place(&offered, 0.0);
-    (0..placings.len()).map(|i| if placed.kept(i) { 1.0 } else { 0.0 }).collect()
+    group.place(&offered).into_iter().map(|kept| if kept { 1.0 } else { 0.0 }).collect()
 }
 
 /// The "crisp" curve (`CrispCollisionFilterExtension`): the alpha factor of a label of `fade`,

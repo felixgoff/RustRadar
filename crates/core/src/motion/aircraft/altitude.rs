@@ -9,7 +9,7 @@ use super::consts::*;
 use super::spline::{EndSlope, Series, smooth_spline};
 use super::track::Track;
 use super::{distance_km, field_fade};
-use crate::trains::{js_max, js_min};
+use crate::num::{js_max, js_min};
 
 /// True altitude (ft) of a pressure altitude at a QNH (hPa).
 pub fn true_altitude(pressure_alt_ft: f64, qnh: f64) -> f64 {

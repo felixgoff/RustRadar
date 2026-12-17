@@ -34,8 +34,8 @@
 //!   included (`!(x > 0)` is true for NaN). The public API takes `f64` ms too: the TypeScript's
 //!   callers pass fractional times (the drawn time is a cubic ease), and so do its tests.
 //! - Nothing reads a clock: [`Motion::now`] and [`Motion::sync_clock`] take the local clock.
-//! - JavaScript built-ins whose semantics differ go through `core::num` (`wrap180`, `wrap360`,
-//!   `wrap_lon`, `smoothstep`, `sign0`) and `js_min`/`js_max` (NaN-propagating); [`clamp`] is
+//! - JavaScript built-ins whose semantics differ go through `core::num` (`wrap180`, also for the
+//!   TypeScript's `wrapLon`, `wrap360`, `smoothstep`, `sign0`, `js_min`/`js_max`, NaN-propagating); [`clamp`] is
 //!   the TypeScript's own `clamp`, which keeps NaN and never panics.
 //! - `LiveFlight`'s `f32` latitude and longitude are read with `model::f32_as_js`, as the
 //!   TypeScript read the JSON's shortest decimal.
@@ -71,10 +71,10 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 
-pub use crate::num::{sign0, smoothstep, wrap_lon, wrap180, wrap360};
+pub use crate::num::{sign0, smoothstep, wrap180, wrap360};
 use crate::model::{Airport, LiveFlight, TaxiLine};
 use crate::taxinet::TaxiNetwork;
-use crate::trains::{js_max, js_min};
+use crate::num::{js_max, js_min};
 use altitude::{corrected, field_removal};
 use consts::*;
 use track::Track;

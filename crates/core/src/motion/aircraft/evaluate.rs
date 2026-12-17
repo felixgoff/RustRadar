@@ -15,8 +15,8 @@ use super::consts::*;
 use super::delay::state_at;
 use super::fit::hermite;
 use super::track::{Raw, State, Track, profile};
-use super::{Phase, air_pitch, clamp, meas_weight, series_at, smoothstep, wrap_lon, wrap360};
-use crate::trains::{js_max, js_min};
+use super::{Phase, air_pitch, clamp, meas_weight, series_at, smoothstep, wrap180, wrap360};
+use crate::num::{js_max, js_min};
 
 /// The model at drawn time `t` (server ms), without blending: the smoothed path inside the
 /// samples, the extrapolation past them, and the vertical profile, phase and attitude of `state`
@@ -111,7 +111,7 @@ pub fn evaluate(tr: &Track, t: f64, state: Option<&State>) -> Raw {
     let lat = clamp(tr.ref_lat + y / M_PER_DEG, -90.0, 90.0);
     let cos_mid = js_max((((tr.ref_lat + lat) / 2.0) * DEG).cos(), 1e-3);
     out.lat = lat;
-    out.lon = wrap_lon(tr.ref_lon + x / (M_PER_DEG * cos_mid));
+    out.lon = wrap180(tr.ref_lon + x / (M_PER_DEG * cos_mid));
     out.v_e = vx;
     out.v_n = vy;
     let speed = vx.hypot(vy);
@@ -319,7 +319,7 @@ mod tests {
     use crate::motion::aircraft::consts::{DEG, M_PER_DEG};
     use crate::motion::aircraft::{Motion, Phase};
     use crate::num::js_round;
-    use crate::trains::js_max;
+    use crate::num::js_max;
 
     #[test]
     fn straight_flight_matches_dead_reckoning_a_few_seconds_in_the_past() {

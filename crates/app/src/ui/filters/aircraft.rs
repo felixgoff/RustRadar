@@ -47,21 +47,20 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, CursorIcon, Frame, Id, Margin, Pos2, Rect, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2};
+use egui::{Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2};
 use rustradar_core::filters::{CATEGORIES, Filters, MAX_ALTITUDE, active_count};
 use rustradar_core::model::LiveFlight;
 use rustradar_core::reference::{Reference, airline_icao};
 use rustradar_core::text::{group_thousands, locale_cmp};
 
-use crate::state::shortcuts::Open;
+use super::Counts;
 use crate::state::{Action, AppState};
-use crate::ui::icons::Icon;
 use crate::ui::shell::Pass;
 use crate::ui::text::{self, Style};
 use crate::ui::theme;
 use crate::ui::widgets::button::focus_ring;
 use crate::ui::widgets::chips::{self, Chip, Kind, toggle_sorted};
-use crate::ui::widgets::icon_button::{self, IconButton};
+use crate::ui::widgets::icon_button;
 use crate::ui::widgets::range_slider::DualRange;
 use crate::ui::widgets::text_field::TextField;
 use crate::ui::widgets::token_input::{self, Suggestion, TokenInput, js_trim, three_letters, type_code};
@@ -334,60 +333,13 @@ fn tallies(ctx: &egui::Context, state: &AppState) -> Arc<Tallies> {
 pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) -> f32 {
     let state = pass.state;
     let mut filters = state.persisted.filters.clone();
-    let available = ui.available_height();
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
-    let header = header(ui, pass, &mut filters);
-    let body_max = (available - header).max(0.0);
-    let out = ScrollArea::vertical().id_salt("rustradar::filters::aircraft::body").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
-        Frame::NONE.inner_margin(Margin::same(BODY_PAD as i8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            body(ui, state, &mut filters);
-        });
-    });
+    let counts = Counts { shown: state.aircraft.filtered_len(), total: state.aircraft.flights().len(), active: active_count(&filters) > 0 };
+    let height = super::show(ui, pass, "rustradar::filters::aircraft", &mut filters, counts, |_| Filters::default(), |ui, filters| body(ui, state, filters));
     if filters != state.persisted.filters {
         state.filters_handed.set(Some(filters));
         pass.actions.push(Action::SetFilters);
     }
-    header + out.content_size.y
-}
-
-/// The header; answers its height.
-fn header(ui: &mut Ui, pass: &mut Pass<'_>, filters: &mut Filters) -> f32 {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_HEIGHT), Sense::hover());
-    let row = Rect::from_min_max(
-        Pos2::new(rect.left() + HEADER_PAD_LEFT, rect.top() + HEADER_PAD),
-        Pos2::new(rect.right() - HEADER_PAD, rect.top() + HEADER_PAD + icon_button::SIZE),
-    );
-    let middle = row.center().y;
-    // the close button on the right, Reset before it
-    let close = Rect::from_min_size(Pos2::new(row.right() - icon_button::SIZE, row.top()), Vec2::splat(icon_button::SIZE));
-    // in child uis: the header's own allocation is the layout's
-    let closed = IconButton::of(Icon::X, 16.0, CLOSE).tooltip(CLOSE_TOOLTIP).show(&mut ui.new_child(UiBuilder::new().max_rect(close))).clicked();
-    let reset_label = "Reset";
-    let reset_w = text::measure(ui.ctx(), text::job(reset_label, &Style::ui(theme::TEXT_SM, 600, theme::AMBER))).x + 2.0 * chips::LINK_PAD.x;
-    let reset_h = Style::ui(theme::TEXT_SM, 600, theme::AMBER).line_px() + 2.0 * chips::LINK_PAD.y;
-    let reset = Rect::from_min_size(Pos2::new(close.left() - HEADER_GAP - reset_w, middle - reset_h / 2.0), Vec2::new(reset_w, reset_h));
-    let active = active_count(filters) > 0;
-    let reset = chips::text_button(&mut ui.new_child(UiBuilder::new().max_rect(reset)), Id::unique("rustradar::filters::aircraft::reset"), reset_label, active).clicked();
-
-    let painter = ui.painter();
-    let title = painter.layout_job(text::job(TITLE, &title_style()));
-    let title_w = title.size().x;
-    painter.galley(Pos2::new(row.left(), middle - title.size().y / 2.0), title, Color32::PLACEHOLDER);
-    let state = pass.state;
-    let shown = painter.layout_job(text::tabular(text::job(&shown_text(state.aircraft.filtered_len(), state.aircraft.flights().len()), &shown_style())));
-    painter.galley(Pos2::new(row.left() + title_w + HEADER_GAP, middle - shown.size().y / 2.0), shown, Color32::PLACEHOLDER);
-    painter.hline(rect.x_range(), rect.bottom() - theme::BORDER / 2.0, Stroke::new(theme::BORDER, theme::LINE));
-
-    if reset {
-        *filters = Filters::default();
-    }
-    if closed {
-        pass.actions.push(Action::Open(Open::Filters, false));
-    }
-    HEADER_HEIGHT
+    height
 }
 
 /// A group's label (the caller adds the gap under it).
@@ -533,6 +485,7 @@ mod tests {
 
     use super::*;
     use crate::persist::tests::TempDir;
+    use crate::state::shortcuts::Open;
     use crate::state::{Startup, aircraft};
     use crate::ui::shell::{self, Slots};
 

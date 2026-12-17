@@ -74,8 +74,7 @@ use rustradar_core::places::{place_language, place_view};
 use rustradar_core::settings::Mode;
 use rustradar_core::ship_list::ship_name;
 use rustradar_core::ships::{ship_color, ship_kind_label};
-use rustradar_core::train_list::{TrainSort, sort_trains, train_filter, train_matches};
-use rustradar_core::trains::{LatLon, delay_text, train_color_of, train_label, train_running};
+use rustradar_core::trains::{LatLon, delay_text, train_color_of, train_label};
 use rustradar_core::geo::Rgb;
 
 use super::aircraft::{Answer, NO_BACKEND};
@@ -440,16 +439,12 @@ pub fn local_rows(state: &AppState, query: &str, now_ms: f64) -> Vec<LocalRow> {
     }
     let view = state.controller.view();
     let centre = list_centre(view.latitude, view.longitude);
-    let origin = LatLon { lat: 0.0, lon: 0.0 };
     match state.persisted.settings.mode {
         Mode::Aircraft => Vec::new(),
         Mode::Trains => {
-            let filters = &state.persisted.train_filters;
-            let keep = train_filter(filters);
-            let now = now_ms as i64;
-            let filtered = state.trains.trains().iter().filter(|t| keep(t) && train_running(t, now) && train_matches(t, q));
-            let sort = filters.sort;
-            sort_trains(filtered, sort, if sort == TrainSort::Distance { centre } else { origin })
+            state
+                .trains
+                .listed(&state.persisted.train_filters, q, now_ms, centre)
                 .into_iter()
                 .take(LOCAL_MAX)
                 .map(|t| {

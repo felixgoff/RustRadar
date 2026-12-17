@@ -75,7 +75,7 @@ use rustradar_core::text::group_thousands;
 use rustradar_core::time::Clocks;
 
 use super::fonts::Face;
-use super::lists::ships::paragraph;
+use super::lists::paragraph;
 use super::icons::{self, Icon};
 use super::panel::{self, Cell, Fact, Fit, Part, Photo, Piece, Remote};
 use super::shell::Pass;

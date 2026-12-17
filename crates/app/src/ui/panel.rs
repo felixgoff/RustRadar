@@ -245,14 +245,6 @@ impl<'a> Piece<'a> {
         Piece::Text { job, line, fit }
     }
 
-    /// The text of a text piece.
-    pub fn as_text(&self) -> Option<&str> {
-        match self {
-            Piece::Text { job, .. } => Some(&job.text),
-            _ => None,
-        }
-    }
-
     /// Its width without any limit (CSS's max-content), px.
     pub fn natural_width(&self, ctx: &Context) -> f32 {
         match self {

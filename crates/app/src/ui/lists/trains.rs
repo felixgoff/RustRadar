@@ -9,7 +9,7 @@
 //!
 //! - **Header** (`header`: a baseline row, space between, padding `0 8px 8px`): `Trains in view`
 //!   (14 px at 650) and, once loaded with trains in view, how many are listed (Mono 12 px
-//!   `--text-3`, en-GB grouping), its line box [`HINT_DROP`] below the title's (the two baselines
+//!   `--text-3`, en-GB grouping), its line box [`HINT_DROP`](super::HINT_DROP) below the title's (the two baselines
 //!   lined up): 27.59 px.
 //! - **Sort** (padding `0 8px 8px`, tooltip `Distance is from the centre of the map`): the
 //!   segmented `Delay`, `Speed`, `Name`, `Distance` without its legend; a choice changes
@@ -44,37 +44,33 @@
 //! element).
 
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Response, Sense, Ui, Vec2};
-use rustradar_core::geo::Rgb;
 use rustradar_core::model::{Train, f32_as_js};
 use rustradar_core::num::js_round;
 use rustradar_core::text::group_thousands;
-use rustradar_core::train_list::{
-    DEFAULT_TRAIN_FILTERS, TRAIN_COVERAGE, TrainFilters, TrainSort, distance_km, distance_label, sort_trains, train_filter, train_matches,
-};
-use rustradar_core::trains::{LatLon, delay_text, delay_tone, train_color_of, train_label, train_running};
-use rustradar_scene::camera::ViewState;
+use rustradar_core::train_list::{DEFAULT_TRAIN_FILTERS, TRAIN_COVERAGE, TrainFilters, TrainSort, distance_km, distance_label};
+use rustradar_core::trains::{LatLon, delay_text, delay_tone, train_color_of, train_label};
 
+pub use super::Body;
+use super::{
+    LIMIT, color, NAME_GAP, ROW_GAP, ROW_PAD, SUB_INDENT, SWATCH, header, list_centre, loading, measure_style, no_match, none_in_view, notes, sort,
+    sub_style,
+};
 use crate::state::search::Ask;
 use crate::state::{Action, AppState};
 use crate::ui::icons::{self, Icon, STROKE_REGULAR};
 use crate::ui::shell::Pass;
 use crate::ui::text::{self, Style};
 use crate::ui::widgets::badge::{Badge, PADDING as BADGE_PAD, Tone};
-use crate::ui::widgets::button::{Button, focus_ring, transition_color};
-use crate::ui::widgets::segmented::{Choice, Segmented};
-use crate::ui::widgets::token_input::js_trim;
-use crate::ui::widgets::{skeleton, tooltip};
+use crate::ui::widgets::button::{focus_ring, transition_color};
+use crate::ui::widgets::tooltip;
 use crate::ui::{anim, theme};
 
 /// The header's title.
 pub const TITLE: &str = "Trains in view";
-/// The sort's tooltip, and its legend (named, not drawn).
-pub const SORT_TOOLTIP: &str = "Distance is from the centre of the map";
+/// The sort's legend (named, not drawn).
 pub const SORT_LEGEND: &str = "Sort trains by";
 /// The sorts, as the segmented shows them.
 pub const SORTS: [(TrainSort, &str); 4] = [(TrainSort::Delay, "Delay"), (TrainSort::Speed, "Speed"), (TrainSort::Name, "Name"), (TrainSort::Distance, "Distance")];
-/// Rows drawn at most: a long list is narrowed with the search, not scrolled through.
-pub const LIMIT: usize = 150;
 /// What the list says with no trains in view.
 pub const FAILED: &str = "Couldn't reach the train feeds. Trying again shortly.";
 pub const NONE_IN_VIEW: &str = "No trains in view.";
@@ -82,77 +78,15 @@ pub const NONE_IN_VIEW: &str = "No trains in view.";
 pub const NO_MATCH: &str = "No trains in view match the search and filters.";
 pub const SHOW_ALL: &str = "Show all trains";
 
-/// The header's and the sort's padding at the sides and below (`padding: 0 var(--space-2)
-/// var(--space-2)`).
-pub const PAD: f32 = theme::SPACE_2;
-/// How far the count's line box starts below the title's (their baselines lined up).
-pub const HINT_DROP: f32 = 2.0;
-/// A row's padding, and its grid gaps: across, and between the two lines.
-pub const ROW_PAD: f32 = theme::SPACE_2;
-pub const ROW_GAP: Vec2 = Vec2::new(theme::SPACE_2, 2.0);
-/// The swatch's side and its gap to the name.
-pub const SWATCH: f32 = 8.0;
-pub const NAME_GAP: f32 = theme::SPACE_2;
-/// The second line's indent, its parts' gap, and the arrow.
-pub const SUB_INDENT: f32 = 16.0;
+/// The second line's parts' gap, and the arrow.
 pub const SUB_GAP: f32 = theme::SPACE_1;
 pub const ARROW: f32 = 11.0;
-/// The placeholder rows: how many, their skeletons' heights, the right one's width.
-pub const SKELETON_ROWS: usize = 6;
-pub const SKELETON_HEIGHT: f32 = 12.0;
-pub const SKELETON_WIDE_HEIGHT: f32 = 10.0;
+/// The first line's right-hand placeholder width.
 pub const SKELETON_RIGHT: f32 = 52.0;
-/// The message's padding and the gap between its parts (`.message`).
-pub const MESSAGE_PAD: f32 = theme::SPACE_2;
-pub const MESSAGE_GAP: f32 = theme::SPACE_3;
-/// The notes' padding: top and sides, bottom (`padding: var(--space-2) var(--space-2)
-/// var(--space-1)`).
-pub const NOTE_PAD: f32 = theme::SPACE_2;
-pub const NOTE_PAD_BOTTOM: f32 = theme::SPACE_1;
-
-/// The title (`h2`: 14 px at 650).
-pub const fn title_style() -> Style {
-    Style::ui(theme::TEXT_BASE, theme::WEIGHT_BADGE, theme::TEXT_1)
-}
-
-/// The count on the header's right (`.hint.data`: Mono 12 px `--text-3`).
-pub const fn hint_style() -> Style {
-    Style::data(theme::TEXT_SM, theme::WEIGHT_REGULAR, theme::TEXT_3)
-}
 
 /// A row's name (`.name`: 13 px at 650), `--amber` when selected.
 pub const fn name_style(selected: bool) -> Style {
     Style::ui(theme::TEXT_MD, theme::WEIGHT_BADGE, if selected { theme::AMBER } else { theme::TEXT_1 })
-}
-
-/// The second line (`.sub`: 12 px `--text-2`), and the kind without a destination (`.quiet`).
-pub const fn sub_style(quiet: bool) -> Style {
-    Style::ui(theme::TEXT_SM, theme::WEIGHT_REGULAR, if quiet { theme::TEXT_3 } else { theme::TEXT_2 })
-}
-
-/// The measure (`.measure.data`: Mono 12 px `--text-2`).
-pub const fn measure_style() -> Style {
-    Style::data(theme::TEXT_SM, theme::WEIGHT_REGULAR, theme::TEXT_2)
-}
-
-/// The message (`.message`: 13 px `--text-2`).
-pub const fn message_style() -> Style {
-    Style::ui(theme::TEXT_MD, theme::WEIGHT_REGULAR, theme::TEXT_2)
-}
-
-/// The coverage line in the message (`.coverage`: 12 px `--text-3`).
-pub const fn coverage_style() -> Style {
-    Style::ui(theme::TEXT_SM, theme::WEIGHT_REGULAR, theme::TEXT_3)
-}
-
-/// The notes under the rows (`.more`, `.foot`: 11 px `--text-3`).
-pub const fn note_style() -> Style {
-    Style::ui(theme::TEXT_XS, theme::WEIGHT_REGULAR, theme::TEXT_3)
-}
-
-/// A colour of `trains.ts` as egui's.
-pub fn color(rgb: Rgb) -> Color32 {
-    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
 /// `s` with its first letter in capitals (`capital`).
@@ -164,32 +98,15 @@ pub fn capital(s: &str) -> String {
     }
 }
 
-/// The map's centre for the distances, in 0.05° steps (`listCentre`: `Math.round(v * 20) / 20`),
-/// so a moving camera sorts again now and then rather than every frame.
-pub fn list_centre(view: &ViewState) -> LatLon {
-    LatLon { lat: js_round(view.latitude * 20.0) / 20.0, lon: js_round(view.longitude * 20.0) / 20.0 }
-}
-
 /// The trains the list shows for `state` at local time `now_ms` with the search `query`
 /// (`trainsListed`): the filtered trains that still run, those matching the query, in the sort.
 pub fn listed<'a>(state: &'a AppState, query: &str, now_ms: f64) -> Vec<&'a Train> {
-    let filters = &state.persisted.train_filters;
-    let keep = train_filter(filters);
-    let now = now_ms as i64;
-    let q = js_trim(query);
-    let shown = state.trains.trains().iter().filter(|t| keep(t) && train_running(t, now) && (q.is_empty() || train_matches(t, q)));
-    let centre = if filters.sort == TrainSort::Distance { list_centre(&state.controller.view()) } else { LatLon { lat: 0.0, lon: 0.0 } };
-    sort_trains(shown, filters.sort, centre)
+    state.trains.listed(&state.persisted.train_filters, query, now_ms, list_centre(&state.controller.view()))
 }
 
 /// The filters after Show all: the defaults with the sort kept.
 pub fn shown_all(filters: &TrainFilters) -> TrainFilters {
     TrainFilters { sort: filters.sort, ..DEFAULT_TRAIN_FILTERS }
-}
-
-/// The note past [`LIMIT`] rows: `{n} more; search or filter to narrow the list.`
-pub fn more_text(listed: usize) -> Option<String> {
-    (listed > LIMIT).then(|| format!("{} more; search or filter to narrow the list.", group_thousands((listed - LIMIT) as f64)))
 }
 
 /// A row's measure: the distance from `centre` when sorted by distance, else the speed when known.
@@ -213,41 +130,10 @@ pub fn skeleton_widths(i: usize) -> (f32, f32) {
     (70.0 + ((i * 23) % 50) as f32, 110.0 + ((i * 31) % 80) as f32)
 }
 
-/// What the list shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Body {
-    /// No answer yet and no failure: the placeholder rows.
-    Loading,
-    /// No trains in view: the feeds failed (`true`) or there are none.
-    NoneInView { failed: bool },
-    /// Trains in view, none listed: the message and Show all.
-    NoMatch,
-    /// The rows.
-    Rows,
-}
-
 /// What the list shows for `state` with `listed` trains listed.
 pub fn body(state: &AppState, listed: usize) -> Body {
     let trains = &state.trains;
-    if !trains.loaded() && !trains.failed() {
-        Body::Loading
-    } else if trains.trains().is_empty() {
-        Body::NoneInView { failed: trains.failed() }
-    } else if listed == 0 {
-        Body::NoMatch
-    } else {
-        Body::Rows
-    }
-}
-
-/// The header's height: the count's line box below its drop or the title's, and the padding.
-pub fn header_height() -> f32 {
-    title_style().line_px().max(HINT_DROP + hint_style().line_px()) + PAD
-}
-
-/// A placeholder row's height.
-pub const fn skeleton_row_height() -> f32 {
-    2.0 * ROW_PAD + SKELETON_HEIGHT + ROW_GAP.y + SKELETON_WIDE_HEIGHT
+    Body::of(trains.loaded(), trains.failed(), trains.trains().len(), listed)
 }
 
 /// A row's first line: the name's line box, or the badge's (`badge_height`) when it has one.
@@ -261,6 +147,9 @@ pub fn row_height(badge_height: Option<f32>) -> f32 {
     2.0 * ROW_PAD + first_line(badge_height) + ROW_GAP.y + sub_style(false).line_px()
 }
 
+/// The ids' prefix: the sort's, the message's.
+const SALT: &str = "rustradar::lists::trains";
+
 /// The list in the list card (the shell's [`Slot`](super::super::shell::Slot)).
 pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) {
     ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -271,16 +160,16 @@ pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) {
     let hint = (trains.loaded() && !trains.trains().is_empty()).then(|| group_thousands(rows.len() as f64));
     // on a phone the sheet's head already says how many are in view (U19)
     if !crate::ui::sheet::in_sheet(ui.ctx()) {
-        header(ui, hint.as_deref());
+        header(ui, TITLE, hint.as_deref());
     }
     let mut filters = state.persisted.train_filters.clone();
-    sort(ui, &mut filters.sort);
+    sort(ui, SALT, SORT_LEGEND, &SORTS, &mut filters.sort);
     let mut hovered = None;
     match body(state, rows.len()) {
-        Body::Loading => loading(ui),
-        Body::NoneInView { failed } => none_in_view(ui, failed),
+        Body::Loading => loading(ui, SKELETON_RIGHT, skeleton_widths),
+        Body::NoneInView { failed } => none_in_view(ui, SALT, if failed { FAILED } else { NONE_IN_VIEW }, TRAIN_COVERAGE),
         Body::NoMatch => {
-            if no_match(ui) {
+            if no_match(ui, SALT, NO_MATCH, SHOW_ALL) {
                 pass.actions.push(Action::Search(Ask::EmptyQuery));
                 filters = shown_all(&filters);
             }
@@ -300,7 +189,7 @@ pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) {
                     pass.actions.push(Action::PickTrain(i));
                 }
             }
-            notes(ui, rows.len());
+            notes(ui, rows.len(), TRAIN_COVERAGE);
         }
     }
     let hovered_id = hovered.and_then(|i| trains.trains().get(i)).map(|t| t.id.as_str());
@@ -316,111 +205,6 @@ pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) {
 /// Where `train` (a row of [`listed`]) stands in the loaded trains.
 fn index_of(state: &AppState, train: &Train) -> Option<usize> {
     state.trains.trains().iter().position(|t| std::ptr::eq(t, train))
-}
-
-/// The header: the title, and the count on the right.
-fn header(ui: &mut Ui, hint: Option<&str>) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, header_height()), Sense::hover());
-    let painter = ui.painter();
-    let line = |style: &Style, galley: &egui::Galley| (style.line_px() - galley.size().y) / 2.0;
-    let title = painter.layout_job(text::job(TITLE, &title_style()));
-    let top = rect.top() + line(&title_style(), &title);
-    painter.galley(Pos2::new(rect.left() + PAD, top), title, Color32::PLACEHOLDER);
-    if let Some(hint) = hint {
-        let galley = painter.layout_job(text::job(hint, &hint_style()));
-        let top = rect.top() + HINT_DROP + line(&hint_style(), &galley);
-        painter.galley(Pos2::new(rect.right() - PAD - galley.size().x, top), galley, Color32::PLACEHOLDER);
-    }
-}
-
-/// The sort's segmented, its tooltip over the whole `.sort` box.
-fn sort(ui: &mut Ui, value: &mut TrainSort) {
-    let width = ui.available_width();
-    let choices: Vec<Choice<'_, TrainSort>> = SORTS.iter().map(|&(v, label)| Choice::new(v, label)).collect();
-    let top = ui.cursor().min;
-    ui.horizontal(|ui| {
-        ui.add_space(PAD);
-        ui.vertical(|ui| {
-            ui.set_width(width - 2.0 * PAD);
-            Segmented::new("rustradar::lists::trains::sort", SORT_LEGEND, &choices).hide_legend().show(ui, value);
-        });
-    });
-    ui.add_space(PAD);
-    let rect = Rect::from_min_max(top, Pos2::new(top.x + width, ui.cursor().min.y));
-    tooltip::show(ui.interact(rect, Id::unique("rustradar::lists::trains::sort-tip"), Sense::hover()), SORT_TOOLTIP);
-}
-
-/// The six placeholder rows.
-fn loading(ui: &mut Ui) {
-    let width = ui.available_width();
-    for i in 0..SKELETON_ROWS {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, skeleton_row_height()), Sense::hover());
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
-        let (left, wide) = skeleton_widths(i);
-        let top = rect.top() + ROW_PAD;
-        let x = rect.left() + ROW_PAD;
-        let painter = ui.painter();
-        skeleton::paint(painter, Rect::from_min_size(Pos2::new(x, top), Vec2::new(left, SKELETON_HEIGHT)), theme::RADIUS);
-        let right = Rect::from_min_size(Pos2::new(rect.right() - ROW_PAD - SKELETON_RIGHT, top), Vec2::new(SKELETON_RIGHT, SKELETON_HEIGHT));
-        skeleton::paint(painter, right, theme::RADIUS);
-        let second = top + SKELETON_HEIGHT + ROW_GAP.y;
-        skeleton::paint(painter, Rect::from_min_size(Pos2::new(x, second), Vec2::new(wide, SKELETON_WIDE_HEIGHT)), theme::RADIUS);
-    }
-}
-
-/// `.message`: its parts top-down, 12 apart, padding 8 round them.
-fn message(ui: &mut Ui, add: impl FnOnce(&mut Ui, f32)) {
-    let width = ui.available_width();
-    ui.add_space(MESSAGE_PAD);
-    ui.horizontal(|ui| {
-        ui.add_space(MESSAGE_PAD);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            add(ui, width - 2.0 * MESSAGE_PAD);
-        });
-    });
-    ui.add_space(MESSAGE_PAD);
-}
-
-/// No trains in view: why, and where trains are shown.
-fn none_in_view(ui: &mut Ui, failed: bool) {
-    message(ui, |ui, width| {
-        text::label(ui, text::wrapped(if failed { FAILED } else { NONE_IN_VIEW }, &message_style(), width), Sense::hover());
-        ui.add_space(MESSAGE_GAP);
-        text::label(ui, text::wrapped(TRAIN_COVERAGE, &coverage_style(), width), Sense::hover());
-    });
-}
-
-/// None match the search and the filters: the message and Show all; answers whether it was
-/// clicked.
-fn no_match(ui: &mut Ui) -> bool {
-    let mut clicked = false;
-    message(ui, |ui, width| {
-        text::label(ui, text::wrapped(NO_MATCH, &message_style(), width), Sense::hover());
-        ui.add_space(MESSAGE_GAP);
-        // a button takes the message's colour (`color: inherit`)
-        clicked = Button::text_only(SHOW_ALL).color(theme::TEXT_2).show(ui).clicked();
-    });
-    clicked
-}
-
-/// The notes under the rows: how many more past the limit, and the coverage line.
-fn notes(ui: &mut Ui, listed: usize) {
-    let width = ui.available_width();
-    let more = more_text(listed);
-    for (i, line) in more.iter().map(String::as_str).chain([TRAIN_COVERAGE]).enumerate() {
-        let top = if i == 0 { NOTE_PAD } else { 0.0 };
-        let job = text::wrapped(line, &note_style(), width - 2.0 * NOTE_PAD);
-        let galley = ui.painter().layout_job(job);
-        let rows = galley.rows.len().max(1) as f32;
-        let height = top + rows * note_style().line_px() + NOTE_PAD_BOTTOM;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-        let at = Pos2::new(rect.left() + NOTE_PAD, rect.top() + top + (rows * note_style().line_px() - galley.size().y) / 2.0);
-        ui.painter().galley(at, galley, Color32::PLACEHOLDER);
-    }
 }
 
 /// One train's row; answers its response (clicks, hover, focus).
@@ -522,7 +306,9 @@ mod tests {
     use egui::{Context, Event, PointerButton, RawInput};
     use rustradar_core::model::TrainKind;
     use rustradar_core::settings::Mode;
+    use rustradar_scene::camera::ViewState;
 
+    use super::super::{MESSAGE_GAP, MESSAGE_PAD, PAD, SKELETON_ROWS, header_height, message_style, more_text};
     use super::*;
     use crate::dev::demo_trains;
     use crate::persist::tests::TempDir;

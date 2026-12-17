@@ -327,7 +327,8 @@ fn the_filter_panel() {
     let panel = placed.sidebar.filters.expect("the filter panel");
     let list = placed.sidebar.list.expect("the list card");
     near(list.bottom(), 900.0 - 40.0, 0.5, "the column's bottom");
-    near(panel.bottom() + 12.0, list.top(), 0.5, "the list under the panel");
+    // the panel's bottom is rounded up to a whole pixel, as every filter panel's is
+    near(panel.bottom() + 12.0, list.top(), 1.0, "the list under the panel");
     assert!(list.height() < 200.0, "the list held at its least height: {list:?}");
     assert_eq!(pixel(&image, (panel.left() + 100.0) as u32, (panel.top() + 30.0) as u32), rgb(theme::SURFACE), "the panel drawn");
 

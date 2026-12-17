@@ -42,8 +42,7 @@ use rustradar_core::freshness::Freshness;
 use rustradar_core::settings::Mode;
 use rustradar_core::ship_list::{ship_filter, ship_filter_count, ship_matches};
 use rustradar_core::text::group_thousands;
-use rustradar_core::train_list::{train_filter, train_filter_count, train_matches};
-use rustradar_core::trains::train_running;
+use rustradar_core::train_list::train_filter_count;
 
 use super::icons::{self, Icon};
 use super::shell::{Pass, Slots};
@@ -270,9 +269,7 @@ pub fn counts(state: &AppState, now_ms: f64, query: &str) -> Option<Counts> {
             if !trains.loaded() {
                 return None;
             }
-            let keep = train_filter(&state.persisted.train_filters);
-            let now = now_ms as i64;
-            let listed = trains.trains().iter().filter(|t| keep(t) && train_running(t, now) && (q.is_empty() || train_matches(t, q))).count();
+            let listed = trains.matching(&state.persisted.train_filters, q, now_ms).count();
             Some(Counts { listed, total: trains.trains().len(), where_: "in view" })
         }
         Mode::Ships => {

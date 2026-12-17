@@ -84,13 +84,14 @@ use rustradar_core::readings::degrees;
 use rustradar_core::ship_details::lat_lon;
 use rustradar_core::time::Clocks;
 use rustradar_core::trains::{
-    delay_text, delay_tone, heading_at, next_stop, position_at, stop_view, train_color_of, train_credit, train_label, train_position_age,
+    heading_at, next_stop, position_at, stop_view, train_color_of, train_credit, train_label, train_position_age,
     train_product, train_source_name,
 };
 
 use super::fonts::Face;
 use super::icons::{self, Icon};
-use super::lists::trains::{capital, color};
+use super::lists::color;
+use super::lists::trains::delay_badge;
 use super::panel::{self, Cell, Fact, Fit, Part, Photo, Piece, Remote};
 use super::shell::Pass;
 use super::text::{self, Style};
@@ -239,12 +240,6 @@ pub fn speed_text(train: &Train) -> String {
 /// Whether the strip has its moving cell (`speedKmh !== null || heading !== null`).
 pub fn moving(train: &Train, now_ms: i64) -> bool {
     train.speed_kmh.is_some() || heading_at(train, now_ms).is_some()
-}
-
-/// The journey's delay words (`delayText` with a capital) and tone (`delayTone ?? neutral`).
-pub fn delay_badge(train: &Train) -> Option<(String, Tone)> {
-    let delay = delay_text(train.delay_minutes);
-    (!delay.is_empty()).then(|| (capital(&delay), delay_tone(train.delay_minutes).map_or(Tone::Neutral, Tone::from)))
 }
 
 /// Whether the source has the train's timetable (`timetabled`: Trafikverket's).
@@ -415,7 +410,8 @@ impl Loads {
             && now_ms >= due
         {
             self.stops_asks.push(feeds.stops(&train.id));
-            self.stops_due = Some(due + STOPS_REFRESH_MS);
+            // from now, not from the missed due time: after a sleep that would ask once a pass
+            self.stops_due = Some(now_ms + STOPS_REFRESH_MS);
         }
         // the pictures' effect: on the source, the product and the operator
         let key = (train.source, train_product(train), train.operator.clone());
@@ -1118,6 +1114,22 @@ mod tests {
         assert_eq!((title_style(false).size, title_style(false).line_px()), (22.0, 22.0 * 1.1));
         assert_eq!((title_style(true).size, title_style(true).line_px()), (17.0, 17.0 * 1.25));
         assert_eq!(destination_style(true).line_px(), 21.0);
+    }
+
+    #[test]
+    fn after_a_sleep_the_stops_are_asked_once_not_once_a_pass() {
+        let state = AppState::new(Startup::default(), None, None, None, V3, [1440.0, 900.0]);
+        let fake = Fake::default();
+        let mut loads = Loads { feeds: Some(Box::new(fake.clone())), resolved: true, ..Default::default() };
+        let sj = demo_trains(59.33, 18.07, T0 as i64).remove(1);
+        loads.update(&state, &sj, T0, 1);
+        let asked = fake.asked().len();
+        // an hour asleep, then three passes in a row
+        let woke = T0 + 3_600_000.0;
+        assert_eq!(loads.update(&state, &sj, woke, 2), Some(woke + STOPS_REFRESH_MS));
+        loads.update(&state, &sj, woke + 16.0, 3);
+        loads.update(&state, &sj, woke + 32.0, 4);
+        assert_eq!(fake.asked().len(), asked + 1);
     }
 
     #[test]

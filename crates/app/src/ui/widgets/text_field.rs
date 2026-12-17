@@ -177,6 +177,9 @@ pub fn edit(ui: &mut Ui, id: Id, text: &mut String, rect: Rect, style: &Style, p
         .min_size(rect.size())
         .align(Align2::LEFT_CENTER)
         .layouter(&mut layouter)
+        // egui hands the layouter the real text either way; this keeps it off the clipboard and
+        // out of AccessKit, and asks the IME for a password field
+        .password(password)
         .return_key(None)
         .event_filter(EventFilter { horizontal_arrows: true, vertical_arrows: true, escape: true, tab: false });
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::left_to_right(Align::Center)));
@@ -197,7 +200,7 @@ mod tests {
     use super::*;
     use egui::{Key, Modifiers};
 
-    fn pass(ctx: &egui::Context, time: f64, events: Vec<egui::Event>, mut f: impl FnMut(&mut Ui)) {
+    fn pass(ctx: &egui::Context, time: f64, events: Vec<egui::Event>, mut f: impl FnMut(&mut Ui)) -> egui::PlatformOutput {
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
             time: Some(time),
@@ -206,6 +209,7 @@ mod tests {
         };
         let mut output = ctx.run_ui(raw, |ui| f(ui));
         output.textures_delta.clear();
+        output.platform_output
     }
 
     fn key(key: Key) -> egui::Event {
@@ -222,7 +226,7 @@ mod tests {
             pass(&ctx, t, events, |ui| {
                 ui.set_width(286.0);
                 *field.borrow_mut() = Some(TextField::new("f", text).placeholder("e.g. BAW, LH400, D-AIM").show(ui));
-            })
+            });
         };
         draw(0.0, vec![], &mut text);
         let frame = field.borrow().as_ref().expect("shown").frame;
@@ -252,5 +256,30 @@ mod tests {
         assert_eq!(job("hunter22", &style, true).text, "••••••••");
         assert_eq!(job("åäö", &style, true).text, "•••");
         assert_eq!(job("åäö", &style, false).text, "åäö");
+    }
+
+    #[test]
+    fn select_all_and_copy_leave_a_password_off_the_clipboard() {
+        let copied = |password: bool| {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let mut text = "hunter22".to_owned();
+            let id = Id::NULL.with("pw");
+            ctx.memory_mut(|m| m.request_focus(id.with("edit")));
+            let select_all = egui::Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+            let mut out = Vec::new();
+            for (t, events) in [(0.0, vec![]), (0.1, vec![select_all]), (0.2, vec![egui::Event::Copy])] {
+                let output = pass(&ctx, t, events, |ui| {
+                    let _ = edit(ui, id.with("edit"), &mut text, Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 36.0)), &Style::body(), "", password);
+                });
+                out.extend(output.commands.into_iter().filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                }));
+            }
+            out
+        };
+        assert_eq!(copied(false), ["hunter22"], "a plain field copies its selection");
+        assert!(copied(true).is_empty(), "a password copies nothing");
     }
 }

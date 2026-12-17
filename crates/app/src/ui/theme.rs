@@ -325,27 +325,27 @@ pub fn oklch_srgb(l: f64, c: f64, h: f64) -> [f64; 3] {
     })
 }
 
-/// The OKLCH lightness, chroma and hue (degrees) of an sRGB colour: the inverse of
-/// [`oklch_srgb`], for CSS's relative colours (`oklch(from var(--amber) …)`).
-pub fn srgb_oklch(rgb: [u8; 3]) -> [f64; 3] {
-    let linear = rgb.map(|c| {
-        let c = f64::from(c) / 255.0;
-        if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    });
-    // Ottosson's matrices (the inverse of the ones above, to 1e-9)
-    let l = 0.412_221_470_8 * linear[0] + 0.536_332_536_3 * linear[1] + 0.051_445_992_9 * linear[2];
-    let m = 0.211_903_498_2 * linear[0] + 0.680_699_545_1 * linear[1] + 0.107_396_956_6 * linear[2];
-    let s = 0.088_302_461_9 * linear[0] + 0.281_718_837_6 * linear[1] + 0.629_978_700_5 * linear[2];
-    let [l, m, s] = [l, m, s].map(f64::cbrt);
-    let lightness = 0.210_454_255_3 * l + 0.793_617_785 * m - 0.004_072_046_8 * s;
-    let a = 1.977_998_495_1 * l - 2.428_592_205 * m + 0.450_593_709_9 * s;
-    let b = 0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766 * s;
-    [lightness, a.hypot(b), b.atan2(a).to_degrees().rem_euclid(360.0)]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The OKLCH lightness, chroma and hue (degrees) of an sRGB colour: the inverse of
+    /// [`oklch_srgb`], for CSS's relative colours (`oklch(from var(--amber) …)`).
+    fn srgb_oklch(rgb: [u8; 3]) -> [f64; 3] {
+        let linear = rgb.map(|c| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        });
+        // Ottosson's matrices (the inverse of the ones above, to 1e-9)
+        let l = 0.412_221_470_8 * linear[0] + 0.536_332_536_3 * linear[1] + 0.051_445_992_9 * linear[2];
+        let m = 0.211_903_498_2 * linear[0] + 0.680_699_545_1 * linear[1] + 0.107_396_956_6 * linear[2];
+        let s = 0.088_302_461_9 * linear[0] + 0.281_718_837_6 * linear[1] + 0.629_978_700_5 * linear[2];
+        let [l, m, s] = [l, m, s].map(f64::cbrt);
+        let lightness = 0.210_454_255_3 * l + 0.793_617_785 * m - 0.004_072_046_8 * s;
+        let a = 1.977_998_495_1 * l - 2.428_592_205 * m + 0.450_593_709_9 * s;
+        let b = 0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766 * s;
+        [lightness, a.hypot(b), b.atan2(a).to_degrees().rem_euclid(360.0)]
+    }
 
     fn unmultiplied(c: Color32) -> [u8; 4] {
         c.to_srgba_unmultiplied()

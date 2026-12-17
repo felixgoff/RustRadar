@@ -28,27 +28,23 @@
 //!
 //! The count's `tabular-nums` is Overpass's tabular figures (`ui::text::tabular`, F1).
 
-use egui::{Color32, Frame, Id, Margin, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2};
+use egui::{Color32, Ui};
 use rustradar_core::model::Ship;
 use rustradar_core::ship_list::{DEFAULT_SHIP_FILTERS, SHIP_SIZES, ShipFilters, ShipMotion, ShipSize, ship_filter, ship_filter_count, ship_kind_short};
 use rustradar_core::ships::{SHIP_COLOR_KEYS, ship_color, ship_kind_key};
 
-use super::aircraft::{CLOSE, CLOSE_TOOLTIP, GROUP_GAP, HEADER_GAP, HEADER_HEIGHT, HEADER_PAD, HEADER_PAD_LEFT, LEGEND_GAP, TITLE, label_style, shown_style, shown_text, title_style};
-use crate::state::shortcuts::Open;
+use super::aircraft::{GROUP_GAP, LEGEND_GAP, label_style};
+use super::Counts;
 use crate::state::ships::sizes_known;
 use crate::state::{Action, AppState};
-use crate::ui::icons::Icon;
-use crate::ui::lists::ships::{color, paragraph};
+use crate::ui::lists::{color, paragraph};
 use crate::ui::shell::Pass;
-use crate::ui::text::{self, Style};
+use crate::ui::text::Style;
 use crate::ui::theme;
-use crate::ui::widgets::chips::{self, ChipOption, FilterChips};
-use crate::ui::widgets::icon_button::{self, IconButton};
+use crate::ui::widgets::chips::{ChipOption, FilterChips};
 use crate::ui::widgets::segmented::{Choice, Segmented};
 use crate::ui::widgets::toggle_row::ToggleRow;
 
-/// The body's padding.
-pub const BODY_PAD: f32 = theme::SPACE_4;
 /// The groups' labels.
 pub const TYPE: &str = "Type";
 pub const MOVEMENT: &str = "Movement";
@@ -125,65 +121,14 @@ fn counted<T: Copy>(option: ChipOption<'_, T>, count: Option<usize>) -> ChipOpti
 pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) -> f32 {
     let state = pass.state;
     let mut filters = state.persisted.ship_filters.clone();
-    let available = ui.available_height();
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
-    let header = header(ui, pass, &mut filters);
-    let body_max = (available - header).max(0.0);
-    let out = ScrollArea::vertical().id_salt("rustradar::filters::ships::body").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
-        Frame::NONE.inner_margin(Margin::same(BODY_PAD as i8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            body(ui, state, &mut filters);
-        });
-    });
+    let ships = state.ships.ships();
+    let counts = Counts { shown: shown(ships, &filters), total: ships.len(), active: ship_filter_count(&filters) > 0 };
+    let height = super::show(ui, pass, "rustradar::filters::ships", &mut filters, counts, reset, |ui, filters| body(ui, state, filters));
     if filters != state.persisted.ship_filters {
         state.ship_filters_handed.set(Some(filters));
         pass.actions.push(Action::SetShipFilters);
     }
-    // the card ends on a whole pixel, as Chromium snaps a box's edges (the height the sidebar
-    // solves may not; egui's debug builds flag a fractional edge)
-    let bottom = ui.max_rect().bottom().ceil();
-    ui.expand_to_include_y(bottom);
-    header + out.content_size.y
-}
-
-/// The header (as the aircraft filters'); answers its height.
-fn header(ui: &mut Ui, pass: &mut Pass<'_>, filters: &mut ShipFilters) -> f32 {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_HEIGHT), Sense::hover());
-    let row = Rect::from_min_max(
-        Pos2::new(rect.left() + HEADER_PAD_LEFT, rect.top() + HEADER_PAD),
-        Pos2::new(rect.right() - HEADER_PAD, rect.top() + HEADER_PAD + icon_button::SIZE),
-    );
-    let middle = row.center().y;
-    // the close button on the right, Reset before it, in child uis (the header's allocation is
-    // the layout's)
-    let close = Rect::from_min_size(Pos2::new(row.right() - icon_button::SIZE, row.top()), Vec2::splat(icon_button::SIZE));
-    let closed = IconButton::of(Icon::X, 16.0, CLOSE).tooltip(CLOSE_TOOLTIP).show(&mut ui.new_child(UiBuilder::new().max_rect(close))).clicked();
-    let reset_label = "Reset";
-    let link = Style::ui(theme::TEXT_SM, 600, theme::AMBER);
-    let reset_w = text::measure(ui.ctx(), text::job(reset_label, &link)).x + 2.0 * chips::LINK_PAD.x;
-    let reset_h = link.line_px() + 2.0 * chips::LINK_PAD.y;
-    let reset_rect = Rect::from_min_size(Pos2::new(close.left() - HEADER_GAP - reset_w, middle - reset_h / 2.0), Vec2::new(reset_w, reset_h));
-    let active = ship_filter_count(filters) > 0;
-    let reset_clicked = chips::text_button(&mut ui.new_child(UiBuilder::new().max_rect(reset_rect)), Id::unique("rustradar::filters::ships::reset"), reset_label, active).clicked();
-
-    let ships = pass.state.ships.ships();
-    let painter = ui.painter();
-    let title = painter.layout_job(text::job(TITLE, &title_style()));
-    let title_w = title.size().x;
-    painter.galley(Pos2::new(row.left(), middle - title.size().y / 2.0), title, Color32::PLACEHOLDER);
-    let shown = painter.layout_job(text::tabular(text::job(&shown_text(shown(ships, filters), ships.len()), &shown_style())));
-    painter.galley(Pos2::new(row.left() + title_w + HEADER_GAP, middle - shown.size().y / 2.0), shown, Color32::PLACEHOLDER);
-    painter.hline(rect.x_range(), rect.bottom() - theme::BORDER / 2.0, Stroke::new(theme::BORDER, theme::LINE));
-
-    if reset_clicked {
-        *filters = reset(filters);
-    }
-    if closed {
-        pass.actions.push(Action::Open(Open::Filters, false));
-    }
-    HEADER_HEIGHT
+    height
 }
 
 /// The body's groups.

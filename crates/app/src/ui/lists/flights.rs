@@ -38,12 +38,13 @@ use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Ui,
 use rustradar_core::model::TopFlight;
 use rustradar_core::text::group_thousands;
 
+use super::{MESSAGE_GAP, MESSAGE_PAD, ROW_GAP, ROW_PAD, loading};
 use crate::state::{Action, AppState};
 use crate::ui::icons::{self, Icon, STROKE_REGULAR, STROKE_THIN};
 use crate::ui::shell::Pass;
 use crate::ui::text::{self, Style};
 use crate::ui::widgets::button::{self, Button, focus_ring, transition_color};
-use crate::ui::widgets::{skeleton, tooltip};
+use crate::ui::widgets::tooltip;
 use crate::ui::{anim, theme};
 
 /// The header's title.
@@ -66,24 +67,12 @@ pub const HEADER_PAD: f32 = theme::SPACE_2;
 pub const EYE: f32 = 13.0;
 /// How far the title's line box starts below the hint's (see the module documentation).
 pub const TITLE_DROP: f32 = 1.89;
-/// A row's padding (`padding: var(--space-2)`).
-pub const ROW_PAD: f32 = theme::SPACE_2;
-/// The rows' grid gaps: across, and between the two lines (`gap: 2px var(--space-2)`).
-pub const ROW_GAP: Vec2 = Vec2::new(theme::SPACE_2, 2.0);
 /// Between the parts of a row's second line (`gap: var(--space-1)`), and the type's own margin.
 pub const SUB_GAP: f32 = theme::SPACE_1;
 /// The arrow between the airports (`<ArrowRight size={11} strokeWidth={2} />`).
 pub const ARROW: f32 = 11.0;
-/// How many placeholder rows show while loading.
-pub const SKELETON_ROWS: usize = 6;
-/// The placeholders' heights: the first line's two and the second line's.
-pub const SKELETON_HEIGHT: f32 = 12.0;
-pub const SKELETON_WIDE_HEIGHT: f32 = 10.0;
 /// The first line's right-hand placeholder width.
 pub const SKELETON_RIGHT: f32 = 34.0;
-/// The failure message's padding and the gap under its text (`.message`).
-pub const MESSAGE_PAD: f32 = theme::SPACE_2;
-pub const MESSAGE_GAP: f32 = theme::SPACE_3;
 
 /// The title (`h2`: 14 px at 650).
 pub const fn title_style() -> Style {
@@ -189,11 +178,6 @@ pub fn row_height() -> f32 {
     2.0 * ROW_PAD + callsign_style(false).line_px() + ROW_GAP.y + sub_style().line_px()
 }
 
-/// A placeholder row's height.
-pub const fn skeleton_row_height() -> f32 {
-    2.0 * ROW_PAD + SKELETON_HEIGHT + ROW_GAP.y + SKELETON_WIDE_HEIGHT
-}
-
 /// The header's height: the title's line box below the drop, and the padding under it.
 pub fn header_height() -> f32 {
     (TITLE_DROP + title_style().line_px()).max(hint_style().line_px()) + HEADER_PAD
@@ -205,7 +189,7 @@ pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) {
     header(ui);
     match body(pass.state) {
         Body::Failed => failed(ui, pass),
-        Body::Loading => loading(ui),
+        Body::Loading => loading(ui, SKELETON_RIGHT, skeleton_widths),
         Body::Rows => {
             let selected = pass.state.flight.selected_id();
             for f in pass.state.aircraft.top().unwrap_or_default() {
@@ -250,25 +234,6 @@ fn failed(ui: &mut Ui, pass: &mut Pass<'_>) {
         });
     });
     ui.add_space(MESSAGE_PAD);
-}
-
-/// The six placeholder rows.
-fn loading(ui: &mut Ui) {
-    let width = ui.available_width();
-    for i in 0..SKELETON_ROWS {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, skeleton_row_height()), Sense::hover());
-        if !ui.is_rect_visible(rect) {
-            continue;
-        }
-        let (left, wide) = skeleton_widths(i);
-        let top = rect.top() + ROW_PAD;
-        let x = rect.left() + ROW_PAD;
-        let painter = ui.painter();
-        skeleton::paint(painter, Rect::from_min_size(Pos2::new(x, top), Vec2::new(left, SKELETON_HEIGHT)), theme::RADIUS);
-        skeleton::paint(painter, Rect::from_min_size(Pos2::new(rect.right() - ROW_PAD - SKELETON_RIGHT, top), Vec2::new(SKELETON_RIGHT, SKELETON_HEIGHT)), theme::RADIUS);
-        let second = top + SKELETON_HEIGHT + ROW_GAP.y;
-        skeleton::paint(painter, Rect::from_min_size(Pos2::new(x, second), Vec2::new(wide, SKELETON_WIDE_HEIGHT)), theme::RADIUS);
-    }
 }
 
 /// One flight's row; answers whether it was clicked.
@@ -339,6 +304,7 @@ mod tests {
     use egui::{Context, Event, PointerButton, RawInput};
     use rustradar_scene::camera::ViewState;
 
+    use super::super::{SKELETON_ROWS, skeleton_row_height};
     use super::*;
     use crate::persist::tests::TempDir;
     use crate::state::{Startup, aircraft};

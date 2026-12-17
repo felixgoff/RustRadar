@@ -115,11 +115,6 @@ fn data(text: impl Into<String>) -> Run {
     Run { text: text.into(), data: true }
 }
 
-/// The runs' text as one string (what the page's `innerText` reads).
-pub fn text_of(runs: &[Run]) -> String {
-    runs.iter().map(|r| r.text.as_str()).collect()
-}
-
 /// `a || b`.
 fn or<'a>(a: &'a str, b: &'a str) -> &'a str {
     if a.is_empty() { b } else { a }
@@ -628,6 +623,11 @@ mod tests {
     use rustradar_core::routes::{PathPoint, RunwayGuess};
 
     use super::*;
+
+    /// The runs' text as one string (what the page's `innerText` reads).
+    fn text_of(runs: &[Run]) -> String {
+        runs.iter().map(|r| r.text.as_str()).collect()
+    }
 
     fn airport(iata: &str, icao: &str) -> Airport {
         Airport { iata: iata.into(), icao: icao.into(), ..Default::default() }

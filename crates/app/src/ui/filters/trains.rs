@@ -29,25 +29,19 @@
 //!
 //! The count's `tabular-nums` is Overpass's tabular figures (`ui::text::tabular`).
 
-use egui::{Color32, Frame, Id, Margin, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2};
+use egui::{Color32, Ui};
 use rustradar_core::model::{Train, TrainKind, TrainSource};
-use rustradar_core::train_list::{DEFAULT_TRAIN_FILTERS, TrainFilters, train_filter, train_filter_count, train_operators};
-use rustradar_core::trains::{TRAIN_KINDS, train_color, train_color_of, train_label, train_running};
+use rustradar_core::train_list::{DEFAULT_TRAIN_FILTERS, TrainFilters, train_filter_count, train_operators};
+use rustradar_core::trains::{TRAIN_KINDS, train_color, train_color_of, train_label};
 
-use super::aircraft::{CLOSE, CLOSE_TOOLTIP, GROUP_GAP, HEADER_GAP, HEADER_HEIGHT, HEADER_PAD, HEADER_PAD_LEFT, TITLE, shown_text, shown_style, title_style};
-use crate::state::shortcuts::Open;
+use super::aircraft::GROUP_GAP;
+use super::Counts;
 use crate::state::{Action, AppState};
-use crate::ui::icons::Icon;
-use crate::ui::lists::trains::color;
+use crate::ui::lists::color;
 use crate::ui::shell::Pass;
-use crate::ui::text::{self, Style};
-use crate::ui::theme;
-use crate::ui::widgets::chips::{self, ChipOption, FilterChips};
-use crate::ui::widgets::icon_button::{self, IconButton};
+use crate::ui::widgets::chips::{ChipOption, FilterChips};
 use crate::ui::widgets::toggle_row::ToggleRow;
 
-/// The body's padding.
-pub const BODY_PAD: f32 = theme::SPACE_4;
 /// The operators' hint.
 pub const OPERATOR_HINT: &str = "Each operator's trains come live on their own stream; one left out isn't streamed.";
 /// The delayed trains' row and its hint.
@@ -140,67 +134,14 @@ pub fn reset(filters: &TrainFilters) -> TrainFilters {
 pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) -> f32 {
     let state = pass.state;
     let mut filters = state.persisted.train_filters.clone();
-    let available = ui.available_height();
-    ui.spacing_mut().item_spacing = Vec2::ZERO;
-    let header = header(ui, pass, &mut filters);
-    let body_max = (available - header).max(0.0);
-    let out = ScrollArea::vertical().id_salt("rustradar::filters::trains::body").max_height(body_max).auto_shrink([false, true]).show(ui, |ui| {
-        Frame::NONE.inner_margin(Margin::same(BODY_PAD as i8)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            body(ui, state, &mut filters);
-        });
-    });
+    // the trains the filters keep that still run (`trainsFiltered`), of everything loaded
+    let counts = Counts { shown: state.trains.matching(&filters, "", pass.now_ms).count(), total: state.trains.trains().len(), active: train_filter_count(&filters) > 0 };
+    let height = super::show(ui, pass, "rustradar::filters::trains", &mut filters, counts, reset, |ui, filters| body(ui, state, filters));
     if filters != state.persisted.train_filters {
         state.train_filters_handed.set(Some(filters));
         pass.actions.push(Action::SetTrainFilters);
     }
-    // the card ends on a whole pixel (the height the sidebar solves may not: egui's debug builds
-    // flag a fractional edge), as Chromium snaps a box's edges
-    let bottom = ui.max_rect().bottom().ceil();
-    ui.expand_to_include_y(bottom);
-    header + out.content_size.y
-}
-
-/// The header (as the aircraft filters'); answers its height.
-fn header(ui: &mut Ui, pass: &mut Pass<'_>, filters: &mut TrainFilters) -> f32 {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, HEADER_HEIGHT), Sense::hover());
-    let row = Rect::from_min_max(
-        Pos2::new(rect.left() + HEADER_PAD_LEFT, rect.top() + HEADER_PAD),
-        Pos2::new(rect.right() - HEADER_PAD, rect.top() + HEADER_PAD + icon_button::SIZE),
-    );
-    let middle = row.center().y;
-    let close = Rect::from_min_size(Pos2::new(row.right() - icon_button::SIZE, row.top()), Vec2::splat(icon_button::SIZE));
-    let closed = IconButton::of(Icon::X, 16.0, CLOSE).tooltip(CLOSE_TOOLTIP).show(&mut ui.new_child(UiBuilder::new().max_rect(close))).clicked();
-    let reset_label = "Reset";
-    let link = Style::ui(theme::TEXT_SM, 600, theme::AMBER);
-    let reset_w = text::measure(ui.ctx(), text::job(reset_label, &link)).x + 2.0 * chips::LINK_PAD.x;
-    let reset_h = link.line_px() + 2.0 * chips::LINK_PAD.y;
-    let reset_rect = Rect::from_min_size(Pos2::new(close.left() - HEADER_GAP - reset_w, middle - reset_h / 2.0), Vec2::new(reset_w, reset_h));
-    let active = train_filter_count(filters) > 0;
-    let reset_clicked = chips::text_button(&mut ui.new_child(UiBuilder::new().max_rect(reset_rect)), Id::unique("rustradar::filters::trains::reset"), reset_label, active).clicked();
-
-    let state = pass.state;
-    let painter = ui.painter();
-    let title = painter.layout_job(text::job(TITLE, &title_style()));
-    let title_w = title.size().x;
-    painter.galley(Pos2::new(row.left(), middle - title.size().y / 2.0), title, Color32::PLACEHOLDER);
-    let keep = train_filter(filters);
-    let now = pass.now_ms as i64;
-    let trains = state.trains.trains();
-    let shown = trains.iter().filter(|t| keep(t) && train_running(t, now)).count();
-    let shown = painter.layout_job(text::tabular(text::job(&shown_text(shown, trains.len()), &shown_style())));
-    painter.galley(Pos2::new(row.left() + title_w + HEADER_GAP, middle - shown.size().y / 2.0), shown, Color32::PLACEHOLDER);
-    painter.hline(rect.x_range(), rect.bottom() - theme::BORDER / 2.0, Stroke::new(theme::BORDER, theme::LINE));
-
-    if reset_clicked {
-        *filters = reset(filters);
-    }
-    if closed {
-        pass.actions.push(Action::Open(Open::Filters, false));
-    }
-    HEADER_HEIGHT
+    height
 }
 
 /// The body's groups.
@@ -244,13 +185,15 @@ fn body(ui: &mut Ui, state: &AppState, filters: &mut TrainFilters) {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Context, Event, PointerButton, RawInput};
+    use egui::{Context, Event, Id, PointerButton, Pos2, RawInput, Rect, Vec2};
     use rustradar_core::settings::Mode;
     use rustradar_core::train_list::TrainSort;
     use rustradar_scene::camera::ViewState;
 
     use super::*;
     use crate::dev::demo_trains;
+    use crate::state::shortcuts::Open;
+    use crate::ui::theme;
     use crate::persist::tests::TempDir;
     use crate::state::Startup;
     use crate::state::trains::FIXTURE_TRAINS;

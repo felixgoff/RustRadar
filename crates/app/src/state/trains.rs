@@ -97,8 +97,8 @@ use rustradar_core::freshness::{Freshness, feed_freshness};
 use rustradar_core::geo::{self, Area, cos_angle, view_area, visible_radius};
 use rustradar_core::model::{TrafikverketKeyStatus as KeyStatus, Train, TrainEvent, TrainRoute, TrainSource, TrainStop};
 use rustradar_core::settings::{Mode, shown_kinds};
-use rustradar_core::train_list::{TrainFilters, train_filter};
-use rustradar_core::trains::train_running;
+use rustradar_core::train_list::{TrainFilters, TrainSort, sort_trains, train_filter, train_matches};
+use rustradar_core::trains::{LatLon, train_running};
 use rustradar_scene::camera::ViewState;
 use rustradar_scene::geom::js_max;
 
@@ -556,6 +556,22 @@ impl Trains {
     /// The trains in view as last answered (`trains`), unfiltered.
     pub fn trains(&self) -> &[Train] {
         &self.trains
+    }
+
+    /// The trains `filters` keep that still run at `now_ms` and match `query` (all of them for a
+    /// blank one): the rule behind the list, the local search and the sidebar's and the filter
+    /// panel's counts (`trainsListed` before its sort).
+    pub fn matching<'a: 'q, 'q>(&'a self, filters: &TrainFilters, query: &'q str, now_ms: f64) -> impl Iterator<Item = &'a Train> + 'q {
+        let keep = train_filter(filters);
+        let now = now_ms as i64;
+        self.trains.iter().filter(move |t| keep(t) && train_running(t, now) && train_matches(t, query))
+    }
+
+    /// The list's rows (`trainsListed`): [`Self::matching`] in the order of `filters.sort`, by
+    /// distance from `centre` (`listCentre`) when sorted so.
+    pub fn listed<'a>(&'a self, filters: &TrainFilters, query: &str, now_ms: f64, centre: LatLon) -> Vec<&'a Train> {
+        let sort = filters.sort;
+        sort_trains(self.matching(filters, query, now_ms), sort, if sort == TrainSort::Distance { centre } else { LatLon { lat: 0.0, lon: 0.0 } })
     }
 
     /// Changes whenever [`Self::trains`] is set again.

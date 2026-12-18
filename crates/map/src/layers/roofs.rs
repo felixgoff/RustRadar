@@ -1244,23 +1244,23 @@ mod tests {
         assert!(roofed * 10 >= buildings * 9, "{roofed} of {buildings}");
     }
 
-    /// Today's `tileRoofs` and `withOvertureHeights`, run under bun on Streets GL's fixture tiles
-    /// in Gamla stan and at V5 (`building-layer.ts`'s `tileRoofs` as written, through the app's own
-    /// `roofs.ts`, `streets-gl.ts`, `realistic.ts` and `overture.ts`, loaders.gl's binary tiles, and
-    /// `fetch` answering from the committed archive): each tile's roof corners (positions to the
-    /// millimetre, normals to 1e-5, texture coordinates to 1e-3, colours, `rr_info`) as an FNV-1a
-    /// digest of their numbers as `i32`s, the first corner spelled out, before and after Overture's
-    /// heights; and every building's `height` and `levels` after them (its place among the tile's
-    /// polygons, millimetres).
+    /// Today's `tileRoofs` and `withOvertureHeights` (but in the port's own muted colours), run
+    /// under bun on Streets GL's fixture tiles in Gamla stan and at V5 (`building-layer.ts`'s
+    /// `tileRoofs` as written, through the app's own `roofs.ts`, `streets-gl.ts`, `realistic.ts`
+    /// and `overture.ts`, loaders.gl's binary tiles, and `fetch` answering from the committed
+    /// archive): each tile's roof corners (positions to the millimetre, normals to 1e-5, texture
+    /// coordinates to 1e-3, colours, `rr_info`) as an FNV-1a digest of their numbers as `i32`s, the
+    /// first corner spelled out, before and after Overture's heights; and every building's `height`
+    /// and `levels` after them (its place among the tile's polygons, millimetres).
     #[test]
     fn roofs_and_overture_heights_are_today_s() {
         type Today = (TileIndex, usize, u32, u32, u32, usize, [i64; 15]);
         let today: [Today; 5] = [
-            (TileIndex::new(36057, 19275, 16), 2859, 0xe18a1264, 0xe18a1264, 0xbabed857, 186, [335960, -144453, 20000, -33851, -26510, 90285, 320869, 160114, 219, 213, 201, 2, 0, 1, 0]),
-            (TileIndex::new(36057, 19274, 16), 2541, 0x75caa355, 0xc3a351c5, 0x76efaa6a, 152, [158434, -203959, 6518, -5384, 19214, 97989, -97523, 234837, 223, 215, 194, 11, 0, 1, 0]),
-            (TileIndex::new(36056, 19275, 16), 471, 0xed90eee5, 0xed90eee5, 0x1da85ba1, 18, [197943, -71072, 28000, 15706, 2009, 98739, -95608, -184332, 224, 208, 142, 10, 0, 1, 0]),
-            (TileIndex::new(36058, 19275, 16), 3576, 0xa8b5f1cc, 0xa8b5f1cc, 0x630c2df7, 129, [59258, -214049, 16101, -11837, -26156, 95790, 142241, -163365, 234, 217, 184, 10, 0, 1, 0]),
-            (TileIndex::new(36057, 19273, 16), 339, 0xbe863425, 0xbe863425, 0xeba871df, 18, [55375, -66453, 20000, -15770, 29565, 94219, -17583, 82479, 202, 200, 194, 7, 0, 1, 0]),
+            (TileIndex::new(36057, 19275, 16), 2859, 0x6168b75b, 0x6168b75b, 0xbabed857, 186, [335960, -144453, 20000, -33851, -26510, 90285, 320869, 160114, 207, 203, 195, 2, 0, 1, 0]),
+            (TileIndex::new(36057, 19274, 16), 2541, 0x25ced307, 0x23d49243, 0x76efaa6a, 152, [158434, -203959, 6518, -5384, 19214, 97989, -97523, 234837, 216, 212, 201, 11, 0, 1, 0]),
+            (TileIndex::new(36056, 19275, 16), 471, 0xfbaec420, 0xfbaec420, 0x1da85ba1, 18, [197943, -71072, 28000, 15706, 2009, 98739, -95608, -184332, 212, 203, 168, 10, 0, 1, 0]),
+            (TileIndex::new(36058, 19275, 16), 3576, 0xf0a122f1, 0xf0a122f1, 0x630c2df7, 129, [59258, -214049, 16101, -11837, -26156, 95790, 142241, -163365, 224, 214, 197, 10, 0, 1, 0]),
+            (TileIndex::new(36057, 19273, 16), 339, 0x0cc4_44ef, 0x0cc4_44ef, 0xeba871df, 18, [55375, -66453, 20000, -15770, 29565, 94219, -17583, 82479, 190, 188, 184, 7, 0, 1, 0]),
         ];
         let fnv = |values: &[i64]| {
             let mut h: u32 = 0x811c_9dc5;

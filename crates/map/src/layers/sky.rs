@@ -82,6 +82,7 @@ pub fn gradient(look: &look::Look, view: &rustradar_scene::camera::ViewState, si
 pub fn twin(g: &SkyGradient, height: f64, xy: [f64; 2]) -> [f64; 3] {
     let at = g.horizon_percent / 100.0 * height;
     let t = if at > 0.0 { (xy[1] / at).clamp(0.0, 1.0) } else { 1.0 };
+    let t = 1.0 - (1.0 - t) * (1.0 - t);
     let mut rgb: [f64; 3] = std::array::from_fn(|i| f64::from(g.top[i]) + (f64::from(g.horizon[i]) - f64::from(g.top[i])) * t);
     if let Some(glow) = &g.glow {
         let r = (xy[0] - glow.at[0]).hypot(xy[1] - glow.at[1]);
@@ -247,8 +248,8 @@ mod tests {
         assert!(near(image.pixel(550, 0), sky.top), "top {:?} vs {:?}", image.pixel(550, 0), sky.top);
         assert!(near(image.pixel(550, 72), sky.horizon), "horizon {:?} vs {:?}", image.pixel(550, 72), sky.horizon);
         assert!(near(image.pixel(10, 700), sky.horizon), "below {:?} vs {:?}", image.pixel(10, 700), sky.horizon);
-        // a clear midsummer noon: blue overhead, paler at the horizon
-        assert!(sky.top[2] > sky.top[0] + 40 && sky.horizon[0] > sky.top[0], "{sky:?}");
+        // a clear midsummer noon: a soft blue overhead, paler at the horizon
+        assert!(sky.top[2] > sky.top[0] + 25 && sky.horizon[0] > sky.top[0], "{sky:?}");
         assert_twin(&image, &sky, 1.0);
     }
 
@@ -271,8 +272,9 @@ mod tests {
         let [x, y] = glow.at;
         let centre = image.pixel(x as u32, y as u32);
         let under = twin(&plain, SIZE[1], [x + 0.5, y + 0.5]);
-        // (a warm white over a pale blue sky: redder, a little less blue)
-        assert!(f64::from(centre[0]) - under[0] > 10.0, "{centre:?} over {under:?}");
+        // (a warm white over a pale blue sky: warmer, its red less short of its blue)
+        let warmth = |c: [f64; 3]| c[0] - c[2];
+        assert!(warmth(centre.map(f64::from)[..3].try_into().unwrap()) > warmth(under) + 10.0, "{centre:?} over {under:?}");
         let far = [if x > 550.0 { 10.0 } else { 1090.0 }, 710.0];
         assert!(((x - far[0]).hypot(y - far[1])) > 320.0);
         let got = image.pixel(far[0] as u32, far[1] as u32);

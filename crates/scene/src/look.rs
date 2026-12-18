@@ -65,6 +65,10 @@ pub struct Look {
     pub haze_color: Rgb,
     pub haze_density: f64,
     pub haze_start: f64,
+    /// Aerial perspective, whatever the weather: per metre, the scale of the air's depth `x` that
+    /// takes `x · (AERIAL_RAMP + x)` of the light ([`Look::clear_at`]): faint at the middle of the
+    /// view, the land fading into the haze towards the horizon.
+    pub haze_aerial: f64,
     pub wet: f64,
     pub snow: f64,
     /// Shadows of drifting clouds, 0 to 1.
@@ -82,8 +86,9 @@ pub struct Look {
 pub const SUN: f64 = 3.2;
 /// Optical depth of a clear atmosphere straight up (Rayleigh and aerosol), red, green, blue.
 const TAU: Rgb = [0.13, 0.19, 0.33];
-const DAY_ZENITH: Rgb = [0.07, 0.17, 0.48];
-const DAY_HORIZON: Rgb = [0.42, 0.55, 0.75];
+const DAY_ZENITH: Rgb = [0.12, 0.24, 0.52];
+/// A pale blue-grey: the far land fades into it, and the sky meets it at the horizon.
+const DAY_HORIZON: Rgb = [0.52, 0.6, 0.7];
 const DUSK_HORIZON: Rgb = [0.75, 0.38, 0.16];
 const NIGHT_ZENITH: Rgb = [0.0048, 0.008, 0.019];
 const NIGHT_HORIZON: Rgb = [0.014, 0.018, 0.032];
@@ -115,14 +120,32 @@ const CLEAR_AIR: f64 = 2.2e-5;
 /// How thick falling rain's veil is, against the camera's distance (fog's is up to 0.86).
 const RAIN_MIST: f64 = 0.2;
 
+/// The sky's light on a clear day (Streets GL's is 0.2: a little more, for softer shadows).
+const SKY_LIGHT: f64 = 0.26;
+/// The camera's exposure under the sun, a little under Streets GL's, so what faces the sun keeps
+/// its colour instead of washing out.
+const EXPOSURE: f64 = 0.88;
+
+/// Aerial perspective's air ([`Look::haze_aerial`]): its depth at the middle of the view
+/// ([`AERIAL_CENTRE`] times the camera's distance) takes about 6 % of the light there, a quarter
+/// three times as far, more than four fifths ten times as far; close in, as for a camera
+/// [`AERIAL_NEAREST_M`] out (the air is clear over a few hundred metres).
+const AERIAL_CENTRE: f64 = 0.12;
+const AERIAL_NEAREST_M: f64 = 2000.0;
+/// How much of the air's depth counts in a straight line besides its square (see [`Look::haze_aerial`]).
+pub const AERIAL_RAMP: f64 = 0.4;
+
 /// `lookFor`'s default camera distance, metres (the TypeScript's default argument).
 pub const DEFAULT_CAMERA_M: f64 = 1000.0;
 
 /// The light in some weather with the sun towards `sun` (east, north, up), the camera
 /// `camera_metres` from what it looks at ([`DEFAULT_CAMERA_M`] where the TypeScript left it out).
-/// As Streets GL has it, the air is clear (a couple of percent a kilometre) whatever the clouds;
-/// only fog thickens it, and never so much that the map gets hard to read: at most about a fifth
-/// of the way to the middle of the view, more in fog, which only begins half way there.
+/// The weather's own haze is as Streets GL has it: clear air (a couple of percent a kilometre)
+/// whatever the clouds; only fog thickens it, and never so much that the map gets hard to read:
+/// at most about a fifth of the way to the middle of the view, more in fog, which only begins half
+/// way there. Over it, whatever the weather, aerial perspective ([`Look::haze_aerial`]): faint
+/// round the middle of the view, so the map reads, the distance of a tilted view fading into the
+/// haze towards the horizon, so depth does (none from far over the globe).
 pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
     let sun_up = js_max(-1.0, js_min(1.0, sun[2]));
     // from far out each place on the globe has its own day (the shaders light it): the light's
@@ -152,11 +175,11 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
     let sky_horizon = mix(clear_horizon, grey_horizon, c.cloud);
     let sky_light = mix(sky_horizon, sky_zenith, 0.5);
     let night = 1.0 - smooth(-7.0, 1.0, alt_deg);
-    // Streets GL's light from the sky: grey and the same from every side, a fifth of the sun's
-    // on a clear day; under cloud the sky gives what the sun doesn't; at night a little, so the
+    // Streets GL's light from the sky: grey and the same from every side, a little over a fifth of
+    // the sun's on a clear day (softer than Streets GL's fifth); under cloud the sky gives what the sun doesn't; at night a little, so the
     // streets are dim but there to see, not black
     let overcast = luminance(mix(OVERCAST_ZENITH, OVERCAST_HORIZON, 0.5)) * (1.0 - 0.3 * c.wet);
-    let ambient = (0.2 + (overcast * 1.1 - 0.2) * c.cloud) * (0.15 + 0.85 * day) + 0.08 * night;
+    let ambient = (SKY_LIGHT + (overcast * 1.1 - SKY_LIGHT) * c.cloud) * (0.15 + 0.85 * day) + 0.08 * night;
     // the ground throws back about a fifth of what falls on it
     let sun_on_ground = js_max(sun_up, 0.0);
     let ground_color = [0, 1, 2].map(|i| 0.2 * (sky_light[i] + sun_color[i] * sun_on_ground));
@@ -184,12 +207,21 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
             (rain_mist * RAIN_MIST) / camera,
         ),
         haze_start: js_max(fog * 0.5, rain_mist * 0.3) * camera,
+        haze_aerial: AERIAL_CENTRE * (1.0 - globe) / js_max(camera, AERIAL_NEAREST_M),
         wet: c.wet,
         snow: c.snow,
         cloud_shadow: c.cloud_shadows * 0.85,
         night,
-        exposure: adapt * (1.0 + 2.2 * (1.0 - day)),
+        exposure: EXPOSURE * adapt * (1.0 + 2.2 * (1.0 - day)),
         globe,
+    }
+}
+
+impl Look {
+    /// How much of what is `metres` from the camera gets through the air to it (`rl_clear`).
+    pub fn clear_at(&self, metres: f64) -> f64 {
+        let x = metres * self.haze_aerial;
+        (-(metres - self.haze_start).max(0.0) * self.haze_density - x * (AERIAL_RAMP + x)).exp()
     }
 }
 
@@ -339,194 +371,6 @@ pub fn from_local(local: Rgb, lat: f64, lon: f64) -> Rgb {
     ]
 }
 
-// --------------------------------------------------------------- buildings' looks
-
-/// Façades, in the order the shader has them.
-pub mod facade {
-    pub const PLASTER: u8 = 0;
-    pub const BRICK: u8 = 1;
-    /// Concrete block.
-    pub const BLOCK: u8 = 2;
-    pub const WOOD: u8 = 3;
-    pub const GLASS: u8 = 4;
-}
-
-/// Roofs, in the order the shader has them: tar, concrete, metal, tiles, eternit, and two flat
-/// roofs with their plant.
-pub mod roof {
-    pub const TAR: u8 = 0;
-    pub const CONCRETE: u8 = 1;
-    pub const METAL: u8 = 2;
-    pub const TILES: u8 = 3;
-    pub const ETERNIT: u8 = 4;
-    /// Streets GL's `generic1`.
-    pub const FLAT1: u8 = 5;
-    /// Streets GL's `generic3`.
-    pub const FLAT3: u8 = 6;
-}
-
-use facade::{BLOCK, BRICK, GLASS, PLASTER, WOOD};
-use roof::{CONCRETE, ETERNIT, FLAT1, FLAT3, METAL, TAR, TILES};
-
-/// How many façades there are: the alpha carries `façade + FACADES × roof`.
-pub const FACADES: u8 = 5;
-
-/// Each façade's colours (sRGB), by [`facade`]: its texture is near white where tinted, so these
-/// are the walls'.
-const WALL_COLOURS: [&[[u8; 3]]; 5] = [
-    // plaster
-    &[[238, 234, 222], [232, 220, 196], [226, 208, 172], [214, 214, 208], [236, 214, 196], [206, 220, 214], [240, 228, 180]],
-    // brick
-    &[[176, 92, 70], [150, 78, 60], [190, 130, 96], [128, 72, 58], [206, 176, 136]],
-    // block
-    &[[212, 210, 204], [196, 194, 188], [222, 216, 204]],
-    // Falu red, ochre, white and grey: wooden houses as the north has them
-    &[[150, 44, 32], [150, 44, 32], [214, 172, 92], [236, 234, 226], [168, 170, 166]],
-    // glass
-    &[[200, 214, 222], [190, 206, 200], [214, 206, 190]],
-];
-
-/// A building's façade ([`facade`]) and roof ([`roof`]) where its map data says.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct BuildingLook {
-    pub facade: Option<u8>,
-    pub roof: Option<u8>,
-}
-
-/// The colours OpenStreetMap's `building:colour` most often names, as #rrggbb.
-fn named(name: &str) -> Option<&'static str> {
-    Some(match name {
-        "white" => "#f2f0ea",
-        "black" => "#3a3a3a",
-        "grey" | "gray" => "#9a9a9a",
-        "lightgrey" | "lightgray" => "#c8c8c8",
-        "darkgrey" | "darkgray" => "#6a6a6a",
-        "silver" => "#c0c0c0",
-        "red" => "#b04a3a",
-        "maroon" => "#7a3028",
-        "brown" => "#8a5a40",
-        "tan" => "#d2b48c",
-        "beige" => "#e6dcc0",
-        "cream" => "#f0e6c8",
-        "yellow" => "#e8d27a",
-        "gold" => "#d8b860",
-        "orange" => "#d88a50",
-        "pink" => "#e0b0b0",
-        "green" => "#8aa080",
-        "blue" => "#8098b0",
-        _ => return None,
-    })
-}
-
-/// A hash of `seed`, 0 to 1, a different one for each `salt` (32-bit, as `Math.imul` and `>>>` have it).
-fn hash(seed: i32, salt: i32) -> f64 {
-    let mut h = (seed as u32 ^ (salt.wrapping_add(1) as u32).wrapping_mul(0x9e37_79b9)).wrapping_mul(0x85eb_ca6b);
-    h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
-    f64::from(h ^ (h >> 16)) / 4_294_967_296.0
-}
-
-/// One of `weights`' values, `r` (0 to 1) of the way through their weights.
-fn pick_weighted(r: f64, weights: &[(u8, f64)]) -> u8 {
-    let total = weights.iter().fold(0.0, |s, &(_, w)| s + w);
-    let mut left = r * total;
-    for &(value, w) in weights {
-        if left < w {
-            return value;
-        }
-        left -= w;
-    }
-    weights[weights.len() - 1].0
-}
-
-/// The roof `seed` picks for a building `height` metres high.
-fn roof_for(seed: i32, height: f64) -> u8 {
-    if height < 10.0 {
-        pick_weighted(hash(seed, 3), &[(TILES, 0.55), (METAL, 0.2), (ETERNIT, 0.15), (TAR, 0.1)])
-    } else {
-        pick_weighted(hash(seed, 3), &[(TAR, 0.35), (CONCRETE, 0.25), (FLAT1, 0.2), (FLAT3, 0.15), (METAL, 0.05)])
-    }
-}
-
-/// A building's roof as seen from far out, sRGB: its roof (as [`building_style`] picks it by
-/// `seed` and height) in its texture's mean colour under the building shader's tint for it,
-/// terracotta or slate tiles, grey-blue or copper metal, the greys of tar, concrete, eternit and
-/// the flat roofs.
-pub fn roof_colour(seed: i32, height: f64) -> [u8; 3] {
-    let roof = roof_for(seed, height);
-    let which = hash(seed, 6);
-    match roof {
-        TILES => {
-            if which < 0.75 {
-                [190, 117, 93]
-            } else {
-                [131, 131, 141]
-            }
-        }
-        METAL => {
-            if which < 0.8 {
-                [169, 181, 190]
-            } else {
-                [140, 174, 163]
-            }
-        }
-        TAR => [64, 64, 64],
-        CONCRETE => [139, 139, 139],
-        ETERNIT => [88, 86, 84],
-        FLAT1 => [100, 99, 100],
-        _ => [142, 144, 144],
-    }
-}
-
-/// A building's look, picked by `seed` (the same each time it is loaded) and its height: its wall
-/// colour (the one OpenStreetMap maps for it, `colour`, as a name or `#rrggbb`, toned down, where
-/// it has one), and in the alpha its façade and roof (255 less façade + 5 × roof), which the
-/// shader reads. `colour` is the TypeScript's `typeof colour === "string" ? colour : undefined`;
-/// a mapped `look` must hold indices of [`facade`] and [`roof`].
-pub fn building_style(seed: i32, height: f64, colour: Option<&str>, look: BuildingLook) -> [u8; 4] {
-    let facade = look.facade.unwrap_or_else(|| {
-        if height > 30.0 && hash(seed, 1) < 0.55 {
-            GLASS
-        } else {
-            pick_weighted(
-                hash(seed, 2),
-                &[
-                    (PLASTER, 0.42),
-                    (BRICK, 0.28),
-                    (BLOCK, if height > 12.0 { 0.25 } else { 0.1 }),
-                    (WOOD, if height < 9.0 { 0.22 } else { 0.02 }),
-                ],
-            )
-        }
-    });
-    let roof = look.roof.unwrap_or_else(|| roof_for(seed, height));
-    let hex = colour.map(|c| named(&c.to_lowercase()).unwrap_or(c));
-    let rgb = match hex.and_then(hex_rgb) {
-        Some(v) => {
-            let soften = |c: u32| js_round(f64::from(c) * 0.75 + 200.0 * 0.25) as u8;
-            [soften(v >> 16), soften((v >> 8) & 255), soften(v & 255)]
-        }
-        None => {
-            let list = WALL_COLOURS[usize::from(facade)];
-            let base = list[(hash(seed, 4) * list.len() as f64).floor() as usize];
-            // a little variety within each
-            let j = js_round((hash(seed, 5) - 0.5) * 14.0);
-            base.map(|c| js_min(255.0, js_max(0.0, f64::from(c) + j)) as u8)
-        }
-    };
-    // (into the colour's bytes as deck.gl stores them: clamped)
-    let code = (255 - (i32::from(facade) + i32::from(FACADES) * i32::from(roof))).clamp(0, 255) as u8;
-    [rgb[0], rgb[1], rgb[2], code]
-}
-
-/// `/^#[0-9a-f]{6}$/i` and `parseInt(hex.slice(1), 16)`.
-fn hex_rgb(hex: &str) -> Option<u32> {
-    let digits = hex.strip_prefix('#')?;
-    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u32::from_str_radix(digits, 16).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,19 +440,33 @@ mod tests {
     }
 
     #[test]
-    fn clear_air_leaves_the_near_distance_clear_fog_closes_in_beyond_the_middle_of_the_view() {
-        // what is left of something `metres` from the camera
-        let seen = |l: &Look, metres: f64| (-js_max(metres - l.haze_start, 0.0) * l.haze_density).exp();
-        // the camera 600 m out, as close in over a town
-        let clear = look_for(&PRESETS.sunny, sun_at_south(40.0), 600.0);
+    fn the_middle_of_the_view_reads_clear_the_distance_fades_fog_closes_in_beyond_the_middle() {
+        // the camera 600 m out, as close in over a town: clear to well past the middle of the view
+        let near = look_for(&PRESETS.sunny, sun_at_south(40.0), 600.0);
+        assert!(near.clear_at(600.0) > 0.95);
+        assert!(near.clear_at(1500.0) > 0.85);
         let fog = look_for(&PRESETS.fog, sun_at_south(40.0), 600.0);
-        assert!(seen(&clear, 3000.0) > 0.9);
-        assert_eq!(seen(&fog, 300.0), 1.0);
-        assert!(seen(&fog, 600.0) > 0.5);
-        assert!(seen(&fog, 2400.0) < 0.1);
+        // 3 km out, as a tilted view over a town: aerial perspective, faint at the middle of the
+        // view, more the further off, most of the way into the haze ten times as far
+        let clear = look_for(&PRESETS.sunny, sun_at_south(40.0), 3000.0);
+        assert!(clear.clear_at(3000.0) > 0.85);
+        let mut last = 1.0;
+        for times in [2.0, 3.0, 5.0, 10.0] {
+            let seen = clear.clear_at(3000.0 * times);
+            assert!(seen < last, "{times}: {seen}");
+            last = seen;
+        }
+        assert!(clear.clear_at(9000.0) > 0.5);
+        assert!(clear.clear_at(30_000.0) < 0.25);
+        // none from far over the globe
+        assert_eq!(look_for(&PRESETS.sunny, sun_at_south(40.0), 1e6).haze_aerial, 0.0);
+        // fog
+        assert!(fog.clear_at(300.0) > 0.95);
+        assert!(fog.clear_at(600.0) > 0.5);
+        assert!(fog.clear_at(2400.0) < 0.1);
         // far out, the map is still there to read, whatever the weather
         for preset in PRESETS.values() {
-            assert!(seen(&look_for(&preset, sun_at_south(40.0), 50_000.0), 50_000.0) > 0.4);
+            assert!(look_for(&preset, sun_at_south(40.0), 50_000.0).clear_at(50_000.0) > 0.4);
         }
     }
 
@@ -659,39 +517,6 @@ mod tests {
         }
     }
 
-    // realistic map: buildings
-
-    fn facade_of(style: [u8; 4]) -> u8 {
-        (255 - style[3]) % 5
-    }
-    fn roof_of(style: [u8; 4]) -> u8 {
-        (255 - style[3]) / 5
-    }
-
-    #[test]
-    fn each_building_its_own_facade_and_roof_the_same_each_time() {
-        let none = BuildingLook::default();
-        assert_eq!(building_style(12345, 8.0, None, none), building_style(12345, 8.0, None, none));
-        let styles: Vec<[u8; 4]> = (0..400).map(|i| building_style(i * 7919, 8.0, None, none)).collect();
-        let facades: std::collections::HashSet<u8> = styles.iter().map(|&s| facade_of(s)).collect();
-        assert!(facades.len() > 3);
-        for &s in &styles {
-            assert!(facade_of(s) < 4);
-            assert!(roof_of(s) < 7);
-        }
-        // low houses under pitched-roof materials; towers often glass
-        let towers = (0..400).map(|i| building_style(i * 7919, 60.0, None, none)).filter(|&s| facade_of(s) == 4).count();
-        assert!(towers > 100);
-    }
-
-    #[test]
-    fn a_mapped_colour_is_kept_toned_down() {
-        let none = BuildingLook::default();
-        assert_eq!(building_style(1, 8.0, Some("#ffffff"), none)[..3], [241, 241, 241]);
-        assert_eq!(building_style(1, 8.0, Some("white"), none)[..3], building_style(2, 8.0, Some("white"), none)[..3]);
-        assert_eq!(building_style(5, 8.0, Some("brick-ish"), none), building_style(5, 8.0, None, none));
-    }
-
     // realistic map: weather
 
     fn weather(over: impl FnOnce(&mut Weather)) -> Conditions {
@@ -740,13 +565,12 @@ mod tests {
         assert!(weather(|w| (w.cloud, w.precipitation, w.symbol) = (1.0, 0.2, "lightrain".into())).rain > 0.3);
         assert_eq!(weather(|w| (w.cloud, w.precipitation, w.symbol) = (1.0, 3.0, "heavyrain".into())).rain, 1.0);
         assert_eq!(weather(|w| (w.cloud, w.fog, w.symbol) = (1.0, 0.9, "fog".into())).rain, 0.0);
-        let clear_at = |l: &Look, m: f64| (-js_max(m - l.haze_start, 0.0) * l.haze_density).exp();
         let [cloudy, rain, fog] = [PRESETS.cloudy, PRESETS.rain, PRESETS.fog].map(|c| look_for(&c, [0.4, -0.55, 0.73], 1500.0));
         // three times as far off as the middle of the view
-        assert!(clear_at(&rain, 4500.0) < clear_at(&cloudy, 4500.0) - 0.2);
-        assert!(clear_at(&fog, 4500.0) < clear_at(&rain, 4500.0));
-        // and near the camera all is clear
-        assert_eq!(clear_at(&rain, 300.0), 1.0);
+        assert!(rain.clear_at(4500.0) < cloudy.clear_at(4500.0) * 0.8);
+        assert!(fog.clear_at(4500.0) < rain.clear_at(4500.0));
+        // and near the camera all is clear but for the faintest aerial perspective
+        assert!(rain.clear_at(300.0) > 0.98);
     }
 
     // new tests: the TypeScript's own answers (bun, realistic.ts) for the same inputs
@@ -776,8 +600,10 @@ mod tests {
         }
     }
 
+    /// The TypeScript's answers, but where the port's look is its own: the day's sky colours, the
+    /// sky's light, the exposure and the aerial perspective.
     #[test]
-    fn look_for_matches_the_typescript() {
+    fn look_for_matches_the_typescript_but_for_the_port_s_own_light() {
         // fog, the sun just up, 1.5 km out
         let l = look_for(&PRESETS.fog, [0.0, 0.99, 0.01], 1500.0);
         assert!(near3(l.sun_color, [3.4702391476799775e-09, 7.045250161641003e-10, 1.7066695927801367e-11]));
@@ -788,7 +614,8 @@ mod tests {
         assert!(near(l.ambient, 0.1972558289219251));
         assert!(near(l.haze_density, 0.0005733333333333334));
         assert!(near(l.haze_start, 750.0));
-        assert!(near(l.exposure, 4.838997456971361));
+        assert!(near(l.haze_aerial, 0.12 / 2000.0));
+        assert!(near(l.exposure, 4.258317762134798));
         assert!(near(l.night, 0.00824379029842004));
         assert_eq!((l.wet, l.snow, l.cloud_shadow, l.globe), (0.35, 0.0, 0.0, 0.0));
         // rain at night, from far out over the globe
@@ -801,14 +628,16 @@ mod tests {
         assert!(near(l.ambient, 0.146336039));
         assert!(near(l.haze_density, 5.5e-07));
         assert!(near(l.haze_start, 120_000.0));
-        assert!(near(l.exposure, 5.760000000000001));
+        assert!(near(l.haze_aerial, 1.251028806584362e-7));
+        assert!(near(l.exposure, 5.0688));
         assert_eq!(l.night, 1.0);
         // the light before the map sets one
         let l = Look::default();
         assert!(near3(l.sun_color, [3.0447308170502083, 2.9847535181701463, 2.8493609566251017]));
-        assert_eq!(l.exposure, 1.0);
+        assert_eq!(l.exposure, 0.88);
     }
 
+    /// What the TypeScript wrote, in the port's own sky colours.
     #[test]
     fn sky_gradient_writes_what_the_typescript_wrote() {
         let sunny = look(PRESETS.sunny, [0.4, -0.55, 0.73]);
@@ -816,14 +645,14 @@ mod tests {
             css(&sky_gradient(&sunny, -5.0, 0.7, Some([400.4, 120.5]), 0.0)),
             "radial-gradient(circle at 400px 121px, rgb(255 252 240 / 0.85) 0px, rgb(255 250 235 / 0.85) 14px, \
              rgb(255 255 255 / 0.47) 40px, rgb(255 255 255 / 0) 320px), \
-             linear-gradient(to bottom, rgb(174 195 223) 0%, rgb(174 195 223) 70%, rgb(174 195 223) 100%)"
+             linear-gradient(to bottom, rgb(180 191 204) 0%, rgb(180 191 204) 70%, rgb(180 191 204) 100%)"
         );
         let dusk = look(PRESETS.sunny, [0.1, 0.9, 0.05]);
         assert_eq!(
             css(&sky_gradient(&dusk, 20.0, 1.3, Some([-30.5, 2.5]), 0.3)),
             "radial-gradient(circle at -30px 3px, rgb(255 252 240 / 0.10) 0px, rgb(255 250 235 / 0.10) 14px, \
-             rgb(255 255 227 / 0.05) 40px, rgb(255 255 227 / 0) 320px), \
-             linear-gradient(to bottom, rgb(130 131 163) 0%, rgb(180 162 162) 100%, rgb(180 162 162) 100%)"
+             rgb(255 255 210 / 0.05) 40px, rgb(255 255 210 / 0) 320px), \
+             linear-gradient(to bottom, rgb(131 132 156) 0%, rgb(175 156 151) 100%, rgb(175 156 151) 100%)"
         );
         let night = look(PRESETS.snow, [0.0, 0.0, -1.0]);
         assert_eq!(
@@ -862,39 +691,5 @@ mod tests {
         assert!(near3(scene_sun(false, [0.0; 3]), [-0.46984631039295427, -0.6710100716628343, 0.573576436351046]));
         assert!(near3(from_local([0.1, 0.2, 0.3], 55.6, 13.0), [-0.018142203270302304, 0.0984419531272922, 0.36052745016847615]));
         assert!(near3(from_local([-0.4, 0.5, 0.7], -33.0, -70.5), [-0.09018668183726702, -0.9436183920225325, 0.038087959462193066]));
-    }
-
-    #[test]
-    fn building_style_matches_the_typescript() {
-        let none = BuildingLook::default();
-        // (seed, height, style, roof colour), from bun
-        let cases: [(i32, f64, [u8; 4], [u8; 3]); 11] = [
-            (0, 0.0, [242, 240, 232, 237], [190, 117, 93]),
-            (1, 9.0, [195, 135, 101, 234], [88, 86, 84]),
-            (5, 12.0, [209, 207, 201, 248], [139, 139, 139]),
-            (12345, 8.9, [178, 94, 72, 244], [169, 181, 190]),
-            (-1, 31.0, [185, 201, 195, 246], [139, 139, 139]),
-            (-987_654_321, 60.0, [203, 217, 225, 251], [64, 64, 64]),
-            (i32::MAX, 12.5, [217, 215, 209, 228], [100, 99, 100]),
-            (i32::MIN, 10.0, [193, 133, 99, 254], [64, 64, 64]),
-            (7919, 5.0, [239, 235, 223, 235], [88, 86, 84]),
-            (99_991, 30.0, [231, 213, 177, 250], [139, 139, 139]),
-            (123_456_789, 12.0, [220, 178, 98, 247], [139, 139, 139]),
-        ];
-        for (seed, height, style, roof) in cases {
-            assert_eq!(building_style(seed, height, None, none), style, "building_style({seed}, {height})");
-            assert_eq!(roof_colour(seed, height), roof, "roof_colour({seed}, {height})");
-        }
-        // names in any case, toned down; anything else not a colour
-        assert_eq!(building_style(7, 8.0, Some("WHITE"), none), [232, 230, 226, 245]);
-        assert_eq!(building_style(7, 8.0, Some("Brown"), none), [154, 118, 98, 245]);
-        assert_eq!(building_style(7, 8.0, Some("#12abEF"), none), [64, 178, 229, 245]);
-        for odd in ["#12ab", "#1234567", " #123456", "constructor", "toString", "brick-ish", ""] {
-            assert_eq!(building_style(7, 8.0, Some(odd), none), [234, 230, 218, 245], "{odd:?}");
-        }
-        // a mapped façade or roof wins
-        assert_eq!(building_style(3, 8.0, None, BuildingLook { facade: Some(BLOCK), roof: None }), [209, 207, 201, 238]);
-        assert_eq!(building_style(3, 80.0, None, BuildingLook { facade: None, roof: Some(FLAT3) }), [197, 211, 219, 221]);
-        assert_eq!(building_style(99, 5.0, None, BuildingLook { facade: Some(GLASS), roof: Some(TAR) }), [191, 207, 201, 251]);
     }
 }

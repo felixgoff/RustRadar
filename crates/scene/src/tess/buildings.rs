@@ -819,12 +819,16 @@ pub const FLAT3: u8 = 6;
 /// Each façade's colours, sRGB (`WALL_COLOURS`, `R:1012-1047`): its texture is near white where
 /// tinted, so these are the walls'.
 pub const WALL_COLOURS: [&[[u8; 3]]; 5] = [
-    &[[238, 234, 222], [232, 220, 196], [226, 208, 172], [214, 214, 208], [236, 214, 196], [206, 220, 214], [240, 228, 180]],
-    &[[176, 92, 70], [150, 78, 60], [190, 130, 96], [128, 72, 58], [206, 176, 136]],
-    &[[212, 210, 204], [196, 194, 188], [222, 216, 204]],
+    // plaster: off-whites, stone, sand and putty, a muted pink and a grey green
+    &[[226, 222, 212], [218, 210, 194], [208, 198, 178], [204, 204, 200], [216, 204, 192], [198, 204, 200], [222, 214, 190]],
+    // brick: weathered reds and browns, one pale
+    &[[140, 104, 92], [124, 94, 84], [160, 134, 116], [110, 88, 80], [182, 166, 146]],
+    // concrete
+    &[[200, 198, 194], [184, 182, 178], [210, 206, 198]],
     // Falu red, ochre, white and grey: wooden houses as the north has them
-    &[[150, 44, 32], [150, 44, 32], [214, 172, 92], [236, 234, 226], [168, 170, 166]],
-    &[[200, 214, 222], [190, 206, 200], [214, 206, 190]],
+    &[[124, 70, 60], [124, 70, 60], [190, 170, 128], [222, 220, 212], [160, 162, 158]],
+    // glass
+    &[[176, 186, 192], [168, 178, 176], [190, 186, 176]],
 ];
 
 /// The colours OpenStreetMap's `building:colour` most often names, as `#rrggbb` (`NAMED`,
@@ -918,8 +922,11 @@ pub fn building_style(seed: i32, height: f64, colour: Option<&str>, look: Buildi
     });
     let rgb = match parsed {
         Some(v) => {
-            let soften = |c: u32| js_round(f64::from(c) * 0.75 + 200.0 * 0.25) as u8;
-            [soften(v >> 16), soften((v >> 8) & 255), soften(v & 255)]
+            // toned well down, most of the way to its own grey and a little towards a light one:
+            // OpenStreetMap's colours are names, not paint
+            let c = [v >> 16, (v >> 8) & 255, v & 255].map(f64::from);
+            let grey = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+            c.map(|c| js_round(c * 0.4 + grey * 0.4 + 180.0 * 0.2) as u8)
         }
         None => {
             let list = WALL_COLOURS[usize::from(facade)];
@@ -940,10 +947,10 @@ pub fn roof_colour(seed: i32, height: f64) -> [u8; 3] {
     let roof = picked_roof(seed, height);
     let which = style_hash(seed, 6);
     match roof {
-        TILES if which < 0.75 => [190, 117, 93],
-        TILES => [131, 131, 141],
-        METAL if which < 0.8 => [169, 181, 190],
-        METAL => [140, 174, 163],
+        TILES if which < 0.75 => [140, 107, 95],
+        TILES => [126, 127, 133],
+        METAL if which < 0.8 => [165, 171, 176],
+        METAL => [136, 146, 143],
         TAR => [64, 64, 64],
         CONCRETE => [139, 139, 139],
         ETERNIT => [88, 86, 84],
@@ -1668,8 +1675,9 @@ mod tests {
 
     // ---- the realistic map's buildings (R4) ----
 
-    /// `buildingStyle` and `roofColour` against today's own (`realistic.ts`, run under bun):
-    /// seeds over the whole 32-bit range, heights each side of the thresholds, colours mapped as
+    /// `buildingStyle` and `roofColour` as `realistic.ts` picks them (run under bun), in the port's
+    /// own muted palette (its colours, no longer the TypeScript's; the picks are): seeds over the
+    /// whole 32-bit range, heights each side of the thresholds, colours mapped as
     /// `#rrggbb` (either case) or by name (either case), unknown ones, mapped façades and roofs.
     #[test]
     fn building_style_is_today_s() {
@@ -1677,21 +1685,21 @@ mod tests {
         /// Seed, height, colour, mapped look, and today's RGBA.
         type Case<'a> = (i32, f64, Option<&'a str>, BuildingLook, [u8; 4]);
         let cases: [Case<'_>; 10] = [
-            (0, 0.0, None, look(None, None), [242, 240, 232, 237]),
-            (123_456_789, 5.0, None, look(None, None), [220, 178, 98, 237]),
-            (-987_654_321, 35.0, None, look(None, None), [203, 217, 225, 251]),
-            (42, 12.5, Some("#aabbcc"), look(None, None), [178, 190, 203, 228]),
-            (7, 8.0, Some("Red"), look(None, None), [182, 106, 94, 245]),
-            (99, 40.0, Some("white"), look(Some(1), None), [232, 230, 226, 229]),
-            (1000, 20.0, Some("nonsense"), look(None, Some(6)), [226, 220, 208, 223]),
-            (-1, 3.0, None, look(Some(0), Some(3)), [209, 209, 203, 240]),
-            (i32::MAX, 31.0, None, look(None, None), [205, 219, 227, 226]),
-            (i32::MIN, 9.0, Some("#ABCDEF"), look(None, None), [178, 204, 229, 239]),
+            (0, 0.0, None, look(None, None), [228, 226, 218, 237]),
+            (123_456_789, 5.0, None, look(None, None), [196, 176, 134, 237]),
+            (-987_654_321, 35.0, None, look(None, None), [179, 189, 195, 251]),
+            (42, 12.5, Some("#aabbcc"), look(None, None), [178, 185, 191, 228]),
+            (7, 8.0, Some("Red"), look(None, None), [144, 103, 97, 245]),
+            (99, 40.0, Some("white"), look(Some(1), None), [229, 228, 226, 229]),
+            (1000, 20.0, Some("nonsense"), look(None, Some(6)), [214, 210, 202, 223]),
+            (-1, 3.0, None, look(Some(0), Some(3)), [199, 199, 195, 240]),
+            (i32::MAX, 31.0, None, look(None, None), [181, 191, 197, 226]),
+            (i32::MIN, 9.0, Some("#ABCDEF"), look(None, None), [184, 198, 212, 239]),
         ];
         for (seed, height, colour, look, today) in cases {
             assert_eq!(building_style(seed, height, colour, look), today, "{seed} {height} {colour:?} {look:?}");
         }
-        for (seed, height, today) in [(0, 0.0, [190, 117, 93]), (5, 5.0, [131, 131, 141]), (77, 20.0, [139, 139, 139]), (-12_345, 9.9, [64, 64, 64]), (31_337, 50.0, [64, 64, 64])] {
+        for (seed, height, today) in [(0, 0.0, [140, 107, 95]), (5, 5.0, [126, 127, 133]), (77, 20.0, [139, 139, 139]), (-12_345, 9.9, [64, 64, 64]), (31_337, 50.0, [64, 64, 64])] {
             assert_eq!(roof_colour(seed, height), today, "{seed} {height}");
         }
         // the shader's decoding of the alpha gives back the façade and the roof
@@ -1702,8 +1710,8 @@ mod tests {
     /// Each building of four fixture tiles (two of Streets GL's at V5, OpenFreeMap's zoom-14 tile
     /// under V5's centre and a zoom-13 one) as today's app styles it: its vertex count, seed,
     /// height (`f32`, in mm) and RGBA, as `building-layer.ts`'s `styleAt` and `buildingHeight` give
-    /// them over loaders.gl's binary tiles under bun, as an FNV-1a digest of the lot (with the
-    /// first rows spelled out).
+    /// them over loaders.gl's binary tiles under bun (the colours in the port's own muted palette), as
+    /// an FNV-1a digest of the lot (with the first rows spelled out).
     #[test]
     fn fixture_buildings_look_as_today_s() {
         fn sgl_fixture(z: u32, x: u32, y: u32) -> Vec<u8> {
@@ -1754,26 +1762,26 @@ mod tests {
             (
                 TileIndex { x: 36057, y: 19267, z: 16 },
                 38,
-                0x6d42_0c2a,
-                [[14, -226_391_345, 12000, 169, 85, 63, 229], [28, -1_847_315_158, 73000, 184, 76, 76, 239], [28, 1_106_534_311, 16000, 205, 203, 197, 253]],
+                0x623c_87a5,
+                [[14, -226_391_345, 12000, 133, 97, 85, 229], [28, -1_847_315_158, 73000, 133, 75, 75, 239], [28, 1_106_534_311, 16000, 193, 191, 187, 253]],
             ),
             (
                 TileIndex { x: 36056, y: 19269, z: 16 },
                 23,
-                0xe773_ad27,
-                [[53, -1_076_731_213, 4000, 232, 210, 192, 240], [82, -893_807_872, 4000, 222, 204, 168, 240], [23, 1_892_200_301, 4000, 217, 211, 199, 233]],
+                0x3219_c43d,
+                [[53, -1_076_731_213, 4000, 212, 200, 188, 240], [82, -893_807_872, 4000, 204, 194, 174, 240], [23, 1_892_200_301, 4000, 205, 201, 193, 233]],
             ),
             (
                 TileIndex { x: 9014, y: 4818, z: 14 },
                 1106,
-                0x24a7_6fc4,
-                [[5, 1_969_432_688, 0, 201, 171, 131, 239], [5, -183_671_296, 2000, 147, 75, 57, 239], [5, -1_072_268_540, 3000, 229, 211, 175, 240]],
+                0x9ca6_738c,
+                [[5, 1_969_432_688, 0, 177, 161, 141, 239], [5, -183_671_296, 2000, 121, 91, 81, 239], [5, -1_072_268_540, 3000, 211, 201, 181, 240]],
             ),
             (
                 TileIndex { x: 4507, y: 2409, z: 13 },
                 489,
-                0x3701_a02d,
-                [[6, -418_412_049, 12000, 228, 210, 174, 255], [6, 1_371_270_478, 12000, 238, 234, 222, 250], [10, -1_885_692_243, 12000, 173, 89, 67, 224]],
+                0x3b23_6c4b,
+                [[6, -418_412_049, 12000, 210, 200, 180, 255], [6, 1_371_270_478, 12000, 226, 222, 212, 250], [10, -1_885_692_243, 12000, 137, 101, 89, 224]],
             ),
         ];
         for (tile, count, digest, first) in today {
@@ -1871,7 +1879,7 @@ mod tests {
         // brick with tiles; red (Streets GL's 0xff0000, the map's "red" toned down)
         assert_eq!(out.vertices[0].style[..2], [BRICK, TILES]);
         let red = out.vertices.iter().find(|v| v.position[2] == 17.0).expect("the red one").tint;
-        assert_eq!(red[..3], [182, 106, 94]);
+        assert_eq!(red[..3], [144, 103, 97]);
     }
 
     /// A far tile (zoom 13) of the realistic map stands as a near one: walls with their façades,

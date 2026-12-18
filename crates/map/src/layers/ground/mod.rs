@@ -587,6 +587,14 @@ pub mod twin {
         }
     }
 
+    /// `natural`: the land's colours greyer, its greens muted towards olive, as bright.
+    pub fn natural(c: DVec3) -> DVec3 {
+        let l = c.dot(LUM);
+        let muted = DVec3::splat(l).lerp(c, 0.6);
+        let green = smoothstep(0.0, 0.5, (muted.y - muted.x.max(muted.z)) / l.max(1e-4));
+        muted * DVec3::ONE.lerp(DVec3::new(1.15, 0.97, 0.8), green)
+    }
+
     /// The colour (0–255, unrounded) of `f` where the light's varyings are `rl`, under `look`
     /// (no clouds' shadows: `cloud_shadow` 0, as in every preset).
     pub fn colour(look: &Look, rl: &Vary, f: &Fragment) -> [f64; 3] {
@@ -607,6 +615,7 @@ pub mod twin {
             let dry = f.earth.w * smoothstep(0.03, 0.15, (earth.x - earth.y) / (earth.x + earth.y + 1e-4));
             albedo = albedo.lerp(earth * albedo.dot(LUM) / mean.dot(LUM).max(1e-4), dry);
         }
+        albedo = natural(albedo);
         if f.id != usize::from(ICE) {
             albedo = albedo.lerp(earth, far);
         }
@@ -1143,7 +1152,7 @@ mod tests {
                 // lighter with slush, but not as white as the land's snow
                 let (_, grass, bare_grass) = drawn[0];
                 let (_, road, bare_road) = drawn[1];
-                assert!(luma(grass) > luma(bare_grass) + 40.0 && spread(grass) < 0.5 * spread(bare_grass), "{grass:?} against {bare_grass:?}");
+                assert!(luma(grass) > luma(bare_grass) + 40.0 && spread(grass) < 10.0, "{grass:?} against {bare_grass:?}");
                 assert!(luma(road) > luma(bare_road) + 20.0 && luma(road) < luma(grass) - 10.0, "{road:?} against {bare_road:?} and {grass:?}");
             } else {
                 // in the sun, ice is snow and the grass beside it green

@@ -331,6 +331,16 @@ fn mean_colour(layer: f32) -> vec3<f32> {
     return textureSampleLevel(ground_color, repeat_sampler, vec2<f32>(0.5, 0.5), i32(layer), 16.0).rgb;
 }
 
+// The land's colours as they look from up high: everything a little greyer, and the greens
+// (Streets GL's grass and leaves are a spring green) muted towards olive and dry grass, at the
+// same brightness (`layers::ground::twin::natural`).
+fn natural(c: vec3<f32>) -> vec3<f32> {
+    let l = dot(c, LUM);
+    let muted = mix(vec3<f32>(l), c, 0.6);
+    let green = smoothstep(0.0, 0.5, (muted.g - max(muted.r, muted.b)) / max(l, 1e-4));
+    return muted * mix(vec3<f32>(1.0), vec3<f32>(1.15, 0.97, 0.8), green);
+}
+
 // `fs:DECKGL_FILTER_COLOR`: the colour of the ground of `g`, an area's or a line's (`line`, GLSL's
 // `RL_LINE`).
 fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
@@ -382,7 +392,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         let n1 = textureSampleGrad(water_normal, repeat_sampler, w + vec2<f32>(rlight.time * 0.011, rlight.time * 0.007), dtdx * k, dtdy * k).xyz * 2.0 - 1.0;
         let n2 = textureSampleGrad(water_normal, repeat_sampler, w * 1.7 - vec2<f32>(rlight.time * 0.008, -rlight.time * 0.012), dtdx * (k * 1.7), dtdy * (k * 1.7)).xyz * 2.0 - 1.0;
         n = normalize(vec3<f32>(n1.xy + n2.xy, n1.z * n2.z) * vec3<f32>(0.6, 0.6, 1.0));
-        albedo = vec3<f32>(0.012, 0.025, 0.035) * tint * 2.0;
+        albedo = vec3<f32>(0.014, 0.026, 0.03) * tint * 2.0;
         // ripples too small to see from up here still break up the sun's reflection: a soft
         // sheen, not a mirror's spot
         let unseen = smoothstep(0.04, 0.5, k * cells_t);
@@ -471,6 +481,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
             let dry = earth.a * smoothstep(0.03, 0.15, (earth.r - earth.g) / (earth.r + earth.g + 1e-4));
             albedo = mix(albedo, earth.rgb * dot(albedo, LUM) / max(dot(mean, LUM), 1e-4), dry);
         }
+        albedo = natural(albedo);
         if (id != ICE) {
             albedo = mix(albedo, earth.rgb, far);
         }

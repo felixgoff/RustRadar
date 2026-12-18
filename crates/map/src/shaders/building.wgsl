@@ -177,13 +177,13 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
         } else {
             uv = rl.t * max(1.0, floor(rlight.period_metres / metres + 0.5));
         }
-        // Streets GL's roof colours: tiles terracotta (or slate), metal pale grey-blue (or copper),
+        // Streets GL's roof colours, muted: tiles terracotta (or slate), metal grey (or copper),
         // concrete grey; its flat roofs a little under their textures' white, so the sun doesn't
         // burn them out; tar and eternit darker
         if (roof > 2.5 && roof < 3.5) {
-            tint = select(vec3<f32>(0.262, 0.262, 0.309), vec3<f32>(0.597, 0.205, 0.127), which < 0.75);
+            tint = select(vec3<f32>(0.24, 0.245, 0.27), vec3<f32>(0.3, 0.17, 0.13), which < 0.75);
         } else if (roof > 1.5 && roof < 2.5) {
-            tint = select(vec3<f32>(0.366, 0.59, 0.509), vec3<f32>(0.546, 0.644, 0.723), which < 0.8);
+            tint = select(vec3<f32>(0.34, 0.4, 0.38), vec3<f32>(0.52, 0.56, 0.6), which < 0.8);
         } else if (roof > 0.5 && roof < 1.5) {
             tint = vec3<f32>(0.497);
         } else if (roof > 4.5) {

@@ -118,6 +118,8 @@ fn fs_tree(f: TreeOut) -> @location(0) vec4<f32> {
     let duv2 = dpdy(f.uv);
 
     var albedo = select(leaf * pow(color.r / 0.8627, 2.2), leaf * rl_linear(color.rgb) / max(mean, vec3<f32>(1e-3)), retint);
+    // the leaves as they look from up high: greyer and a little deeper than the pictures' spring green
+    albedo = mix(vec3<f32>(dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722))), albedo, 0.75) * 0.5;
     let v = normalize(f.eye);
     // the card's face towards the camera, and the way the picture runs across and up it there,
     // from how its texture coordinates change from pixel to pixel (Streets GL's getTBN): the

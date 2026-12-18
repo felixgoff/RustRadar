@@ -1,7 +1,8 @@
 // sky.wgsl: the sky behind the realistic map (doc 04 §3.6, doc 03 §12; today the map container's
 // CSS background, `skyCss`), drawn first over the whole map target: a vertical gradient from `top`
-// at the top of the screen to `horizon` at `horizon.a` of the way down, `horizon` below it, and
-// over it the sun's glow, a radial gradient of four stops, composited with normal alpha blending.
+// at the top of the screen to `horizon` at `horizon.a` of the way down (eased: `1 − (1 − t)²`, softer
+// than CSS's straight one), `horizon` below it, and over it the sun's glow, a radial gradient of
+// four stops, composited with normal alpha blending.
 // As CSS does: positions in CSS pixels at each pixel's centre, colours interpolated in sRGB bytes
 // (the map target holds gamma-space values), the glow's stops in premultiplied alpha. Its CPU twin
 // is `layers::sky::twin`.
@@ -44,6 +45,8 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     if (at > 0.0) {
         t = clamp(css.y / at, 0.0, 1.0);
     }
+    // eased: the pale air low over the horizon reaching well up the sky, the blue only high up
+    t = 1.0 - (1.0 - t) * (1.0 - t);
     var rgb = mix(sky.top.rgb, sky.horizon.rgb, t);
     if (sky.glow.a > 0.5) {
         let r = distance(css, sky.glow_at.xy);

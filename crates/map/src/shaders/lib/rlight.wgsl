@@ -33,9 +33,13 @@ const RL_MERCATOR_PER_DEGREE: f32 = 1.4222222222;
 // ...and per metre at the equator (toExponential(10))
 const RL_MERCATOR_PER_METRE: f32 = 1.2776039596e-5;
 const RL_PI: f32 = 3.14159265;
+// `scene::look::AERIAL_RAMP`
+const RL_AERIAL_RAMP: f32 = 0.4;
+// how much of its colour what is lost in the air loses besides (`look::twin::AERIAL_GREY`)
+const RL_AERIAL_GREY: f32 = 0.6;
 
 // `look::RLight`: doc 04 §4.1's block, member for member (192 bytes; `globe` at 160, `cover` at 164,
-// `eye` at 176).
+// `haze_aerial` at 168, `eye` at 176).
 struct RLight {
     sun_dir: vec3<f32>,
     sun_up: f32,
@@ -62,6 +66,8 @@ struct RLight {
     time: f32,
     globe: f32,
     cover: f32,
+    // aerial perspective: the air's depth `x = metres · haze_aerial` takes `x · (0.4 + x)` of the light
+    haze_aerial: f32,
     eye: vec3<f32>,
 }
 
@@ -266,23 +272,29 @@ fn rl_shade(
     return direct + (diffuse * rl_irradiance(rl, n) + specular) * ao;
 }
 
-// how much of what is here gets through the air to the camera (fog only from some way out, so the
-// map stays readable); draped on the 3D terrain its surface takes the air, as it is drawn
+// how much of what is here gets through the air to the camera (`Look::clear_at`): the weather's
+// haze (fog only from some way out, so the map stays readable) and aerial perspective, faint at the
+// middle of the view and thick towards the horizon; draped on the 3D terrain its surface takes the
+// air, as it is drawn
 fn rl_clear(rl: RlVary) -> f32 {
     // (a terrain cover pass, stage 9, says so in `globals.mercator.y`: `layers::terrain::cover`)
     if (rlight.cover > 0.5 || globals.mercator.y > 0.5) {
         return 1.0;
     }
-    return exp(-max(length(rl.eye) - rlight.haze_start, 0.0) * rlight.haze_density);
+    let d = length(rl.eye);
+    let x = d * rlight.haze_aerial;
+    return exp(-max(d - rlight.haze_start, 0.0) * rlight.haze_density - x * (RL_AERIAL_RAMP + x));
 }
 
-// the air between here and the camera: dimming and adding its own light (brighter towards the sun)
+// the air between here and the camera: dimming and greying what is behind it and adding its own
+// light (brighter towards the sun)
 fn rl_aerial(rl: RlVary, c: vec3<f32>) -> vec3<f32> {
     let t = rl_clear(rl);
     let to_here = -rl.eye / max(length(rl.eye), 1e-3);
     let forward = pow(max(dot(to_here, rl_to_sun(rl)), 0.0), 8.0);
     let air = rlight.haze_color * rl_day_here(rl) + rl_sun_light(rl) * 0.06 * forward;
-    return c * t + air * (1.0 - t);
+    let grey = vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    return mix(c, grey, RL_AERIAL_GREY * (1.0 - t)) * t + air * (1.0 - t);
 }
 
 // how much of the sun the clouds let through here, drifting with the wind

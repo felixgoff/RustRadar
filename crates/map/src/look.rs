@@ -155,7 +155,8 @@ pub struct RLight {
     pub time: f32,
     pub globe: f32,
     pub cover: f32,
-    pub pad0: [f32; 2],
+    pub haze_aerial: f32,
+    pub pad0: f32,
     pub eye: [f32; 3],
     pub pad1: f32,
 }
@@ -209,7 +210,8 @@ impl RLight {
             time: modulo(time_s, TIME_WRAP_S) as f32,
             globe: look.globe as f32,
             cover: 0.0,
-            pad0: [0.0; 2],
+            haze_aerial: look.haze_aerial as f32,
+            pad0: 0.0,
             eye: [0.0; 3],
             pad1: 0.0,
         }
@@ -398,8 +400,11 @@ pub mod twin {
 
     /// `rl_clear` (never draped here: `cover` is 0).
     pub fn clear(look: &Look, rl: &Vary) -> f64 {
-        (-(rl.eye.length() - look.haze_start).max(0.0) * look.haze_density).exp()
+        look.clear_at(rl.eye.length())
     }
+
+    /// `RL_AERIAL_GREY`.
+    pub const AERIAL_GREY: f64 = 0.6;
 
     /// `rl_aerial`.
     pub fn aerial(look: &Look, rl: &Vary, c: DVec3) -> DVec3 {
@@ -407,7 +412,8 @@ pub mod twin {
         let to_here = -rl.eye / rl.eye.length().max(1e-3);
         let forward = to_here.dot(rl.sun.normalize()).max(0.0).powf(8.0);
         let air = v3(look.haze_color) * day_here(look, rl) + sun_light(look, rl) * 0.06 * forward;
-        c * t + air * (1.0 - t)
+        let grey = DVec3::splat(c.dot(DVec3::new(0.2126, 0.7152, 0.0722)));
+        c.lerp(grey, AERIAL_GREY * (1.0 - t)) * t + air * (1.0 - t)
     }
 }
 
@@ -441,7 +447,7 @@ mod tests {
         }
         same!(sun_dir, sun_up, sun_color, ambient, sky_zenith, exposure, sky_horizon, haze_density, haze_color, wet,
             ground_color, snow, sun_globe, haze_start, origin, period, period_metres, cloud_origin, cloud_period,
-            cloud_shadow, anchor, night, time, globe, cover, eye);
+            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, eye);
     }
 
     /// The weather gives way to a fine day between 3 and 10 km up (G:3656), and `None` (no sky yet,

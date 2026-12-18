@@ -97,14 +97,14 @@ fn the_scene_shows_the_trees() {
     }
 }
 
-/// The share of a rectangle's pixels in a sunlit crown's yellow green (bright green over red, a
-/// low blue: neither the park's grass nor its paths, nor the dark map).
+/// The share of a rectangle's pixels in a sunlit crown's muted green (green well over red and
+/// blue, not dark: neither the park's olive grass nor its paths, nor the dark map).
 fn crowns(image: &rustradar_map::headless::Image, [x0, y0, x1, y1]: [u32; 4]) -> f64 {
     let mut hit = 0;
     for y in y0..y1 {
         for x in x0..x1 {
-            let [r, g, b, _] = image.pixel(x, y);
-            hit += usize::from(g > 150 && r > 110 && b < 110);
+            let [r, g, b, _] = image.pixel(x, y).map(i32::from);
+            hit += usize::from(g > r + 8 && g > b + 15 && g > 90);
         }
     }
     hit as f64 / f64::from((x1 - x0) * (y1 - y0))

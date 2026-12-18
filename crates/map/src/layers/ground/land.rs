@@ -188,8 +188,8 @@ mod tests {
     fn the_land_is_surface_0_in_its_paint() {
         let land = surface(0).expect("unmapped land");
         assert_eq!((land.rough, land.snow, land.paved, land.layer()), (0.9, 1.0, false, 22.0));
-        assert_eq!(LAND, [58, 81, 29, 255]);
-        assert_eq!(explicit(LAND), [58, 81, 29, 0]);
+        assert_eq!(LAND, [96, 98, 62, 255]);
+        assert_eq!(explicit(LAND), [96, 98, 62, 0]);
         let rows = super::super::surface_rows();
         assert_eq!((rows[0], rows[1]), ([22.0, 76.0, 0.9, 1.0], [0.0, -1.0, -1.0, -1.0]));
     }

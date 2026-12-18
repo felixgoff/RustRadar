@@ -448,20 +448,21 @@ mod tests {
         (min, max)
     }
 
-    const NAMES: &str = "a318 a319 a320 a321 a332 a333 a343 a346 a359 a380 an225 ask21 atr42 b736 b737 b738 b739 \
-                         b744 b748 b752 b753 b762 b763 b764 b772 b773 b788 b789 bae146 beluga citation crj700 crj900 \
-                         cs100 cs300 e170 e190 heli pa28 q400";
+    const NAMES: &str = "a306 a310 a318 a319 a320 a321 a332 a333 a343 a346 a359 a380 an225 ask21 at72 atr42 b712 \
+                         b733 b736 b737 b738 b739 b744 b748 b752 b753 b762 b763 b764 b772 b773 b77w b788 b789 bae146 \
+                         be20 beluga c130 c17 c172 c421 citation crj200 crj700 crj900 cs100 cs300 d328 e145 e170 e190 \
+                         f100 f50 h25b heli j328 js41 l410 lj45 md11 md83 md90 pa28 q400 sf34";
 
     #[test]
-    fn the_shipped_index_has_forty_models_and_their_lookups() {
+    fn the_shipped_index_has_sixty_five_models_and_their_lookups() {
         let (index, models) = shipped();
         let names: Vec<&str> = index.models.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, NAMES.split_whitespace().collect::<Vec<_>>());
-        assert_eq!(models.len(), 40);
-        assert_eq!(index.types.len(), 138);
+        assert_eq!(models.len(), 65);
+        assert_eq!(index.types.len(), 171);
         assert_eq!(index.icons.len(), 24);
         assert_eq!(index.lods, [220, 2600]);
-        assert_eq!((index.icon.cell, index.icon.columns), (128, 7));
+        assert_eq!((index.icon.cell, index.icon.columns), (128, 9));
         assert_eq!(index.icon.outline, Some(OutlineCells { cell: 152, pad: 12 }));
         // the atlas has a cell per model, in the models' order
         assert_eq!(index.icon.names, names);
@@ -477,22 +478,24 @@ mod tests {
         let (_, models) = shipped();
         let a318 = models.get("a318").unwrap();
         assert_eq!(a318.name, "a318");
-        assert_eq!((a318.size, a318.span, a318.length), (33.91, 33.91, 31.71));
+        assert_eq!((a318.size, a318.span, a318.length), (34.04, 34.04, 31.48));
         assert_eq!(a318.lods.len(), LOD_COUNT);
         let counts: Vec<(usize, usize)> = a318.lods.iter().map(|l| (l.mesh.vertices(), l.mesh.triangles())).collect();
-        assert_eq!(counts, [(95, 215), (1092, 2695)]);
+        assert_eq!(counts, [(128, 227), (2340, 2177)]);
         let parts: Vec<(Part, Range<u32>)> = a318.lods[0].parts.clone();
         assert_eq!(
             parts,
-            [(Part::Top, 0..66), (Part::Belly, 66..327), (Part::Wings, 327..606), (Part::Tail, 606..645)]
+            [(Part::Top, 0..183), (Part::Belly, 183..420), (Part::Wings, 420..675), (Part::Tail, 675..681)]
         );
         let gear = a318.gear.as_ref().unwrap();
         assert_eq!((gear.mesh.vertices(), gear.mesh.triangles()), (204, 162));
-        assert_eq!(gear.attach_z, -3.064);
-        // the first vertex as the file has it
+        assert_eq!(gear.attach_z, -3.566);
+        // the first vertex as the file has it, at the offsets the index gives (two models
+        // come before it)
         let bin = read("meshes.bin");
-        assert_eq!(a318.lods[0].mesh.positions[0], f32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]));
-        assert_eq!(a318.lods[0].mesh.normals[0], (bin[1140] as i8 as f64 / 127.0) as f32);
+        let at = 138088;
+        assert_eq!(a318.lods[0].mesh.positions[0], f32::from_le_bytes([bin[at], bin[at + 1], bin[at + 2], bin[at + 3]]));
+        assert_eq!(a318.lods[0].mesh.normals[0], (bin[139624] as i8 as f64 / 127.0) as f32);
     }
 
     #[test]
@@ -538,7 +541,7 @@ mod tests {
                 assert!(gear.mesh.indices.iter().all(|&i| (i as usize) < gear.mesh.vertices()), "{}", m.name);
             }
         }
-        assert_eq!(most, 1579);
+        assert_eq!(most, 5480);
         // the largest and the smallest
         assert_eq!(models.get("an225").unwrap().size, 87.92);
         assert_eq!(models.get("pa28").unwrap().size, 10.55);
@@ -567,13 +570,17 @@ mod tests {
     #[test]
     fn silhouettes_have_a_cell_each_in_both_atlases() {
         let (_, models) = shipped();
-        assert_eq!(models.icon_mapping.len(), 40);
-        assert_eq!(models.icon_mapping["a318"], IconCell { x: 0, y: 0, width: 128, height: 128, mask: true });
-        // the eighth model starts the second row of seven
+        assert_eq!(models.icon_mapping.len(), 65);
+        assert_eq!(models.icon_mapping["a306"], IconCell { x: 0, y: 0, width: 128, height: 128, mask: true });
+        assert_eq!(models.icon_mapping["a318"], IconCell { x: 2 * 128, y: 0, width: 128, height: 128, mask: true });
+        // the tenth model starts the second row of nine
         assert_eq!(models.icon_mapping["a346"], IconCell { x: 0, y: 128, width: 128, height: 128, mask: true });
-        assert_eq!(models.icon_mapping["q400"], IconCell { x: 4 * 128, y: 5 * 128, width: 128, height: 128, mask: true });
+        // the last of the eight rows holds two
+        assert_eq!(models.icon_mapping["q400"], IconCell { x: 0, y: 7 * 128, width: 128, height: 128, mask: true });
+        assert_eq!(models.icon_mapping["sf34"], IconCell { x: 128, y: 7 * 128, width: 128, height: 128, mask: true });
         assert_eq!(models.outline_atlas, Some(OUTLINE_ATLAS));
-        assert_eq!(models.outline_mapping["q400"], IconCell { x: 4 * 152, y: 5 * 152, width: 152, height: 152, mask: true });
+        assert_eq!(models.outline_mapping.len(), 65);
+        assert_eq!(models.outline_mapping["sf34"], IconCell { x: 152, y: 7 * 152, width: 152, height: 152, mask: true });
         assert_eq!(models.outline_scale, 1.1875);
     }
 

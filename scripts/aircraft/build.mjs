@@ -455,7 +455,20 @@ function mirrored(boxes) {
 
 /** The lowest airframe surface near a point, seen from below, or `null` if none is there. */
 function underside(triangles, x, y, radius) {
+  // the lowest surface straight above (x, y): big triangles (Bluebell's wings)
+  // have no vertex near the leg, so cast a ray down through each one
   let low = Infinity;
+  for (let i = 0; i < triangles.length; i += 9) {
+    const [ax, ay, az, bx, by, bz, cx, cy, cz] = triangles.slice(i, i + 9);
+    const det = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+    if (Math.abs(det) < 1e-9) continue;
+    const u = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / det;
+    const v = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / det;
+    if (u < 0 || v < 0 || u + v > 1) continue;
+    low = Math.min(low, u * az + v * bz + (1 - u - v) * cz);
+  }
+  if (Number.isFinite(low)) return low;
+  // nothing straight above: the lowest vertex nearby
   for (let i = 0; i < triangles.length; i += 3) {
     if (Math.hypot(triangles[i] - x, triangles[i + 1] - y) < radius) low = Math.min(low, triangles[i + 2]);
   }
@@ -519,8 +532,9 @@ function gearLayout(name, triangles, nodes, place, span, length, waist) {
   const ground = Math.min(belly - clearance, lo[2] - LOW_POINT_GAP * length);
   // each strut must reach up into the airframe above it; one shared plane
   // means the higher ones (a wing's underside, say) set it for all
+  // (the ray cast finds the surface itself, so the strut only tucks in a little)
   const reach = Math.max(0.6, 0.02 * length);
-  const inset = 0.2 * waist.radius;
+  const inset = Math.min(0.2 * waist.radius, 0.1);
   const attachZ = Math.min(
     waist.centre,
     Math.max(...legs.map((leg) => (underside(triangles, leg.x, leg.y, reach) ?? belly) + inset)),

@@ -576,9 +576,15 @@ mod tests {
         }
     }
 
-    /// The device pixels whose centres the CPU puts inside `cast`'s shadow of `group`'s mesh in
-    /// `view`: each corner placed as the instance places it (in f64) and projected.
-    fn raster(view: &ViewFrame, group: &Group, cast: &Cast, mask: &mut [bool], [w, h]: [u32; 2]) {
+    /// A pixel's centre, the one point of it [`raster`] usually tests.
+    const CENTRE: [[f64; 2]; 1] = [[0.5, 0.5]];
+    /// Vulkan's (and D3D's) standard positions of the four MSAA samples in a pixel.
+    const SAMPLES: [[f64; 2]; 4] = [[0.375, 0.125], [0.875, 0.375], [0.125, 0.625], [0.625, 0.875]];
+
+    /// The device pixels with a point of `points` (offsets in the pixel; its centre, or its MSAA
+    /// samples) that the CPU puts inside `cast`'s shadow of `group`'s mesh in `view`: each corner
+    /// placed as the instance places it (in f64) and projected.
+    fn raster(view: &ViewFrame, group: &Group, cast: &Cast, points: &[[f64; 2]], mask: &mut [bool], [w, h]: [u32; 2]) {
         let t = &cast.transform;
         let model = DMat3::from_cols(DVec3::new(t[0], t[1], t[2]), DVec3::new(t[4], t[5], t[6]), DVec3::new(t[8], t[9], t[10]));
         let translation = DVec3::new(t[12], t[13], t[14]);
@@ -603,9 +609,12 @@ mod tests {
             let y1 = (a[1].max(b[1]).max(c[1]).ceil() as u32).min(h);
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let p = [f64::from(x) + 0.5, f64::from(y) + 0.5];
-                    let [u, v, s] = [edge(b, c, p), edge(c, a, p), edge(a, b, p)].map(|e| e / area);
-                    if u >= 0.0 && v >= 0.0 && s >= 0.0 {
+                    let inside = |&[dx, dy]: &[f64; 2]| {
+                        let p = [f64::from(x) + dx, f64::from(y) + dy];
+                        let [u, v, s] = [edge(b, c, p), edge(c, a, p), edge(a, b, p)].map(|e| e / area);
+                        u >= 0.0 && v >= 0.0 && s >= 0.0
+                    };
+                    if points.iter().any(inside) {
                         mask[(y * w + x) as usize] = true;
                     }
                 }
@@ -645,7 +654,11 @@ mod tests {
             for c in casts(group, sun, fade) {
                 let a = f64::from(c.color[3]) / 255.0;
                 let mut own = vec![false; cpu.len()];
-                raster(&vf, group, &c, &mut own, [w, h]);
+                raster(&vf, group, &c, &CENTRE, &mut own, [w, h]);
+                // a sliver (b744's wingtip) can cover an MSAA sample of a pixel and no pixel
+                // centre within one of it: the GPU may darken a pixel any sample of which is in
+                let mut touched = vec![false; cpu.len()];
+                raster(&vf, group, &c, &SAMPLES, &mut touched, [w, h]);
                 let n = own.iter().filter(|&&m| m).count();
                 let dark = (0..own.len()).filter(|&i| own[i] && { let [x, y] = at(i); darker(bg.pixel(x, y), image.pixel(x, y)) >= half(bg.pixel(x, y), a) }).count();
                 eprintln!("{name}: aircraft {} alpha {a:.3}: {n} px, {dark} of them darkened", group.instances[c.instance].id);
@@ -658,6 +671,9 @@ mod tests {
                             near[(yy * w + xx) as usize].get_or_insert(a);
                         }
                     }
+                }
+                for i in (0..touched.len()).filter(|&i| touched[i]) {
+                    near[i].get_or_insert(a);
                 }
             }
         }
@@ -763,7 +779,7 @@ mod tests {
         let scene = aircraft(&view, &rows);
         let cast = cast(0, &scene.groups[0].instances[0], sun_at(NOON_MS), 1.0).unwrap();
         let mut cpu = vec![false; (w * h) as usize];
-        raster(&ViewFrame::new(&view, SIZE, SCALE, 0.0), &scene.groups[0], &cast, &mut cpu, [w, h]);
+        raster(&ViewFrame::new(&view, SIZE, SCALE, 0.0), &scene.groups[0], &cast, &CENTRE, &mut cpu, [w, h]);
         let cpu_n = cpu.iter().filter(|&&m| m).count() as f64;
         let expected = [0, 1].map(|k| (0..cpu.len()).filter(|&i| cpu[i]).map(|i| f64::from([i as u32 % w, i as u32 / w][k]) + 0.5).sum::<f64>() / cpu_n);
         // and the point below the aircraft

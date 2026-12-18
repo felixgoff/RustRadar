@@ -438,9 +438,9 @@ mod tests {
         let close = plain(&GLOBE, &ROWS);
         assert_eq!((close.frame.depth, close.frame.livery_amount), (1.0, 1.0));
         let ids: Vec<String> = close.groups.iter().map(Group::id).collect();
-        assert_eq!(ids, ["t-a320", "t-b744", "k-balloon", "t-pa28", "k-narrow"]);
+        assert_eq!(ids, ["t-a320", "t-b744", "k-balloon", "t-c172", "k-narrow"]);
         let gear: Vec<usize> = close.groups.iter().map(|g| g.gear.len()).collect();
-        assert_eq!(gear, [1, 1, 0, 1, 0], "gear down on the A320, the 747 and the PA-28");
+        assert_eq!(gear, [1, 1, 0, 1, 0], "gear down on the A320, the 747 and the Cessna 172");
         let a320 = draws(true, 1.0, parts(&close.groups[0]));
         assert_eq!(a320, vec![Gear, P(Part::Top), P(Part::Belly), P(Part::Wings), P(Part::Tail)]);
         let balloon = draws(false, 1.0, parts(&close.groups[2]));

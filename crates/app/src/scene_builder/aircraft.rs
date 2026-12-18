@@ -269,9 +269,9 @@ mod tests {
         assert_eq!(
             groups(&scene),
             owned(&[
-                ("t-b773", 1, 0),
+                ("t-b77w", 1, 0),
                 ("t-q400", 1, 1),
-                ("t-pa28", 1, 1),
+                ("t-c172", 1, 1),
                 ("t-heli", 1, 0),
                 ("k-balloon", 1, 0),
                 ("k-ground", 1, 0),
@@ -296,14 +296,48 @@ mod tests {
         values.as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect()
     }
 
+    /// The published models new since `tests/data/aircraft-scene.json` was written: every type
+    /// whose model changed since then now has one of these.
+    const NEW_MODELS: [&str; 25] = [
+        "a306", "a310", "at72", "b712", "b733", "b77w", "be20", "c130", "c17", "c172", "c421", "crj200", "d328", "e145", "f100",
+        "f50", "h25b", "j328", "js41", "l410", "lj45", "md11", "md83", "md90", "sf34",
+    ];
+
+    /// Whether `ours` may stand where the record has `recorded`: the same model, or a group or icon
+    /// of a model new since the record (`t-<name>` for a group).
+    fn same_or_new(ours: &str, recorded: &str) -> bool {
+        let name = |s: &str| s.strip_prefix("t-").map(str::to_owned).unwrap_or_else(|| s.to_owned());
+        ours == recorded || (ours.starts_with("t-") == recorded.starts_with("t-") && NEW_MODELS.contains(&name(ours).as_str()))
+    }
+
     /// Every view of `tests/data/aircraft-scene.json`, which today's loop wrote for the same
     /// snapshot under bun (`scripts/port/aircraft-scene.ts`): the same icons, groups, heights,
     /// gear, labels and taxiway asks, sizes and angles to 1e-9.
+    ///
+    /// The record predates the 65-model asset set (Bluebell's airframes, 25 more models), and the
+    /// TypeScript app that wrote it is gone, so it cannot be written again from its source. What
+    /// the model set decides is checked against today's index instead: an icon's model is
+    /// `for_flight`'s pick (the recorded one, or one of [`NEW_MODELS`]), its `size_m` and a
+    /// label's are that model's size (the built-in size where there is none, as recorded), the
+    /// icon sizes follow the size rule from that `size_m`, and a group's id is the recorded one or
+    /// a new model's. Everything else (which flights are icons, meshes and labels, in what order,
+    /// ids, angles, heights, gear, taxiways) is the record's.
     #[test]
     fn matches_todays_loop_on_the_synthetic_snapshot() {
         let records: Vec<Value> = serde_json::from_str(include_str!("../../tests/data/aircraft-scene.json")).unwrap();
         assert_eq!(records.len(), 6);
+        let snapshot = fixtures::synthetic_snapshot(NOW_MS);
+        let models = assets::published().unwrap();
+        // the published model a flight is drawn as, if any, and its size
+        let model = |id: u32| {
+            let f = snapshot.flights.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("flight {id}"));
+            models.for_flight(&f.typecode, &f.icon).ok_or_else(|| rustradar_scene::aircraft_models::size_of(&f.icon))
+        };
+        let (mut renamed, mut resized) = (0, 0);
         for r in &records {
+            // per flight drawn as a published model, the slack its height has for the record's
+            // other wheels (below)
+            let mut wheel_slack: HashMap<u32, f64> = HashMap::new();
             let name = r["name"].as_str().unwrap();
             assert_eq!((r["width"].as_f64(), r["height"].as_f64(), r["exaggeration"].as_f64()), (Some(1100.0), Some(720.0), Some(10.0)));
             let v = &r["view"];
@@ -320,13 +354,25 @@ mod tests {
             for (icon, want) in scene.icons.iter().zip(icons) {
                 let what = format!("{name} icon {}", icon.id);
                 assert_eq!(u64::from(icon.id), want["id"].as_u64().unwrap(), "{what}");
-                assert_eq!(icon.name, want["name"].as_str().unwrap(), "{what}");
+                // icons are of published models only: today's pick, the recorded one or a new one
+                let pick = model(icon.id).unwrap_or_else(|_| panic!("{what}: no published model"));
+                let recorded = want["name"].as_str().unwrap();
+                assert_eq!(icon.name, pick.name, "{what}");
+                assert!(same_or_new(&icon.name, recorded), "{what}: {} where the record has {recorded}", icon.name);
+                renamed += usize::from(icon.name != recorded);
+                assert_eq!(icon.size_m, pick.size, "{what}");
                 // today's floor was 8 px zoomed out (rising to 24 at zoom 10); ours is 12: the
                 // record is checked under its floor, our size under ours
                 let ratio = (icon.size_m / model_size(ModelKind::Narrow)).powf(0.8).clamp(0.6, 2.0);
                 let size = |floor: f64| ICON_FILL * (floor * ratio).max(icon.size_m / f.mpp);
                 let todays_floor = 8.0 + 16.0 * ((at("zoom") - 3.0) / 7.0).clamp(0.0, 1.0);
-                close(size(todays_floor), &want["size"], 1e-12, &what);
+                // the recorded size followed the recorded model's size: the same model's within
+                // its change since (at most atr42's 12 %), a new model's anything
+                let (ours, today) = (size(todays_floor), want["size"].as_f64().unwrap());
+                if icon.name == recorded {
+                    assert!((ours / today - 1.0).abs() <= 0.13, "{what}: {ours} against today's {today}");
+                    resized += usize::from((ours - today).abs() > 1e-12 * today);
+                }
                 let outline_scale = want["outline"].as_f64().unwrap() / want["size"].as_f64().unwrap();
                 assert!((icon.size_px - size(f.min_px)).abs() <= 1e-9, "{what}: {} against {}", icon.size_px, size(f.min_px));
                 assert!((icon.outline_size_px - icon.size_px * outline_scale).abs() <= 1e-9, "{what} outline");
@@ -334,15 +380,28 @@ mod tests {
             }
 
             let groups = r["groups"].as_array().unwrap();
-            assert_eq!(scene.groups.iter().map(|g| g.id()).collect::<Vec<_>>(), groups.iter().map(|g| g["id"].as_str().unwrap()).collect::<Vec<_>>(), "{name}");
+            assert_eq!(scene.groups.len(), groups.len(), "{name}: groups");
             for (g, want) in scene.groups.iter().zip(groups) {
                 let what = format!("{name} {}", g.id());
+                let recorded = want["id"].as_str().unwrap();
+                assert!(same_or_new(&g.id(), recorded), "{what}: where the record has {recorded}");
                 assert_eq!(g.instances.iter().map(|m| m.id).collect::<Vec<_>>(), ids(&want["ids"]), "{what}");
                 for (m, z) in g.instances.iter().zip(want["z"].as_array().unwrap()) {
+                    // a published model is raised by how far its wheels hang below it, at its
+                    // drawn scale; the record's models' wheels hung up to a fifth higher or lower
+                    // (b738's 0.3 m on the gear, c172's for pa28's at the floor's 95×)
+                    if let GroupModel::Published { name, .. } = &g.model {
+                        assert_eq!(model(m.id).map(|p| &p.name), Ok(name), "{what} {}", m.id);
+                        let real = models.get(name).unwrap();
+                        let stands_on = real.gear.as_ref().map_or(&real.lods[f.detail.min(real.lods.len() - 1)].mesh.positions, |g| &g.mesh.positions);
+                        let lift = -rustradar_scene::aircraft::lowest_z(stands_on) * m.scale[2];
+                        wheel_slack.insert(m.id, 0.2 * lift);
+                    }
                     // raised onto its wheels at its drawn size, which the 12 px floor (today's 8)
                     // makes a little bigger far out: less extra lift than half its size
                     let today = z.as_f64().unwrap();
-                    assert!((m.position[2] - today).abs() <= m.size_m / 2.0, "{what} {} height: {} against today's {today}", m.id, m.position[2]);
+                    let slack = m.size_m / 2.0 + wheel_slack.get(&m.id).copied().unwrap_or(0.0);
+                    assert!((m.position[2] - today).abs() <= slack, "{what} {} height: {} against today's {today}", m.id, m.position[2]);
                 }
                 assert_eq!(g.gear.iter().map(|gear| g.instances[gear.instance].id).collect::<Vec<_>>(), ids(&want["gear"]), "{what} gear");
             }
@@ -353,11 +412,19 @@ mod tests {
                 let what = format!("{name} label {}", l.id);
                 // above the aircraft at its drawn size (see the heights above)
                 let today = want["z"].as_f64().unwrap();
-                assert!((l.position[2] - today).abs() <= l.size_m / 2.0, "{what}: {} against today's {today}", l.position[2]);
-                close(l.size_m, &want["size"], 1e-12, &what);
+                let slack = l.size_m / 2.0 + wheel_slack.get(&l.id).copied().unwrap_or(0.0);
+                assert!((l.position[2] - today).abs() <= slack, "{what}: {} against today's {today}", l.position[2]);
+                match model(l.id) {
+                    Ok(published) => assert_eq!(l.size_m, published.size, "{what}"),
+                    Err(built_in) => {
+                        assert_eq!(l.size_m, built_in, "{what}");
+                        close(l.size_m, &want["size"], 1e-12, &what);
+                    }
+                }
             }
             assert_eq!(scene.taxi_wanted.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ids(&r["taxi"]), "{name}: taxiways");
         }
+        eprintln!("{renamed} icons of a model new since the record, {resized} of the same model resized");
     }
 
     #[test]

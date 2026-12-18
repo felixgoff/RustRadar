@@ -856,12 +856,12 @@ mod tests {
 
     /// The plan's acceptance: the icon atlas to RGBA8, its size, its levels, and not blank.
     #[test]
-    fn the_aircraft_icons_become_rgba8_896_by_768_with_10_levels_not_blank() {
+    fn the_aircraft_icons_become_rgba8_1152_by_1024_with_11_levels_not_blank() {
         let t = transcode(&static_file("aircraft/icons.ktx2"), Target::Rgba).unwrap();
-        assert_eq!((t.width, t.height, t.layers, t.skipped, t.target), (896, 768, 1, 0, Target::Rgba));
-        assert_eq!(t.levels.len(), 10);
+        assert_eq!((t.width, t.height, t.layers, t.skipped, t.target), (1152, 1024, 1, 0, Target::Rgba));
+        assert_eq!(t.levels.len(), 11);
         for (i, l) in t.levels.iter().enumerate() {
-            assert_eq!((l.width, l.height), ((896 >> i).max(1), (768 >> i).max(1)), "level {i}");
+            assert_eq!((l.width, l.height), ((1152 >> i).max(1), (1024 >> i).max(1)), "level {i}");
             assert_eq!(l.data.len(), (l.width * l.height * 4) as usize);
         }
         let top = &t.levels[0].data;
@@ -873,13 +873,13 @@ mod tests {
     }
 
     #[test]
-    fn the_outline_atlas_is_7_by_6_cells_of_152_with_11_levels() {
+    fn the_outline_atlas_is_9_by_8_cells_of_152_with_11_levels() {
         let i = info(&static_file("aircraft/icons-outline.ktx2")).unwrap();
-        assert_eq!((i.width, i.height, i.levels, i.layers, i.srgb, i.etc1s), (1064, 912, 11, 0, false, false));
+        assert_eq!((i.width, i.height, i.levels, i.layers, i.srgb, i.etc1s), (1368, 1216, 11, 0, false, false));
         let t = transcode(&static_file("aircraft/icons-outline.ktx2"), Target::Bc7).unwrap();
-        // 1064 × 912 is whole blocks: it stays BC7
+        // 1368 × 1216 is whole blocks: it stays BC7
         assert_eq!((t.target, t.levels.len()), (Target::Bc7, 11));
-        assert_eq!(t.levels[0].data.len(), (1064 / 4) * (912 / 4) * 16);
+        assert_eq!(t.levels[0].data.len(), (1368 / 4) * (1216 / 4) * 16);
         // the levels below a block are a whole block each
         assert_eq!((t.levels[10].width, t.levels[10].height, t.levels[10].data.len()), (1, 1, 16));
     }
@@ -914,7 +914,7 @@ mod tests {
         assert_eq!(info(&static_file(GROUND_COLOR.path)).unwrap().layers as usize, rustradar_scene::ground::GROUND_TEXTURES.len());
         assert_eq!(info(&static_file(TREE_COLOR.path)).unwrap().layers as usize, TREE_TEXTURES.len());
         let icons = info(&static_file(AIRCRAFT_ICONS.path)).unwrap();
-        assert_eq!((icons.width, icons.height, icons.levels, icons.layers, icons.srgb), (896, 768, 10, 0, AIRCRAFT_ICONS.srgb));
+        assert_eq!((icons.width, icons.height, icons.levels, icons.layers, icons.srgb), (1152, 1024, 11, 0, AIRCRAFT_ICONS.srgb));
     }
 
     #[test]
@@ -985,16 +985,16 @@ mod tests {
     #[test]
     fn a_first_level_of_part_blocks_falls_back_to_rgba8() {
         let outline = static_file("aircraft/icons-outline.ktx2");
-        // 1064 × 912 → 133 × 114 at level 3
-        let t = transcode_with(&outline, LoadOptions { target: Target::Astc, max_size: 140 }, &Cancel::new()).unwrap();
-        assert_eq!((t.width, t.height, t.skipped, t.target), (133, 114, 3, Target::Rgba));
-        assert_eq!(t.levels[0].data.len(), 133 * 114 * 4);
-        // and 266 × 228 at level 2 (266 is not a multiple of 4)
-        let t = transcode_with(&outline, LoadOptions { target: Target::Bc7, max_size: 300 }, &Cancel::new()).unwrap();
-        assert_eq!((t.width, t.height, t.skipped, t.target), (266, 228, 2, Target::Rgba));
-        // 532 × 456 at level 1 is whole blocks
-        let t = transcode_with(&outline, LoadOptions { target: Target::Astc, max_size: 600 }, &Cancel::new()).unwrap();
-        assert_eq!((t.width, t.height, t.skipped, t.target), (532, 456, 1, Target::Astc));
+        // 1368 × 1216 → 171 × 152 at level 3
+        let t = transcode_with(&outline, LoadOptions { target: Target::Astc, max_size: 200 }, &Cancel::new()).unwrap();
+        assert_eq!((t.width, t.height, t.skipped, t.target), (171, 152, 3, Target::Rgba));
+        assert_eq!(t.levels[0].data.len(), 171 * 152 * 4);
+        // and 342 × 304 at level 2 (342 is not a multiple of 4)
+        let t = transcode_with(&outline, LoadOptions { target: Target::Bc7, max_size: 400 }, &Cancel::new()).unwrap();
+        assert_eq!((t.width, t.height, t.skipped, t.target), (342, 304, 2, Target::Rgba));
+        // 684 × 608 at level 1 is whole blocks
+        let t = transcode_with(&outline, LoadOptions { target: Target::Astc, max_size: 700 }, &Cancel::new()).unwrap();
+        assert_eq!((t.width, t.height, t.skipped, t.target), (684, 608, 1, Target::Astc));
     }
 
     #[test]
@@ -1096,10 +1096,10 @@ mod tests {
         let Some(gpu) = gpu() else { return };
         let t = transcode(&static_file(AIRCRAFT_ICONS.path), Target::Rgba).unwrap();
         let tex = t.upload(&gpu.device, &gpu.queue, "icons", AIRCRAFT_ICONS.srgb, AIRCRAFT_ICONS.array);
-        assert_eq!(tex.size, [896, 768]);
-        assert_eq!((tex.texture.mip_level_count(), tex.texture.depth_or_array_layers()), (10, 1));
+        assert_eq!(tex.size, [1152, 1024]);
+        assert_eq!((tex.texture.mip_level_count(), tex.texture.depth_or_array_layers()), (11, 1));
         assert_eq!(tex.texture.format(), wgpu::TextureFormat::Rgba8Unorm);
-        for mip in [0, 3, 9] {
+        for mip in [0, 3, 10] {
             assert!(read_back(&gpu.device, &gpu.queue, &tex.texture, mip, 0) == t.levels[mip as usize].data, "level {mip}");
         }
     }
@@ -1236,7 +1236,7 @@ mod tests {
         }
         assert_eq!(arrived, 1);
         let tex = outline.texture().unwrap();
-        assert_eq!((tex.size, tex.texture.mip_level_count()), ([1064, 912], 11));
+        assert_eq!((tex.size, tex.texture.mip_level_count()), ([1368, 1216], 11));
         assert!(!outline.poll(device, queue));
     }
 

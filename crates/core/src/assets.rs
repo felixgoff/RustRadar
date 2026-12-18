@@ -294,8 +294,9 @@ mod tests {
             assert_eq!(&**file, file.bytes());
             total += on_disk.len();
         }
-        // plan 1.6's 27 MB of what was static/, the fonts and the backend's data
-        assert!((29_000_000..31_000_000).contains(&total), "{total}");
+        // plan 1.6's 27 MB of what was static/, the fonts and the backend's data, plus the
+        // Bluebell aircraft (about 1.5 MB more)
+        assert!((30_000_000..33_000_000).contains(&total), "{total}");
         assert!(STH.text().starts_with('{') && FLOW.text().starts_with('{'));
         assert_eq!(&GROUND_COLOR[..4], &[0xab, 0x4b, 0x54, 0x58]);
         assert_eq!(&OVERPASS_LATIN[..4], &[0, 1, 0, 0]);

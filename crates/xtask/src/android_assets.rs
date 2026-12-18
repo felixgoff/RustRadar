@@ -327,7 +327,7 @@ mod tests {
         fs::write(dir.join("fonts/overpass-latin.ttf"), b"stale").unwrap();
         let first = copy(&root, &dir).unwrap();
         assert_eq!((first.files, first.written, first.removed), (FILES.len(), FILES.len(), 2));
-        assert!((29_000_000..31_000_000).contains(&first.bytes), "{}", first.bytes);
+        assert!((30_000_000..33_000_000).contains(&first.bytes), "{}", first.bytes);
         let mut present = Vec::new();
         files_under(&dir, "", &mut present).unwrap();
         present.sort();

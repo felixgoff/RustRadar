@@ -549,7 +549,9 @@ mod tests {
     /// V5 from the fixtures by day and at night, beside the same shots without the buildings (the
     /// pixels that change are the buildings'): they stand over much of the view; at night their
     /// walls carry their windows' light evened out (a pixel spans 1.7 m: a bay is too small to
-    /// tell its windows apart), warm and brighter than the ground beside them.
+    /// tell its windows apart), warm and brighter than the ground beside them. (Since the night
+    /// batch's dark night the roofs are as dark as the ground: the lit walls are the brightest
+    /// quarter of the buildings' pixels, not all of them.)
     #[test]
     fn v5_stands_full_of_buildings_whose_walls_glow_at_night() {
         let Some(gpu) = gpu() else { return };
@@ -570,6 +572,7 @@ mod tests {
         let differs = |a: [u8; 4], b: [u8; 4]| (0..3).map(|i| a[i].abs_diff(b[i]) as u32).sum::<u32>() > 6;
         let pixels = (V5_SIZE[0] * V5_SIZE[1]) as usize;
         let (mut covered, mut lit, mut ground) = (0usize, [0.0f64; 4], [0.0f64; 3]);
+        let mut building = Vec::new();
         for y in 0..900 {
             for x in 0..1440 {
                 if differs(day.pixel(x, y), bare_day.pixel(x, y)) {
@@ -581,6 +584,7 @@ mod tests {
                     lit[1] += luma(n);
                     lit[2] += f64::from(n[0]) - f64::from(n[2]);
                     lit[3] += luma(b);
+                    building.push((luma(n), f64::from(n[0]) - f64::from(n[2])));
                 } else {
                     ground[0] += 1.0;
                     ground[1] += luma(n);
@@ -595,9 +599,16 @@ mod tests {
             100.0 * covered as f64 / pixels as f64,
             lit[0]
         );
+        building.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let brightest = &building[..building.len() / 4];
+        let lit_walls = brightest.iter().map(|p| p.0).sum::<f64>() / brightest.len() as f64;
+        let lit_warmth = brightest.iter().map(|p| p.1).sum::<f64>() / brightest.len() as f64;
+        eprintln!("the brightest quarter: luma {lit_walls:.1} (r − b {lit_warmth:.1})");
         assert!(covered * 3 > pixels, "{covered} of {pixels}");
-        assert!(warmth > 10.0 && warmth > cold + 15.0, "warm: {warmth} against the ground's {cold}");
-        assert!(walls > under + 40.0 && walls > open + 40.0, "{walls} against {under} and {open}");
+        assert!(warmth > cold + 8.0, "warm: {warmth} against the ground's {cold}");
+        assert!(lit_warmth > 10.0 && lit_warmth > cold + 15.0, "warm: {lit_warmth} against the ground's {cold}");
+        assert!(walls > under + 15.0 && walls > open + 15.0, "{walls} against {under} and {open}");
+        assert!(lit_walls > under + 40.0 && lit_walls > open + 40.0, "{lit_walls} against {under} and {open}");
     }
 
     /// One wall of a decoded tile: its ends (tile units), height, bays, storeys and façade.

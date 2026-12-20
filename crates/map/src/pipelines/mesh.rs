@@ -261,6 +261,13 @@ impl Light {
     }
 }
 
+/// How much of the ambient, camera and key lights [`LightRig::at_night`] keeps at full night: the
+/// sun's key light mostly gone, the camera light (which keeps a model's shape readable) and the
+/// sky's light dimmed.
+pub const NIGHT_AMBIENT: f64 = 0.4;
+pub const NIGHT_CAMERA: f64 = 0.5;
+pub const NIGHT_KEY: f64 = 0.12;
+
 /// The scene's lights (deck's `LightingEffect`, G:417-427): ambient, a camera light and the key
 /// light.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -291,6 +298,23 @@ impl LightRig {
             key: Light { color: [255.0, 244.0, 225.0], intensity: 0.7 },
             key_direction: key_light_unit(),
         }
+    }
+
+    /// The rig at night on the realistic map (the port's own): its lights dimmed as the realistic
+    /// light's `night` (0 by day to 1 at night) comes on, the ambient light bluer, so what they
+    /// light (aircraft, trains, ships) stays there to see in a night scene without being its
+    /// brightest part. By day (`night` 0) the rig as it is.
+    pub fn at_night(mut self, night: f64) -> Self {
+        let night = night.clamp(0.0, 1.0);
+        if night == 0.0 {
+            return self;
+        }
+        let k = |day: f64, at_night: f64| day + (at_night - day) * night;
+        let [r, g, b] = self.ambient.color;
+        self.ambient = Light { color: [k(r, 150.0), k(g, 180.0), k(b, 255.0)], intensity: self.ambient.intensity * k(1.0, NIGHT_AMBIENT) };
+        self.camera.intensity *= k(1.0, NIGHT_CAMERA);
+        self.key.intensity *= k(1.0, NIGHT_KEY);
+        self
     }
 
     /// The rig with the key light aimed ([`Self::aim_key_light`]).
@@ -787,6 +811,30 @@ pub(crate) mod tests {
         assert_eq!(key_light_up(), 0.8017837257372732);
         // about 53° above the horizon
         assert!((key_light_up().asin().to_degrees() - 53.3).abs() < 0.1);
+    }
+
+    /// The rig at night on the realistic map: as it is by day; at night every light dimmer (the
+    /// key light most, the camera light least), the ambient light bluer, a white surface facing the
+    /// camera still well off black; half way between in the evening; the direction kept.
+    #[test]
+    fn at_night_the_rig_dims_and_turns_blue() {
+        let rig = LightRig::aimed([0.3, 0.4, 0.866], 1.0);
+        assert_eq!(rig.at_night(0.0), rig);
+        assert_eq!(rig.at_night(-1.0), rig);
+        let night = rig.at_night(1.0);
+        assert_eq!(night.key_direction, rig.key_direction);
+        assert!((night.key.intensity - rig.key.intensity * NIGHT_KEY).abs() < 1e-12);
+        assert!((night.camera.intensity - rig.camera.intensity * NIGHT_CAMERA).abs() < 1e-12);
+        let [r, g, b] = night.ambient.normalized();
+        assert!(b > g && g > r && b < 1.0, "{:?}", night.ambient);
+        let evening = rig.at_night(0.5);
+        assert!(evening.key.intensity < rig.key.intensity && evening.key.intensity > night.key.intensity);
+        // a white wing facing the camera: dim but there to see (sRGB 0–1, the shader's units)
+        let white = [0.9; 3];
+        let n = DVec3::new(0.0, 0.0, 1.0);
+        let shown = |rig: &LightRig| rig.shade(&Material::DECK_DEFAULT, white, n, n, DVec3::from_array(rig.key_direction))[1];
+        let (day, dark) = (shown(&rig), shown(&night));
+        assert!(dark < day * 0.6 && dark > 0.2, "{dark} against {day}");
     }
 
     /// `aimKeyLight` against the TypeScript's own function (G:428-445, with math.gl's `Vector3`) run

@@ -96,6 +96,8 @@ pub mod vector_map;
 
 use std::cell::RefCell;
 
+use rustradar_core::geo::Basemap;
+
 use crate::frame::{Bindings, FrameArena, FrameSlot, GLOBALS_GROUP, ViewFrame};
 use crate::gpu::Gpu;
 use crate::jobs::Cancel;
@@ -284,10 +286,22 @@ impl PrepareCx<'_> {
         &self.scene.lights
     }
 
-    /// Writes this frame's lights (the scene's rig, turned for this frame's camera) into
+    /// Writes this frame's lights ([`Self::mesh_lights`], turned for this frame's camera) into
     /// `pipeline`: every frame, for each mesh pipeline a layer draws with.
     pub fn set_lights(&self, pipeline: &MeshPipeline) {
-        pipeline.set_lights(&self.gpu.queue, &self.scene.lights, self.view);
+        pipeline.set_lights(&self.gpu.queue, &self.mesh_lights(), self.view);
+    }
+
+    /// The rig this frame's meshes are lit by: the scene's, and on the realistic map dimmed by its
+    /// night ([`LightRig::at_night`]) as the realistic light has it for this frame (the local clock
+    /// and the camera, `look::frame_look`), so the meshes darken with the land, not by a clock of
+    /// their own.
+    pub fn mesh_lights(&self) -> LightRig {
+        let rig = self.scene.lights;
+        if self.scene.basemap != Basemap::Realistic {
+            return rig;
+        }
+        rig.at_night(crate::look::frame_look(&self.scene.sky, &self.view.view, self.view.size, self.local_now_ms).night)
     }
 }
 

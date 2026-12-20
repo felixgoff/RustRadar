@@ -136,6 +136,9 @@ pub struct CoverLook {
     vector_map: Option<bool>,
     /// The night's minute on the dark and satellite maps (its bands are made each minute).
     night: Option<i64>,
+    /// On the realistic map its light's night and blue hour, in sixteenths: the ground's
+    /// covers darken with the evening (the port's own; the light is the local clock's).
+    realistic_night: Option<[i64; 2]>,
     /// The realistic textures are still loading (the ground draws with stand-ins until then).
     textures_pending: bool,
 }
@@ -153,6 +156,10 @@ pub fn cover_look(scene: &SceneInput, view: &ViewFrame, textures_pending: bool) 
         land: dark && scene.earth.shown,
         vector_map: (dark && scene.vector_map.shown).then(|| true_aeroways(view.view.zoom, view.view.latitude)),
         night: night::drawn(scene).then(|| (scene.feed_now_ms / 60_000.0).floor() as i64),
+        realistic_night: (scene.basemap == Basemap::Realistic).then(|| {
+            let look = crate::look::frame_look(&scene.sky, &view.view, view.size, scene.local_now_ms);
+            [(look.night * 16.0).round() as i64, (look.twilight * 16.0).round() as i64]
+        }),
         textures_pending,
     }
 }

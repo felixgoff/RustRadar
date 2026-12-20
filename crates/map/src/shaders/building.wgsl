@@ -249,7 +249,7 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
         let glow = textureSampleGrad(building_glow, building_sampler, at, index, gx, gy).r;
         let each = glow * step(0.48, pick) * mix(vec3<f32>(1.0, 0.62, 0.3), vec3<f32>(1.0, 0.84, 0.62), step(0.85, pick));
         let evened = textureSampleLevel(building_glow, building_sampler, vec2<f32>(0.5, 0.5), index, 16.0).r * vec3<f32>(0.52, 0.355, 0.204);
-        lit += mix(evened, each, near) * rlight.night * 0.28;
+        lit += mix(evened * 0.3, each, near) * rlight.night * 0.65;
     }
     if ((clipped && outside_tile(b.tile)) || lod_dissolved(b.clip.xy)) {
         discard;

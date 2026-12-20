@@ -37,9 +37,15 @@ const RL_PI: f32 = 3.14159265;
 const RL_AERIAL_RAMP: f32 = 0.4;
 // how much of its colour what is lost in the air loses besides (`look::twin::AERIAL_GREY`)
 const RL_AERIAL_GREY: f32 = 0.6;
+// the night sky's light on the land, against the day's grey: bluer, as the eye sees it at night
+// (`look::twin::NIGHT_TINT`)
+const RL_NIGHT_TINT: vec3<f32> = vec3<f32>(0.5, 0.8, 1.6);
+// the sky's light on a clear day (`scene::look::SKY_LIGHT`): what the rough reflection of the sky
+// (`rl_irradiance` over `ambient`, about 1) is worth; at night it dims with the sky's own light
+const RL_SKY_LIGHT: f32 = 0.26;
 
 // `look::RLight`: doc 04 §4.1's block, member for member (192 bytes; `globe` at 160, `cover` at 164,
-// `haze_aerial` at 168, `eye` at 176).
+// `haze_aerial` at 168, `twilight` at 172, `eye` at 176).
 struct RLight {
     sun_dir: vec3<f32>,
     sun_up: f32,
@@ -68,6 +74,8 @@ struct RLight {
     cover: f32,
     // aerial perspective: the air's depth `x = metres · haze_aerial` takes `x · (0.4 + x)` of the light
     haze_aerial: f32,
+    // the blue hour, 0 to 1 (`scene::look::Look::twilight`; in doc 04's block a spare slot)
+    twilight: f32,
     eye: vec3<f32>,
 }
 
@@ -220,9 +228,10 @@ fn rl_sky(rl: RlVary, dir: vec3<f32>) -> vec3<f32> {
 }
 
 // all the light a surface facing `n` gets from the sky: grey, as Streets GL has it (a little less
-// facing down)
+// facing down); at night a navy blue
 fn rl_irradiance(rl: RlVary, n: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(rlight.ambient * rl_day_here(rl)) * mix(0.6, 1.0, clamp(0.5 + 0.5 * n.z, 0.0, 1.0));
+    let tint = mix(vec3<f32>(1.0), RL_NIGHT_TINT, rlight.night);
+    return vec3<f32>(rlight.ambient * rl_day_here(rl)) * mix(0.6, 1.0, clamp(0.5 + 0.5 * n.z, 0.0, 1.0)) * tint;
 }
 
 // the split-sum environment BRDF (Karis's fit for mobile, as Streets GL has it)
@@ -267,7 +276,8 @@ fn rl_shade(
     let direct = ((1.0 - fresnel) * diffuse + fresnel * min(distribution * vis * RL_PI, 60.0) * glint) * rl_sun_light(rl) * n_dot_l * sun_visible;
     let brdf = rl_env_brdf(n_dot_v, roughness);
     let r = reflect(-v, n);
-    let env = mix(rl_sky(rl, r), rl_irradiance(rl, r) / max(rlight.ambient, 1e-3), roughness);
+    let rough_sky = mix(1.0, rlight.ambient / RL_SKY_LIGHT, rlight.night);
+    let env = mix(rl_sky(rl, r), rl_irradiance(rl, r) / max(rlight.ambient, 1e-3) * rough_sky, roughness);
     let specular = env * (f0 * brdf.x + brdf.y) * (1.0 - 0.5 * roughness);
     return direct + (diffuse * rl_irradiance(rl, n) + specular) * ao;
 }

@@ -305,9 +305,10 @@ mod tests {
         assert!(snow[..3].iter().all(|&c| c > 150), "snow {snow:?}");
     }
 
-    /// Close in at night (the sun 7° below the horizon at midwinter) the land is dim but there to
-    /// see, as `lookFor` means it (the sky's little light taken brighter by the night's exposure),
-    /// within 4 levels of the CPU's light, well below the day's.
+    /// Close in at night (the sun 7° below the horizon at midwinter) the land is dark, within 4
+    /// levels of the CPU's light, far below the day's: since the night batch a navy black lit by the
+    /// night sky alone (no longer the grey of a night taken 3.2 times brighter: what lights a night
+    /// scene is its lights), still a shade off black, blue over red.
     #[test]
     fn close_in_at_night_the_land_is_dim() {
         let v5 = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 60.0, bearing: 20.0, position: None };
@@ -323,6 +324,7 @@ mod tests {
         };
         let [night, day] = [image.pixel(550, 500), day.pixel(550, 500)];
         eprintln!("night {night:?}, day {day:?}");
-        assert!(night[1] > 30 && night[1] + 30 < day[1], "night {night:?}, day {day:?}");
+        assert!(night[1] > 8 && night[1] < 40 && night[1] + 100 < day[1], "night {night:?}, day {day:?}");
+        assert!(night[2] > night[0] + 5, "navy: {night:?}");
     }
 }

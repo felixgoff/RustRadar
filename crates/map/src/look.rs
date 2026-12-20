@@ -156,7 +156,8 @@ pub struct RLight {
     pub globe: f32,
     pub cover: f32,
     pub haze_aerial: f32,
-    pub pad0: f32,
+    /// The blue hour (`Look::twilight`; doc 04's block had a spare slot here).
+    pub twilight: f32,
     pub eye: [f32; 3],
     pub pad1: f32,
 }
@@ -211,7 +212,7 @@ impl RLight {
             globe: look.globe as f32,
             cover: 0.0,
             haze_aerial: look.haze_aerial as f32,
-            pad0: 0.0,
+            twilight: look.twilight as f32,
             eye: [0.0; 3],
             pad1: 0.0,
         }
@@ -356,9 +357,16 @@ pub mod twin {
         sky.lerp(v3(look.ground_color), 1.0 - smoothstep(-0.2, 0.0, up)) * day_here(look, rl)
     }
 
+    /// `RL_NIGHT_TINT`: the night sky's light, bluer than the day's grey.
+    pub const NIGHT_TINT: DVec3 = DVec3::new(0.5, 0.8, 1.6);
+    /// `RL_SKY_LIGHT`: `scene::look`'s clear day's sky light, what the rough reflection of the sky
+    /// is worth by day; at night it dims with the sky's own light.
+    pub const SKY_LIGHT: f64 = 0.26;
+
     /// `rl_irradiance`.
     pub fn irradiance(look: &Look, rl: &Vary, n: DVec3) -> DVec3 {
-        DVec3::splat(look.ambient * day_here(look, rl)) * mix(0.6, 1.0, (0.5 + 0.5 * n.z).clamp(0.0, 1.0))
+        let tint = DVec3::ONE.lerp(NIGHT_TINT, look.night);
+        DVec3::splat(look.ambient * day_here(look, rl)) * mix(0.6, 1.0, (0.5 + 0.5 * n.z).clamp(0.0, 1.0)) * tint
     }
 
     /// `rl_envBRDF`.
@@ -393,7 +401,8 @@ pub mod twin {
         let direct = ((DVec3::ONE - fresnel) * diffuse + specular_sun) * sun_light(look, rl) * n_dot_l * sun_visible;
         let brdf = env_brdf(n_dot_v, roughness);
         let r = -v - 2.0 * n.dot(-v) * n;
-        let env = sky(look, rl, r).lerp(irradiance(look, rl, r) / look.ambient.max(1e-3), roughness);
+        let rough_sky = mix(1.0, look.ambient / SKY_LIGHT, look.night);
+        let env = sky(look, rl, r).lerp(irradiance(look, rl, r) / look.ambient.max(1e-3) * rough_sky, roughness);
         let specular = env * (f0 * brdf.x + DVec3::splat(brdf.y)) * (1.0 - 0.5 * roughness);
         direct + (diffuse * irradiance(look, rl, n) + specular) * ao
     }
@@ -431,14 +440,15 @@ mod tests {
     }
 
     /// doc 04 §4.1: the block's members at their std140 offsets (`globe` 160, `cover` 164, `eye`
-    /// 176, 192 bytes), the Rust struct's the same.
+    /// 176, 192 bytes), the Rust struct's the same; the port's `twilight` in the block's spare slot
+    /// at 172, so the size and every other offset stay doc 04's.
     #[test]
     fn the_uniform_is_the_block_of_doc_04() {
         let (size, members) = wgsl_members(shaders::RLIGHT, "RLight");
         assert_eq!(size, 192);
         assert_eq!(size_of::<RLight>(), 192);
         let offset = |name: &str| members.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
-        assert_eq!((offset("globe"), offset("cover"), offset("eye")), (160, 164, 176));
+        assert_eq!((offset("globe"), offset("cover"), offset("twilight"), offset("eye")), (160, 164, 172, 176));
         macro_rules! same {
             ($($f:ident),*) => {
                 let rust = vec![$((stringify!($f).to_string(), std::mem::offset_of!(RLight, $f) as u32)),*];
@@ -447,7 +457,7 @@ mod tests {
         }
         same!(sun_dir, sun_up, sun_color, ambient, sky_zenith, exposure, sky_horizon, haze_density, haze_color, wet,
             ground_color, snow, sun_globe, haze_start, origin, period, period_metres, cloud_origin, cloud_period,
-            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, eye);
+            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, eye);
     }
 
     /// The weather gives way to a fine day between 3 and 10 km up (G:3656), and `None` (no sky yet,

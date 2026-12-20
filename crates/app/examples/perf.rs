@@ -5,6 +5,7 @@
 //! cargo run -p rustradar --release --example perf -- frame [--aircraft N] [--view LAT,LON,ZOOM[,PITCH[,BEARING]]]
 //!                                                            [--size WxH] [--frames N] [--drawn N] [--warmup N] [--labels] [--pan] [--trace]
 //!                                                            [--basemap B] [--no-map-labels] [--no-night] [--draw-settle]
+//!                                                            [--now MS] [--tiles DIR]
 //! cargo run -p rustradar --release --example perf -- fixture DIR [--aircraft N] [--view …] [--size WxH]
 //! ```
 //!
@@ -21,7 +22,8 @@
 //!   egui, prepare, encoding, submit) and the wait for the GPU; then as many rounds of the scene
 //!   builders alone (`SceneBuilder::build`) and of the map's CPU side alone (`MapRenderer::update`
 //!   and `prepare`). `--pan` moves the camera every frame (nothing laid out for the last frame is
-//!   kept), `--labels` turns the aircraft labels on.
+//!   kept), `--labels` turns the aircraft labels on. `--now` sets the clock (Unix ms; default
+//!   2026-06-21 10:00 UTC), `--tiles` a tile folder other than the committed set.
 //!
 //! - `fixture`: a `--fixture` folder for the app's `--screenshot` with `N` synthetic aircraft over
 //!   the view (as `frame` makes them) and the committed tiles linked in as `tiles`.
@@ -217,7 +219,7 @@ const TYPES: [(&str, &str); 16] = [
 ];
 
 /// `count` flights spread over `[south, west, north, east]`, airborne, every tenth nameless.
-fn snapshot(count: u32, [south, west, north, east]: [f64; 4]) -> LiveSnapshot {
+fn snapshot(count: u32, [south, west, north, east]: [f64; 4], now_ms: f64) -> LiveSnapshot {
     let flights = (0..count)
         .map(|n| {
             let (typecode, icon) = TYPES[n as usize % TYPES.len()];
@@ -231,7 +233,7 @@ fn snapshot(count: u32, [south, west, north, east]: [f64; 4]) -> LiveSnapshot {
                 alt: 1000 + (40_000.0 * unit(n, 3)) as i32,
                 speed: 150 + (350.0 * unit(n, 4)) as i32,
                 on_ground: false,
-                timestamp_ms: (NOW_MS - 2000.0) as u64,
+                timestamp_ms: (now_ms - 2000.0) as u64,
                 callsign: name("SYN"),
                 flight: name("SY"),
                 reg: name("SE-"),
@@ -244,7 +246,7 @@ fn snapshot(count: u32, [south, west, north, east]: [f64; 4]) -> LiveSnapshot {
             }
         })
         .collect();
-    LiveSnapshot { flights, server_time_ms: NOW_MS as u64, requests: 1, errors: Vec::new(), elapsed_ms: 120, authenticated: false }
+    LiveSnapshot { flights, server_time_ms: now_ms as u64, requests: 1, errors: Vec::new(), elapsed_ms: 120, authenticated: false }
 }
 
 /// `LAT,LON,ZOOM[,PITCH[,BEARING]]`.
@@ -279,7 +281,7 @@ fn write_fixture(args: &[String]) -> Result<(), Error> {
         .and_then(|v| v.split_once('x').and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?])))
         .unwrap_or([1440.0, 900.0]);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("live_flights.json"), serde_json::to_vec(&snapshot(count, visible_bounds(&view, size)))?)?;
+    std::fs::write(dir.join("live_flights.json"), serde_json::to_vec(&snapshot(count, visible_bounds(&view, size), NOW_MS))?)?;
     let tiles = dir.join("tiles");
     if !tiles.exists() {
         #[cfg(unix)]
@@ -313,7 +315,8 @@ fn frame(args: &[String]) -> Result<(), Error> {
     let css = size.map(f64::from);
     // the aircraft over the visible part of the map
     let bounds = visible_bounds(&view, css);
-    let dir = fixture_dir(&snapshot(count, bounds))?;
+    let start_ms: f64 = arg(args, "--now").unwrap_or(NOW_MS);
+    let dir = fixture_dir(&snapshot(count, bounds, start_ms))?;
     let startup = Startup { basemap: Some(basemap), fixture: Some(dir.clone()), demo: false };
     let mut state = AppState::new(startup, None, None, None, view, css);
     state.persisted.settings.aircraft_labels = labels;
@@ -325,7 +328,8 @@ fn frame(args: &[String]) -> Result<(), Error> {
         state.persisted.settings.daylight = false;
     }
     let mut engine = Engine::new(&gpu, FORMAT, state);
-    engine.map.set_tiles(Arc::new(DirTiles::at(io::fixture_tiles_dir())) as Arc<dyn io::TileFetcher>, None);
+    let tiles = args.iter().position(|a| a == "--tiles").and_then(|i| args.get(i + 1)).map_or_else(io::fixture_tiles_dir, PathBuf::from);
+    engine.map.set_tiles(Arc::new(DirTiles::at(tiles)) as Arc<dyn io::TileFetcher>, None);
     let target = Offscreen::new(&gpu, size);
     let input = |t: f64| egui::RawInput {
         time: Some(t),
@@ -340,7 +344,7 @@ fn frame(args: &[String]) -> Result<(), Error> {
     let mut settle_frames = 0;
     loop {
         let t = Instant::now();
-        engine.frame(&gpu, target.view(), size, 1.0, input(0.0), NOW_MS);
+        engine.frame(&gpu, target.view(), size, 1.0, input(0.0), start_ms);
         let cpu = ms(t.elapsed());
         let t = Instant::now();
         poll(&gpu)?;
@@ -380,7 +384,7 @@ fn frame(args: &[String]) -> Result<(), Error> {
     // warm-up: undrawn frames moving as the measured ones will, so what the first frames after
     // settling do once (new tiles' uploads, new glyphs) is not counted
     let warmup: usize = arg(args, "--warmup").unwrap_or(30);
-    let mut now = NOW_MS;
+    let mut now = start_ms;
     for i in 0..warmup {
         now += 16.0;
         if pan {

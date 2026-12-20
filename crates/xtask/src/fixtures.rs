@@ -26,6 +26,11 @@
 //!   Stockholm on the realistic map ([`Cover::REALISTIC`]): its ground and trees,
 //!   OpenRailwayMap's tracks and platforms, land cover, and close to the centre
 //!   ([`close_up_tiles`]) canopy heights and Overture's buildings.
+//!
+//! Apart from the committed set, `--night --out <dir>` fetches [`NIGHT_VIEWS`] alone (Arlanda's
+//! apron and San Francisco's airport close in and tilted over the bay on the realistic map,
+//! [`Cover::NIGHT`]; [`night_plan`]) into a folder of its own, for the night shots' before and
+//! after pictures: past the committed set's budget, and never committed.
 //! - [`RELIEF_VIEWS`], the Alps from above (R12): the maps, imagery and hillshade
 //!   ([`Cover::RELIEF`]).
 //! - [`TERRAIN_VIEWS`], Zermatt pitched 60° (Z2 to Z4: a village with buildings on the slopes):
@@ -295,6 +300,17 @@ pub const CLOSE_UP_VIEWS: [View; 2] = [
     View::at("Stockholm C", 59.3311, 18.0573, 16.0, 45.0, 0.0),
 ];
 
+/// The realistic map at night (before-and-after shots of its lights, at the shot's size; not in
+/// [`COVERS`]: `--night` fetches them into a folder of their own, [`night_plan`]):
+/// Arlanda's apron and terminal 5 close in, San Francisco's terminals and its field close in, and
+/// San Francisco tilted to the realistic map's limit, its sky over the bay.
+pub const NIGHT_VIEWS: [View; 4] = [
+    View::at("Arlanda apron", 59.6505, 17.9290, 16.0, 65.0, 330.0),
+    View::at("SFO terminals", 37.6150, -122.3870, 16.0, 65.0, 60.0),
+    View::at("SFO field", 37.6213, -122.3790, 16.0, 65.0, 300.0),
+    View::at("SFO bay", 37.6150, -122.3870, 15.0, 75.0, 330.0),
+];
+
 /// The Alps from above (R12's hillshade on the three basemaps): the Pennine Alps round the
 /// Matterhorn and Monte Rosa.
 pub const RELIEF_VIEWS: [View; 1] = [View::at("Alps", 46.0, 7.75, 9.45, 0.0, 0.0)];
@@ -364,6 +380,9 @@ impl Cover {
     /// The realistic map close in, with the app's own sources.
     pub const REALISTIC: Cover =
         Cover { map: true, ground: true, trees: true, rails: true, land_cover: true, close_up: true, ..NOTHING };
+    /// The realistic map at night: its ground, trees, hillshade, tracks and land cover, without the close-up
+    /// data (canopy heights and Overture's buildings).
+    pub const NIGHT: Cover = Cover { map: true, ground: true, trees: true, hillshade: true, rails: true, land_cover: true, ..NOTHING };
     /// Relief from above on the three basemaps (the hillshade over each one's ground).
     pub const RELIEF: Cover = Cover { map: true, imagery: true, hillshade: true, ..NOTHING };
     /// Relief close in on the three maps.
@@ -550,6 +569,70 @@ pub fn plan() -> BTreeMap<&'static str, BTreeSet<Zxy>> {
         }
     }
     plan
+}
+
+/// Every tile of the night views ([`NIGHT_VIEWS`] at the shot's size, [`Cover::NIGHT`]), and
+/// OpenFreeMap's world at [`WORLD_ZOOMS`] as the committed set has it.
+pub fn night_plan() -> BTreeMap<&'static str, BTreeSet<Zxy>> {
+    let mut plan: BTreeMap<&'static str, BTreeSet<Zxy>> = BTreeMap::new();
+    let world = plan.entry(OPENFREEMAP).or_default();
+    for z in WORLD_ZOOMS {
+        for x in 0..1 << z {
+            for y in 0..1 << z {
+                world.insert((z, x, y));
+            }
+        }
+    }
+    for view in &NIGHT_VIEWS {
+        for &size in &SHOT_SIZE {
+            for (source, tiles) in view_tiles(view, size, Cover::NIGHT) {
+                plan.entry(source).or_default().extend(tiles);
+            }
+        }
+    }
+    plan
+}
+
+/// `--night`: the night views' tiles ([`night_plan`]) a folder at `out` lacks, from the committed
+/// set's own OpenFreeMap build, into `out/tiles` with a NOTICE pointing at the committed set's.
+/// Never into the committed set itself (it would pass its budget).
+pub fn download_night(out: &Path) -> Result<(), String> {
+    if out.canonicalize().ok() == data_dir().canonicalize().ok() {
+        return Err("--night wants an --out folder of its own: the committed set stays within its budget".into());
+    }
+    let tiles_out = out.join(TILES);
+    let plan = night_plan();
+    let held = held_tiles(&tiles_out)?;
+    let missing = lacking(&plan, &held);
+    let staging = staging_for(out)?;
+    let tiles_staging = staging.join(TILES);
+    let mut found = found_held(&fixtures_dir())?;
+    if missing.contains_key(WORLDCOVER) {
+        found.worldcover_id = Some(register_world_cover(&tiles_staging)?);
+    }
+    let nothing = fetch_all(&jobs(&missing, &found, &tiles_staging)?, &staging)?;
+    let tilejson = fixtures_dir().join(OPENFREEMAP).join("tilejson.json");
+    write(&tiles_staging.join(OPENFREEMAP).join("tilejson.json"), &fs::read(&tilejson).map_err(|e| format!("cannot read {}: {e}", tilejson.display()))?)?;
+    move_into(&staging, &staging, out)?;
+    fs::remove_dir_all(&staging).map_err(|e| format!("cannot remove {}: {e}", staging.display()))?;
+    let views: Vec<String> = NIGHT_VIEWS
+        .iter()
+        .map(|v| format!("  {} ({}, {}, {}, {}, {})", v.name, v.latitude, v.longitude, v.zoom, v.pitch, v.bearing))
+        .collect();
+    let text = format!(
+        "Night views' tiles, fetched by `cargo xtask fixtures --night` on {} UTC for shots only (not committed).\n\
+         The views, at 1100x720 CSS pixels:\n{}\n\
+         Third-party data under its owners' terms: the sources, credits and licences are those named in\n\
+         crates/map/tests/data/tiles/NOTICE.\n",
+        utc(now()),
+        views.join("\n")
+    );
+    write(&tiles_out.join("NOTICE"), text.as_bytes())?;
+    for (source, tiles) in &missing {
+        println!("{source}: {} tiles", tiles.len());
+    }
+    println!("wrote {} ({nothing} tiles the servers had nothing for)", out.display());
+    Ok(())
 }
 
 /// The tiles one view asks of each source at one canvas size, for what `cover` holds.
@@ -762,10 +845,11 @@ const USAGE: &str = "usage: cargo xtask fixtures [--fresh] [--list | --missing] 
   --fresh        fetch everything planned anew, from the day's build and frame, and replace the set
   --list         print the planned tiles of each source and the planned data, download nothing
   --missing      print the planned tiles and data the set lacks, download nothing
-  --out <dir>    the data folder instead of crates/map/tests/data (its tiles in <dir>/tiles)";
+  --out <dir>    the data folder instead of crates/map/tests/data (its tiles in <dir>/tiles)
+  --night        with --out: fetch only the night views' tiles (NIGHT_VIEWS) into <dir>/tiles";
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let (mut list, mut missing, mut fresh) = (false, false, false);
+    let (mut list, mut missing, mut fresh, mut night) = (false, false, false, false);
     let mut out = data_dir();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -773,9 +857,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--list" => list = true,
             "--missing" => missing = true,
             "--fresh" => fresh = true,
+            "--night" => night = true,
             "--out" => out = PathBuf::from(args.next().ok_or(USAGE)?),
             _ => return Err(format!("unknown argument `{arg}`\n\n{USAGE}")),
         }
+    }
+    if night {
+        return download_night(&out);
     }
     if list || missing {
         let plan = plan();
@@ -2440,6 +2528,18 @@ mod tests {
                 assert!(plan[source].contains(&zxy(t)), "{name} {source} {}", t.id());
             }
         }
+    }
+
+    /// The night views are planned apart from the committed set: San Francisco's tiles are in
+    /// the night plan only, from the realistic map's sources less the close-up data.
+    #[test]
+    fn the_night_views_are_planned_apart() {
+        let sfo = zxy(tile_at(37.6150, -122.3870, 16));
+        assert!(night_plan()[STREETS_GL].contains(&sfo));
+        assert!(!plan()[STREETS_GL].contains(&sfo));
+        assert!(COVERS.iter().all(|(views, ..)| views.iter().all(|v| !NIGHT_VIEWS.contains(v))));
+        assert_eq!(Cover::NIGHT.sources(), [OPENFREEMAP, STREETS_GL, TERRARIUM, OPENRAILWAYMAP, NMD, WORLDCOVER]);
+        assert!(download_night(&data_dir()).is_err(), "never into the committed set");
     }
 
     #[test]

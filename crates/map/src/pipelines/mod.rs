@@ -1,4 +1,4 @@
-//! The eight generic pipelines (plan 1.4.6), one file each, and [`build`], which gives every map
+//! The generic pipelines (plan 1.4.6), one file each, and [`build`], which gives every map
 //! pipeline the same targets: the map pass's colour format with deck's blending, its sample count,
 //! the depth/stencil state of a [`DrawState`] preset, and bind groups 0 (globals) and 1 (frame)
 //! ahead of the pipeline's own.
@@ -10,6 +10,7 @@
 pub mod bitmap;
 pub mod circle;
 pub mod fill;
+pub mod glow;
 pub mod icon;
 pub mod mesh;
 pub mod path;
@@ -35,6 +36,11 @@ pub struct Desc<'a> {
 
 /// A render pipeline for the map pass.
 pub fn build(init: &Init<'_>, desc: &Desc<'_>) -> wgpu::RenderPipeline {
+    build_blended(init, desc, state::color_target(init.color_format))
+}
+
+/// [`build`] with a colour target of its own (another blending: the glows add their light).
+pub fn build_blended(init: &Init<'_>, desc: &Desc<'_>, target: wgpu::ColorTargetState) -> wgpu::RenderPipeline {
     let device = &init.gpu.device;
     let layout = init.bindings.pipeline_layout(device, desc.label, desc.groups);
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -53,7 +59,7 @@ pub fn build(init: &Init<'_>, desc: &Desc<'_>) -> wgpu::RenderPipeline {
             module: desc.module,
             entry_point: Some(desc.fragment_entry),
             compilation_options: Default::default(),
-            targets: &[Some(state::color_target(init.color_format))],
+            targets: &[Some(target)],
         }),
         multiview_mask: None,
         cache: None,

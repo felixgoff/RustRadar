@@ -4,10 +4,13 @@
 //! - [`gpu`]: adapter, device, queue. [`target`]: the offscreen map target and the composite pass.
 //! - [`frame`]: the per-frame globals and the per-draw local Mercator frames, in f64 from
 //!   `scene::camera`; [`shaders`]: the WGSL sources, with `lib/project.wgsl` (the projection).
-//! - [`state`]: the draw-state presets. [`pipelines`]: the eight generic pipelines.
+//! - [`state`]: the draw-state presets. [`pipelines`]: the generic pipelines.
+//! - [`post`]: what is drawn after the map pass (tilt-shift, rain), and [`bloom`], the realistic
+//!   map's bloom before it.
 //! - [`layers`]: the layers in draw order; [`renderer`]: [`MapRenderer`] and [`SceneInput`].
 //! - [`headless`]: a [`SceneInput`] to an RGBA image without a window.
 
+pub mod bloom;
 pub mod frame;
 pub mod gpu;
 pub mod headless;

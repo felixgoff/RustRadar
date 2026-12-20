@@ -368,6 +368,13 @@ pub trait Layer {
     fn pending(&self) -> bool {
         false
     }
+    /// Whether what it draws moves by itself (lights flashing, vehicles driving): while any layer
+    /// does, the window draws every frame ([`crate::renderer::MapRenderer::animating`]); else it
+    /// waits for input or data. Only while it draws something that moves: a layer off, or whose
+    /// lights are out by day, keeps the loop asleep.
+    fn animating(&self) -> bool {
+        false
+    }
 }
 
 /// Every layer, in draw order (the table above).

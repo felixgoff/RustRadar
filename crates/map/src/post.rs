@@ -23,8 +23,12 @@
 //!   (at most 50 ms), the local clock's: a drop past the bottom starts again above the top. While
 //!   there are drops the map animates ([`Post::animating`]: the window draws every frame).
 //!
-//! [`Post::prepare`] reads the frame's light and the scene; [`Post::draw`] records the composite
-//! (with the tilt-shift or without) and the rain onto the surface. `MapRenderer` calls both.
+//! - **Bloom** ([`crate::bloom`], [`Input::bloom`]): on the realistic basemap, as the light falls,
+//!   the map picture blooms before it is composited (or blurred by the tilt-shift); by day it is off.
+//!
+//! [`Post::prepare`] reads the frame's light and the scene; [`Post::draw`] records the bloom, the
+//! composite (with the tilt-shift or without) and the rain onto the surface. `MapRenderer` calls
+//! both.
 //!
 //! Deviations, each with its reason:
 //! - The blur runs on the map's own texels (`size × map_scale`; σ in map pixels), not the window's
@@ -49,10 +53,11 @@ use rustradar_core::geo::Basemap;
 use rustradar_core::num::js_round;
 use rustradar_scene::camera::ViewState;
 
+use crate::bloom::{Bloom, bloom_look};
 use crate::frame::ViewFrame;
 use crate::gpu::Gpu;
 use crate::layers::sky;
-use crate::look::{camera_altitude, frame_look, weather_here};
+use crate::look::{Look, camera_altitude, frame_look, weather_here};
 use crate::renderer::SceneInput;
 use crate::shaders;
 use crate::target::{Composite, MAP_FORMAT, MapTarget};
@@ -69,6 +74,9 @@ pub struct Input {
     /// says it rains. The app's scene always asks for it; a scene that does not (the map's own
     /// shots of the ground under the rain preset) has none.
     pub rain: bool,
+    /// The bloom ([`crate::bloom`]): drawn on the realistic basemap only, as the light falls. The
+    /// app's scene always asks for it; the map's own shots, which pin the night's colours, do not.
+    pub bloom: bool,
 }
 
 /// The tilt-shift's layers, in order: each blur's standard deviation (CSS pixels) and how far its
@@ -429,6 +437,8 @@ pub struct Post {
     rain_group: wgpu::BindGroup,
     rain_buffer: Option<(wgpu::Buffer, usize)>,
     rain: Rain,
+    /// The realistic map's bloom, before the tilt-shift or the composite.
+    bloom: Bloom,
     /// This frame's: the tilt-shift on, and the canvas in CSS pixels.
     tilt_shift: bool,
     css_size: [f64; 2],
@@ -585,6 +595,7 @@ impl Post {
             rain_group,
             rain_buffer: None,
             rain: Rain::new(),
+            bloom: Bloom::new(device, format),
             tilt_shift: false,
             css_size: [0.0, 0.0],
         }
@@ -598,9 +609,12 @@ impl Post {
     /// Before the frame is drawn: the tilt-shift from the scene (the realistic basemap with the
     /// setting on), the rain from this frame's camera `view` and light at the local clock
     /// `now_ms` ([`rain_shown`]) when the scene has the overlay ([`Input::rain`]), and the drops'
-    /// fall since the last frame.
-    pub fn prepare(&mut self, scene: &SceneInput, view: &ViewFrame, now_ms: f64) {
-        self.tilt_shift = scene.basemap == Basemap::Realistic && scene.post.tilt_shift;
+    /// fall since the last frame; the bloom from the frame's `look` when the scene asks for it on
+    /// the realistic basemap ([`bloom_look`]: none by day).
+    pub fn prepare(&mut self, scene: &SceneInput, view: &ViewFrame, now_ms: f64, look: &Look) {
+        let realistic = scene.basemap == Basemap::Realistic;
+        self.bloom.set(if realistic && scene.post.bloom { bloom_look(look.night, look.twilight) } else { None });
+        self.tilt_shift = realistic && scene.post.tilt_shift;
         if !self.tilt_shift {
             // its two map-sized textures go with it
             self.blurs = None;
@@ -626,8 +640,13 @@ impl Post {
         &self.rain
     }
 
-    /// Records the composite of `map` onto `surface` (`surface_size` pixels), through the
-    /// tilt-shift when it is on, then the rain over it.
+    /// The bloom drawn this frame, if any.
+    pub fn bloom(&self) -> Option<crate::bloom::BloomLook> {
+        self.bloom.look()
+    }
+
+    /// Records the composite of `map` onto `surface` (`surface_size` pixels), with its bloom while
+    /// there is one, through the tilt-shift when it is on, then the rain over it.
     pub fn draw(
         &mut self,
         gpu: &Gpu,
@@ -637,9 +656,20 @@ impl Post {
         surface: &wgpu::TextureView,
         surface_size: [u32; 2],
     ) {
+        let bloom = self.bloom.look().is_some();
+        if bloom {
+            self.bloom.draw_levels(gpu, encoder, map.view(), map.size(), map.generation());
+        }
         if self.tilt_shift {
-            let picture = Picture { view: map.view(), size: map.size(), key: map.generation() };
+            // (the tilt-shift blurs the bloomed picture)
+            let bloomed = if bloom { self.bloom.draw_bloomed(gpu, encoder) } else { None };
+            let picture = match &bloomed {
+                Some((view, key)) => Picture { view, size: map.size(), key: *key },
+                None => Picture { view: map.view(), size: map.size(), key: map.generation() },
+            };
             self.draw_tilt_shift(gpu, encoder, &picture, surface, surface_size);
+        } else if bloom {
+            self.bloom.draw_final(gpu, encoder, surface, surface_size);
         } else {
             composite.draw(&gpu.device, &gpu.queue, encoder, map, surface, surface_size);
         }
@@ -960,7 +990,7 @@ mod tests {
         let mut renderer = MapRenderer::new(&gpu, crate::headless::FORMAT);
         let mut scene = SceneInput::new(view(59.6519, 17.9186, 13.5, 45.0), [1100.0, 720.0], 1.0, Basemap::Realistic);
         scene.sky = sky::Input { shown: true, weather: Some(PRESETS.rain), daylight: true };
-        scene.post = Input { tilt_shift: true, rain: true };
+        scene.post = Input { tilt_shift: true, rain: true, bloom: false };
         renderer.update(scene.clone());
         renderer.prepare(&gpu, MORNING);
         assert!(renderer.animating());

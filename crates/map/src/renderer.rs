@@ -4,7 +4,8 @@
 //! 1. [`MapRenderer::prepare`]: this frame's [`ViewFrame`] and globals, the map target at
 //!    `size × map_scale`, every layer's `prepare` (uploads, tile requests, frames), the frame upload.
 //! 2. [`MapRenderer::draw`]: the map pass (MSAA ×4, cleared to `--ink`, layers in order) and the
-//!    composite pass onto the surface. The app's egui pass follows with `LoadOp::Load`.
+//!    composite pass onto the surface (`post`: the realistic map's bloom at night, the tilt-shift,
+//!    the rain). The app's egui pass follows with `LoadOp::Load`.
 //!
 //! [`MapRenderer::update`] hands over a new [`SceneInput`] at each scene refresh (plan 1.4.9);
 //! [`MapRenderer::set_camera`] moves the camera at display rate in between.
@@ -673,7 +674,7 @@ impl MapRenderer {
         self.ground = self.layers.iter().find_map(|l| l.ground()).unwrap_or_default();
         self.frames.upload(&gpu.device, &gpu.queue, &self.bindings.frame_layout);
         self.bindings.write_globals(&gpu.queue, &self.view.globals);
-        self.post.prepare(&self.scene, &self.view, local_now_ms);
+        self.post.prepare(&self.scene, &self.view, local_now_ms, &self.look);
         self.draw_covers(gpu, &changed, &areas);
     }
 
@@ -707,10 +708,10 @@ impl MapRenderer {
         gpu.queue.submit([encoder.finish()]);
     }
 
-    /// Whether the picture moves by itself (the rain falls, R11): the window should draw every
-    /// frame while it does.
+    /// Whether the picture moves by itself (the rain falls, R11; a layer's lights flash or its
+    /// vehicles move, [`Layer::animating`]): the window should draw every frame while it does.
     pub fn animating(&self) -> bool {
-        !self.errors.stopped() && self.post.animating()
+        !self.errors.stopped() && (self.post.animating() || self.layers.iter().any(|l| l.animating()))
     }
 
     /// Records the map pass and the composite pass onto `surface` (`surface_size` pixels). While

@@ -368,12 +368,15 @@ pub trait Layer {
     fn pending(&self) -> bool {
         false
     }
-    /// Whether what it draws moves by itself (lights flashing, vehicles driving): while any layer
-    /// does, the window draws every frame ([`crate::renderer::MapRenderer::animating`]); else it
-    /// waits for input or data. Only while it draws something that moves: a layer off, or whose
-    /// lights are out by day, keeps the loop asleep.
-    fn animating(&self) -> bool {
-        false
+    /// When what it draws next changes by itself (a light flashing on or off, a beacon sweeping,
+    /// a vehicle driving), on the local clock, after `now_ms` (the clock of the frame it last
+    /// prepared): the window draws a frame then ([`crate::renderer::MapRenderer::next_frame_ms`])
+    /// and otherwise waits for input or data. A sharp flash needs a frame only at its edges, a
+    /// sweep or a moving vehicle a steady rate; `now_ms` itself for "every frame". `None` while
+    /// nothing it draws moves: a layer off, or whose lights are out by day, keeps the loop asleep.
+    fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
+        let _ = now_ms;
+        None
     }
 }
 

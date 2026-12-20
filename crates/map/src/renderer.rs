@@ -561,6 +561,11 @@ impl MapRenderer {
         &self.scene
     }
 
+    /// The post effects, as this frame prepared them (the bloom drawn, the tilt-shift, the rain).
+    pub fn post(&self) -> &Post {
+        &self.post
+    }
+
     /// This frame's view (after [`Self::prepare`]).
     pub fn view(&self) -> &ViewFrame {
         &self.view
@@ -708,10 +713,20 @@ impl MapRenderer {
         gpu.queue.submit([encoder.finish()]);
     }
 
-    /// Whether the picture moves by itself (the rain falls, R11; a layer's lights flash or its
-    /// vehicles move, [`Layer::animating`]): the window should draw every frame while it does.
+    /// Whether the picture moves by itself all the time (the rain falls, R11): the window should
+    /// draw every frame while it does.
     pub fn animating(&self) -> bool {
-        !self.errors.stopped() && (self.post.animating() || self.layers.iter().any(|l| l.animating()))
+        !self.errors.stopped() && self.post.animating()
+    }
+
+    /// When a layer's picture next changes by itself after `now_ms` on the local clock (its lights
+    /// flash, [`Layer::next_frame_ms`]): the window should draw a frame by then. `None` while
+    /// nothing moves (or the map is stopped by an error).
+    pub fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
+        if self.errors.stopped() {
+            return None;
+        }
+        self.layers.iter().filter_map(|l| l.next_frame_ms(now_ms)).reduce(f64::min)
     }
 
     /// Records the map pass and the composite pass onto `surface` (`surface_size` pixels). While

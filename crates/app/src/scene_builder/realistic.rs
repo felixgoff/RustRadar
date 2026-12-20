@@ -277,18 +277,28 @@ mod tests {
     }
 
     /// Close in and tilted to the realistic map's 75°, the sky shows over the horizon: by day the
-    /// gradient's stops at the top of the screen, at night a dark sky.
+    /// gradient's stops at the top of the screen, at night a dark sky, under the night sky's
+    /// towns' glow. (The top of a 75° view is only some 3° over the horizon, in that glow, which
+    /// b1 added: it pinned the gradient's stop alone, and now it pins the gradient under the night
+    /// sky, `sky::night_twin`, with the towns round the horizon's way anywhere from dark to as
+    /// bright as they come, since the Black Marble's light that way is the GPU's to look up.)
     #[test]
     fn a_tilted_view_shows_the_sky_by_day_and_by_night() {
+        use rustradar_map::layers::sky;
         let Some(gpu) = gpu() else { return };
         let view = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 75.0, bearing: 20.0, position: None };
+        let size = [1100.0, 720.0];
         let mut tops = Vec::new();
         for now in [1_782_036_000_000.0, MIDWINTER_NIGHT] {
             let (image, _, look) = shot(&gpu, view, now, Sky::Sunny);
-            let sky = rustradar_map::layers::sky::gradient(&look, &view, [1100.0, 720.0]);
+            let gradient = sky::gradient(&look, &view, size);
+            let night = sky::night(&look, &view, size);
+            let xy = [550.5, 0.5];
+            let under = |lights: f64| sky::night_twin(&night, lights, &view, size, xy, sky::twin(&gradient, size[1], xy).map(|c| c / 255.0)).map(|c| c * 255.0);
+            let (dark, lit) = (under(0.0), under(1.0));
             let top = image.pixel(550, 0);
-            eprintln!("{now}: top {top:?}, gradient {sky:?}");
-            assert!((0..3).all(|i| top[i].abs_diff(sky.top[i]) <= 4), "{top:?} vs {:?}", sky.top);
+            eprintln!("{now}: top {top:?}, the sky's twin {dark:?} to {lit:?}");
+            assert!((0..3).all(|i| f64::from(top[i]) >= dark[i].min(lit[i]) - 4.0 && f64::from(top[i]) <= dark[i].max(lit[i]) + 4.0), "{top:?} vs {dark:?} to {lit:?}");
             tops.push(top);
         }
         let [day, night] = [tops[0], tops[1]];

@@ -49,7 +49,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 
 use super::path::{MAX_SAFE_INTEGER, Units};
-use super::{Desc, build};
+use super::{Desc, build_overlay};
 use crate::frame::ViewFrame;
 use crate::layers::Init;
 use crate::shaders;
@@ -319,7 +319,7 @@ impl Circle {
         let device = &init.gpu.device;
         let style_layout = super::fill::uniform_layout(device, "circle style", size_of::<StyleUniform>());
         let module = shaders::module(device, label, SHADER);
-        let pipeline = build(
+        let pipeline = build_overlay(
             init,
             &Desc {
                 label,

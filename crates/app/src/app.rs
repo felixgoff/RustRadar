@@ -336,6 +336,10 @@ impl Engine {
         if repaint_delay != Duration::MAX {
             at_ms = at_ms.min(local_ms + repaint_delay.as_secs_f64() * 1000.0);
         }
+        // a layer's lights flashing: a frame at each flash's edge, steadily through a sweep
+        if let Some(t) = self.map.next_frame_ms(local_ms) {
+            at_ms = at_ms.min(t);
+        }
         if self.map.pending() {
             // tiles and textures on their way: their answers wake the loop too, but look again soon
             at_ms = at_ms.min(local_ms + 50.0);

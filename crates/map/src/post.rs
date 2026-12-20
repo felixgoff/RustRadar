@@ -53,7 +53,7 @@ use rustradar_core::geo::Basemap;
 use rustradar_core::num::js_round;
 use rustradar_scene::camera::ViewState;
 
-use crate::bloom::{Bloom, bloom_look};
+use crate::bloom::{Bloom, BloomLook, bloom_look};
 use crate::frame::ViewFrame;
 use crate::gpu::Gpu;
 use crate::layers::sky;
@@ -437,8 +437,11 @@ pub struct Post {
     rain_group: wgpu::BindGroup,
     rain_buffer: Option<(wgpu::Buffer, usize)>,
     rain: Rain,
-    /// The realistic map's bloom, before the tilt-shift or the composite.
-    bloom: Bloom,
+    /// The realistic map's bloom, before the tilt-shift or the composite: this frame's look, and
+    /// its pipelines and textures, made on the first frame that blooms (dark and satellite
+    /// renderers never make them).
+    bloom_look: Option<BloomLook>,
+    bloom: Option<Bloom>,
     /// This frame's: the tilt-shift on, and the canvas in CSS pixels.
     tilt_shift: bool,
     css_size: [f64; 2],
@@ -595,7 +598,8 @@ impl Post {
             rain_group,
             rain_buffer: None,
             rain: Rain::new(),
-            bloom: Bloom::new(device, format),
+            bloom_look: None,
+            bloom: None,
             tilt_shift: false,
             css_size: [0.0, 0.0],
         }
@@ -613,7 +617,11 @@ impl Post {
     /// the realistic basemap ([`bloom_look`]: none by day).
     pub fn prepare(&mut self, scene: &SceneInput, view: &ViewFrame, now_ms: f64, look: &Look) {
         let realistic = scene.basemap == Basemap::Realistic;
-        self.bloom.set(if realistic && scene.post.bloom { bloom_look(look.night, look.twilight) } else { None });
+        self.bloom_look = if realistic && scene.post.bloom { bloom_look(look.night, look.twilight) } else { None };
+        if let (None, Some(bloom)) = (self.bloom_look, self.bloom.as_mut()) {
+            // its textures go
+            bloom.set(None);
+        }
         self.tilt_shift = realistic && scene.post.tilt_shift;
         if !self.tilt_shift {
             // its two map-sized textures go with it
@@ -641,8 +649,8 @@ impl Post {
     }
 
     /// The bloom drawn this frame, if any.
-    pub fn bloom(&self) -> Option<crate::bloom::BloomLook> {
-        self.bloom.look()
+    pub fn bloom(&self) -> Option<BloomLook> {
+        self.bloom_look
     }
 
     /// Records the composite of `map` onto `surface` (`surface_size` pixels), with its bloom while
@@ -656,20 +664,23 @@ impl Post {
         surface: &wgpu::TextureView,
         surface_size: [u32; 2],
     ) {
-        let bloom = self.bloom.look().is_some();
-        if bloom {
-            self.bloom.draw_levels(gpu, encoder, map.view(), map.size(), map.generation());
-        }
+        let format = self.format;
+        let bloom = self.bloom_look.map(|look| {
+            let bloom = self.bloom.get_or_insert_with(|| Bloom::new(&gpu.device, format));
+            bloom.set(Some(look));
+            bloom.draw_levels(gpu, encoder, map.view(), map.size(), map.generation());
+            &mut *bloom
+        });
         if self.tilt_shift {
             // (the tilt-shift blurs the bloomed picture)
-            let bloomed = if bloom { self.bloom.draw_bloomed(gpu, encoder) } else { None };
+            let bloomed = bloom.and_then(|b| b.draw_bloomed(gpu, encoder));
             let picture = match &bloomed {
                 Some((view, key)) => Picture { view, size: map.size(), key: *key },
                 None => Picture { view: map.view(), size: map.size(), key: map.generation() },
             };
             self.draw_tilt_shift(gpu, encoder, &picture, surface, surface_size);
-        } else if bloom {
-            self.bloom.draw_final(gpu, encoder, surface, surface_size);
+        } else if let Some(bloom) = bloom {
+            bloom.draw_final(gpu, encoder, surface, surface_size);
         } else {
             composite.draw(&gpu.device, &gpu.queue, encoder, map, surface, surface_size);
         }
@@ -1007,6 +1018,87 @@ mod tests {
         renderer.update(scene);
         renderer.prepare(&gpu, MORNING);
         assert!(!renderer.animating());
+    }
+
+    /// The bloom through the whole renderer, at night with a light and a place marked by a dot
+    /// and its name (an overlay: a circle and a text):
+    /// - on the dark and satellite basemaps it is never drawn: the pictures with and without it
+    ///   asked for are the same, byte for byte;
+    /// - on the realistic one the light blooms, but the dot and the name do not (round them the
+    ///   picture is as without the bloom);
+    /// - with the tilt-shift on, the tilt-shift blurs the bloomed picture: its middle rows are the
+    ///   bloomed picture's without the tilt-shift, the light's bloom in them.
+    #[test]
+    fn the_bloom_is_the_realistic_night_s_and_spares_the_overlays() {
+        use crate::layers::markers::PlaceMark;
+        use crate::pipelines::glow::tests::{Lights, offset, plain};
+        use crate::pipelines::glow::{Instance, seconds};
+        const NIGHT: f64 = 1_797_890_400_000.0;
+        let Some(gpu) = gpu() else { return };
+        let at = [17.9186, 59.6519];
+        let size = [320.0, 240.0];
+        let [plon, plat] = offset(at, -120.0, 0.0);
+        let shot = |basemap: Basemap, bloom: bool, tilt_shift: bool| {
+            let mut scene = SceneInput::new(view(at[1], at[0], 15.0, 0.0), size, 1.0, basemap);
+            scene.local_now_ms = NIGHT;
+            scene.feed_now_ms = NIGHT;
+            scene.sky = sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+            scene.post = Input { tilt_shift, rain: false, bloom };
+            scene.markers.place = Some(PlaceMark { lon: plon, lat: plat, name: "Arlanda".into() });
+            let mut renderer = MapRenderer::new(&gpu, crate::headless::FORMAT);
+            let init = renderer.init(&gpu);
+            let light = Instance::new([0.0; 3], [255, 236, 200], 6.0, 1.0);
+            let lights = Lights::new(&init, at, vec![([at[0], at[1], 1.0], light)], Some(plain(seconds(NIGHT))));
+            renderer.add_layer(Box::new(lights));
+            let image = crate::headless::render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            let [x, y, _] = {
+                let vp = &renderer.view().viewport;
+                vp.world_to_pixels(vp.project_position([plon, plat, 0.0]))
+            };
+            (image, renderer.post().bloom().is_some(), [x, y])
+        };
+        for basemap in [Basemap::Dark, Basemap::Satellite] {
+            let (with, drawn, _) = shot(basemap, true, false);
+            let (without, _, _) = shot(basemap, false, false);
+            assert!(!drawn, "{basemap:?}");
+            assert!(with.rgba == without.rgba, "{basemap:?}: the same picture");
+        }
+        let (bloomed, drawn, place) = shot(Basemap::Realistic, true, false);
+        let (plain_night, _, _) = shot(Basemap::Realistic, false, false);
+        bloomed.save_png(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots/b2-bloom-overlays.png")).expect("png");
+        assert!(drawn);
+        let luma = |p: [u8; 4]| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
+        // the light blooms: 8 and 12 px out, brighter than without
+        let (cx, cy) = (160u32, 120u32);
+        for d in [8u32, 12] {
+            let (b, p) = (luma(bloomed.pixel(cx + d, cy)), luma(plain_night.pixel(cx + d, cy)));
+            assert!(b > p + 1.0, "{d} px out: {b} against {p}");
+        }
+        // the dot and the name do not: round them the picture is as without the bloom (the bloom
+        // dithers by at most a level where it adds some), and on them at most 2 levels brighter
+        // (what the halo's 86 % alpha leaves of the mask: no glow round the letters)
+        let [px, py] = place.map(|v| v as i64);
+        let near_text = |x: i64, y: i64| (-2..=2).any(|dy| (-2..=2).any(|dx| luma(plain_night.pixel((x + dx) as u32, (y + dy) as u32)) > 100.0));
+        let mut text = 0;
+        for y in (py - 34)..(py + 12) {
+            for x in (px - 48)..(px + 48) {
+                let (b, p) = (bloomed.pixel(x as u32, y as u32), plain_night.pixel(x as u32, y as u32));
+                let most = if near_text(x, y) { 2 } else { 1 };
+                assert!((0..3).all(|c| b[c].abs_diff(p[c]) <= most), "({x}, {y}): {b:?} against {p:?}");
+                text += usize::from(luma(p) > 180.0);
+            }
+        }
+        assert!(text > 30, "the dot and the name are there, bright: {text} pixels");
+        // with the tilt-shift: its middle rows are the bloomed picture's
+        let (tilted, _, _) = shot(Basemap::Realistic, true, true);
+        let (tilted_plain, _, _) = shot(Basemap::Realistic, false, true);
+        for y in 104..136 {
+            for x in 0..320 {
+                let (t, b) = (tilted.pixel(x, y), bloomed.pixel(x, y));
+                assert!((0..3).all(|c| t[c].abs_diff(b[c]) <= 1), "({x}, {y}): {t:?} against {b:?}");
+            }
+        }
+        assert!(luma(tilted.pixel(cx + 8, cy)) > luma(tilted_plain.pixel(cx + 8, cy)) + 1.0);
     }
 
     /// A test picture: 3-pixel checks in red and green against each other, blue a ramp.

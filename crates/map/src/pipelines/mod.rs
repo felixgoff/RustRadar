@@ -39,6 +39,12 @@ pub fn build(init: &Init<'_>, desc: &Desc<'_>) -> wgpu::RenderPipeline {
     build_blended(init, desc, state::color_target(init.color_format))
 }
 
+/// [`build`] for an overlay (texts, icons, the markers' discs): its alpha masks the bloom
+/// ([`state::OVERLAY_BLEND`]).
+pub fn build_overlay(init: &Init<'_>, desc: &Desc<'_>) -> wgpu::RenderPipeline {
+    build_blended(init, desc, state::overlay_target(init.color_format))
+}
+
 /// [`build`] with a colour target of its own (another blending: the glows add their light).
 pub fn build_blended(init: &Init<'_>, desc: &Desc<'_>, target: wgpu::ColorTargetState) -> wgpu::RenderPipeline {
     let device = &init.gpu.device;

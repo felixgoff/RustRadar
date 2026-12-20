@@ -10,14 +10,20 @@
 // - Size: the light's glow is `size` metres round; at the light's depth that is
 //   `size · pixels a metre at the view centre · focal_w / w` CSS pixels, clamped to the
 //   instance's min and max, so far lights stay seen and near ones do not swamp the screen. A light
-//   held at its min glows less (`twin::far_fade`), so a far field of lamps is not as bright as a
-//   near one.
-// - Depth: the quad's depth is that of the light pulled towards the camera by as far as the ground
-//   below its glow is nearer (its radius in metres over the sine of the angle the camera looks
-//   down at, and a metre more), so the ground under the light, nearer the camera below it on the
-//   screen, does not cut the lower half of its glow; walls and hills in front of it still hide it.
-// - Falloff (`twin::falloff`): a sharp core (at least ~0.7 px, so a far light is still a point),
-//   a halo and a wide faint skirt, three Gaussians in pixels, taken down to 0 at the quad's edge.
+//   held at its min glows a little less (`twin::far_fade`, at least `FAR_FADE_FLOOR`), so a far
+//   field of lamps is not quite as bright as a near one but still reads as bright points.
+// - Depth: the quad's upper corners are at the light's own depth; its lower corners at that depth
+//   pulled towards the camera by as far as the ground below the glow is nearer (the glow's radius
+//   in metres, but at most `PULL_SIZES` times the light's own size, over the sine of the angle the
+//   camera looks down at, and a metre more), so the ground under the light, nearer the camera
+//   below it on the screen, does not cut the lower half of its glow. Walls and hills in front of
+//   it still hide it: its upper half at its own depth, its lower half unless they stand within the
+//   pull in front of it, which the cap keeps to metres even for a far light held at its least
+//   size (`twin::pull`). One w for every corner, so the falloff is not bent by perspective.
+// - Falloff (`twin::falloff`): a sharp core, a halo and a wide faint skirt, three Gaussians in
+//   pixels (each a share of the radius, `SIGMA_SHARE`, but at least `SIGMA_MIN` px: a far light is
+//   still a point, with a halo round it), taken down to 0 at the quad's edge. Their shape is the
+//   instance's, worked out once in the vertex stage.
 //   The core whitens a little towards its middle (`WHITEN`), as a bright lamp burns white, but
 //   a coloured light keeps its colour.
 // - Light: the instance's colour × intensity × the style's gain (by night, `Params::gain`) × how
@@ -65,17 +71,29 @@ struct Vary {
     @location(1) @interpolate(flat) light: vec3<f32>,
     // the quad's radius, CSS pixels
     @location(2) @interpolate(flat) radius: f32,
+    // the falloff's shape: −½/σ² of the core, the halo and the skirt, and their weighted sum at the
+    // quad's edge (what is taken off so it is 0 there)
+    @location(3) @interpolate(flat) shape: vec4<f32>,
 }
 
-const RL_AERIAL_RAMP_GLOW: f32 = 0.4;
+// `look::AERIAL_RAMP`
+const AERIAL_RAMP: f32 = 0.4;
 // how much white the core adds (`glow::WHITEN`)
 const WHITEN: f32 = 0.15;
+// `glow::twin`'s: the falloff's sigmas (a share of the radius, at least so many pixels) and
+// weights, the least a light held at its least size keeps, and how many of its sizes the lower
+// corners are pulled towards the camera at most
+const SIGMA_SHARE: vec3<f32> = vec3<f32>(0.08, 0.18, 0.38);
+const SIGMA_MIN: vec3<f32> = vec3<f32>(0.7, 1.2, 2.5);
+const WEIGHTS: vec3<f32> = vec3<f32>(1.0, 0.35, 0.1);
+const FAR_FADE_FLOOR: f32 = 0.6;
+const PULL_SIZES: f32 = 2.0;
 
 // How much of the light gets through `d` metres of air: `rl_clear`'s, its square root (a bright
 // point of light outlasts the haze that greys a wall).
 fn clear(d: f32) -> f32 {
     let x = d * params.haze_aerial;
-    let t = exp(-max(d - params.haze_start, 0.0) * params.haze_density - x * (RL_AERIAL_RAMP_GLOW + x));
+    let t = exp(-max(d - params.haze_start, 0.0) * params.haze_density - x * (AERIAL_RAMP + x));
     return sqrt(t);
 }
 
@@ -95,7 +113,15 @@ fn flash(f: vec4<f32>) -> f32 {
 
 // The light held at its least size glows less (`twin::far_fade`).
 fn far_fade(natural: f32, least: f32) -> f32 {
-    return clamp(0.3 + 0.7 * natural / max(least, 1e-3), 0.3, 1.0);
+    return clamp(FAR_FADE_FLOOR + (1.0 - FAR_FADE_FLOOR) * natural / max(least, 1e-3), FAR_FADE_FLOOR, 1.0);
+}
+
+// −½/σ² of the core, the halo and the skirt of a quad `radius` pixels round, and their weighted
+// sum at its edge (`twin::falloff`).
+fn shape(radius: f32) -> vec4<f32> {
+    let sigma = max(SIGMA_SHARE * radius, SIGMA_MIN);
+    let s2 = -0.5 / (sigma * sigma);
+    return vec4<f32>(s2, dot(exp(radius * radius * s2), WEIGHTS));
 }
 
 @vertex
@@ -117,35 +143,34 @@ fn vs(@builtin(vertex_index) index: u32, light: Light) -> Vary {
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    // the depth of the light pulled towards the camera by as far as the ground under its glow's
-    // lower edge is nearer (its radius in metres over the sine of the angle the camera looks down
-    // onto the ground at, at most 4 times it) and a metre, at most half way to the camera
+    // the lower corners' depth: the light's pulled towards the camera by as far as the ground
+    // under its glow's lower edge is nearer (its radius in metres, at most `PULL_SIZES` of its
+    // size, over the sine of the angle the camera looks down onto the ground at, at most 4 times
+    // it) and a metre, at most half way to the camera (`twin::pull`)
     var up = vec3<f32>(0.0, 0.0, 1.0);
     if (globals.mode == MODE_GLOBE) {
         up = normalize(p.rel + globals.centre_offset + vec3<f32>(0.0, -GLOBE_RADIUS, 0.0));
     }
     let grazing = max(abs(dot(normalize(to_camera), up)), 0.25);
-    let pull = min((radius / pixels_a_metre / grazing + 1.0) * units_per_metre, 0.5 * length(to_camera));
+    let reach = min(radius / pixels_a_metre, PULL_SIZES * light.size);
+    let pull = min((reach / grazing + 1.0) * units_per_metre, 0.5 * length(to_camera));
     let pulled = globals.centre_cam * vec4<f32>(p.rel + normalize(to_camera) * pull, 1.0);
     let ndc = p.clip.xy / w + corner * radius * 2.0 / globals.viewport.xy * vec2<f32>(1.0, -1.0);
-    out.position = vec4<f32>(ndc * pulled.w, pulled.z, pulled.w);
+    // (corner.y > 0: a lower corner, down the screen)
+    let z = select(p.clip.z / w, pulled.z / pulled.w, corner.y > 0.0);
+    out.position = vec4<f32>(ndc * w, z * w, w);
     out.at = corner * radius;
     out.light = light.colour.rgb * strength;
     out.radius = radius;
+    out.shape = shape(radius);
     return out;
 }
 
-// The three Gaussians at `r` pixels from the middle of a quad `radius` pixels round, 0 at its edge
+// The three Gaussians of `shape` at `r` pixels from the middle, 0 at the quad's edge
 // (`twin::falloff`): the core, and the core plus halo plus skirt.
-fn falloff(r: f32, radius: f32) -> vec2<f32> {
-    let core = max(0.7, 0.08 * radius);
-    let halo = 0.18 * radius;
-    let skirt = 0.38 * radius;
-    let s2 = -0.5 / vec3<f32>(core * core, halo * halo, skirt * skirt);
-    let g = exp(r * r * s2);
-    let e = exp(radius * radius * s2);
-    let weights = vec3<f32>(1.0, 0.35, 0.1);
-    return vec2<f32>(g.x, max(dot(g - e, weights), 0.0));
+fn falloff(r: f32, shape: vec4<f32>) -> vec2<f32> {
+    let g = exp(r * r * shape.xyz);
+    return vec2<f32>(g.x, max(dot(g, WEIGHTS) - shape.w, 0.0));
 }
 
 @fragment
@@ -154,7 +179,7 @@ fn fs(in: Vary) -> @location(0) vec4<f32> {
     if (r >= in.radius) {
         discard;
     }
-    let f = falloff(r, in.radius);
+    let f = falloff(r, in.shape);
     // the core whitens a little
     let rgb = in.light * f.y + vec3<f32>(WHITEN * f.x * max(in.light.r, max(in.light.g, in.light.b)));
     return vec4<f32>(rgb, 0.0);

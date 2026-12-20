@@ -14,8 +14,11 @@
 //! Every light is a quad of four vertices made from the vertex index (WebGPU's point lists are one
 //! pixel), its light added onto the map (`One, One`: an LDR glow, as the map's own colours are
 //! gamma-space bytes) and tested against the depth without writing it. A layer whose lights flash
-//! keeps the frame loop going while they are lit ([`Sprites::animating`],
-//! [`crate::layers::Layer::animating`]).
+//! asks for a frame when they next change while they are lit ([`Sprites::next_frame_ms`],
+//! [`crate::layers::Layer::next_frame_ms`]): a sharp flash at its edges only, a sweep at
+//! [`SWEEP_FRAME_MS`]; the frame loop sleeps in between. A set of lights of [`GlowStyle::ALWAYS`]
+//! flashes by day too (faintly), and so asks for frames all day: a layer that would rather not
+//! wake the loop by day for a faint flash gates its flashing sets on the night itself.
 
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
@@ -39,13 +42,34 @@ pub const PARAMS_GROUP: u32 = 2;
 pub const QUAD_VERTICES: u32 = 4;
 
 /// The flashes' clock wraps every this many seconds (an hour: f32 keeps a tenth of a millisecond).
+/// A flash's period divides it ([`flash_period`]), so no flash jumps when it wraps.
 pub const SECONDS_WRAP: f64 = 3600.0;
 
-/// The least and most a light's glow is round on the screen unless it says otherwise, CSS pixels.
-pub const DEFAULT_PIXELS: [f32; 2] = [3.0, 24.0];
+/// How often a sweeping light (a rotating beacon) asks for a frame while it is lit, ms (25 a
+/// second: its rise and fall is smooth enough).
+pub const SWEEP_FRAME_MS: f64 = 40.0;
+
+/// The least and most a light's glow is round on the screen unless it says otherwise, CSS pixels
+/// (at least 5, so a far light keeps a halo round its core: [`SIGMA_MIN`]).
+pub const DEFAULT_PIXELS: [f32; 2] = [5.0, 24.0];
 
 /// How much white a light's core adds, against its brightest channel (`glow.wgsl`'s `WHITEN`).
 pub const WHITEN: f64 = 0.15;
+
+/// The falloff's core, halo and skirt: each Gaussian's sigma as a share of the quad's radius...
+pub const SIGMA_SHARE: [f64; 3] = [0.08, 0.18, 0.38];
+/// ...but at least so many pixels (a far light held at its least size is a bright point with a
+/// halo, not a dim dot)...
+pub const SIGMA_MIN: [f64; 3] = [0.7, 1.2, 2.5];
+/// ...and its weight.
+pub const WEIGHTS: [f64; 3] = [1.0, 0.35, 0.1];
+
+/// The least of its light a light held at its least size keeps ([`twin::far_fade`]).
+pub const FAR_FADE_FLOOR: f64 = 0.6;
+
+/// A glow's lower corners are pulled towards the camera by at most this many of the light's own
+/// sizes (over the grazing angle's sine: [`twin::pull`]).
+pub const PULL_SIZES: f64 = 2.0;
 
 /// Seen through the depth, but never writing it: lights do not hide what is drawn after them.
 pub const STATE: DrawState = DrawState::SURFACE_NO_CULL;
@@ -69,8 +93,9 @@ pub struct Instance {
     pub intensity: f32,
     /// Its colour as the screen shows it (sRGB bytes; the last is not read).
     pub colour: [u8; 4],
-    /// Its flash: period (seconds, 0 for a steady light), phase (0 to 1 of the period), the share of
-    /// the period it is on, and 1 for a smooth rise and fall (a rotating beacon) or 0 for a sharp one.
+    /// Its flash: period (seconds, 0 for a steady light; one that divides [`SECONDS_WRAP`], as
+    /// [`flash_period`] makes it), phase (0 to 1 of the period), the share of the period it is on,
+    /// and 1 for a smooth rise and fall (a rotating beacon) or 0 for a sharp one.
     pub flash: [f32; 4],
     /// The glow's radius on the screen at least and at most, CSS pixels.
     pub pixels: [f32; 2],
@@ -100,15 +125,16 @@ impl Instance {
         }
     }
 
-    /// Flashing sharply every `period` seconds, on for `duty` of it from `phase` of it.
+    /// Flashing sharply every `period` seconds ([`flash_period`]), on for `duty` of it from
+    /// `phase` of it.
     pub fn flashing(self, period: f64, phase: f64, duty: f64) -> Self {
-        Instance { flash: [period as f32, phase as f32, duty as f32, 0.0], ..self }
+        Instance { flash: [flash_period(period) as f32, phase as f32, duty as f32, 0.0], ..self }
     }
 
-    /// Sweeping by every `period` seconds (a rotating beacon): rising and falling smoothly over
-    /// `duty` of it from `phase` of it.
+    /// Sweeping by every `period` seconds ([`flash_period`], a rotating beacon): rising and falling
+    /// smoothly over `duty` of it from `phase` of it.
     pub fn sweeping(self, period: f64, phase: f64, duty: f64) -> Self {
-        Instance { flash: [period as f32, phase as f32, duty as f32, 1.0], ..self }
+        Instance { flash: [flash_period(period) as f32, phase as f32, duty as f32, 1.0], ..self }
     }
 
     /// At least `min` and at most `max` CSS pixels round on the screen.
@@ -120,6 +146,16 @@ impl Instance {
     pub fn flashes(&self) -> bool {
         self.flash[0] > 0.0
     }
+}
+
+/// The flash period nearest `period` seconds that divides [`SECONDS_WRAP`] (a whole number of
+/// flashes an hour), so the flash runs on without a jump when the clock wraps: 1.7 s becomes
+/// 1.6997 s; a period of an hour or more stays an hour.
+pub fn flash_period(period: f64) -> f64 {
+    if period <= 0.0 {
+        return 0.0;
+    }
+    SECONDS_WRAP / (SECONDS_WRAP / period).round().max(1.0)
 }
 
 /// Where a set of lights is measured from: a local Mercator frame anchored at a point, in units of
@@ -139,9 +175,12 @@ impl Anchor {
         Anchor { world: DVec2::from_array(lng_lat_to_world(lon_lat)) }
     }
 
-    /// The local position of `[lon, lat]` at `h` metres (u east, v south).
+    /// The local position of `[lon, lat]` at `h` metres (u east, v south): the nearer way round
+    /// the world, so a light just across the antimeridian from its anchor is a few metres east or
+    /// west of it, not a world away.
     pub fn local(&self, lon_lat: [f64; 2], h: f64) -> [f32; 3] {
-        let w = DVec2::from_array(lng_lat_to_world(lon_lat)) - self.world;
+        let mut w = DVec2::from_array(lng_lat_to_world(lon_lat)) - self.world;
+        w.x = (w.x + 256.0).rem_euclid(512.0) - 256.0;
         [(w.x / Self::SCALE) as f32, (-w.y / Self::SCALE) as f32, h as f32]
     }
 
@@ -247,7 +286,8 @@ pub struct Sprites {
     buffer: wgpu::Buffer,
     capacity: usize,
     count: u32,
-    flashing: bool,
+    /// The flashes of the lights that flash, each once.
+    flashes: Vec<[f32; 4]>,
     params: wgpu::Buffer,
     group: wgpu::BindGroup,
     gain: f32,
@@ -264,7 +304,7 @@ impl Sprites {
             buffer: Self::allocate(device, label, Self::INITIAL_CAPACITY),
             capacity: Self::INITIAL_CAPACITY,
             count: 0,
-            flashing: false,
+            flashes: Vec::new(),
             params,
             group,
             gain: 0.0,
@@ -291,7 +331,10 @@ impl Sprites {
             queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(instances));
         }
         self.count = instances.len() as u32;
-        self.flashing = instances.iter().any(Instance::flashes);
+        self.flashes.clear();
+        self.flashes.extend(instances.iter().filter(|i| i.flashes()).map(|i| i.flash));
+        self.flashes.sort_by(|a, b| a.map(f32::to_bits).cmp(&b.map(f32::to_bits)));
+        self.flashes.dedup();
     }
 
     /// This frame's [`Params`] (each frame: the clock moves).
@@ -305,9 +348,13 @@ impl Sprites {
         self.count
     }
 
-    /// Whether some light flashes while the lights are on: the frame loop has to keep going.
-    pub fn animating(&self) -> bool {
-        self.flashing && self.count > 0 && self.gain > 0.0
+    /// When a light next flashes on or off after the local clock's `now_ms`, while the lights are
+    /// on ([`next_flash_ms`]); `None` for none that flashes.
+    pub fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
+        if self.count == 0 || self.gain <= 0.0 {
+            return None;
+        }
+        self.flashes.iter().filter_map(|f| next_flash_ms(f.map(f64::from), now_ms)).reduce(f64::min)
     }
 
     /// Draws the lights in the frame `slot` (pushed from their [`Anchor::frame`]).
@@ -323,9 +370,27 @@ impl Sprites {
     }
 }
 
+/// When the flash `[period, phase, duty, smooth]` next changes after the local clock's `now_ms`
+/// (on the flashes' clock, [`seconds`]): a sharp one at its next edge (a millisecond past it, so
+/// the frame drawn then sees it), a sweep [`SWEEP_FRAME_MS`] on while it is lit, else when it next
+/// comes on. `None` for a light that does not change (steady, always on or never on).
+pub fn next_flash_ms([period, phase, duty, smooth]: [f64; 4], now_ms: f64) -> Option<f64> {
+    if period <= 0.0 || duty <= 0.0 || duty >= 1.0 {
+        return None;
+    }
+    let u = (seconds(now_ms) / period + phase).rem_euclid(1.0);
+    let lit = u < duty;
+    if lit && smooth > 0.5 {
+        return Some(now_ms + SWEEP_FRAME_MS);
+    }
+    let to_edge = if lit { duty - u } else { 1.0 - u };
+    Some(now_ms + to_edge * period * 1000.0 + 1.0)
+}
+
 /// `glow.wgsl` in f64.
 pub mod twin {
-    use super::WHITEN;
+    use super::{FAR_FADE_FLOOR, PULL_SIZES, SIGMA_MIN, SIGMA_SHARE, WEIGHTS, WHITEN};
+    use rustradar_scene::look::AERIAL_RAMP;
 
     /// The glow's radius on the screen, CSS pixels: `size` metres at `pixels_a_metre`, within
     /// `[min, max]`.
@@ -333,16 +398,25 @@ pub mod twin {
         (size * pixels_a_metre).clamp(min, max)
     }
 
-    /// A light held at its least size glows less: `natural` pixels against the `least`.
+    /// A light held at its least size glows a little less: `natural` pixels against the `least`.
     pub fn far_fade(natural: f64, least: f64) -> f64 {
-        (0.3 + 0.7 * natural / least.max(1e-3)).clamp(0.3, 1.0)
+        (FAR_FADE_FLOOR + (1.0 - FAR_FADE_FLOOR) * natural / least.max(1e-3)).clamp(FAR_FADE_FLOOR, 1.0)
+    }
+
+    /// How far (metres) the glow's lower corners are pulled towards the camera: its `radius` in
+    /// metres at `pixels_a_metre`, but at most [`PULL_SIZES`] of the light's `size`, over `grazing`
+    /// (the sine of the angle the camera looks down onto the ground at, at least 0.25), and a
+    /// metre; at most half the `distance` to the camera.
+    pub fn pull(radius: f64, pixels_a_metre: f64, size: f64, grazing: f64, distance: f64) -> f64 {
+        let reach = (radius / pixels_a_metre).min(PULL_SIZES * size);
+        (reach / grazing.max(0.25) + 1.0).min(0.5 * distance)
     }
 
     /// How much of the light gets through `d` metres of air with the haze's start, density and
     /// aerial perspective: the square root of `rl_clear`'s.
     pub fn clear(d: f64, [start, density, aerial]: [f64; 3]) -> f64 {
         let x = d * aerial;
-        (-(d - start).max(0.0) * density - x * (0.4 + x)).exp().sqrt()
+        (-(d - start).max(0.0) * density - x * (AERIAL_RAMP + x)).exp().sqrt()
     }
 
     /// How bright the flash `[period, phase, duty, smooth]` is at the clock's `seconds`.
@@ -364,15 +438,10 @@ pub mod twin {
     /// The falloff at `r` pixels from the middle of a quad `radius` pixels round: the core alone,
     /// and the core, halo and skirt together less what they are at the edge (so 0 there).
     pub fn falloff(r: f64, radius: f64) -> (f64, f64) {
-        let core = (0.08 * radius).max(0.7);
-        let halo = 0.18 * radius;
-        let skirt = 0.38 * radius;
-        let g = |s: f64| (-0.5 * r * r / (s * s)).exp();
-        let sum = |r: f64| {
-            let g = |s: f64| (-0.5 * r * r / (s * s)).exp();
-            g(core) + 0.35 * g(halo) + 0.1 * g(skirt)
-        };
-        (g(core), (sum(r) - sum(radius)).max(0.0))
+        let sigma: [f64; 3] = std::array::from_fn(|i| (SIGMA_SHARE[i] * radius).max(SIGMA_MIN[i]));
+        let g = |r: f64, i: usize| (-0.5 * r * r / (sigma[i] * sigma[i])).exp();
+        let sum = |r: f64| (0..3).map(|i| WEIGHTS[i] * g(r, i)).sum::<f64>();
+        (g(r, 0), (sum(r) - sum(radius)).max(0.0))
     }
 
     /// The light a pixel `r` pixels from the middle gets, 0–1 a channel before clamping: `light` is
@@ -388,7 +457,7 @@ pub mod twin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     use rustradar_core::geo::Basemap;
@@ -420,7 +489,7 @@ mod tests {
     }
 
     /// A test layer: lights given by place, with their params fixed or by the frame's look.
-    struct Lights {
+    pub(crate) struct Lights {
         glow: Glow,
         sprites: Sprites,
         anchor: Anchor,
@@ -431,7 +500,7 @@ mod tests {
     }
 
     impl Lights {
-        fn new(init: &Init<'_>, at: [f64; 2], lights: Vec<([f64; 3], Instance)>, params: Option<Params>) -> Self {
+        pub(crate) fn new(init: &Init<'_>, at: [f64; 2], lights: Vec<([f64; 3], Instance)>, params: Option<Params>) -> Self {
             let glow = Glow::new(init, "test glow");
             let sprites = Sprites::new(&init.gpu.device, &glow, "test lights");
             Lights { glow, sprites, anchor: Anchor::at(at), lights, params, style: GlowStyle::NIGHT, slot: None }
@@ -458,13 +527,13 @@ mod tests {
             }
         }
 
-        fn animating(&self) -> bool {
-            self.sprites.animating()
+        fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
+            self.sprites.next_frame_ms(now_ms)
         }
     }
 
     /// Params with no haze and a gain of 1, at the clock's `seconds`.
-    fn plain(seconds: f64) -> Params {
+    pub(crate) fn plain(seconds: f64) -> Params {
         Params { seconds: seconds as f32, gain: 1.0, haze_start: 0.0, haze_density: 0.0, haze_aerial: 0.0, pad: [0.0; 3] }
     }
 
@@ -472,6 +541,12 @@ mod tests {
     fn the_layouts_are_the_shader_s() {
         assert_eq!(size_of::<Instance>(), 48);
         assert_eq!(wgsl_const(SHADER, "WHITEN"), [WHITEN]);
+        assert_eq!(wgsl_const(SHADER, "AERIAL_RAMP"), [rustradar_scene::look::AERIAL_RAMP]);
+        assert_eq!(wgsl_const(SHADER, "SIGMA_SHARE"), SIGMA_SHARE);
+        assert_eq!(wgsl_const(SHADER, "SIGMA_MIN"), SIGMA_MIN);
+        assert_eq!(wgsl_const(SHADER, "WEIGHTS"), WEIGHTS);
+        assert_eq!(wgsl_const(SHADER, "FAR_FADE_FLOOR"), [FAR_FADE_FLOOR]);
+        assert_eq!(wgsl_const(SHADER, "PULL_SIZES"), [PULL_SIZES]);
         let offsets: Vec<u64> = Instance::LAYOUT.attributes.iter().map(|a| a.offset).collect();
         assert_eq!(offsets, [0, 12, 16, 20, 24, 40]);
         let (size, members) = wgsl_members(SHADER, "Params");
@@ -497,6 +572,14 @@ mod tests {
         let world = anchor.world + DVec2::new(f64::from(local[0]), -f64::from(local[1])) * Anchor::SCALE;
         let metres = (world - DVec2::from_array(lng_lat_to_world(far))).length() * 40_075_016.7 / 512.0 * ARLANDA[1].to_radians().cos();
         assert!(metres < 0.01, "{metres} m");
+        // across the antimeridian (Fiji): a light 0.02° east of an anchor at 179.99° E is about
+        // 2 km east of it, not a world away west
+        let fiji = Anchor::at([179.99, -16.8]);
+        let east = fiji.local([-179.99, -16.8], 0.0);
+        let metres = f64::from(east[0]) * Anchor::SCALE * 40_075_016.7 / 512.0 * 16.8f64.to_radians().cos();
+        assert!((metres - 2131.0).abs() < 5.0 && east[1].abs() < 1e-3, "{east:?}: {metres} m");
+        let west = Anchor::at([-179.99, -16.8]).local([179.99, -16.8], 0.0);
+        assert!((west[0] + east[0]).abs() < 1e-3, "{west:?}");
     }
 
     /// Lights come on through the blue hour and are full at night; a style's day and night are its
@@ -530,6 +613,27 @@ mod tests {
         assert!((twin::flash(0.125, beacon) - 0.5).abs() < 1e-12);
         assert_eq!(twin::flash(0.75, beacon), 0.0);
         assert_eq!(twin::flash(123.4, [0.0; 4]), 1.0);
+        // periods divide the clock's hour, so no flash jumps when it wraps
+        assert_eq!(flash_period(1.0), 1.0);
+        assert_eq!(flash_period(1.2), 1.2);
+        assert!((flash_period(1.7) - 3600.0 / 2118.0).abs() < 1e-12);
+        assert_eq!(flash_period(5000.0), 3600.0);
+        assert_eq!(flash_period(0.0), 0.0);
+        let snapped = Instance::new([0.0; 3], [255; 3], 3.0, 1.0).flashing(1.7, 0.3, 0.2).flash.map(f64::from);
+        let phase_at = |t: f64| (t / snapped[0] + snapped[1]).rem_euclid(1.0);
+        assert!((phase_at(SECONDS_WRAP) - phase_at(0.0)).abs() < 1e-3, "the phase runs on through the wrap");
+        // the next frame a flash needs: a sharp one at its edges only, a sweep steadily while lit,
+        // a steady light none
+        let at = |s: f64| 1_000_000.0 * SECONDS_WRAP + s * 1000.0;
+        let strobe = [1.0, 0.0, 0.5, 0.0];
+        let near = |next: Option<f64>, want: f64| next.is_some_and(|t| (t - want).abs() < 1e-3);
+        assert!(near(next_flash_ms(strobe, at(0.25)), at(0.5) + 1.0));
+        assert!(near(next_flash_ms(strobe, at(0.75)), at(1.0) + 1.0));
+        let sweep = [2.0, 0.0, 0.25, 1.0];
+        assert_eq!(next_flash_ms(sweep, at(0.1)), Some(at(0.1) + SWEEP_FRAME_MS));
+        assert!(near(next_flash_ms(sweep, at(1.0)), at(2.0) + 1.0));
+        assert_eq!(next_flash_ms([0.0; 4], at(0.3)), None);
+        assert_eq!(next_flash_ms([1.0, 0.0, 1.0, 0.0], at(0.3)), None);
     }
 
     /// The falloff: the core at its middle, gone at the quad's edge, falling all the way; the
@@ -553,10 +657,41 @@ mod tests {
         assert_eq!(twin::radius(10.0, 0.01, [2.5, 24.0]), 2.5);
         assert_eq!(twin::radius(10.0, 50.0, [2.5, 24.0]), 24.0);
         assert_eq!(twin::far_fade(5.0, 2.5), 1.0);
-        assert!((twin::far_fade(0.0, 2.5) - 0.3).abs() < 1e-12);
+        assert!((twin::far_fade(0.0, 2.5) - FAR_FADE_FLOOR).abs() < 1e-12);
+        // a far light at its least size keeps a halo: its sigmas are floored in pixels, so 2 px
+        // out it still has a fifth of its middle's light, and its core is a point
+        let least = f64::from(DEFAULT_PIXELS[0]);
+        let (core, middle) = twin::falloff(0.0, least);
+        let (core2, two) = twin::falloff(2.0, least);
+        assert_eq!(core, 1.0);
+        assert!(core2 < 0.02 && two > 0.1 * middle, "{core2} {two} {middle}");
+        // the pull: the glow's radius in metres close in, capped at its sizes far out
+        assert!((twin::pull(10.0, 2.0, 5.0, 1.0, 1000.0) - 6.0).abs() < 1e-12);
+        assert!((twin::pull(5.0, 1.0 / 4.6, 3.0, 0.25, 5000.0) - (PULL_SIZES * 3.0 / 0.25 + 1.0)).abs() < 1e-12);
+        assert_eq!(twin::pull(10.0, 2.0, 5.0, 1.0, 4.0), 2.0);
         // a clear night: all of it close in, less far out
         assert_eq!(twin::clear(100.0, [0.0, 0.0, 0.0]), 1.0);
         assert!(twin::clear(20_000.0, [0.0, 0.0, 2e-5]) < twin::clear(2_000.0, [0.0, 0.0, 2e-5]));
+    }
+
+    /// A far light held at its least size still blooms: a plain lamp 5 km out on a clear night,
+    /// at full gain, its middle a full knee over the night's bloom threshold (the haze and the far
+    /// fade together leave it well over it), 12 km out still over the threshold.
+    #[test]
+    fn a_far_light_at_its_least_size_is_bright_enough_to_bloom() {
+        let sky = crate::layers::sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+        let look = crate::look::frame_look(&sky, &view(ARLANDA, 14.0, 60.0, 0.0), [1100.0, 720.0], NIGHT);
+        let bloom = crate::bloom::bloom_look(look.night, look.twilight).expect("night");
+        let haze = [look.haze_start, look.haze_density, look.haze_aerial];
+        let least = f64::from(DEFAULT_PIXELS[0]);
+        let peak = |d: f64| {
+            let light = [1.0, 236.0 / 255.0, 200.0 / 255.0].map(|c| c * GlowStyle::NIGHT.gain(&look) * twin::clear(d, haze) * twin::far_fade(0.5, least));
+            let p = twin::pixel(light, 0.0, least);
+            p[0].max(p[1]).max(p[2])
+        };
+        eprintln!("a far light's middle: {:.2} at 5 km, {:.2} at 12 km; the threshold {:.2} over {:.2}", peak(5000.0), peak(12_000.0), bloom.threshold, bloom.knee);
+        assert!(peak(5000.0) > bloom.threshold + bloom.knee);
+        assert!(peak(12_000.0) > bloom.threshold);
     }
 
     /// One warm white light seen from straight above on a plain map: its middle burns white (at
@@ -612,8 +747,10 @@ mod tests {
     }
 
     /// A flashing light: on when its share of the period is on at the local clock, gone a half
-    /// period later; and while it may flash, the map animates (the frame loop keeps going), but
-    /// not by day for night lights, nor for steady ones.
+    /// period later; and while it may flash, the map asks for a frame at its next edge (the frame
+    /// loop sleeps in between), but not by day for night lights, nor for steady ones. (This
+    /// pinned `animating` while a light flashed, a frame at every vsync; it pins the next frame's
+    /// time now: S3 of b2's review.)
     #[test]
     fn a_flashing_light_blinks_by_the_clock_and_keeps_the_map_animating() {
         let Some(gpu) = gpu() else { return };
@@ -631,24 +768,26 @@ mod tests {
             let init = renderer.init(&gpu);
             renderer.add_layer(Box::new(Lights::new(&init, ARLANDA, vec![([ARLANDA[0], ARLANDA[1], 0.0], light)], None)));
             let image: Image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
-            (image.pixel(60, 50), image.pixel(2, 2), renderer.animating())
+            (image.pixel(60, 50), image.pixel(2, 2), renderer.next_frame_ms(now), renderer.animating())
         };
         // the night's clock at a whole second, a quarter in, and three quarters in
         let whole = (NIGHT / 1000.0).floor() * 1000.0;
-        let (on, background, animating) = shot(whole + 250.0, true);
+        let (on, background, next, animating) = shot(whole + 250.0, true);
         assert!(on[0] >= 250 && on[0] > background[0] + 100, "{on:?} on {background:?}");
-        assert!(animating);
-        let (off, background, animating) = shot(whole + 750.0, true);
+        let near = |next: Option<f64>, want: f64| next.is_some_and(|t| (t - want).abs() < 1e-3);
+        assert!(near(next, whole + 501.0), "a frame as it goes off: {next:?}");
+        assert!(!animating, "not every frame");
+        let (off, background, next, _) = shot(whole + 750.0, true);
         assert_eq!(off, background);
-        assert!(animating, "it flashes again soon");
+        assert!(near(next, whole + 1001.0), "a frame as it comes on again: {next:?}");
         // steady: lit, nothing to animate
-        let (steady, _, animating) = shot(whole + 750.0, false);
+        let (steady, _, next, _) = shot(whole + 750.0, false);
         assert!(steady[0] >= 250);
-        assert!(!animating);
+        assert_eq!(next, None);
         // a night light by day: off, nothing to animate
-        let (day, background, animating) = shot(NOON, true);
+        let (day, background, next, _) = shot(NOON, true);
         assert_eq!(day, background);
-        assert!(!animating);
+        assert_eq!(next, None);
     }
 
     /// A depth-writing grey solid in an [`Anchor`]'s frame (a floor as the 3D terrain is, a wall
@@ -722,7 +861,7 @@ fn fs() -> @location(0) vec4<f32> {
     }
 
     /// `[lon, lat]` `east` and `north` metres from `at`.
-    fn offset(at: [f64; 2], east: f64, north: f64) -> [f64; 2] {
+    pub(crate) fn offset(at: [f64; 2], east: f64, north: f64) -> [f64; 2] {
         [at[0] + east / (111_320.0 * at[1].to_radians().cos()), at[1] + north / 110_540.0]
     }
 
@@ -806,6 +945,139 @@ fn fs() -> @location(0) vec4<f32> {
         }
     }
 
+    /// Lights away from their anchor land where the CPU projects them: 150 m north, east and
+    /// south-west of it, seen from above and at 60° (and turned 30°), each glow's middle (by its
+    /// light) within 1.5 px of `world_to_pixels(project_position(..))`. Seen without a turn, each
+    /// glow along its row is its twin's at the radius its own depth gives (pixels a metre measured
+    /// at the light: a metre east of it, at its depth): far lights smaller, near ones larger.
+    #[test]
+    fn lights_off_the_anchor_land_where_the_cpu_puts_them_and_size_by_their_depth() {
+        let Some(gpu) = gpu() else { return };
+        let size = [360.0, 300.0];
+        let colour = [255, 236, 200];
+        let light = Instance::new([0.0; 3], colour, 10.0, 1.0).pixels(2.5, 60.0);
+        let places = [(0.0, 150.0), (150.0, 0.0), (-106.0, -106.0)].map(|(e, n)| {
+            let [lon, lat] = offset(ARLANDA, e, n);
+            [lon, lat, 2.0]
+        });
+        for (pitch, bearing) in [(0.0, 0.0), (60.0, 0.0), (60.0, 30.0)] {
+            let scene = SceneInput::new(view(ARLANDA, 14.5, pitch, bearing), size, 1.0, Basemap::Dark);
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            let init = renderer.init(&gpu);
+            let lights = places.iter().map(|&p| (p, light)).collect();
+            renderer.add_layer(Box::new(Lights::new(&init, ARLANDA, lights, Some(plain(0.0)))));
+            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            image.save_png(&shots_dir().join(format!("b2-glow-places-{pitch}-{bearing}.png"))).expect("png");
+            let vp = &renderer.view().viewport;
+            let screen = |[lon, lat, h]: [f64; 3]| {
+                let [x, y, _] = vp.world_to_pixels(vp.project_position([lon, lat, h]));
+                [x, y]
+            };
+            for place in places {
+                let [x, y] = screen(place);
+                // a metre east of it at its depth (east is across the screen without a turn)
+                let [xe, ye] = screen([place[0] + 1.0 / (111_320.0 * place[1].to_radians().cos()), place[1], place[2]]);
+                let pixels_a_metre = (xe - x).hypot(ye - y);
+                let radius = twin::radius(10.0, pixels_a_metre, [2.5, 60.0]);
+                eprintln!("pitch {pitch} bearing {bearing}: {place:?} at ({x:.2}, {y:.2}), {pixels_a_metre:.3} px a metre");
+                let background = image.pixel((x - radius - 4.0) as u32, y as u32);
+                let reach = (radius + 2.0) as i64;
+                let (mut sum, mut mx, mut my) = (0.0, 0.0, 0.0);
+                for py in (y as i64 - reach)..=(y as i64 + reach) {
+                    for px in (x as i64 - reach)..=(x as i64 + reach) {
+                        let added = (f64::from(image.pixel(px as u32, py as u32)[0]) - f64::from(background[0])).max(0.0);
+                        sum += added;
+                        mx += added * (px as f64 + 0.5);
+                        my += added * (py as f64 + 0.5);
+                    }
+                }
+                let (gx, gy) = (mx / sum, my / sum);
+                eprintln!("pitch {pitch} bearing {bearing}: light at ({x:.2}, {y:.2}), glow at ({gx:.2}, {gy:.2}), radius {radius:.2} px");
+                assert!((gx - x).abs() < 1.5 && (gy - y).abs() < 1.5, "pitch {pitch} bearing {bearing}: ({gx}, {gy}) against ({x}, {y})");
+                if bearing != 0.0 {
+                    continue;
+                }
+                // along its row: its twin's at its radius, nothing past it
+                let light = colour.map(|c| f64::from(c) / 255.0);
+                let row = y.floor() as u32;
+                let mut worst = 0.0f64;
+                for px in (x - radius - 4.0) as u32..=(x + radius + 4.0) as u32 {
+                    let r = (f64::from(px) + 0.5 - x).hypot(f64::from(row) + 0.5 - y);
+                    let got = image.pixel(px, row);
+                    if r >= radius + 1.5 {
+                        assert_eq!(got, background, "pitch {pitch}: ({px}, {row}) {r:.1} px out of {radius:.1}");
+                    } else if r <= radius - 1.5 {
+                        let want = twin::pixel(light, r, radius);
+                        for c in 0..3 {
+                            worst = worst.max((f64::from(got[c]) - (f64::from(background[c]) + 255.0 * want[c]).min(255.0)).abs());
+                        }
+                    }
+                }
+                assert!(worst <= 6.0, "pitch {pitch}: worst {worst} levels at radius {radius}");
+            }
+        }
+    }
+
+    /// A far light behind a wall stays hidden: seen from about 3 km at 70°, a light (3 m, held at
+    /// its least size, 5 px: some 17 m on the ground there) 30 m behind a 15 m wall draws nothing
+    /// over the wall's face (the old pull, all corners by its radius in metres over the grazing
+    /// angle's sine, about 50 m, drew its glow over it), while the same light with no wall in front
+    /// glows.
+    #[test]
+    fn a_far_light_behind_a_wall_stays_hidden() {
+        let Some(gpu) = gpu() else { return };
+        // (the camera 1.5 heights of the canvas from the middle: 600 px at 0.29 px a metre)
+        let v = view(ARLANDA, 13.5, 70.0, 0.0);
+        let size = [400.0, 600.0];
+        let scene = SceneInput::new(v, size, 1.0, Basemap::Dark);
+        let anchor = Anchor::at(ARLANDA);
+        let at = |east: f64, north: f64, h: f64| anchor.local(offset(ARLANDA, east, north), h);
+        // the floor, 3 km square; the wall 100 m wide and 15 m tall across the middle
+        let (a, b, c, d) = (at(-1500.0, -1500.0, 0.0), at(1500.0, -1500.0, 0.0), at(1500.0, 1500.0, 0.0), at(-1500.0, 1500.0, 0.0));
+        let (e, f, g, h) = (at(-50.0, 0.0, 0.0), at(50.0, 0.0, 0.0), at(50.0, 0.0, 15.0), at(-50.0, 0.0, 15.0));
+        let triangles = [a, b, c, a, c, d, e, f, g, e, g, h];
+        let hidden = { let [lon, lat] = offset(ARLANDA, 0.0, 30.0); [lon, lat, 1.0] };
+        let open = { let [lon, lat] = offset(ARLANDA, 200.0, 30.0); [lon, lat, 1.0] };
+        let light = Instance::new([0.0; 3], [255, 236, 200], 3.0, 1.0);
+        let shot = |lights: Vec<([f64; 3], Instance)>| {
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            let init = renderer.init(&gpu);
+            let solid = Solid::new(&init, anchor, &triangles);
+            let lights = Lights::new(&init, ARLANDA, lights, Some(plain(0.0)));
+            renderer.add_layer(Box::new(solid));
+            renderer.add_layer(Box::new(lights));
+            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            let vp = renderer.view().viewport.clone();
+            (image, vp)
+        };
+        let (bare, vp) = shot(Vec::new());
+        let (lit, _) = shot(vec![(hidden, light), (open, light)]);
+        lit.save_png(&shots_dir().join("b2-glow-far-wall.png")).expect("png");
+        let screen = |[lon, lat, h]: [f64; 3]| {
+            let [x, y, _] = vp.world_to_pixels(vp.project_position([lon, lat, h]));
+            [x, y]
+        };
+        let [x, y] = screen(hidden);
+        let [lon, lat] = offset(ARLANDA, 0.0, 0.0);
+        let top = screen([lon, lat, 15.0])[1];
+        let base = screen([lon, lat, 0.0])[1];
+        eprintln!("the light at ({x:.1}, {y:.1}); the wall from {top:.1} to {base:.1} px down");
+        assert!(top < y - 0.5 && base > y + 2.0, "the light is behind the wall's face");
+        let distance = rustradar_scene::camera::camera_distance_m(v.zoom, v.latitude, size[1]);
+        eprintln!("seen from {distance:.0} m");
+        assert!((2500.0..3500.0).contains(&distance), "{distance}");
+        // the wall's face round the light, as with no light at all
+        for py in (top.ceil() as u32 + 1)..(base.floor() as u32) {
+            for px in (x as u32 - 6)..=(x as u32 + 6) {
+                assert_eq!(lit.pixel(px, py), bare.pixel(px, py), "({px}, {py}) on the wall");
+            }
+        }
+        // the open one glows
+        let [ox, oy] = screen(open);
+        let core = lit.pixel(ox as u32, oy as u32);
+        assert!(core[..3].iter().all(|&c| c >= 200), "{core:?}");
+    }
+
     /// The debug view: a field of lights over Arlanda at night on the realistic map (V4, the
     /// committed fixtures, with the bloom), in rows of colours and sizes, some flashing, some up on
     /// 20 m masts; saved to `target/shots/b2-glow-arlanda-night.png` to look at. Lights in the field
@@ -849,7 +1121,8 @@ fn fs() -> @location(0) vec4<f32> {
         renderer.add_layer(Box::new(Lights::new(&init, [v.longitude, v.latitude], lights, None)));
         let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
         image.save_png(&shots_dir().join("b2-glow-arlanda-night.png")).expect("png");
-        assert!(renderer.animating());
+        let next = renderer.next_frame_ms(NIGHT).expect("a light flashes");
+        assert!(next > NIGHT && next <= NIGHT + 1001.0, "{next}");
         let bright = image.rgba.chunks_exact(4).filter(|p| p[0].max(p[1]).max(p[2]) > 200).count();
         eprintln!("{count} lights, {bright} bright pixels");
         assert!(bright > count, "{bright}");

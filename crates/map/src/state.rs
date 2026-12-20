@@ -2,7 +2,12 @@
 //! primitive, depth and stencil states.
 //!
 //! Every pipeline blends with [`BLEND`] (deck's default: colour `SrcAlpha, OneMinusSrcAlpha`, alpha
-//! `One, OneMinusSrcAlpha`); a layer's opacity multiplies fragment alpha in its shader. Depth
+//! `One, OneMinusSrcAlpha`); a layer's opacity multiplies fragment alpha in its shader. The
+//! overlays (texts, icons, the markers' discs) blend their colour the same way but take their alpha
+//! out of the map target's ([`OVERLAY_BLEND`]): the map target's alpha is the bloom's mask
+//! ([`crate::bloom`]), 1 wherever the map is and less under what is drawn over it as a sign, so
+//! labels do not bloom. Nothing else reads the map target's alpha (the composite and the
+//! tilt-shift write 1). Depth
 //! compare is `LessEqual` unless stated. There is no polygon offset anywhere: order is the draw
 //! order, and ground layers write no depth (doc 02 §14.3.10).
 //!
@@ -31,6 +36,19 @@ pub const BLEND: wgpu::BlendState = wgpu::BlendState {
     },
     alpha: wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
+
+/// The overlays' blending (texts, icons, the markers' discs): colour as [`BLEND`]; alpha `Zero,
+/// OneMinusSrcAlpha`, so the map target's alpha falls to `1 − coverage` under them, and the bloom,
+/// which counts each texel's light by its alpha, leaves them crisp. What is drawn over them with
+/// [`BLEND`] brings the alpha back (`a + dst · (1 − a)`).
+pub const OVERLAY_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: BLEND.color,
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
         operation: wgpu::BlendOperation::Add,
     },
@@ -135,6 +153,11 @@ impl DrawState {
 /// The colour target of every map pipeline: `format` with [`BLEND`].
 pub fn color_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState { format, blend: Some(BLEND), write_mask: wgpu::ColorWrites::ALL }
+}
+
+/// The colour target of the overlays' pipelines: `format` with [`OVERLAY_BLEND`].
+pub fn overlay_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState { format, blend: Some(OVERLAY_BLEND), write_mask: wgpu::ColorWrites::ALL }
 }
 
 #[cfg(test)]

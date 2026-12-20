@@ -36,7 +36,7 @@ use glam::Vec3;
 use rustradar_scene::text::{FontSettings, GlyphAtlas, LaidGlyph, LaidText};
 
 use super::icon::focal_w;
-use super::{Desc, build};
+use super::{Desc, build_overlay};
 use crate::frame::ViewFrame;
 use crate::gpu::Gpu;
 use crate::layers::Init;
@@ -582,7 +582,7 @@ impl TextPipeline {
             entries: &[uniform_entry(3, size_of::<BackgroundUniform>())],
         });
         let module = shaders::module(device, label, SHADER);
-        let glyphs = build(
+        let glyphs = build_overlay(
             init,
             &Desc {
                 label,
@@ -595,7 +595,7 @@ impl TextPipeline {
                 groups: &[&glyph_layout],
             },
         );
-        let backgrounds = build(
+        let backgrounds = build_overlay(
             init,
             &Desc {
                 label,

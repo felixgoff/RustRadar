@@ -47,7 +47,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec4, Vec3};
 
-use super::{Desc, build};
+use super::{Desc, build_overlay};
 use crate::frame::ViewFrame;
 use crate::layers::Init;
 use crate::shaders;
@@ -358,7 +358,7 @@ impl IconPipeline {
             ],
         });
         let module = shaders::module(device, label, SHADER);
-        let pipeline = build(
+        let pipeline = build_overlay(
             init,
             &Desc {
                 label,

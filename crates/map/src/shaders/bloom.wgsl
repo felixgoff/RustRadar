@@ -5,7 +5,9 @@
 //
 // 1. `fs_bright`: each texel of the half-size first level is the mean of the four map texels it
 //    covers, each counted by how far its brightest channel is over the threshold (a smooth knee),
-//    so a light of a single pixel blooms as well as a big one.
+//    so a light of a single pixel blooms as well as a big one; and by its alpha, the bloom's mask
+//    (the overlays drawn over the map, labels and icons, take their coverage out of it), so text
+//    does not bloom.
 // 2. `fs_down`: each smaller level, half the size of the one before, is a box of 4 bilinear taps
 //    of it (a 4×4 texel footprint), times `strength` (2: each level holds twice the light of the
 //    one before, so the faint wide glow of a small light keeps its levels).
@@ -78,7 +80,10 @@ fn fs_bright(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     var sum = vec3<f32>(0.0);
     for (var i = 0; i < 4; i = i + 1) {
         let p = min(at + vec2<i32>(i & 1, i >> 1u), size - vec2<i32>(1));
-        sum = sum + bright(textureLoad(source, p, 0).rgb);
+        // (counted by the texel's alpha, the bloom's mask: 1 on the map, less under its labels,
+        // icons and markers, which stay crisp: `state::OVERLAY_BLEND`)
+        let texel = textureLoad(source, p, 0);
+        sum = sum + bright(texel.rgb) * texel.a;
     }
     return vec4<f32>(sum * (0.25 * HEADROOM), 1.0);
 }

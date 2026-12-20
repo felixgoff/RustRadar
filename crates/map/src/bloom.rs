@@ -5,6 +5,20 @@
 //! scene does), and only as the light falls: by day it is off and costs nothing ([`bloom_look`]).
 //! `shaders/bloom.wgsl` says what each pass does.
 //!
+//! - **What blooms**: the map's light over the threshold, counted by the map target's alpha, the
+//!   bloom's mask: 1 wherever the map is drawn, less under the overlays (labels, icons, the
+//!   markers' discs blend with [`crate::state::OVERLAY_BLEND`], which takes their coverage out of
+//!   it), so text stays crisp at night while lamps and lit windows bloom.
+//! - **Off by day, on purpose**: the critique's F5 asked for a threshold of `mix(0.75, 0.29,
+//!   night)`, a faint bloom by day too. It is off by day instead: a day picture has nothing as
+//!   bright as a lamp against the dark that is worth the five passes, and day shots stay byte for
+//!   byte what they were.
+//! - **Its reach is in map texels**: the levels are fractions of the map target, which is
+//!   `map_scale` texels to the CSS pixel (at most 1.5 on the realistic map), so on a sharp screen
+//!   the glow reaches two thirds as far in CSS pixels as at a scale of 1. Accepted: spreading the
+//!   tent's taps by the scale would leave gaps between them, and the difference is that of the
+//!   screen's own sharpness.
+//!
 //! The passes: a bright pass into a half-size level, three more levels each half the one before,
 //! then from the smallest up each added onto the one above it with a tent filter, and the map with
 //! the first level screened over it onto the surface. The levels are 8-bit and hold
@@ -492,6 +506,42 @@ mod tests {
         bloom.draw_final(gpu, &mut encoder, surface.view(), size);
         gpu.queue.submit([encoder.finish()]);
         surface.read(gpu).expect("read back")
+    }
+
+    /// The map target's alpha masks the bloom: white text-like strokes drawn over the map as an
+    /// overlay (alpha 0 under them, as `state::OVERLAY_BLEND` leaves it) spill nothing round them,
+    /// while a dot on the map (alpha 1) blooms, even a single pixel of it.
+    #[test]
+    fn masked_strokes_do_not_bloom_and_a_one_pixel_light_does() {
+        let Some(gpu) = gpu() else { return };
+        let size = [160u32, 120u32];
+        let ground = [12u8, 16, 26, 255];
+        let mut pixels = vec![ground; (size[0] * size[1]) as usize];
+        // "text": three 1-px white strokes and a 2-px one, masked, round (40, 60)
+        for y in 50..70 {
+            for x in [30u32, 34, 38, 39] {
+                pixels[(y * size[0] + x) as usize] = [255, 255, 255, 0];
+            }
+        }
+        for x in 30..50 {
+            pixels[(60 * size[0] + x) as usize] = [255, 255, 255, 0];
+        }
+        // a single-pixel light on the map at (110, 60)
+        pixels[(60 * size[0] + 110) as usize] = [255, 240, 210, 255];
+        let image = bloomed(&gpu, size, &pixels, bloom_look(1.0, 0.0));
+        // round the strokes: the ground, untouched
+        for y in 44..76 {
+            for x in 24..56 {
+                let want = pixels[(y * size[0] + x) as usize];
+                let p = image.pixel(x, y);
+                assert!((0..3).all(|c| p[c] == want[c]), "({x}, {y}) {p:?} against {want:?}");
+            }
+        }
+        // round the one-pixel light: a glow
+        let luma = |p: [u8; 4]| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
+        let ring: Vec<f64> = [2u32, 4, 8].iter().map(|&d| luma(image.pixel(110 + d, 60)) - luma(ground)).collect();
+        eprintln!("bloom round a one-pixel light, 2, 4 and 8 px out: {ring:?}");
+        assert!(ring[0] > 5.0 && ring[1] > 1.0, "{ring:?}");
     }
 
     /// A bright dot on a dark night ground blooms: the dot stays white, a glow falls away round it

@@ -228,9 +228,9 @@ fn rl_sky(rl: RlVary, dir: vec3<f32>) -> vec3<f32> {
 }
 
 // all the light a surface facing `n` gets from the sky: grey, as Streets GL has it (a little less
-// facing down); at night a navy blue
+// facing down); at night and through the blue hour a navy blue
 fn rl_irradiance(rl: RlVary, n: vec3<f32>) -> vec3<f32> {
-    let tint = mix(vec3<f32>(1.0), RL_NIGHT_TINT, rlight.night);
+    let tint = mix(vec3<f32>(1.0), RL_NIGHT_TINT, max(rlight.night, rlight.twilight));
     return vec3<f32>(rlight.ambient * rl_day_here(rl)) * mix(0.6, 1.0, clamp(0.5 + 0.5 * n.z, 0.0, 1.0)) * tint;
 }
 

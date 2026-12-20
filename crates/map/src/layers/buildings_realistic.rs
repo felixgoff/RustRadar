@@ -605,9 +605,12 @@ mod tests {
         let lit_warmth = brightest.iter().map(|p| p.1).sum::<f64>() / brightest.len() as f64;
         eprintln!("the brightest quarter: luma {lit_walls:.1} (r − b {lit_warmth:.1})");
         assert!(covered * 3 > pixels, "{covered} of {pixels}");
-        assert!(warmth > cold + 8.0, "warm: {warmth} against the ground's {cold}");
+        // Deliberately looser means than when every wall glowed one flat beige: now each building
+        // lights 15 to 70 % of its windows, some in cool white, and big low boxes stay dark, while
+        // the paved streets between them take the town's light. The brightest quarter stays strict.
+        assert!(warmth > cold + 5.0, "warm: {warmth} against the ground's {cold}");
         assert!(lit_warmth > 10.0 && lit_warmth > cold + 15.0, "warm: {lit_warmth} against the ground's {cold}");
-        assert!(walls > under + 15.0 && walls > open + 15.0, "{walls} against {under} and {open}");
+        assert!(walls > under + 12.0 && walls > open + 12.0, "{walls} against {under} and {open}");
         assert!(lit_walls > under + 40.0 && lit_walls > open + 40.0, "{lit_walls} against {under} and {open}");
     }
 

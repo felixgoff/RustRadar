@@ -398,6 +398,8 @@ pub struct MapRenderer {
     /// drawn the scene as the app handed it, to stand it on that ground again when it changes.
     ground: layers::terrain::ground::Ground,
     handed: Option<SceneInput>,
+    /// This frame's realistic light, made by `prepare` (`PrepareCx::look`).
+    look: crate::look::Look,
 }
 
 impl MapRenderer {
@@ -416,6 +418,7 @@ impl MapRenderer {
             textures,
             camera: scene.view,
             camera_size: scene.size,
+            look: crate::look::Look::default(),
             view: scene_view.clone(),
             scene_view,
             scene,
@@ -637,6 +640,8 @@ impl MapRenderer {
         self.frames.clear();
         // (a fresh copy each frame: nothing is taken from the stored one)
         let mut budget = self.upload_budget;
+        let frame_look = crate::look::frame_look(&self.scene.sky, &self.view.view, self.view.size, local_now_ms);
+        self.look = frame_look;
         let mut cx = PrepareCx {
             gpu,
             scene: &self.scene,
@@ -646,6 +651,7 @@ impl MapRenderer {
             tiles: &self.tiles,
             budget: &mut budget,
             textures: &mut self.textures,
+            look: frame_look,
         };
         // while the 3D terrain is drawn, what the cover layers draw differently puts its covers out
         // of date
@@ -676,7 +682,7 @@ impl MapRenderer {
     /// [`cover::COVERS_PER_FRAME`] drawn (the cover layers in order, each pass with the cover's
     /// globals and the map pass's stencil reference), submitted now.
     fn draw_covers(&mut self, gpu: &Gpu, changed: &[TileIndex], areas: &[cover::DrawnArea]) {
-        let look = cover::cover_look(&self.scene, &self.view, !self.textures.ready);
+        let look = cover::cover_look(&self.scene, &self.view, &self.look, !self.textures.ready);
         let Some(covers) = self.layers.iter_mut().find_map(|l| l.covers()) else { return };
         covers.set_look(look);
         covers.invalidate(changed);

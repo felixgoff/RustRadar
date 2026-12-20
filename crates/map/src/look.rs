@@ -242,7 +242,7 @@ impl LightUniform {
     /// This frame's light ([`frame_look`] for the frame's camera and the local clock), written; the
     /// look is returned for what the layer works out on the CPU.
     pub fn prepare(&self, cx: &PrepareCx<'_>) -> Look {
-        let look = frame_look(&cx.scene.sky, &cx.view.view, cx.view.size, cx.local_now_ms);
+        let look = cx.look;
         let light = RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]));
         cx.gpu.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&light));
         look
@@ -361,11 +361,11 @@ pub mod twin {
     pub const NIGHT_TINT: DVec3 = DVec3::new(0.5, 0.8, 1.6);
     /// `RL_SKY_LIGHT`: `scene::look`'s clear day's sky light, what the rough reflection of the sky
     /// is worth by day; at night it dims with the sky's own light.
-    pub const SKY_LIGHT: f64 = 0.26;
+    pub use rustradar_scene::look::SKY_LIGHT;
 
     /// `rl_irradiance`.
     pub fn irradiance(look: &Look, rl: &Vary, n: DVec3) -> DVec3 {
-        let tint = DVec3::ONE.lerp(NIGHT_TINT, look.night);
+        let tint = DVec3::ONE.lerp(NIGHT_TINT, look.night.max(look.twilight));
         DVec3::splat(look.ambient * day_here(look, rl)) * mix(0.6, 1.0, (0.5 + 0.5 * n.z).clamp(0.0, 1.0)) * tint
     }
 
@@ -429,7 +429,7 @@ pub mod twin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipelines::fill::tests::wgsl_members;
+    use crate::pipelines::fill::tests::{wgsl_const, wgsl_members};
     use crate::shaders;
 
     /// 2026-06-21 10:00 UTC: noon in Stockholm at midsummer (the reference pictures' clock).
@@ -437,6 +437,14 @@ mod tests {
 
     fn view(lat: f64, lon: f64, zoom: f64, pitch: f64) -> ViewState {
         ViewState { latitude: lat, longitude: lon, zoom, pitch, bearing: 0.0, position: None }
+    }
+
+    /// The shaders' constants that the CPU twin mirrors are the twin's (checked without a GPU).
+    #[test]
+    fn the_light_s_constants_are_the_twin_s() {
+        assert_eq!(wgsl_const(shaders::RLIGHT, "RL_NIGHT_TINT"), twin::NIGHT_TINT.to_array());
+        assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SKY_LIGHT"), [twin::SKY_LIGHT]);
+        assert_eq!(wgsl_const(shaders::RLIGHT, "RL_AERIAL_GREY"), [twin::AERIAL_GREY]);
     }
 
     /// doc 04 §4.1: the block's members at their std140 offsets (`globe` 160, `cover` 164, `eye`

@@ -17,7 +17,7 @@
 //!   `project_normal` turns them by `project_get_orientation_matrix(geometry.position)` on the
 //!   globe, but SimpleMeshLayer calls it before `geometry.position` is set, while it still holds
 //!   its initial `(0, 0, 1, 0)`, whose orientation matrix is the identity. The rig is the scene's
-//!   one rig (`SceneInput::lights`, [`PrepareCx::set_lights`]), as deck's LightingEffect lights
+//!   one rig (`SceneInput::lights`, never dimmed by the realistic night), as deck's LightingEffect lights
 //!   every layer; its key light is aimed only over buildings on the flat map (`buildings && flat`,
 //!   G:2724), so wherever the earth is drawn it has its usual direction, [`LightRig::new`]'s
 //!   (but for the frames between a refresh on the flat map and the next one after the camera
@@ -236,7 +236,9 @@ impl Layer for Earth {
             return;
         }
         // the scene's rig, unaimed wherever the globe is drawn (module notes)
-        cx.set_lights(&self.pipeline);
+        // (the scene's rig as it is: the sphere stands for the whole Earth, not for the night of
+        // the view's centre)
+        self.pipeline.set_lights(&cx.gpu.queue, cx.lights(), cx.view);
         self.instances.write(&cx.gpu.device, &cx.gpu.queue, &[earth_instance(cx.view, cx.scene.basemap)]);
     }
 

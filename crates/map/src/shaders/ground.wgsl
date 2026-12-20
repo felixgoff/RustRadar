@@ -36,6 +36,13 @@ const FIELD: u32 = 17u;
 const ICE: u32 = 14u;
 const UP: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
 const LUM: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
+// At night (the port's own): what is paved takes a little of the towns' light besides the sky's,
+// so roads and aprons read a few levels over the grass (`layers::ground::twin::PAVED_NIGHT_LIGHT`);
+// water mirrors the night's hazy horizon, more at a glancing angle, so it stays apart from the land
+const PAVED_NIGHT_LIGHT: vec3<f32> = vec3<f32>(0.026, 0.026, 0.029);
+// (as if it were at least this pale: dark asphalt too catches the towns' light)
+const PAVED_NIGHT_FLOOR: f32 = 0.14;
+const WATER_NIGHT_MIRROR: f32 = 4.0;
 
 // `layers::ground::GroundUniform`.
 struct Ground {
@@ -495,6 +502,13 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         n = normalize(mix(n, UP, wet * 0.6));
     }
     var lit = rl_shade(rl, albedo, n, v, rough, 0.0, 1.0, rl_sun_visible(rl), glint);
+    if (layer < 0.0) {
+        let glance = 0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+        // (less in the blue hour, whose haze is bright: the water a deep blue, not a pale sheet)
+        lit += rlight.haze_color * glance * WATER_NIGHT_MIRROR * rlight.night * (1.0 - 0.75 * rlight.twilight);
+    } else {
+        lit += max(albedo, vec3<f32>(PAVED_NIGHT_FLOOR)) * PAVED_NIGHT_LIGHT * (more.x * rlight.night);
+    }
     // from far over the globe, its towns' lights where the sun has set (NASA's Black Marble); not
     // on lines
     if (!line && rlight.globe > 0.0) {

@@ -1467,6 +1467,7 @@ mod tests {
                 tiles: cx.tiles,
                 budget: &mut *cx.budget,
                 textures: &mut *cx.textures,
+                look: cx.look,
             };
             self.0.borrow_mut().prepare(&mut inner);
         }

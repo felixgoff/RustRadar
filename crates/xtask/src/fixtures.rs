@@ -302,13 +302,15 @@ pub const CLOSE_UP_VIEWS: [View; 2] = [
 
 /// The realistic map at night (before-and-after shots of its lights, at the shot's size; not in
 /// [`COVERS`]: `--night` fetches them into a folder of their own, [`night_plan`]):
-/// Arlanda's apron and terminal 5 close in, San Francisco's terminals and its field close in, and
-/// San Francisco tilted to the realistic map's limit, its sky over the bay.
-pub const NIGHT_VIEWS: [View; 4] = [
+/// Arlanda's apron and terminal 5 close in, San Francisco's terminals and its field close in,
+/// San Francisco tilted to the realistic map's limit, its sky over the bay, and Stockholm's city
+/// (V5's place, whose committed tiles are for its reference size, not the shot's).
+pub const NIGHT_VIEWS: [View; 5] = [
     View::at("Arlanda apron", 59.6505, 17.9290, 16.0, 65.0, 330.0),
     View::at("SFO terminals", 37.6150, -122.3870, 16.0, 65.0, 60.0),
     View::at("SFO field", 37.6213, -122.3790, 16.0, 65.0, 300.0),
     View::at("SFO bay", 37.6150, -122.3870, 15.0, 75.0, 330.0),
+    View::at("Stockholm city", 59.3293, 18.0686, 15.5, 60.0, 20.0),
 ];
 
 /// The Alps from above (R12's hillshade on the three basemaps): the Pennine Alps round the
@@ -380,9 +382,11 @@ impl Cover {
     /// The realistic map close in, with the app's own sources.
     pub const REALISTIC: Cover =
         Cover { map: true, ground: true, trees: true, rails: true, land_cover: true, close_up: true, ..NOTHING };
-    /// The realistic map at night: its ground, trees, hillshade, tracks and land cover, without the close-up
-    /// data (canopy heights and Overture's buildings).
-    pub const NIGHT: Cover = Cover { map: true, ground: true, trees: true, hillshade: true, rails: true, land_cover: true, ..NOTHING };
+    /// The realistic map at night: its ground, trees, hillshade, tracks and land cover, and for
+    /// every tree tile the trees ask round the centre their land cover and canopy heights
+    /// ([`night_plan`], [`night_canopy`]; Overture's buildings aside).
+    pub const NIGHT: Cover =
+        Cover { map: true, ground: true, trees: true, hillshade: true, rails: true, land_cover: true, close_up: true, ..NOTHING };
     /// Relief from above on the three basemaps (the hillshade over each one's ground).
     pub const RELIEF: Cover = Cover { map: true, imagery: true, hillshade: true, ..NOTHING };
     /// Relief close in on the three maps.
@@ -588,9 +592,17 @@ pub fn night_plan() -> BTreeMap<&'static str, BTreeSet<Zxy>> {
             for (source, tiles) in view_tiles(view, size, Cover::NIGHT) {
                 plan.entry(source).or_default().extend(tiles);
             }
+            // the land cover under every tree tile (the trees read it with the canopy heights)
+            land_cover(&mut plan, tree_tiles(view, size[1]));
         }
     }
     plan
+}
+
+/// The tree tiles whose canopy heights the night views read: every one the trees ask round
+/// each view's centre at the shot's size.
+pub fn night_canopy() -> BTreeSet<Zxy> {
+    NIGHT_VIEWS.iter().flat_map(|view| SHOT_SIZE.iter().flat_map(move |size| tree_tiles(view, size[1]))).map(zxy).collect()
 }
 
 /// `--night`: the night views' tiles ([`night_plan`]) a folder at `out` lacks, from the committed
@@ -611,6 +623,12 @@ pub fn download_night(out: &Path) -> Result<(), String> {
         found.worldcover_id = Some(register_world_cover(&tiles_staging)?);
     }
     let nothing = fetch_all(&jobs(&missing, &found, &tiles_staging)?, &staging)?;
+    // the canopy heights' recorded ranges, beside the tiles (`trees::fixture_canopy_dir`)
+    for (key, tiles) in canopy_files(&night_canopy()) {
+        if !canopy_held(out, &key, &tiles) {
+            record_canopy(&key, &tiles, &staging)?;
+        }
+    }
     let tilejson = fixtures_dir().join(OPENFREEMAP).join("tilejson.json");
     write(&tiles_staging.join(OPENFREEMAP).join("tilejson.json"), &fs::read(&tilejson).map_err(|e| format!("cannot read {}: {e}", tilejson.display()))?)?;
     move_into(&staging, &staging, out)?;
@@ -2540,6 +2558,10 @@ mod tests {
         assert!(COVERS.iter().all(|(views, ..)| views.iter().all(|v| !NIGHT_VIEWS.contains(v))));
         assert_eq!(Cover::NIGHT.sources(), [OPENFREEMAP, STREETS_GL, TERRARIUM, OPENRAILWAYMAP, NMD, WORLDCOVER]);
         assert!(download_night(&data_dir()).is_err(), "never into the committed set");
+        // the trees' land cover and canopy heights round each centre, at zoom 16 close in
+        let trees = tree_tiles(&NIGHT_VIEWS[1], SHOT_SIZE[0][1]);
+        assert!(trees.len() > 9 && trees.iter().all(|t| t.z == 16 && night_canopy().contains(&zxy(*t))));
+        assert!(trees.iter().all(|t| night_plan()[WORLDCOVER].contains(&zxy(*t))));
     }
 
     #[test]

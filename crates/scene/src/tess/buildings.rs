@@ -1024,6 +1024,21 @@ pub fn cast_height(p: &Properties, b: &SglBuilding) -> f64 {
 pub const STYLE_WALL: u8 = 1;
 /// ... a wall with a window to each bay (`rb_bays > 0.5`).
 pub const STYLE_BAYS: u8 = 2;
+/// ... a wall of a building whose windows stay dark at night (the port's own, `building.wgsl`'s
+/// night): a big low box ([`dark_at_night`]).
+pub const STYLE_DARK: u8 = 4;
+
+/// Whether a building with a footprint of `area_m2` and `height` metres is a big low box (a
+/// hangar, a shed, a warehouse, an airport terminal's long plain walls) whose walls carry no
+/// lit windows at night: the map data seldom says what a building is, but its shape does.
+pub fn dark_at_night(area_m2: f64, height: f64) -> bool {
+    (area_m2 > 2000.0 && height < 10.0) || (area_m2 > 6000.0 && height < 25.0)
+}
+
+/// The area of a ring (closed, tile units), square tile units.
+fn footprint_area(ring: &[[f32; 2]]) -> f64 {
+    0.5 * ring.windows(2).map(|e| f64::from(e[0][0]) * f64::from(e[1][1]) - f64::from(e[1][0]) * f64::from(e[0][1])).sum::<f64>().abs()
+}
 
 /// [`RealisticVertex::style`]'s third byte for a roof (`rb_info.z`): its texture fixed to the
 /// world (a flat roof), along its own face (a pitched roof's face, R6), along it in its own mapped
@@ -1131,6 +1146,9 @@ impl RealisticBuilder {
             if height > 0.0 {
                 // whole storeys to the building (Streets GL's way): f32, as the shader worked it out
                 let levels = (height / STOREY_M as f32 + 0.5).floor().max(1.0);
+                // (the outline less its holes)
+                let area = b.rings.iter().enumerate().map(|(i, r)| if i == 0 { footprint_area(r) } else { -footprint_area(r) }).sum::<f64>() * self.metres_per_unit * self.metres_per_unit;
+                let dark = if dark_at_night(area, f64::from(height)) { STYLE_DARK } else { 0 };
                 for ring in b.rings {
                     for edge in ring.windows(2) {
                         let ([u0, v0], [u1, v1]) = (edge[0], edge[1]);
@@ -1143,7 +1161,7 @@ impl RealisticBuilder {
                         let bays = (length / BAY_M as f32 + 0.5).floor();
                         let across = if bays > 0.5 { bays } else { length / BAY_M as f32 };
                         let normal = [dv, du, 0.0];
-                        let style = [facade, roof, ROOF_WORLD, STYLE_WALL | if bays > 0.5 { STYLE_BAYS } else { 0 }];
+                        let style = [facade, roof, ROOF_WORLD, STYLE_WALL | if bays > 0.5 { STYLE_BAYS } else { 0 } | dark];
                         let base = out.vertices.len() as u32;
                         // deck's side of a counter-clockwise ring (`RING_WINDING_ORDER_CW` 0) runs
                         // from the edge's end back to its start (`pos` is the next vertex), so its
@@ -1806,6 +1824,21 @@ mod tests {
     /// height, its texture on the world's (`rl_t`). Each vertex carries the building's RGBA and its
     /// façade and roof.
     #[test]
+    fn big_low_boxes_are_dark_at_night() {
+        // a town house, a block of flats, a tower: lit windows; a shed, a hangar, a terminal: none
+        assert!(!dark_at_night(150.0, 9.0) && !dark_at_night(1500.0, 22.0) && !dark_at_night(9000.0, 60.0));
+        assert!(dark_at_night(2500.0, 8.0) && dark_at_night(12_000.0, 12.0) && dark_at_night(40_000.0, 20.0));
+        // the plain tests' square (some 600 m a side) 20 m high is one, 30 m high is not
+        let square: &[&[(i64, i64)]] = &[&SQUARE];
+        let style = |h: f64| {
+            let tile = mvt_tile("building", &[(&[("render_height", Value::Num(h))], square)]);
+            tessellate_realistic(Z14, &tile, CITY_CLOSE_ZOOM, &|| false).expect("not cancelled").vertices[0].style[3]
+        };
+        assert_eq!((style(20.0), style(30.0)), (STYLE_WALL | STYLE_BAYS | STYLE_DARK, STYLE_WALL | STYLE_BAYS));
+        assert_eq!(footprint_area(&[[0.0, 0.0], [2.0, 0.0], [2.0, 3.0], [0.0, 3.0], [0.0, 0.0]]), 6.0);
+    }
+
+    #[test]
     fn a_realistic_wall_has_whole_bays_and_storeys() {
         // the square of the plain tests, and a sliver 1.5 m wide in the same tile
         let sliver: &[(i64, i64)] = &[(3000, 3000), (3005, 3000), (3005, 3400), (3000, 3400)];
@@ -1826,7 +1859,8 @@ mod tests {
             assert_eq!(wall.iter().map(|v| v.uv).collect::<Vec<_>>(), [[0.0, 0.0], [bays, 0.0], [bays, levels], [0.0, levels]]);
             assert_eq!(wall.iter().map(|v| v.position[2]).collect::<Vec<_>>(), [0.0, 0.0, 20.0, 20.0]);
             let code = 255 - tint[3];
-            assert!(wall.iter().all(|v| v.tint == tint && v.style == [code % FACADES, code / FACADES, ROOF_WORLD, STYLE_WALL | STYLE_BAYS]));
+            // (a square some 600 m a side, 20 m high: a big low box, dark at night)
+            assert!(wall.iter().all(|v| v.tint == tint && v.style == [code % FACADES, code / FACADES, ROOF_WORLD, STYLE_WALL | STYLE_BAYS | STYLE_DARK]));
             // out of the square (its middle at 0.375, 0.375; v south)
             let mid = [(wall[0].position[0] + wall[1].position[0]) / 2.0, (wall[0].position[1] + wall[1].position[1]) / 2.0];
             let n = wall[0].normal;

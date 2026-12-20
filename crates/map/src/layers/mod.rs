@@ -252,6 +252,9 @@ pub struct PrepareCx<'a> {
     /// The realistic map's textures, shared by its layers (doc 04 §5): the stand-ins until a layer
     /// starts them loading (`ground::load_textures`), then the files' once they are all in.
     pub textures: &'a mut RealisticTextures,
+    /// This frame's realistic light (`look::frame_look` for the frame's camera and the local
+    /// clock), worked out once a frame for every layer that reads it.
+    pub look: crate::look::Look,
 }
 
 impl PrepareCx<'_> {
@@ -293,15 +296,17 @@ impl PrepareCx<'_> {
     }
 
     /// The rig this frame's meshes are lit by: the scene's, and on the realistic map dimmed by its
-    /// night ([`LightRig::at_night`]) as the realistic light has it for this frame (the local clock
-    /// and the camera, `look::frame_look`), so the meshes darken with the land, not by a clock of
+    /// night ([`LightRig::at_night`]) as the realistic light has it for this frame ([`Self::look`]:
+    /// the local clock and the camera), so the meshes darken with the land, not by a clock of
     /// their own.
     pub fn mesh_lights(&self) -> LightRig {
         let rig = self.scene.lights;
         if self.scene.basemap != Basemap::Realistic {
             return rig;
         }
-        rig.at_night(crate::look::frame_look(&self.scene.sky, &self.view.view, self.view.size, self.local_now_ms).night)
+        // (from far out the globe shows each place's own day: the night of the view's centre
+        // dims nothing then, the realistic globe's sphere among them)
+        rig.at_night(self.look.night * (1.0 - self.look.globe))
     }
 }
 

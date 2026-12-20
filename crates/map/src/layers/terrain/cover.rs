@@ -97,7 +97,7 @@ use super::mesh::{SurfaceGpu, VERTEX_LAYOUT, style_uniform};
 use crate::frame::{FrameSlot, Globals, MODE_FLAT, ViewFrame, tile_extent};
 use crate::gpu::{DEPTH_FORMAT, Gpu};
 use crate::layers::{DrawCx, Init, PrepareCx, TileIndex, TileSet, ground, hillshade, night, sky};
-use crate::look::{RLight, frame_look, light_origin};
+use crate::look::{RLight, light_origin};
 use crate::pipelines::mesh::LightsUniform;
 use crate::pipelines::{Desc, build};
 use crate::renderer::SceneInput;
@@ -136,15 +136,20 @@ pub struct CoverLook {
     vector_map: Option<bool>,
     /// The night's minute on the dark and satellite maps (its bands are made each minute).
     night: Option<i64>,
-    /// On the realistic map its light's night and blue hour, in sixteenths: the ground's
-    /// covers darken with the evening (the port's own; the light is the local clock's).
-    realistic_night: Option<[i64; 2]>,
+    /// On the realistic map its light's night, in [`NIGHT_STEPS`]ths: the ground's covers darken
+    /// with the evening (the port's own; the light is the local clock's).
+    realistic_night: Option<i64>,
     /// The realistic textures are still loading (the ground draws with stand-ins until then).
     textures_pending: bool,
 }
 
-/// [`CoverLook`] of `scene` seen in `view`, the realistic textures still loading or not.
-pub fn cover_look(scene: &SceneInput, view: &ViewFrame, textures_pending: bool) -> CoverLook {
+/// How finely the realistic night's steps redraw the covers (`CoverLook::realistic_night`): fine
+/// enough that the ground does not visibly jump as the evening falls.
+pub const NIGHT_STEPS: f64 = 48.0;
+
+/// [`CoverLook`] of `scene` seen in `view` under this frame's light `look`, the realistic textures
+/// still loading or not.
+pub fn cover_look(scene: &SceneInput, view: &ViewFrame, look: &crate::look::Look, textures_pending: bool) -> CoverLook {
     let globe = view.is_globe();
     let dark = scene.basemap == Basemap::Dark;
     CoverLook {
@@ -156,10 +161,7 @@ pub fn cover_look(scene: &SceneInput, view: &ViewFrame, textures_pending: bool) 
         land: dark && scene.earth.shown,
         vector_map: (dark && scene.vector_map.shown).then(|| true_aeroways(view.view.zoom, view.view.latitude)),
         night: night::drawn(scene).then(|| (scene.feed_now_ms / 60_000.0).floor() as i64),
-        realistic_night: (scene.basemap == Basemap::Realistic).then(|| {
-            let look = crate::look::frame_look(&scene.sky, &view.view, view.size, scene.local_now_ms);
-            [(look.night * 16.0).round() as i64, (look.twilight * 16.0).round() as i64]
-        }),
+        realistic_night: (scene.basemap == Basemap::Realistic).then(|| (look.night * NIGHT_STEPS).round() as i64),
         textures_pending,
     }
 }
@@ -877,7 +879,7 @@ impl TerrainPipeline {
     pub fn prepare(&self, cx: &PrepareCx<'_>) {
         let queue = &cx.gpu.queue;
         queue.write_buffer(&self.lights, 0, bytemuck::bytes_of(&LightsUniform::new(cx.lights(), cx.view)));
-        let look = frame_look(&cx.scene.sky, &cx.view.view, cx.view.size, cx.local_now_ms);
+        let look = cx.look;
         queue.write_buffer(&self.rlight, 0, bytemuck::bytes_of(&RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]))));
     }
 
@@ -923,6 +925,8 @@ mod tests {
     const V5_SIZE: [f64; 2] = [1100.0, 720.0];
     /// 2026-06-21 10:00 UTC (the reference pictures' summer morning).
     const MIDSUMMER: f64 = 1_782_036_000_000.0;
+    /// 2026-12-20 14:20 UTC: the blue hour over Stockholm, the sun some 4.5° down.
+    const MIDWINTER_DUSK: f64 = 1_797_776_400_000.0;
     const MIB: usize = 1024 * 1024;
 
     fn shots_dir() -> PathBuf {
@@ -1106,6 +1110,9 @@ mod tests {
     #[test]
     fn the_covers_look_changes_with_what_is_draped_everywhere() {
         let view = |v: &ViewState| ViewFrame::new(v, V5_SIZE, 1.0, 0.0);
+        let cover_look = |scene: &SceneInput, view: &ViewFrame, pending: bool| {
+            cover_look(scene, view, &crate::look::frame_look(&scene.sky, &view.view, view.size, scene.local_now_ms), pending)
+        };
         let mut scene = realistic(V5, V5_SIZE, true);
         let look = cover_look(&scene, &view(&V5), false);
         let panned = ViewState { longitude: V5.longitude + 0.01, bearing: 40.0, ..V5 };
@@ -1125,6 +1132,15 @@ mod tests {
         };
         assert_eq!(at(MIDSUMMER), at(MIDSUMMER + 59_000.0));
         assert_ne!(at(MIDSUMMER), at(MIDSUMMER + 60_000.0), "the night's minute");
+        // on the realistic map the evening's night in small steps: by day the same all afternoon,
+        // a step each few minutes as the night falls
+        let realistic_at = |ms: f64| {
+            let mut s = realistic(V5, V5_SIZE, true);
+            s.local_now_ms = ms;
+            cover_look(&s, &view(&V5), false)
+        };
+        assert_eq!(realistic_at(MIDSUMMER), realistic_at(MIDSUMMER + 3_600_000.0));
+        assert_ne!(realistic_at(MIDWINTER_DUSK), realistic_at(MIDWINTER_DUSK + 900_000.0), "the evening");
     }
 
     // ------------------------------------------------------------------ on the GPU

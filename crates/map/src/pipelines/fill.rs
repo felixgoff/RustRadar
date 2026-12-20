@@ -260,6 +260,26 @@ pub(crate) mod tests {
         }
     }
 
+    /// The numbers of WGSL constant `name` in `source` (`const NAME: T = 1.0;` or
+    /// `= vec3<f32>(0.5, 0.8, 1.6);`), in order: so a test can hold a shader's constant against its
+    /// Rust twin without a GPU.
+    pub(crate) fn wgsl_const(source: &str, name: &str) -> Vec<f64> {
+        let line = source
+            .lines()
+            .find(|l| l.trim_start().strip_prefix("const ").and_then(|r| r.strip_prefix(name)).is_some_and(|r| r.starts_with(':')))
+            .unwrap_or_else(|| panic!("no const {name}"));
+        let value = line.split_once('=').expect("a value").1.split(';').next().expect("a value");
+        let value = ["vec2<f32>", "vec3<f32>", "vec4<f32>"].iter().fold(value.to_owned(), |v, t| v.replace(t, ""));
+        value.split(|c: char| !(c.is_ascii_digit() || ".eE+-".contains(c))).filter(|t| !t.is_empty()).map(|t| t.parse().unwrap_or_else(|_| panic!("{name}: {t}"))).collect()
+    }
+
+    #[test]
+    fn wgsl_constants_are_read() {
+        let source = "const A: f32 = 0.25;\n  const AB: vec3<f32> = vec3<f32>(0.5, 1e-3, -2.0); // note\nconst B: u32 = 4u;";
+        assert_eq!(wgsl_const(source, "A"), [0.25]);
+        assert_eq!(wgsl_const(source, "AB"), [0.5, 1e-3, -2.0]);
+    }
+
     #[test]
     fn layouts_match_the_wgsl() {
         assert_eq!(size_of::<Vertex>(), 16);

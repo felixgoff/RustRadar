@@ -98,10 +98,16 @@ const DAY_HORIZON: Rgb = [0.52, 0.6, 0.7];
 const DUSK_HORIZON: Rgb = [0.75, 0.38, 0.16];
 /// A clear night's sky: deep navy overhead, a lighter blue towards the horizon, where the far land
 /// fades into it (dark, so a night scene is lit by its lights, not by a grey haze).
-const NIGHT_ZENITH: Rgb = [0.0004, 0.0013, 0.0075];
-const NIGHT_HORIZON: Rgb = [0.0022, 0.0055, 0.019];
+const NIGHT_ZENITH: Rgb = [0.0004, 0.0016, 0.011];
+const NIGHT_HORIZON: Rgb = [0.0018, 0.0062, 0.028];
 /// The blue hour's sky overhead, the sun a few degrees under the horizon.
 const TWILIGHT_ZENITH: Rgb = [0.006, 0.017, 0.075];
+/// ...and at its horizon once the sun's warmth has gone (the sun 2° or more down): a cool lilac
+/// grey, the haze the far land fades into, so the blue hour is blue down to the ground.
+const TWILIGHT_HORIZON: Rgb = [0.06, 0.068, 0.11];
+/// The towns' light in the night's haze ([`Look::haze_color`]): the far land fades into a faint
+/// blue-grey rather than black (the sky's own glow over the horizon is `layers::sky`'s).
+const NIGHT_HAZE_GLOW: Rgb = [0.0016, 0.0019, 0.0028];
 const OVERCAST_ZENITH: Rgb = [0.5, 0.52, 0.56];
 const OVERCAST_HORIZON: Rgb = [0.62, 0.63, 0.66];
 /// Under cloud at night, the towns' light comes back off it.
@@ -178,7 +184,9 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
     let blue = smooth(-10.0, -4.0, alt_deg) * (1.0 - smooth(-4.0, 0.5, alt_deg));
     let twilight = blue * (1.0 - 0.7 * c.cloud);
     let clear_zenith = mix(mix(NIGHT_ZENITH, DAY_ZENITH, day), TWILIGHT_ZENITH, blue * 0.85);
-    let clear_horizon = mix(mix(NIGHT_HORIZON, DAY_HORIZON, day), scale(DUSK_HORIZON, js_max(day, 0.15)), dusk * 0.75);
+    let warm_horizon = mix(mix(NIGHT_HORIZON, DAY_HORIZON, day), scale(DUSK_HORIZON, js_max(day, 0.15)), dusk * 0.75);
+    // (the sunset's warmth gives way to the blue hour's cool once the sun is 2° down)
+    let clear_horizon = mix(warm_horizon, TWILIGHT_HORIZON, blue * smooth(-1.0, -3.5, alt_deg) * 0.85);
     // an overcast sky: grey, darker in rain, as bright as the day; at night lit a little by the towns below
     let dim = (0.12 + 0.88 * day) * (1.0 - 0.3 * c.wet) * day;
     let glow = scale(CITY_GLOW, 1.0 - day);
@@ -209,6 +217,7 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
     let fog = clamp01((c.haze - 3e-4) / 2e-3);
     let fog_colour = scale([0.7, 0.71, 0.72], js_max(day, 0.02));
     let haze_color = mix(sky_horizon, mix(sky_light, fog_colour, 0.5), fog);
+    let haze_color = [0, 1, 2].map(|i| haze_color[i] + NIGHT_HAZE_GLOW[i] * night * (1.0 - globe));
     let camera = js_max(camera_metres, 50.0);
     // falling rain: a grey veil from some way out, thickening with the distance (lighter than fog)
     let rain_mist = c.rain * (1.0 - fog);
@@ -235,8 +244,9 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
         cloud_shadow: c.cloud_shadows * 0.85,
         night,
         twilight,
-        // (the stars come out late in the evening, the brightest first)
-        night_sky: night.powi(3) * (1.0 - c.cloud) * (1.0 - globe),
+        // (the stars come out after the blue hour, from the sun 6° down to all of them at 14°;
+        // from far out the sun's height is the day's, so none)
+        night_sky: smooth(-6.0, -14.0, alt_deg) * (1.0 - c.cloud),
         // dim scenes are taken brighter, through the evening more, but less again into the night
         exposure: EXPOSURE * adapt * (1.0 + 2.2 * (1.0 - day) * (1.0 - (1.0 - NIGHT_BRIGHTENING) * night)),
         globe,
@@ -550,6 +560,13 @@ mod tests {
         let top = shown(&night);
         assert!(top[2] > top[0] + 15 && top.iter().all(|&c| c < 60), "{top:?}");
         assert_eq!(day.night_sky, 0.0);
+        // none in the blue hour (the sun 4.5° down: the dusk shots), some by 10° down, all by 14°
+        assert_eq!(at(-4.5).night_sky, 0.0);
+        assert!(at(-10.0).night_sky > 0.3 && at(-10.0).night_sky < 0.7);
+        // the blue hour's horizon (and the haze the land fades into) cool, not the sunset's orange
+        let dusk = at(-4.5);
+        assert!(dusk.sky_horizon[2] > dusk.sky_horizon[0] && dusk.haze_color[2] > dusk.haze_color[0], "{:?}", dusk.sky_horizon);
+        assert!(at(-0.5).sky_horizon[0] > at(-0.5).sky_horizon[2], "the sunset still warm");
         // (a fine day's few clouds hide a few of the stars)
         assert!(night.night_sky > 0.9);
         assert_eq!(look(PRESETS.cloudy, sun_at_south(-20.0)).night_sky, 0.0);
@@ -694,7 +711,8 @@ mod tests {
         assert!(near3(l.sky_zenith, [0.03609296711002639, 0.03667717136215271, 0.038919972906748784]));
         assert!(near3(l.sky_horizon, [0.04650500502499198, 0.045645971750687214, 0.0467525052089503]));
         assert!(near3(l.ground_color, [0.008259797220442316, 0.008232314312693043, 0.008567247811604043]));
-        assert!(near3(l.haze_color, [0.102051232947902, 0.10314540769113092, 0.10514562344061923]));
+        // (the night's haze glow, `NIGHT_HAZE_GLOW`, a hair of it with the sun just up)
+        assert!(near3(l.haze_color, [0.10206442301237947, 0.10316107089269792, 0.10516870605345481]));
         assert!(near(l.ambient, 0.19517347778271896));
         assert!(near(l.haze_density, 0.0005733333333333334));
         assert!(near(l.haze_start, 750.0));
@@ -726,7 +744,8 @@ mod tests {
     }
 
     /// What the TypeScript wrote, in the port's own sky colours (the dusk's moved a level or two
-    /// with the night batch's navy night sky, which the evening sky is mixed from).
+    /// with the night batch's navy night sky, which the evening sky is mixed from, and a level
+    /// again with its bluer one).
     #[test]
     fn sky_gradient_writes_what_the_typescript_wrote() {
         let sunny = look(PRESETS.sunny, [0.4, -0.55, 0.73]);
@@ -740,8 +759,8 @@ mod tests {
         assert_eq!(
             css(&sky_gradient(&dusk, 20.0, 1.3, Some([-30.5, 2.5]), 0.3)),
             "radial-gradient(circle at -30px 3px, rgb(255 252 240 / 0.10) 0px, rgb(255 250 235 / 0.10) 14px, \
-             rgb(255 255 208 / 0.05) 40px, rgb(255 255 208 / 0) 320px), \
-             linear-gradient(to bottom, rgb(129 130 154) 0%, rgb(174 155 150) 100%, rgb(174 155 150) 100%)"
+             rgb(255 255 209 / 0.05) 40px, rgb(255 255 209 / 0) 320px), \
+             linear-gradient(to bottom, rgb(129 130 155) 0%, rgb(174 155 150) 100%, rgb(174 155 150) 100%)"
         );
         let night = look(PRESETS.snow, [0.0, 0.0, -1.0]);
         assert_eq!(

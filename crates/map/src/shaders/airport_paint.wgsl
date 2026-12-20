@@ -12,6 +12,8 @@ const KIND_RUNWAY: u32 = 0u;
 const KIND_TAXI: u32 = 1u;
 const KIND_HOLD: u32 = 2u;
 const PAINT_UP: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
+// how much of its albedo the paint gives back at night (the port's own: retro-reflective beads)
+const PAINT_NIGHT_GLOW: f32 = 0.02;
 
 struct PaintIn {
     @location(0) pos: vec2<f32>,
@@ -320,6 +322,10 @@ fn fs_paint(g: PaintOut) -> @location(0) vec4<f32> {
     albedo = mix(albedo, vec3<f32>(0.75, 0.77, 0.8), 0.3 * rlight.snow);
     albedo *= 1.0 - 0.45 * rlight.wet;
     let rough = mix(0.85, 0.15, rlight.wet * (1.0 - rlight.snow));
-    let lit = rl_shade(rl, albedo, PAINT_UP, v, rough, 0.0, 1.0, rl_sun_visible(rl), 1.0);
+    var lit = rl_shade(rl, albedo, PAINT_UP, v, rough, 0.0, 1.0, rl_sun_visible(rl), 1.0);
+    // at night the paint (its beads: retro-reflective) keeps a faint light of its own, so the
+    // field's layout reads before its lights are on; not the bare runway between the markings
+    let paint = select(smoothstep(0.3, 0.5, dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722))), 1.0, kind != KIND_RUNWAY);
+    lit += albedo * paint * PAINT_NIGHT_GLOW * rlight.night;
     return vec4<f32>(rl_display(rl_aerial(rl, lit)), alpha);
 }

@@ -27,10 +27,10 @@ use rustradar_scene::look::{NightSky, SkyGradient, night_sky, sky_gradient, sky_
 
 use super::{DrawCx, Init, Layer, Pass, PrepareCx};
 use crate::look;
-use crate::pipelines::fill::{uniform_group, uniform_layout};
 use crate::pipelines::{Desc, build};
 use crate::shaders;
 use crate::state::DrawState;
+use crate::textures::Sampling;
 
 /// `shaders/sky.wgsl`.
 pub const SHADER: &str = include_str!("../shaders/sky.wgsl");
@@ -62,24 +62,39 @@ pub struct SkyUniform {
     pub glow: [f32; 4],
     /// The camera's bearing and pitch (radians), its focal length (CSS pixels); `[3]` unused.
     pub camera: [f32; 4],
-    /// The night sky: the stars' brightness, the towns' glow; `[2..]` unused.
+    /// The night sky: the stars' brightness, the towns' glow; the camera's longitude and latitude
+    /// (degrees), where the towns' lights are looked up.
     pub night: [f32; 4],
 }
 
-/// `sky.wgsl`'s `CITY_GLOW`, `CITY_GLOW_MIX` and `CITY_GLOW_DEG`: the towns' light low over the
-/// horizon (sRGB 0–1), the share of it mixed in at the horizon at full night, and the degrees over
-/// which it fades going up.
-pub const CITY_GLOW: [f64; 3] = [0.6, 0.42, 0.22];
-pub const CITY_GLOW_MIX: f64 = 0.32;
-pub const CITY_GLOW_DEG: f64 = 1.3;
-/// `sky.wgsl`'s `CITY_GLOW_BELOW_DEG`: the glow is gone this far below the horizon.
-pub const CITY_GLOW_BELOW_DEG: f64 = 1.5;
-/// `sky.wgsl`'s stars: a lattice of cells [`STAR_CELL_DEG`] a side in azimuth and elevation,
-/// [`STAR_SHARE`] of them with a star [`STAR_RADIUS_PX`] CSS pixels round (a Gaussian), coming out
-/// between [`STAR_FROM_DEG`] and [`STAR_FULL_DEG`] over the horizon.
-pub const STAR_CELL_DEG: f64 = 0.35;
+/// `sky.wgsl`'s `CITY_GLOW`, `CITY_GLOW_MIX` and `CITY_GLOW_DEG`: the towns' light in the haze over
+/// the horizon (sRGB 0–1, a pale blue grey), the share of it mixed in at the horizon at full night,
+/// and the degrees an e-fold over which it fades above and below the horizon.
+pub const CITY_GLOW: [f64; 3] = [0.4, 0.45, 0.56];
+pub const CITY_GLOW_MIX: f64 = 0.42;
+pub const CITY_GLOW_DEG: f64 = 5.0;
+/// `sky.wgsl`'s `CITY_GLOW_FLOOR`: the glow's share where no towns are about (the rest as bright
+/// as the lights round the horizon's way, [`lights_strength`]).
+pub const CITY_GLOW_FLOOR: f64 = 0.25;
+/// `sky.wgsl`'s `CITY_GLOW_REACH_KM`, `CITY_GLOW_WEIGHT`, `CITY_GLOW_GAIN`: where the towns'
+/// lights are looked up the horizon's way (NASA's Black Marble at the mip levels
+/// [`CITY_GLOW_LEVEL`], about as coarse as each place is far), how much each counts, and the gain
+/// on their brightness's square root.
+pub const CITY_GLOW_REACH_KM: [f64; 3] = [6.0, 18.0, 45.0];
+pub const CITY_GLOW_WEIGHT: [f64; 3] = [0.25, 0.35, 0.4];
+pub const CITY_GLOW_GAIN: f64 = 2.5;
+pub const CITY_GLOW_LEVEL: [f64; 3] = [0.0, 1.0, 2.0];
+/// `sky.wgsl`'s `CITY_GLOW_SKIP_DEG`: no glow is worked out further than this from the horizon.
+pub const CITY_GLOW_SKIP_DEG: f64 = 30.0;
+/// `sky.wgsl`'s stars: a lattice of cells [`STAR_CELL_DEG`] a side in azimuth and elevation
+/// ([`STAR_CELLS`] round the sky), [`STAR_SHARE`] of them with a star, a Gaussian of
+/// [`STAR_SIGMA_PX`] device pixels whose light over each pixel's square times [`STAR_GAIN`] is
+/// drawn, coming out between [`STAR_FROM_DEG`] and [`STAR_FULL_DEG`] over the horizon.
+pub const STAR_CELL_DEG: f64 = 0.36;
+pub const STAR_CELLS: i32 = 1000;
 pub const STAR_SHARE: f64 = 0.05;
-pub const STAR_RADIUS_PX: f64 = 0.75;
+pub const STAR_SIGMA_PX: f64 = 0.7;
+pub const STAR_GAIN: f64 = 3.0;
 pub const STAR_FROM_DEG: f64 = 0.3;
 pub const STAR_FULL_DEG: f64 = 3.0;
 
@@ -93,7 +108,8 @@ impl SkyUniform {
     /// The uniform for the gradient `g`, the night sky `night`, and the camera `view` on a canvas
     /// `height` CSS pixels high.
     pub fn new(g: &SkyGradient, night: &NightSky, view: &ViewState, height: f64) -> Self {
-        SkyUniform { camera: camera(view, height), night: [night.stars as f32, night.glow as f32, 0.0, 0.0], ..SkyUniform::from(g) }
+        let night = [night.stars as f32, night.glow as f32, view.longitude as f32, view.latitude as f32];
+        SkyUniform { camera: camera(view, height), night, ..SkyUniform::from(g) }
     }
 }
 
@@ -152,23 +168,53 @@ pub fn elevation(view: &ViewState, size: [f64; 2], xy: [f64; 2]) -> f64 {
     (d[2] / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()).clamp(-1.0, 1.0).asin().to_degrees()
 }
 
-/// Where the star of the lattice cell the CSS pixel `xy` looks into is, and its light there (0 to
-/// 1, before the night's strength), if the cell has one.
-pub fn star_at(view: &ViewState, size: [f64; 2], xy: [f64; 2]) -> Option<f64> {
+/// `sky.wgsl`'s `erf` (Winitzki's approximation, to about 3e-4).
+pub fn erf(x: f64) -> f64 {
+    let x2 = x * x;
+    let t = x2 * (1.273_239_5 + 0.147 * x2) / (1.0 + 0.147 * x2);
+    x.signum() * (1.0 - (-t).exp()).sqrt()
+}
+
+/// `sky.wgsl`'s `pixel_share`: the share of a star's light (a Gaussian of [`STAR_SIGMA_PX`]) on a
+/// pixel `off` device pixels from its centre.
+pub fn pixel_share(off: [f64; 2]) -> f64 {
+    let k = 1.0 / (STAR_SIGMA_PX * std::f64::consts::SQRT_2);
+    off.iter().map(|o| 0.5 * (erf((o + 0.5) * k) - erf((o - 0.5) * k))).product()
+}
+
+/// The stars whose light falls on the CSS pixel `xy` (its cell's and its neighbours', in the
+/// shader's order): each one's light there (before the night's strength) and tint, on a canvas
+/// with one device pixel to a CSS pixel.
+pub fn stars_at(view: &ViewState, size: [f64; 2], xy: [f64; 2]) -> Vec<(f64, [f64; 3])> {
     let d = direction(view, size, xy);
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     let elevation = (d[2] / len).clamp(-1.0, 1.0).asin().to_degrees();
     let azimuth = d[0].atan2(d[1]).to_degrees();
     let at = [azimuth / STAR_CELL_DEG, elevation / STAR_CELL_DEG];
-    let cell = [at[0].floor() as i32, at[1].floor() as i32];
-    if cell_random(cell, 0) >= STAR_SHARE {
-        return None;
+    let base = [at[0].floor() as i32, at[1].floor() as i32];
+    let device_px = STAR_CELL_DEG * 0.017_453_292 * 1.5 * size[1];
+    let squeeze = elevation.to_radians().cos();
+    let mut found = Vec::new();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let c = [base[0] + dx, base[1] + dy];
+            let cell = [c[0].rem_euclid(STAR_CELLS), c[1]];
+            if cell_random(cell, 0) >= STAR_SHARE {
+                continue;
+            }
+            let star = [f64::from(c[0]) + 0.25 + 0.5 * cell_random(cell, 1), f64::from(c[1]) + 0.25 + 0.5 * cell_random(cell, 2)];
+            let off = [(at[0] - star[0]) * squeeze * device_px, (at[1] - star[1]) * device_px];
+            let b = cell_random(cell, 3);
+            let k = cell_random(cell, 4);
+            found.push(((0.25 + 0.75 * b * b * b) * STAR_GAIN * pixel_share(off), [0.8 + 0.2 * k, 0.88 + 0.04 * k, 1.0 - 0.2 * k]));
+        }
     }
-    let star = [f64::from(cell[0]) + 0.25 + 0.5 * cell_random(cell, 1), f64::from(cell[1]) + 0.25 + 0.5 * cell_random(cell, 2)];
-    let off = [(at[0] - star[0]) * STAR_CELL_DEG * elevation.to_radians().cos(), (at[1] - star[1]) * STAR_CELL_DEG];
-    let px = off[0].hypot(off[1]) * 1.5 * size[1] * 0.017_453_292;
-    let b = cell_random(cell, 3);
-    Some((0.25 + 0.75 * b * b * b) * (-(px * px) / (STAR_RADIUS_PX * STAR_RADIUS_PX)).exp())
+    found
+}
+
+/// The brightest star's light on the CSS pixel `xy` (see [`stars_at`]), if any star's falls on it.
+pub fn star_at(view: &ViewState, size: [f64; 2], xy: [f64; 2]) -> Option<f64> {
+    stars_at(view, size, xy).iter().map(|s| s.0.min(1.0)).reduce(f64::max)
 }
 
 fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
@@ -176,25 +222,34 @@ fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// `sky.wgsl`'s `lights_towards`, from the towns' lights `lights` (each of
+/// [`CITY_GLOW_REACH_KM`]'s places' brightness, linear 0–1, as the Black Marble gives it there):
+/// how bright the towns are the horizon's way, 0 to 1.
+pub fn lights_strength(lights: [f64; 3]) -> f64 {
+    ((0..3).map(|k| CITY_GLOW_WEIGHT[k] * lights[k].max(0.0).sqrt()).sum::<f64>() * CITY_GLOW_GAIN).clamp(0.0, 1.0)
+}
+
 /// `sky.wgsl`'s `night_sky` on the CPU: the colour (0–1 sRGB) `rgb` becomes at the CSS pixel `xy`
-/// of a canvas `size` CSS pixels in `view` under the night sky `night`.
-pub fn night_twin(night: &NightSky, view: &ViewState, size: [f64; 2], xy: [f64; 2], rgb: [f64; 3]) -> [f64; 3] {
+/// of a canvas `size` CSS pixels in `view` under the night sky `night`, the towns' lights round
+/// the horizon's way as strong as `lights` (0 to 1, [`lights_strength`]: 0 while the Black Marble
+/// has not loaded).
+pub fn night_twin(night: &NightSky, lights: f64, view: &ViewState, size: [f64; 2], xy: [f64; 2], rgb: [f64; 3]) -> [f64; 3] {
     if night.stars <= 0.0 && night.glow <= 0.0 {
         return rgb;
     }
     let elevation = elevation(view, size, xy);
-    let glow = night.glow * CITY_GLOW_MIX * (-elevation.max(0.0) / CITY_GLOW_DEG).exp() * smoothstep(-CITY_GLOW_BELOW_DEG, 0.0, elevation);
-    let mut rgb: [f64; 3] = std::array::from_fn(|i| rgb[i] + (CITY_GLOW[i] - rgb[i]) * glow);
+    let mut rgb = rgb;
+    if night.glow > 0.0 && elevation.abs() < CITY_GLOW_SKIP_DEG {
+        let strength = night.glow * (CITY_GLOW_FLOOR + (1.0 - CITY_GLOW_FLOOR) * lights);
+        let glow = strength * CITY_GLOW_MIX * (-elevation.abs() / CITY_GLOW_DEG).exp();
+        rgb = std::array::from_fn(|i| rgb[i] + (CITY_GLOW[i] - rgb[i]) * glow);
+    }
     let stars = night.stars * smoothstep(STAR_FROM_DEG, STAR_FULL_DEG, elevation);
-    if stars > 0.0
-        && let Some(light) = star_at(view, size, xy)
-    {
-        let d = direction(view, size, xy);
-        let at = [d[0].atan2(d[1]).to_degrees() / STAR_CELL_DEG, elevation / STAR_CELL_DEG];
-        let cell = [at[0].floor() as i32, at[1].floor() as i32];
-        let k = cell_random(cell, 4);
-        let tint = [0.8 + 0.2 * k, 0.88 + 0.04 * k, 1.0 - 0.2 * k];
-        rgb = std::array::from_fn(|i| rgb[i] + (tint[i] - rgb[i]) * stars * light);
+    if stars > 0.0 {
+        for (light, tint) in stars_at(view, size, xy) {
+            let light = (stars * light).min(1.0);
+            rgb = std::array::from_fn(|i| rgb[i] + (tint[i] - rgb[i]) * light);
+        }
     }
     rgb
 }
@@ -227,8 +282,13 @@ pub fn twin(g: &SkyGradient, height: f64, xy: [f64; 2]) -> [f64; 3] {
 /// The realistic sky.
 pub struct Sky {
     pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
     buffer: wgpu::Buffer,
-    group: wgpu::BindGroup,
+    sampler: wgpu::Sampler,
+    /// Group 2: the uniform, the Earth's lights at night (made again when the realistic textures
+    /// swap in: `bound` says whether they were in) and their sampler.
+    group: Option<wgpu::BindGroup>,
+    bound: Option<bool>,
     /// Whether this frame draws it.
     visible: bool,
 }
@@ -236,13 +296,45 @@ pub struct Sky {
 impl Sky {
     pub fn new(init: &Init<'_>) -> Self {
         let device = &init.gpu.device;
-        let layout = uniform_layout(device, "sky", size_of::<SkyUniform>());
-        let (buffer, group) = uniform_group(device, "sky", &layout, &SkyUniform::from(&SkyGradient {
-            top: [0; 3],
-            horizon: [0; 3],
-            horizon_percent: 0.0,
-            glow: None,
-        }));
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(size_of::<SkyUniform>() as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("sky"),
+                contents: bytemuck::bytes_of(&SkyUniform::from(&SkyGradient { top: [0; 3], horizon: [0; 3], horizon_percent: 0.0, glow: None })),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            },
+        );
         let module = shaders::module(device, "sky", SHADER);
         let pipeline = build(
             init,
@@ -258,7 +350,7 @@ impl Sky {
                 groups: &[&layout],
             },
         );
-        Sky { pipeline, buffer, group, visible: false }
+        Sky { pipeline, layout, buffer, sampler: Sampling::Globe.sampler(device), group: None, bound: None, visible: false }
     }
 }
 
@@ -272,9 +364,22 @@ impl Layer for Sky {
         if !self.visible {
             return;
         }
-        let look = look::frame_look(&cx.scene.sky, &cx.view.view, cx.view.size, cx.local_now_ms);
-        let sky = gradient(&look, &cx.view.view, cx.view.size);
-        let night = night(&look, &cx.view.view, cx.view.size);
+        let ready = cx.textures.ready;
+        if self.bound != Some(ready) {
+            self.group = Some(cx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sky"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cx.textures.night.view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            }));
+            self.bound = Some(ready);
+        }
+        let look = &cx.look;
+        let sky = gradient(look, &cx.view.view, cx.view.size);
+        let night = night(look, &cx.view.view, cx.view.size);
         cx.gpu.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&SkyUniform::new(&sky, &night, &cx.view.view, cx.view.size[1])));
     }
 
@@ -282,8 +387,9 @@ impl Layer for Sky {
         if !self.visible || cx.pass != Pass::Map {
             return;
         }
+        let Some(group) = &self.group else { return };
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(2, &self.group, &[]);
+        pass.set_bind_group(2, group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -296,7 +402,7 @@ mod tests {
     use super::*;
     use crate::gpu::testing::gpu;
     use crate::headless::{FORMAT, Image, render_with};
-    use crate::pipelines::fill::tests::wgsl_members;
+    use crate::pipelines::fill::tests::{wgsl_const, wgsl_members};
     use crate::renderer::{MapRenderer, SceneInput};
 
     /// 2026-06-21 10:00 UTC: noon in Stockholm at midsummer (the reference pictures' clock).
@@ -317,6 +423,67 @@ mod tests {
     /// Stockholm close in at `pitch` and `bearing`.
     fn stockholm(pitch: f64, bearing: f64) -> ViewState {
         ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch, bearing, position: None }
+    }
+
+    /// The shader's constants are the twin's (checked without a GPU).
+    #[test]
+    fn the_shader_s_constants_are_the_twin_s() {
+        let one = |name: &str| wgsl_const(SHADER, name)[0];
+        assert_eq!(wgsl_const(SHADER, "CITY_GLOW"), CITY_GLOW);
+        assert_eq!(wgsl_const(SHADER, "CITY_GLOW_REACH_KM"), CITY_GLOW_REACH_KM);
+        assert_eq!(wgsl_const(SHADER, "CITY_GLOW_WEIGHT"), CITY_GLOW_WEIGHT);
+        assert_eq!(wgsl_const(SHADER, "CITY_GLOW_LEVEL"), CITY_GLOW_LEVEL);
+        let glow = [CITY_GLOW_MIX, CITY_GLOW_DEG, CITY_GLOW_FLOOR, CITY_GLOW_GAIN, CITY_GLOW_SKIP_DEG];
+        let names = ["CITY_GLOW_MIX", "CITY_GLOW_DEG", "CITY_GLOW_FLOOR", "CITY_GLOW_GAIN", "CITY_GLOW_SKIP_DEG"];
+        assert_eq!(names.map(one), glow);
+        let stars = [STAR_CELL_DEG, f64::from(STAR_CELLS), STAR_SHARE, STAR_SIGMA_PX, STAR_GAIN, STAR_FROM_DEG, STAR_FULL_DEG];
+        let names = ["STAR_CELL_DEG", "STAR_CELLS", "STAR_SHARE", "STAR_SIGMA_PX", "STAR_GAIN", "STAR_FROM_DEG", "STAR_FULL_DEG"];
+        assert_eq!(names.map(one), stars);
+        // the lattice goes round the sky whole (no star cut at the azimuth's ±180°)
+        assert!((f64::from(STAR_CELLS) * STAR_CELL_DEG - 360.0).abs() < 1e-9);
+    }
+
+    /// A star's light over the pixels it falls on is the same wherever its centre lies in a pixel
+    /// (no shimmer as the camera turns): its share over the pixels round it sums to all of it, and
+    /// the brightest pixel's is never under a third of a centred star's.
+    #[test]
+    fn a_star_s_light_does_not_depend_on_where_it_falls_in_a_pixel() {
+        assert!((erf(0.5) - 0.5205).abs() < 5e-4 && (erf(-1.0) + 0.8427).abs() < 5e-4 && erf(0.0) == 0.0);
+        let centred = pixel_share([0.0, 0.0]);
+        for sub in [[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.25, 0.4]] {
+            let mut total = 0.0;
+            let mut brightest: f64 = 0.0;
+            for y in -4..=4 {
+                for x in -4..=4 {
+                    let share = pixel_share([f64::from(x) + sub[0], f64::from(y) + sub[1]]);
+                    total += share;
+                    brightest = brightest.max(share);
+                }
+            }
+            assert!((total - 1.0).abs() < 2e-3, "{sub:?}: {total}");
+            assert!(brightest > centred / 3.0, "{sub:?}: {brightest} against {centred}");
+        }
+        // a centred bright star: the pixel lit almost white
+        assert!(centred * STAR_GAIN > 0.75);
+    }
+
+    /// The towns' glow follows their lights: none of it but its floor where there are none, all
+    /// of it towards a city's; stronger at the horizon than higher up, a little below it too.
+    #[test]
+    fn the_glow_is_as_bright_as_the_towns_that_way() {
+        assert_eq!(lights_strength([0.0; 3]), 0.0);
+        assert_eq!(lights_strength([0.3; 3]), 1.0);
+        assert!(lights_strength([0.02, 0.0, 0.0]) < 0.15);
+        let view = stockholm(85.0, 20.0);
+        let night = NightSky { stars: 0.0, glow: 1.0 };
+        let dark = [0.05, 0.1, 0.2];
+        let at = |lights: f64, up: f64| {
+            // the pixel `up` degrees over the horizon, in the middle of the screen
+            let y = (0..720).map(|y| f64::from(y) + 0.5).min_by(|a, b| (elevation(&view, SIZE, [550.0, *a]) - up).abs().total_cmp(&(elevation(&view, SIZE, [550.0, *b]) - up).abs())).unwrap();
+            night_twin(&night, lights, &view, SIZE, [550.0, y], dark)[2] - dark[2]
+        };
+        assert!(at(1.0, 0.5) > 3.0 * at(0.0, 0.5) && at(0.0, 0.5) > 0.0);
+        assert!(at(1.0, 0.5) > at(1.0, 6.0) * 2.0 && at(1.0, -1.5) > at(1.0, 0.5) * 0.6);
     }
 
     #[test]
@@ -341,7 +508,8 @@ mod tests {
 
     /// [`twin`] under the night sky [`night_twin`], 0–255.
     fn full_twin(sky: &SkyGradient, night: &NightSky, view: &ViewState, xy: [f64; 2]) -> [f64; 3] {
-        night_twin(night, view, SIZE, xy, twin(sky, SIZE[1], xy).map(|c| c / 255.0)).map(|c| c * 255.0)
+        // (the sky alone: the realistic textures never load, the Black Marble is black)
+        night_twin(night, 0.0, view, SIZE, xy, twin(sky, SIZE[1], xy).map(|c| c / 255.0)).map(|c| c * 255.0)
     }
 
     /// Whether a star of the night sky `night` shows within a pixel of `xy` (where the GPU's f32
@@ -445,10 +613,11 @@ mod tests {
         // the top of the screen (3.4° up): the gradient's, a little of the towns' glow over it
         let top = image.pixel(550, 0);
         assert!((0..3).all(|i| top[i].abs_diff(sky.top[i]) <= 8), "{top:?} vs {:?}", sky.top);
-        // at the horizon (10 % down) the towns' glow: warmer than the gradient's horizon
+        // at the horizon (10 % down) the towns' glow (the sky alone: its floor, the Black Marble
+        // not loaded): a pale haze over the gradient's horizon, still blue (since the night
+        // batch's review no longer a warm brown band)
         let at = image.pixel(550, 71);
-        let warmth = |c: [f64; 3]| c[0] - c[2];
-        assert!(warmth(at.map(f64::from)[..3].try_into().unwrap()) > warmth(sky.horizon.map(f64::from)) + 10.0, "{at:?} vs {:?}", sky.horizon);
+        assert!((0..3).all(|i| at[i] > sky.horizon[i] + 2) && at[2] > at[0] + 15, "{at:?} vs {:?}", sky.horizon);
         assert_twin(&image, &sky, &night, &stockholm(75.0, 20.0), 1.0);
         // with daylight off the fixed afternoon sun lights the same night
         let Some((_, afternoon, no_night)) = sky_shot(stockholm(75.0, 20.0), MIDWINTER_NIGHT, Input { shown: true, weather: None, daylight: false }, Basemap::Realistic) else {
@@ -515,6 +684,32 @@ mod tests {
             return;
         };
         assert!(night.stars < 0.01 && night.glow == 1.0, "{night:?}");
+    }
+
+    /// With the realistic textures in, the towns' glow over San Francisco at night is the Black
+    /// Marble's: the horizon towards the city (north-north-west, over the bay) brighter than
+    /// towards the open Pacific (west-south-west).
+    #[test]
+    fn the_glow_over_san_francisco_is_brighter_towards_the_city_than_the_ocean() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        let mut luma = Vec::new();
+        for bearing in [340.0, 245.0] {
+            let view = ViewState { latitude: 37.6150, longitude: -122.3870, zoom: 15.0, pitch: 85.0, bearing, position: None };
+            let mut scene = SceneInput::new(view, SIZE, 1.0, Basemap::Realistic);
+            // 2026-12-20 22:00 PST
+            scene.local_now_ms = 1_797_832_800_000.0;
+            scene.sky = Input { shown: true, weather: None, daylight: true };
+            // (the ground shown: the realistic textures load, the Black Marble with them)
+            scene.ground = crate::layers::ground::Input::SHOWN;
+            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            save(&image, format!("b1-sky-sfo-{bearing}.png"));
+            let y = (0..720).find(|&y| elevation(&view, SIZE, [550.0, f64::from(y) + 0.5]) < 1.0).expect("the horizon in view");
+            let p = image.pixel(550, y);
+            luma.push(0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]));
+        }
+        eprintln!("1° over the horizon towards the city {:.1}, the ocean {:.1}", luma[0], luma[1]);
+        assert!(luma[0] > luma[1] + 8.0, "{luma:?}");
     }
 
     /// Off the realistic basemap nothing is drawn, nor where the scene has not asked for it: the

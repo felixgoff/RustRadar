@@ -539,6 +539,13 @@ pub mod twin {
     use crate::look::twin::{self as light, Vary};
 
     const LUM: DVec3 = DVec3::new(0.2126, 0.7152, 0.0722);
+    /// `ground.wgsl`'s `PAVED_NIGHT_LIGHT`: at night what is paved takes a little of the towns'
+    /// light besides the sky's (the night's own: the land's layout stays there to read, roads and
+    /// aprons a few levels over the grass and fields beside them).
+    pub const PAVED_NIGHT_LIGHT: [f64; 3] = [0.026, 0.026, 0.029];
+    /// `ground.wgsl`'s `PAVED_NIGHT_FLOOR`: the towns' light falls on what is paved as if it were
+    /// at least this pale (dark asphalt too catches it).
+    pub const PAVED_NIGHT_FLOOR: f64 = 0.14;
 
     fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
         let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -627,6 +634,7 @@ pub mod twin {
         let rough = s.rough + (0.12 - s.rough) * (wet * paved * (1.0 - look.snow));
         n = n.lerp(DVec3::Z, wet * 0.6).normalize();
         let mut lit = light::shade(look, rl, albedo, n, v, rough, 0.0, 1.0, 1.0, 1.0);
+        lit += albedo.max(DVec3::splat(PAVED_NIGHT_FLOOR)) * DVec3::from_array(PAVED_NIGHT_LIGHT) * (paved * look.night);
         if !f.line && look.globe > 0.0 {
             let dark = 1.0 - smoothstep(-0.12, 0.03, rl.sun.z);
             lit += light::linear(f.night) * 0.55 * look.globe * dark;
@@ -757,8 +765,32 @@ mod tests {
     use crate::headless::{FORMAT, Image, render_with};
     use crate::layers::{earth, sky};
     use crate::look::{Look, RLight, twin as light};
-    use crate::pipelines::fill::tests::wgsl_members;
+    use crate::pipelines::fill::tests::{wgsl_const, wgsl_members};
     use crate::renderer::{MapRenderer, SceneInput};
+
+    /// The night's light on what is paved: the shader's, the twin's (checked without a GPU); by
+    /// day nothing, at night a paved surface a little over the same surface unpaved.
+    #[test]
+    fn paved_ground_takes_the_towns_light_at_night() {
+        assert_eq!(wgsl_const(SHADER, "PAVED_NIGHT_LIGHT"), twin::PAVED_NIGHT_LIGHT);
+        assert_eq!(wgsl_const(SHADER, "PAVED_NIGHT_FLOOR"), [twin::PAVED_NIGHT_FLOOR]);
+        // V5's place, asphalt and grass in the same dark paint, by day and at midwinter night
+        let v5 = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 60.0, bearing: 20.0, position: None };
+        let view = ViewFrame::new(&v5, SIZE, 1.0, 0.0);
+        let shade = |now: f64, id: usize| {
+            let look = crate::look::frame_look(&sky::Input { shown: true, weather: None, daylight: true }, &v5, SIZE, now);
+            let rl = light::vary(&RLight::new(&look, &view, 0.0), &view, [v5.longitude, v5.latitude, 0.0]);
+            twin::colour(&look, &rl, &Fragment::stand_in(id, [60, 60, 60]))
+        };
+        // (surface 10 is asphalt, 4 grass: by day they differ only in how rough they are)
+        let gap = |now: f64| {
+            let (paved, unpaved) = (shade(now, 10), shade(now, 4));
+            eprintln!("asphalt {paved:?}, grass {unpaved:?}");
+            [0, 1, 2].map(|i| paved[i] - unpaved[i])
+        };
+        let (day, night) = (gap(MIDSUMMER), gap(MIDWINTER_NIGHT));
+        assert!((0..3).all(|i| night[i] > day[i].max(0.0) + 6.0), "{night:?} against {day:?} by day");
+    }
 
     /// 2026-06-21 11:20 UTC: local noon at 10° E at midsummer (V2's centre).
     const V2_NOON: f64 = 1_782_040_800_000.0;

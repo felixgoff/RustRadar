@@ -305,10 +305,11 @@ impl LightRig {
     /// light (aircraft, trains, ships) stays there to see in a night scene without being its
     /// brightest part. By day (`night` 0) the rig as it is.
     pub fn at_night(mut self, night: f64) -> Self {
-        let night = night.clamp(0.0, 1.0);
-        if night == 0.0 {
+        // (a night of none, below none or not a number: the rig as it is)
+        if night.is_nan() || night <= 0.0 {
             return self;
         }
+        let night = night.min(1.0);
         let k = |day: f64, at_night: f64| day + (at_night - day) * night;
         let [r, g, b] = self.ambient.color;
         self.ambient = Light { color: [k(r, 150.0), k(g, 180.0), k(b, 255.0)], intensity: self.ambient.intensity * k(1.0, NIGHT_AMBIENT) };
@@ -821,6 +822,7 @@ pub(crate) mod tests {
         let rig = LightRig::aimed([0.3, 0.4, 0.866], 1.0);
         assert_eq!(rig.at_night(0.0), rig);
         assert_eq!(rig.at_night(-1.0), rig);
+        assert_eq!(rig.at_night(f64::NAN), rig);
         let night = rig.at_night(1.0);
         assert_eq!(night.key_direction, rig.key_direction);
         assert!((night.key.intensity - rig.key.intensity * NIGHT_KEY).abs() < 1e-12);

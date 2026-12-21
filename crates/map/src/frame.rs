@@ -175,6 +175,12 @@ impl ViewFrame {
         ViewFrame { view: *view, size, map_scale, viewport, globals, common_centre, reference }
     }
 
+    /// The world Mercator point local offsets are measured from (`lib/project.wgsl`'s
+    /// `local_offset`).
+    pub fn reference(&self) -> DVec2 {
+        self.reference
+    }
+
     /// Whether this frame draws the globe (zoom ≤ 12).
     pub fn is_globe(&self) -> bool {
         self.viewport.is_globe()

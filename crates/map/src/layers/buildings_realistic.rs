@@ -57,7 +57,12 @@
 //! out on the CPU (doc 04 §16.3), not deck's instanced sides; the textures' mip bias is a scale of
 //! the gradients (`building.wgsl`'s header); the clip is per pixel, as deck's discard.
 
+use bytemuck::{Pod, Zeroable};
+use glam::DVec2;
 use rustradar_core::geo::Basemap;
+use rustradar_core::model::Runway;
+use rustradar_scene::camera::{lng_lat_to_world, mercator_units_per_meter};
+use rustradar_scene::night_windows::AIRSIDE_M;
 use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::tess::buildings::{self as tess, Footprints, RealisticTile, RealisticVertex};
 
@@ -151,14 +156,56 @@ pub fn upload(device: &wgpu::Device, decoded: RealisticTile) -> TileMeshes {
     }
 }
 
+/// At most this many runways are told to the shader (`building.wgsl`'s `MAX_RUNWAYS`): the nearest
+/// airports' first.
+pub const MAX_RUNWAYS: usize = 16;
+
+/// `building.wgsl`'s `Airfields` (group 3, binding 5): the runways in view as world Mercator
+/// offsets from the view centre, for its walls to tell whether they stand at an aerodrome
+/// (`night_windows::WindowKind::at`: a big block of no mapped kind is a terminal's hall there, a
+/// tower a hotel). 272 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct Airfields {
+    /// Each runway's centreline: its two ends' `(x, y)`.
+    pub runways: [[f32; 4]; MAX_RUNWAYS],
+    pub count: u32,
+    /// [`AIRSIDE_M`] in world Mercator units at the view's latitude.
+    pub reach: f32,
+    pub pad: [f32; 2],
+}
+
+impl Airfields {
+    /// `runways` (the nearest airports' first) from the view centre `reference` (world Mercator),
+    /// at `latitude`.
+    pub fn new(runways: &[Runway], reference: DVec2, latitude: f64) -> Airfields {
+        let mut out = Airfields::zeroed();
+        let offset = |lon: f64, lat: f64| {
+            let mut d = DVec2::from_array(lng_lat_to_world([lon, lat])) - reference;
+            d.x -= 512.0 * (d.x / 512.0).round();
+            d.as_vec2()
+        };
+        for (slot, r) in out.runways.iter_mut().zip(runways) {
+            let [a, b] = [&r.ends[0], &r.ends[1]].map(|e| offset(e.lon, e.lat));
+            *slot = [a.x, a.y, b.x, b.y];
+            out.count += 1;
+        }
+        out.reach = (AIRSIDE_M * mercator_units_per_meter(latitude)) as f32;
+        out
+    }
+}
+
 /// What every draw of the building shader shares: the module, the light (group 2) and the
-/// textures with their sampler (group 3, made again when the textures swap in). A layer keeps one,
-/// makes its pipelines with it and calls [`Self::prepare`] each frame it draws.
+/// textures with their sampler and the runways in view (group 3, made again when the textures
+/// swap in). A layer keeps one, makes its pipelines with it and calls [`Self::prepare`] each frame
+/// it draws.
 pub struct BuildingShader {
     module: wgpu::ShaderModule,
     light: LightUniform,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// [`Airfields`], written each frame.
+    airfields: wgpu::Buffer,
     /// Group 3, made from the textures as they were (`bound`: ready or not).
     group: Option<wgpu::BindGroup>,
     bound: Option<bool>,
@@ -190,13 +237,30 @@ impl BuildingShader {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(size_of::<Airfields>() as u64),
+                    },
+                    count: None,
+                },
             ],
+        });
+        let airfields = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("buildings: airfields"),
+            size: size_of::<Airfields>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         BuildingShader {
             module: shaders::module(device, label, SHADER),
             light: LightUniform::new(device),
             layout,
             sampler: Sampling::Repeat.sampler(device),
+            airfields,
             group: None,
             bound: None,
         }
@@ -235,10 +299,13 @@ impl BuildingShader {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t.mask.view) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&t.glow.view) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.airfields.as_entire_binding() },
                 ],
             }));
             self.bound = Some(ready);
         }
+        let airfields = Airfields::new(&cx.scene.airport_paint.runways, cx.view.reference(), cx.view.view.latitude);
+        cx.gpu.queue.write_buffer(&self.airfields, 0, bytemuck::bytes_of(&airfields));
         self.light.prepare(cx)
     }
 
@@ -487,6 +554,35 @@ mod tests {
         assert_eq!(sources().len(), 2);
     }
 
+    /// The runways in view go to the shader as world Mercator offsets from the view centre (the
+    /// nearest airports' first, at most [`MAX_RUNWAYS`]), with how far from one a building stands
+    /// at its aerodrome; the uniform is the WGSL's.
+    #[test]
+    fn the_runways_in_view_go_to_the_shader_from_the_view_centre() {
+        use crate::pipelines::fill::tests::wgsl_members;
+        use rustradar_core::model::RunwayEnd;
+        let end = |lat: f64, lon: f64| RunwayEnd { ident: String::new(), lat, lon, elevation_ft: None, displaced_ft: 0.0 };
+        // SFO's 10L/28R, about 3.6 km long
+        let runway = Runway { ends: [end(37.6286, -122.3934), end(37.6136, -122.3577)], ..Default::default() };
+        let view = ViewState { latitude: 37.6150, longitude: -122.3870, zoom: 16.0, pitch: 0.0, bearing: 0.0, position: None };
+        let frame = ViewFrame::new(&view, [800.0, 600.0], 1.0, 0.0);
+        let a = Airfields::new(&vec![runway.clone(); 20], frame.reference(), view.latitude);
+        assert_eq!(a.count as usize, MAX_RUNWAYS);
+        let units = rustradar_scene::camera::mercator_units_per_meter(view.latitude);
+        let [x0, y0, x1, y1] = a.runways[0].map(f64::from);
+        let length = (x1 - x0).hypot(y1 - y0) / units;
+        assert!((length - 3500.0).abs() < 300.0, "{length} m");
+        // the view centre (the terminals) lies some 1.5 km south-west of it
+        let t = (-(x0 * (x1 - x0) + y0 * (y1 - y0)) / ((x1 - x0).powi(2) + (y1 - y0).powi(2))).clamp(0.0, 1.0);
+        let off = (x0 + (x1 - x0) * t).hypot(y0 + (y1 - y0) * t) / units;
+        assert!(off < AIRSIDE_M && off > 500.0, "{off} m");
+        assert!((f64::from(a.reach) / units - AIRSIDE_M).abs() < 1.0);
+        assert_eq!(Airfields::new(&[], frame.reference(), 0.0).count, 0);
+        let (size, members) = wgsl_members(SHADER, "Airfields");
+        assert_eq!(size as usize, size_of::<Airfields>());
+        assert_eq!(members.iter().map(|(n, o)| (n.as_str(), *o)).collect::<Vec<_>>(), [("runways", 0), ("count", 256), ("reach", 260), ("pad", 264)]);
+    }
+
     #[test]
     fn fixture_tiles_decode_streets_gl_s_and_openfreemap_s() {
         let fixtures = DirTiles::fixtures();
@@ -525,25 +621,38 @@ mod tests {
         let one = |name: &str| wgsl_const(SHADER, name);
         assert_eq!(one("KIND_BITS"), [f64::from(nw::KIND_BITS)]);
         assert_eq!(one("SEED_SHIFT"), [f64::from(nw::SEED_SHIFT)]);
+        assert_eq!(one("KIND_RESIDENTIAL"), [f64::from(nw::WindowKind::Residential as u8)]);
+        assert_eq!(one("KIND_OFFICE"), [f64::from(nw::WindowKind::Office as u8)]);
         assert_eq!(one("KIND_HALL"), [f64::from(nw::WindowKind::Hall as u8)]);
         assert_eq!(one("KIND_DARK"), [f64::from(nw::WindowKind::Dark as u8)]);
+        assert_eq!(one("KIND_BLOCK"), [f64::from(nw::WindowKind::Block as u8)]);
+        assert_eq!(one("KIND_TOWER"), [f64::from(nw::WindowKind::Tower as u8)]);
+        assert_eq!(one("MAX_RUNWAYS"), [MAX_RUNWAYS as f64]);
+        // (the style bit the vertex shader sets is none of the tessellation's)
+        assert_eq!(one("STYLE_AIRSIDE")[0] as u8 & (tess::STYLE_WALL | tess::STYLE_BAYS | tess::STYLE_DARK), 0);
         assert_eq!(one("BUILDING_SPREAD"), nw::BUILDING_SPREAD);
         assert_eq!(one("MAX_SHARE"), [nw::MAX_SHARE]);
         assert_eq!(one("SUITE_ON"), nw::SUITE_ON);
         assert_eq!(one("SUITE_OFF"), nw::SUITE_OFF);
-        assert_eq!(one("HALL_STOREYS"), [nw::HALL_STOREYS]);
         assert_eq!(one("GLAZED_LIGHT"), [nw::GLAZED_LIGHT]);
         assert_eq!(one("FLOOR_SPREAD"), [nw::FLOOR_SPREAD]);
         assert_eq!(one("SUITE_BAYS"), nw::SUITE_BAYS);
         assert_eq!(one("HALL_SUITE_BAYS"), nw::HALL_SUITE_BAYS);
         assert_eq!(one("WARM_SHARE"), nw::WARM_SHARE);
-        assert_eq!(one("AMBER_SHARE"), [nw::AMBER_SHARE]);
+        assert_eq!(one("AMBER_SHARE"), nw::AMBER_SHARE);
         assert_eq!(one("AMBER"), nw::AMBER);
         assert_eq!(one("WARM_WHITE"), nw::WARM_WHITE);
         assert_eq!(one("COOL_WHITE"), nw::COOL_WHITE);
         assert_eq!(one("PANE_BRIGHT"), nw::PANE_BRIGHT);
+        assert_eq!(one("WINDOW_PANE"), nw::WINDOW_PANE);
         assert_eq!(one("PANE_AREA"), [nw::PANE_AREA]);
-        assert_eq!(one("GLAZED_AREA"), [nw::GLAZED_AREA]);
+        assert_eq!(one("GLAZED_PANE"), nw::GLAZED_PANE);
+        assert_eq!(one("GLAZED_ACROSS"), [nw::GLAZED_ACROSS]);
+        assert_eq!(one("HALL_ROWS"), nw::HALL_ROWS);
+        assert_eq!(one("GLASS_ROWS"), nw::GLASS_ROWS);
+        assert_eq!(one("GLASS_FILL"), [nw::GLASS_FILL]);
+        assert_eq!(one("CEILING_STRIP"), nw::CEILING_STRIP);
+        assert_eq!(one("HALL_GROUND"), [nw::HALL_GROUND]);
         assert_eq!(one("BLOCK_PX"), [nw::BLOCK_PX]);
         assert_eq!(one("MAX_LEVEL"), [nw::MAX_LEVEL]);
         // (the hash's salts and multipliers are pinned by the GPU read-back test of the windows)
@@ -581,10 +690,10 @@ mod tests {
 
     /// V5 from the fixtures by day and at night, beside the same shots without the buildings (the
     /// pixels that change are the buildings'): they stand over much of the view; at night their
-    /// walls carry their windows' light (a pixel spans 1.7 m: blocks of windows, each lit as a
-    /// suite of them is), warmer and brighter than the ground beside them, the lights mostly warm. (Since the night
-    /// batch's dark night the roofs are as dark as the ground: the lit walls are the brightest
-    /// quarter of the buildings' pixels, not all of them.)
+    /// walls carry their windows' light (a pixel spans 1.7 m: windows far off gathered into single
+    /// dots, each in the light of its suite), warmer and brighter than the ground beside them, the
+    /// lights mostly warm. (Since the night batch's dark night the roofs are as dark as the ground:
+    /// the lit walls are the brightest quarter of the buildings' pixels, not all of them.)
     #[test]
     fn v5_stands_full_of_buildings_whose_walls_glow_at_night() {
         let Some(gpu) = gpu() else { return };
@@ -640,23 +749,28 @@ mod tests {
         let lights: Vec<&(f64, f64)> = building.iter().filter(|p| p.0 > open + 60.0).collect();
         let warm_lights = lights.iter().filter(|p| p.1 > 10.0).count();
         let cool_lights = lights.iter().filter(|p| p.1 < -10.0).count();
+        let lights_warmth = lights.iter().map(|p| p.1).sum::<f64>() / lights.len().max(1) as f64;
         eprintln!(
-            "the brightest quarter: luma {lit_walls:.1} (r − b {lit_warmth:.1}); {} px of lights, {warm_lights} warm, {cool_lights} cool",
+            "the brightest quarter: luma {lit_walls:.1} (r − b {lit_warmth:.1}); {} px of lights (r − b {lights_warmth:.1}), {warm_lights} warm, {cool_lights} cool",
             lights.len()
         );
         assert!(covered * 3 > pixels, "{covered} of {pixels}");
         // Deliberately looser means than when every wall glowed one flat beige: now each building
         // lights its kind's share of rooms at the hour (at 23:00 few offices, a third of the homes),
         // in suites of warm or cool light, and big low boxes stay dark, while the paved streets
-        // between them take the town's light. (Since the lit-windows rework the brightest quarter
-        // is no longer all warm, offices and halls being lit in cool white: the lights are mostly
-        // warm, some cool.)
-        assert!(warmth > cold + 5.0, "warm: {warmth} against the ground's {cold}");
-        assert!(lit_warmth > cold + 15.0, "warm: {lit_warmth} against the ground's {cold}");
+        // between them take the town's light. Since the lit-windows rework's review the big blocks
+        // of no mapped kind away from an aerodrome (the Riksdag, museums, offices) are offices with
+        // windows, no longer glowing glass halls, and far windows are single dots rather than
+        // blocks of light spread over the wall: far fewer of the buildings' pixels are lit, so the
+        // brightest quarter of them is mostly walls between the lights (its warmth is no longer
+        // asked for), and the lights themselves are held to be warm on the mean, mostly warm, some
+        // cool.
+        assert!(warmth > cold + 3.0, "warm: {warmth} against the ground's {cold}");
+        assert!(lights_warmth > cold + 15.0 && lights_warmth > 0.0, "warm: {lights_warmth} against the ground's {cold}");
         assert!(lights.len() > 5000, "{} px of lights", lights.len());
         assert!(warm_lights > 2 * cool_lights && cool_lights * 20 > lights.len(), "{warm_lights} warm and {cool_lights} cool of {}", lights.len());
-        assert!(walls > under + 12.0 && walls > open + 12.0, "{walls} against {under} and {open}");
-        assert!(lit_walls > under + 40.0 && lit_walls > open + 40.0, "{lit_walls} against {under} and {open}");
+        assert!(walls > under + 8.0 && walls > open + 8.0, "{walls} against {under} and {open}");
+        assert!(lit_walls > under + 30.0 && lit_walls > open + 30.0, "{lit_walls} against {under} and {open}");
     }
 
     /// One wall of a decoded tile: its ends (tile units), height, bays, storeys and façade, and
@@ -667,6 +781,8 @@ mod tests {
         a: [f64; 2],
         b: [f64; 2],
         height: f64,
+        /// Its first bay's number (round its ring) and how many it has.
+        from: f64,
         bays: f64,
         levels: f64,
         normal: [f64; 2],
@@ -703,13 +819,15 @@ mod tests {
                 continue;
             }
             let q = &v[i..i + 4];
-            if q[0].style[3] & STYLE_BAYS != 0 && q[0].style[0] != GLASS {
+            // (not a part on a roof, its storeys counted from its own foot)
+            if q[0].style[3] & STYLE_BAYS != 0 && q[0].style[0] != GLASS && q[0].uv[1] == 0.0 {
                 out.push(Wall {
                     tile,
                     a: [f64::from(q[0].position[0]), f64::from(q[0].position[1])],
                     b: [f64::from(q[1].position[0]), f64::from(q[1].position[1])],
                     height: f64::from(q[2].position[2]),
-                    bays: f64::from(q[1].uv[0]),
+                    from: f64::from(q[0].uv[0]),
+                    bays: f64::from(q[1].uv[0] - q[0].uv[0]),
                     levels: f64::from(q[2].uv[1]),
                     normal: [f64::from(q[0].normal[0]), f64::from(q[0].normal[1])],
                     facade: q[0].style[0],
@@ -809,9 +927,10 @@ mod tests {
         for wall in walls.iter().take(6) {
             let mut differences = Vec::new();
             let mut spread = Vec::new();
-            let kind = nw::WindowKind::from_code(wall.windows);
+            // (no runway in view: a block or a tower of no mapped kind is an office)
+            let kind = nw::WindowKind::from_code(wall.windows).at(false);
             let twin = nw::Wall::new(kind, nw::building_seed(wall.tint, wall.windows), nw::wall_of(wall.normal), rooms, false);
-            let [_, storey] = twin.grid(0.0, wall.levels - 0.5);
+            let storey = (wall.levels - 0.5).floor() as u32;
             for k in 0..wall.bays as u32 {
                 let (Some(window), Some(edge)) = (sample(&day, wall, f64::from(k), &WINDOW), sample(&day, wall, f64::from(k), &EDGES)) else { continue };
                 differences.push(window[3] - edge[3]);
@@ -820,7 +939,7 @@ mod tests {
                 if !twin.glazed {
                     dark_wall.push(edge[3]);
                 }
-                windows.push((twin.window(k, storey.floor() as u32), window));
+                windows.push((twin.window(wall.from as u32 + k, storey), window));
             }
             let n = differences.len() as f64;
             let mean = differences.iter().sum::<f64>() / n;

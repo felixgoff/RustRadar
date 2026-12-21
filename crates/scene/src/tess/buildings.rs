@@ -1026,17 +1026,9 @@ pub const STYLE_WALL: u8 = 1;
 /// ... a wall with a window to each bay (`rb_bays > 0.5`).
 pub const STYLE_BAYS: u8 = 2;
 /// ... a wall of a building whose windows stay dark at night (the port's own, `building.wgsl`'s
-/// night): one of [`WindowKind::Dark`] ([`dark_at_night`]).
+/// night): one of [`WindowKind::Dark`] ([`window_kind`]: a shed, a warehouse, a big low box, a
+/// small part on a roof).
 pub const STYLE_DARK: u8 = 4;
-
-/// Whether a building with a footprint of `area_m2` and `height` metres, of no mapped kind, is a
-/// big low box (a shed, a warehouse) whose walls carry no lit windows at night: the map data
-/// seldom says what a building is, but its shape does. (Until the lit-windows rework big halls
-/// 15 to 25 m high, an airport's terminals among them, were dark too; they now light their glazing:
-/// [`window_kind`].)
-pub fn dark_at_night(area_m2: f64, height: f64) -> bool {
-    window_kind(None, area_m2, height, 0.0) == WindowKind::Dark
-}
 
 /// A wall's third style byte ([`RealisticVertex::style`]): its building's [`WindowKind`] in the low
 /// bits, five bits of the building's `seed` over them (with its colour, the seed of its lit
@@ -1066,8 +1058,9 @@ pub struct RealisticVertex {
     pub position: [f32; 3],
     /// East, north, up (not unit length): a wall's out of its outline, a roof's up.
     pub normal: [f32; 3],
-    /// `rb_uv`: a wall's bays along it and storeys up it; 0 for a flat roof (its texture lies on
-    /// `rl_t`).
+    /// `rb_uv`: a wall's bays along it (going on from the ring's walls before it, whole bays) and
+    /// storeys up it (a part on a roof's from its own foot, under 0 below it); 0 for a flat roof
+    /// (its texture lies on `rl_t`).
     pub uv: [f32; 2],
     /// The building's RGBA as [`building_style`] gives it (deck's `fillColors`): sRGB, alpha
     /// `255 − (façade + 5 · roof)` (a far tile's flat footprint is drawn in it as it is).
@@ -1127,6 +1120,10 @@ pub struct RealisticBuilding<'a> {
     /// What the map says it is (Streets GL's `buildingType`; none from OpenFreeMap): how its
     /// windows are lit at night ([`window_kind`]).
     pub building_type: Option<&'a str>,
+    /// Where its part starts, metres up: Streets GL's `minHeight`, or the roof of a bigger building
+    /// of the tile it stands on (`Hosts`); 0 on the ground. Its walls still stand on the ground; no
+    /// window is lit under it.
+    pub min_height: f64,
 }
 
 /// Builds one realistic tile.
@@ -1161,11 +1158,18 @@ impl RealisticBuilder {
                 // whole storeys to the building (Streets GL's way): f32, as the shader worked it out
                 let levels = (height / STOREY_M as f32 + 0.5).floor().max(1.0);
                 // (the outline less its holes)
-                let area = b.rings.iter().enumerate().map(|(i, r)| if i == 0 { footprint_area(r) } else { -footprint_area(r) }).sum::<f64>() * self.metres_per_unit * self.metres_per_unit;
-                let kind = window_kind(b.building_type, area, f64::from(height), style_hash(b.seed, 8));
+                let area = polygon_area(b.rings) * self.metres_per_unit * self.metres_per_unit;
+                let kind = window_kind(b.building_type, area, f64::from(height), b.min_height, style_hash(b.seed, 8));
                 let dark = if kind == WindowKind::Dark { STYLE_DARK } else { 0 };
                 let windows = wall_windows(kind, b.seed);
+                // a part on a roof: its storeys counted from its own foot (whole storeys, so its
+                // façade is the same), none lit under it (`building.wgsl`: v under 0)
+                let under = if b.min_height > 0.0 { (b.min_height / STOREY_M).round().min(f64::from(levels)) as f32 } else { 0.0 };
                 for ring in b.rings {
+                    // each wall's bays go on from the last one's round the ring (whole bays, so each
+                    // façade is the same), so its windows at night are its own and not its
+                    // neighbours' facing the same way
+                    let mut from = 0.0f32;
                     for edge in ring.windows(2) {
                         let ([u0, v0], [u1, v1]) = (edge[0], edge[1]);
                         let (du, dv) = (u1 - u0, v1 - v0);
@@ -1183,15 +1187,17 @@ impl RealisticBuilder {
                         // from the edge's end back to its start (`pos` is the next vertex), so its
                         // `positions.x`, and the texture's u, grows from there: along
                         // `cross(up, normal)`, left to right seen from outside
+                        let (top, end) = (levels - under, from + across);
                         for ([u, v, h], uv) in [
-                            ([u1, v1, 0.0], [0.0, 0.0]),
-                            ([u0, v0, 0.0], [across, 0.0]),
-                            ([u0, v0, height], [across, levels]),
-                            ([u1, v1, height], [0.0, levels]),
+                            ([u1, v1, 0.0], [from, -under]),
+                            ([u0, v0, 0.0], [end, -under]),
+                            ([u0, v0, height], [end, top]),
+                            ([u1, v1, height], [from, top]),
                         ] {
                             out.vertices.push(RealisticVertex { position: [u, v, h], normal, uv, tint, style });
                         }
                         out.indices.extend([0, 1, 2, 0, 2, 3].map(|k| base + k));
+                        from += bays;
                     }
                 }
             }
@@ -1221,6 +1227,100 @@ impl RealisticBuilder {
     }
 }
 
+/// A realistic tile's building as read from its feature, before it is built.
+enum Read<'a> {
+    /// Streets GL's: its drawn height, what its shadow is cast from, the building and its properties.
+    Sgl { height: f64, cast: f64, building: SglBuilding, properties: Properties },
+    /// OpenFreeMap's: its height and colour.
+    Plain { height: f64, colour: Option<&'a str> },
+}
+
+impl Read<'_> {
+    fn height(&self) -> f64 {
+        match self {
+            Read::Sgl { height, .. } | Read::Plain { height, .. } => *height,
+        }
+    }
+}
+
+/// A tile's big buildings (from [`Hosts::MIN_AREA_M2`]), whose roofs a small one may stand on: the
+/// map often draws a plant room, a skylight or a tower on a terminal or a podium as a building of
+/// its own, from the ground, with no `minHeight`. Its walls inside the host are hidden; only their
+/// top shows, and it lights no window under the host's roof ([`RealisticBuilding::min_height`]).
+#[derive(Default)]
+struct Hosts<'a> {
+    hosts: Vec<Host<'a>>,
+}
+
+/// A big building of [`Hosts`].
+struct Host<'a> {
+    /// Its rings (the outline first), its outline's bounds (`[u0, v0, u1, v1]`), its height and
+    /// area (m²).
+    rings: &'a [Vec<[f32; 2]>],
+    bounds: [f32; 4],
+    height: f64,
+    area: f64,
+}
+
+impl<'a> Hosts<'a> {
+    const MIN_AREA_M2: f64 = 2000.0;
+
+    fn of(polygons: impl Iterator<Item = (&'a Vec<Vec<[f32; 2]>>, f64)>, metres_per_unit: f64) -> Self {
+        let mut hosts = Vec::new();
+        for (rings, height) in polygons {
+            let Some(outline) = rings.first() else { continue };
+            let area = polygon_area(rings) * metres_per_unit * metres_per_unit;
+            if area < Self::MIN_AREA_M2 || height <= 0.0 {
+                continue;
+            }
+            let bounds = outline.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, &[u, v]| [b[0].min(u), b[1].min(v), b[2].max(u), b[3].max(v)]);
+            hosts.push(Host { rings: rings.as_slice(), bounds, height, area });
+        }
+        Hosts { hosts }
+    }
+
+    /// The height a building of `rings` and `height` stands on: the highest roof (up to its own
+    /// height) of a host at least four times its area that its outline's middle lies in; 0 on the
+    /// ground.
+    fn foot(&self, rings: &[Vec<[f32; 2]>], height: f64, metres_per_unit: f64) -> f64 {
+        let Some(outline) = rings.first().filter(|r| r.len() > 1) else { return 0.0 };
+        if self.hosts.is_empty() {
+            return 0.0;
+        }
+        let area = polygon_area(rings) * metres_per_unit * metres_per_unit;
+        let n = (outline.len() - 1) as f32;
+        let [cu, cv] = outline[..outline.len() - 1].iter().fold([0.0f32; 2], |c, p| [c[0] + p[0] / n, c[1] + p[1] / n]);
+        let mut foot = 0.0f64;
+        for host in &self.hosts {
+            let [u0, v0, u1, v1] = host.bounds;
+            if host.area < 4.0 * area || cu < u0 || cu > u1 || cv < v0 || cv > v1 {
+                continue;
+            }
+            if ring_contains(&host.rings[0], [cu, cv]) && !host.rings[1..].iter().any(|hole| ring_contains(hole, [cu, cv])) {
+                foot = foot.max(host.height.min(height));
+            }
+        }
+        foot
+    }
+}
+
+/// A polygon's area (its outline less its holes), square tile units.
+fn polygon_area(rings: &[Vec<[f32; 2]>]) -> f64 {
+    rings.iter().enumerate().map(|(i, r)| if i == 0 { footprint_area(r) } else { -footprint_area(r) }).sum()
+}
+
+/// Whether the point `p` lies in the closed ring `ring` (even-odd).
+fn ring_contains(ring: &[[f32; 2]], [x, y]: [f32; 2]) -> bool {
+    let mut inside = false;
+    for e in ring.windows(2) {
+        let ([x0, y0], [x1, y1]) = (e[0], e[1]);
+        if (y0 > y) != (y1 > y) && x < x0 + (x1 - x0) * (y - y0) / (y1 - y0) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 /// The buildings of one tile of the realistic map (`bytes`, the tile as served, decompressed) at
 /// `tile`: Streets GL's `buildings` at its zoom, else OpenFreeMap's `building`; extruded when its
 /// zoom is at least `close_from_zoom` ([`CITY_CLOSE_ZOOM`]), flat otherwise. `cancelled` is asked
@@ -1244,6 +1344,9 @@ pub fn tessellate_realistic_with(
     let name = if sgl { SGL_SOURCE_LAYER } else { SOURCE_LAYER };
     for layer in mvt::layers_named(bytes, &[name]) {
         let heights = Heights::of(&layer);
+        // every building of the layer first, so that each can be told whether it stands on
+        // another's roof ([`Hosts`])
+        let mut staged = Vec::new();
         for (index, feature) in layer.features().enumerate() {
             if cancelled() {
                 return Err(Cancelled);
@@ -1254,43 +1357,55 @@ pub fn tessellate_realistic_with(
             let polygons = binary_polygons(&feature, layer.extent);
             let seeds: Vec<i32> = polygons.iter().map(|rings| style_seed(tile, rings)).collect();
             let polygons = simplified(tile, polygons);
-            if sgl {
+            let read = if sgl {
                 let mut p = feature.json_properties();
                 p.insert("layerName".into(), serde_json::Value::from(SGL_SOURCE_LAYER));
                 adjust(index, &mut p);
                 let sgl = sgl_building(&p);
                 let height = realistic_height(&p, &sgl);
-                let building_type = p.get("buildingType").and_then(serde_json::Value::as_str);
-                for (rings, &seed) in polygons.iter().zip(&seeds) {
-                    b.building(&RealisticBuilding {
-                        rings,
-                        height: height as f32,
-                        style_height: height,
-                        cast_height: cast_height(&p, &sgl) as f32,
-                        colour: sgl.colour.as_deref(),
-                        look: sgl_look(&sgl),
-                        seed,
-                        building_type,
-                    });
-                }
+                let cast = cast_height(&p, &sgl);
+                Read::Sgl { height, cast, building: sgl, properties: p }
             } else {
-                let height = tile_building_height(tile, &feature, heights);
                 let colour = match feature.get("colour") {
                     Some(Value::Str(s)) => Some(*s),
                     _ => None,
                 };
-                for (rings, &seed) in polygons.iter().zip(&seeds) {
-                    b.building(&RealisticBuilding {
+                Read::Plain { height: tile_building_height(tile, &feature, heights), colour }
+            };
+            staged.push((polygons, seeds, read));
+        }
+        let hosts = if b.out.extruded { Hosts::of(staged.iter().flat_map(|(polygons, _, read)| polygons.iter().map(|p| (p, read.height()))), b.metres_per_unit) } else { Hosts::default() };
+        for (polygons, seeds, read) in &staged {
+            if cancelled() {
+                return Err(Cancelled);
+            }
+            for (rings, &seed) in polygons.iter().zip(seeds) {
+                let foot = hosts.foot(rings, read.height(), b.metres_per_unit);
+                let building = match read {
+                    Read::Sgl { height, cast, building, properties } => RealisticBuilding {
                         rings,
-                        height: height as f32,
-                        style_height: height,
-                        cast_height: height as f32,
-                        colour,
+                        height: *height as f32,
+                        style_height: *height,
+                        cast_height: *cast as f32,
+                        colour: building.colour.as_deref(),
+                        look: sgl_look(building),
+                        seed,
+                        building_type: properties.get("buildingType").and_then(serde_json::Value::as_str),
+                        min_height: building.min_height.max(foot),
+                    },
+                    Read::Plain { height, colour } => RealisticBuilding {
+                        rings,
+                        height: *height as f32,
+                        style_height: *height,
+                        cast_height: *height as f32,
+                        colour: *colour,
                         seed,
                         look: BuildingLook::default(),
                         building_type: None,
-                    });
-                }
+                        min_height: foot,
+                    },
+                };
+                b.building(&building);
             }
         }
     }
@@ -1844,13 +1959,10 @@ mod tests {
     /// façade and roof.
     #[test]
     fn big_low_boxes_are_dark_at_night() {
-        // a town house, a block of flats, a tower: lit windows; a shed, a warehouse: none. (Since
-        // the lit-windows rework a terminal's or a hangar's big hall 15 to 45 m high is no longer
-        // dark: it lights its glazing, `night_windows::WindowKind::Hall`.)
-        assert!(!dark_at_night(150.0, 9.0) && !dark_at_night(1500.0, 22.0) && !dark_at_night(9000.0, 60.0));
-        assert!(dark_at_night(2500.0, 8.0) && dark_at_night(12_000.0, 12.0) && !dark_at_night(40_000.0, 20.0));
-        // the plain tests' square (some 600 m a side) 12 m high is one, 20 m high a hall; each wall
-        // carries its kind and five bits of its building's seed
+        // (which kinds are dark: `night_windows`' tests.) The plain tests' square (some 600 m a
+        // side) 12 m high is a big low box, dark; 20 m high a big block (a terminal's hall at an
+        // aerodrome, an office elsewhere: since the lit-windows rework's review); each wall carries
+        // its kind and five bits of its building's seed
         let square: &[&[(i64, i64)]] = &[&SQUARE];
         let style = |h: f64| {
             let tile = mvt_tile("building", &[(&[("render_height", Value::Num(h))], square)]);
@@ -1858,7 +1970,7 @@ mod tests {
             (v.style[2] & night_windows::KIND_BITS, v.style[3])
         };
         assert_eq!(style(12.0), (WindowKind::Dark as u8, STYLE_WALL | STYLE_BAYS | STYLE_DARK));
-        assert_eq!(style(20.0), (WindowKind::Hall as u8, STYLE_WALL | STYLE_BAYS));
+        assert_eq!(style(20.0), (WindowKind::Block as u8, STYLE_WALL | STYLE_BAYS));
         assert_eq!(WindowKind::from_code(wall_windows(WindowKind::Office, 12345)), WindowKind::Office);
         let seeds: std::collections::HashSet<u8> = (0..200).map(|s| wall_windows(WindowKind::Residential, s) >> night_windows::SEED_SHIFT).collect();
         assert!(seeds.len() > 25, "{}", seeds.len());
@@ -1882,13 +1994,15 @@ mod tests {
         eprintln!("a side of {side:.1} m: {bays} bays, {levels} storeys");
         let walls = &out.vertices[..16];
         let tint = walls[0].tint;
-        for wall in walls.chunks(4) {
-            assert_eq!(wall.iter().map(|v| v.uv).collect::<Vec<_>>(), [[0.0, 0.0], [bays, 0.0], [bays, levels], [0.0, levels]]);
+        for (i, wall) in walls.chunks(4).enumerate() {
+            // (each wall's bays going on from the last one's round the ring)
+            let from = i as f32 * bays;
+            assert_eq!(wall.iter().map(|v| v.uv).collect::<Vec<_>>(), [[from, 0.0], [from + bays, 0.0], [from + bays, levels], [from, levels]]);
             assert_eq!(wall.iter().map(|v| v.position[2]).collect::<Vec<_>>(), [0.0, 0.0, 20.0, 20.0]);
             let code = 255 - tint[3];
-            // (a square some 600 m a side, 20 m high: a big hall, its glazing lit at night)
+            // (a square some 600 m a side, 20 m high: a big block, a hall at an aerodrome)
             let windows = wall[0].style[2];
-            assert_eq!(WindowKind::from_code(windows), WindowKind::Hall);
+            assert_eq!(WindowKind::from_code(windows), WindowKind::Block);
             assert!(wall.iter().all(|v| v.tint == tint && v.style == [code % FACADES, code / FACADES, windows, STYLE_WALL | STYLE_BAYS]));
             // out of the square (its middle at 0.375, 0.375; v south)
             let mid = [(wall[0].position[0] + wall[1].position[0]) / 2.0, (wall[0].position[1] + wall[1].position[1]) / 2.0];
@@ -1907,9 +2021,9 @@ mod tests {
         assert!(roof.iter().all(|v| v.position[2] == 20.0 && v.normal == [0.0, 0.0, 1.0] && v.uv == [0.0, 0.0] && v.style[3] == 0 && v.tint == tint));
         // the sliver's short walls: no bay, the plain wall a fraction across
         let sliver_walls: Vec<&RealisticVertex> = out.vertices[21..].iter().filter(|v| v.style[3] & STYLE_WALL != 0).collect();
-        let short = sliver_walls.chunks(4).find(|w| w[1].uv[0] < 1.0).expect("a short wall");
+        let short = sliver_walls.chunks(4).find(|w| w[1].uv[0] - w[0].uv[0] < 1.0).expect("a short wall");
         let width = 5.0 / 4096.0 * metres_per_unit;
-        assert!((f64::from(short[1].uv[0]) - width / BAY_M).abs() < 1e-4, "{:?} for {width} m", short[1].uv);
+        assert!((f64::from(short[1].uv[0] - short[0].uv[0]) - width / BAY_M).abs() < 1e-4, "{:?} for {width} m", short[1].uv);
         assert!(short.iter().all(|v| v.style[3] == STYLE_WALL));
         assert_eq!(short[2].uv[1], 1.0, "at least one storey");
         // footprints for the shadows: the drawn heights
@@ -1943,6 +2057,62 @@ mod tests {
         assert_eq!(out.vertices[0].style[..2], [BRICK, TILES]);
         let red = out.vertices.iter().find(|v| v.position[2] == 17.0).expect("the red one").tint;
         assert_eq!(red[..3], [144, 103, 97]);
+    }
+
+    /// A part standing on a roof (Streets GL's `minHeight`): its walls still stand on the ground,
+    /// its storeys counted from its own foot (under 0 below it: no window lit there at night); a
+    /// small one (a plant room) is dark at night, a tall one lit above its foot.
+    #[test]
+    fn a_part_on_a_roof_lights_no_window_under_its_foot() {
+        let small: &[(i64, i64)] = &[(3000, 3000), (3010, 3000), (3010, 3010), (3000, 3010)];
+        let square: &[&[(i64, i64)]] = &[&SQUARE];
+        let plant: &[&[(i64, i64)]] = &[small];
+        let tile = mvt_tile(
+            "buildings",
+            &[
+                (&[("height", Value::Num(66.0)), ("minHeight", Value::Num(19.8)), ("buildingType", Value::Str("office"))], square),
+                (&[("height", Value::Num(23.0)), ("minHeight", Value::Num(20.0))], plant),
+            ],
+        );
+        let z16 = TileIndex { x: 36057, y: 19267, z: 16 };
+        let out = tessellate_realistic(z16, &tile, CITY_CLOSE_ZOOM, &|| false).expect("not cancelled");
+        let walls: Vec<&RealisticVertex> = out.vertices.iter().filter(|v| v.style[3] & STYLE_WALL != 0).collect();
+        let tower = &walls[..16];
+        // 66 m: 20 storeys, 6 of them under its foot at 19.8 m
+        assert!(tower.chunks(4).all(|w| w[0].position[2] == 0.0 && w[0].uv[1] == -6.0 && w[2].uv[1] == 14.0));
+        assert_eq!(WindowKind::from_code(tower[0].style[2]), WindowKind::Office);
+        assert_eq!(tower[0].style[3] & STYLE_DARK, 0);
+        let plant = &walls[16..];
+        assert!(!plant.is_empty() && plant.iter().all(|v| v.style[3] & STYLE_DARK != 0));
+        // drawn as buildings of their own on a terminal 20 m high, with no `minHeight`: a skylight
+        // (a triangle 25 m high) dark, a tower 60 m high lit from the terminal's roof up; a shed in
+        // its courtyard stays on the ground
+        let terminal: &[(i64, i64)] = &[(1000, 1000), (3000, 1000), (3000, 3000), (1000, 3000)];
+        let court: &[(i64, i64)] = &[(2400, 2400), (2400, 2800), (2800, 2800), (2800, 2400)];
+        let skylight: &[(i64, i64)] = &[(1500, 1500), (1600, 1500), (1550, 1580)];
+        let tower: &[(i64, i64)] = &[(1100, 1100), (1600, 1100), (1600, 1600), (1100, 1600)];
+        let shed: &[(i64, i64)] = &[(2500, 2500), (2700, 2500), (2700, 2700), (2500, 2700)];
+        let terminal: &[&[(i64, i64)]] = &[terminal, court];
+        let skylight: &[&[(i64, i64)]] = &[skylight];
+        let tower: &[&[(i64, i64)]] = &[tower];
+        let shed: &[&[(i64, i64)]] = &[shed];
+        let tile = mvt_tile(
+            "buildings",
+            &[
+                (&[("height", Value::Num(20.0))], terminal),
+                (&[("height", Value::Num(25.0))], skylight),
+                (&[("height", Value::Num(60.0))], tower),
+                (&[("height", Value::Num(9.9)), ("buildingType", Value::Str("office"))], shed),
+            ],
+        );
+        let out = tessellate_realistic(z16, &tile, CITY_CLOSE_ZOOM, &|| false).expect("not cancelled");
+        let walls: Vec<&RealisticVertex> = out.vertices.iter().filter(|v| v.style[3] & STYLE_WALL != 0).collect();
+        // (the terminal's outline and courtyard: 8 walls)
+        let (skylight, rest) = walls[32..].split_at(12);
+        assert!(skylight.iter().all(|v| v.style[3] & STYLE_DARK != 0));
+        let (tower, shed) = rest.split_at(16);
+        assert!(tower.chunks(4).all(|w| w[0].uv[1] == -6.0 && w[0].style[3] & STYLE_DARK == 0), "{tower:?}");
+        assert!(shed.chunks(4).all(|w| w[0].uv[1] == 0.0 && w[0].style[3] & STYLE_DARK == 0), "{shed:?}");
     }
 
     /// A far tile (zoom 13) of the realistic map stands as a near one: walls with their façades,

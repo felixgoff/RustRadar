@@ -344,6 +344,20 @@ impl Glow {
         );
         Glow { pipeline, layout }
     }
+
+    /// The [`Params`]' bind group layout (group 2), for another pipeline drawn with a set's params
+    /// ([`Sprites::params_group`]).
+    pub fn params_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.layout
+    }
+}
+
+/// A buffer of `instances` for [`Sprites::draw_buffer`] (a layer that keeps its lights by tile).
+pub fn instance_buffer(device: &wgpu::Device, label: &str, instances: &[Instance]) -> wgpu::Buffer {
+    wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(instances), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST },
+    )
 }
 
 /// A set of lights on the GPU: the instances (rewritten when they change, the buffer growing by
@@ -412,6 +426,29 @@ impl Sprites {
     /// How many lights there are.
     pub fn count(&self) -> u32 {
         self.count
+    }
+
+    /// The [`Params`]' bind group (group 2), for another pipeline drawn with them.
+    pub fn params_group(&self) -> &wgpu::BindGroup {
+        &self.group
+    }
+
+    /// How bright the lights are this frame ([`Params::gain`]).
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    /// Draws `count` lights of `buffer` (an [`instance_buffer`]) with these sprites' [`Params`], in
+    /// the frame `slot`: lights kept apart from the set's own (by tile), lit as the set is.
+    pub fn draw_buffer(&self, pass: &mut wgpu::RenderPass<'_>, glow: &Glow, cx: &DrawCx<'_>, slot: FrameSlot, buffer: &wgpu::Buffer, count: u32) {
+        if count == 0 || self.gain <= 0.0 {
+            return;
+        }
+        pass.set_pipeline(&glow.pipeline);
+        cx.bind_frame(pass, slot);
+        pass.set_bind_group(PARAMS_GROUP, &self.group, &[]);
+        pass.set_vertex_buffer(0, buffer.slice(..u64::from(count) * size_of::<Instance>() as u64));
+        pass.draw(0..QUAD_VERTICES, 0..count);
     }
 
     /// When a light next flashes on or off after the local clock's `now_ms`, while the lights are

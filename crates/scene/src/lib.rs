@@ -40,6 +40,7 @@ pub mod screen;
 pub mod sdf;
 pub mod ship_models;
 pub mod ships;
+pub mod street_lights;
 pub mod street_trees;
 pub mod streets_gl;
 pub mod terrain;

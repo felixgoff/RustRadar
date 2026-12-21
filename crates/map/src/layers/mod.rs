@@ -32,6 +32,7 @@
 //! | [`buildings_realistic::BuildingsRealistic`] | 7 city buildings (realistic) | R4–R6 |
 //! | [`trees::Trees`] | 8 trees | R7 |
 //! | [`airfield_lights::AirfieldLights`] | the realistic airports' runway, approach and taxiway lights | — |
+//! | [`street_lights::StreetLights`] | the realistic map's street lamps and their light on the ground | — |
 //! | [`ships::Ships`] | 9–11 ship halo, ships, ship ring | H2–H4 |
 //! | [`blocks::Blocks`] | 12 signal blocks | T5 |
 //! | [`trains::Trains`] | 13–17 train route, halo, trains, sightings, ring | T2, T3, T6, T9 |
@@ -89,6 +90,7 @@ pub mod ship_models;
 pub mod ships;
 pub mod sightings;
 pub mod sky;
+pub mod street_lights;
 pub mod terrain;
 pub mod train_cars;
 pub mod train_route;
@@ -405,6 +407,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(buildings_realistic::BuildingsRealistic::new(init)),
         Box::new(trees::Trees::new(init)),
         Box::new(airfield_lights::AirfieldLights::new(init)),
+        Box::new(street_lights::StreetLights::new(init)),
         Box::new(ships::Ships::new(init)),
         Box::new(blocks::Blocks::new(init)),
         Box::new(trains::Trains::new(init)),

@@ -700,6 +700,11 @@ mod tests {
         let fixtures = Arc::new(DirTiles::fixtures());
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
         renderer.set_tiles(fixtures.clone(), None);
+        // The street lamps (b5) are left out on purpose: this measures the buildings' own light
+        // against the ground, and the lamps' glows and pools on the streets (some hidden by the
+        // buildings) would count as the buildings' pixels; the lamps have their own test
+        // (`street_lights::tests::v5_s_lamps_light_the_night_and_are_off_by_day`).
+        renderer.remove_layer("street-lights");
         let mut shot = |now: f64, buildings: bool, name: &str| {
             let image = render_with(&gpu, &mut renderer, &realistic(V5, V5_SIZE, now, buildings), 1.0).expect("rendered");
             assert!(!renderer.pending(), "{:?}", renderer.pending_layers());

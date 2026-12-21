@@ -13,6 +13,10 @@
 //!   values of it on the GPU (group 2), with the clock the flashes run on and the air's haze.
 //! - [`Sprites`]: a layer's lights on the GPU (an instance buffer and its [`Params`]); [`Glow`]: the
 //!   pipeline, one per layer that draws lights.
+//! - Vehicles: the road traffic's head and tail lamps go through the same shader's `vs_vehicle`
+//!   (`layers::traffic`), which makes each lamp's [`Instance`] in the vertex stage from a vehicle's
+//!   instance and the frame's clock (`shaders/lib/traffic.wgsl`) and hands it to the same quad and
+//!   falloff, with a set's [`Params`].
 //!
 //! Every light is a quad of four vertices made from the vertex index (WebGPU's point lists are one
 //! pixel), its light added onto the map (`One, One`: an LDR glow, as the map's own colours are

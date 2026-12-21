@@ -34,12 +34,16 @@ pub const DECK: &str = include_str!("shaders/lib/deck.wgsl");
 /// `mesh::StyleUniform`).
 pub const MESH_LIGHT: &str = include_str!("shaders/lib/mesh_light.wgsl");
 
+/// `lib/traffic.wgsl`: where the road traffic's vehicles are at the frame's clock (`traffic` and the
+/// lanes' texture at group 3); includes `lib/project.wgsl`.
+pub const TRAFFIC: &str = include_str!("shaders/lib/traffic.wgsl");
+
 /// `composite.wgsl`: the map texture onto the surface.
 pub const COMPOSITE: &str = include_str!("shaders/composite.wgsl");
 
 /// Every library a shader may include, by its path under `shaders/`.
 pub const LIBRARIES: &[(&str, &str)] =
-    &[("lib/project.wgsl", PROJECT), ("lib/rlight.wgsl", RLIGHT), ("lib/deck.wgsl", DECK), ("lib/mesh_light.wgsl", MESH_LIGHT)];
+    &[("lib/project.wgsl", PROJECT), ("lib/rlight.wgsl", RLIGHT), ("lib/deck.wgsl", DECK), ("lib/mesh_light.wgsl", MESH_LIGHT), ("lib/traffic.wgsl", TRAFFIC)];
 
 /// A shader that names a library nobody has.
 #[derive(Debug, Clone, PartialEq, Eq)]

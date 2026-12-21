@@ -261,6 +261,35 @@ pub struct Road {
     pub oneway: bool,
     /// A bridge's deck height, metres (0 on the ground).
     pub deck_m: f64,
+    /// Its lanes and way, as tagged (the lamps do not read them; `traffic` does).
+    pub lanes: Lanes,
+}
+
+/// What a road's tags say of its lanes and way (`traffic`'s, not the lamps').
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Lanes {
+    /// Lanes in all, along its points and against them; 0 where not tagged.
+    pub total: u8,
+    pub forward: u8,
+    pub backward: u8,
+    /// A link (a slip road, a ramp).
+    pub link: bool,
+    /// A one-way road whose traffic runs against its points (OpenMapTiles' `oneway` −1).
+    pub reversed: bool,
+}
+
+impl Lanes {
+    /// Streets GL's `lanes`, `lanesForward` and `lanesBackward` (and a `_link` path type).
+    pub fn sgl(f: &mvt::Feature<'_>) -> Lanes {
+        let count = |key: &str| f.num(key).filter(|n| n.is_finite() && *n >= 1.0).map_or(0, |n| n.min(16.0) as u8);
+        Lanes {
+            total: count("lanes"),
+            forward: count("lanesForward"),
+            backward: count("lanesBackward"),
+            link: f.text("pathType").is_some_and(|t| t.ends_with("_link")),
+            reversed: false,
+        }
+    }
 }
 
 /// What a tile holds for its lamps, in its metres.
@@ -422,6 +451,7 @@ pub fn read_omt(bytes: &[u8], size_m: f64) -> TileRoads {
             let class = f.text("class").and_then(|c| RoadClass::omt(c, f.text("subclass"), f.text("service")));
             let lit = class.filter(|_| f.text("brunnel") != Some("tunnel"));
             let oneway = f.num("oneway").is_some_and(|o| o != 0.0);
+            let lanes = Lanes { link: f.num("ramp").is_some_and(|r| r != 0.0), reversed: f.num("oneway").is_some_and(|o| o < 0.0), ..Lanes::default() };
             for line in f.lines() {
                 let points: Vec<[f64; 2]> = line.into_iter().map(metres).collect();
                 if points.len() < 2 {
@@ -431,7 +461,7 @@ pub fn read_omt(bytes: &[u8], size_m: f64) -> TileRoads {
                     out.ground_ends.extend([points[0], points[points.len() - 1]]);
                 }
                 match lit {
-                    Some(class) => out.roads.push(Road { class, points, oneway, deck_m }),
+                    Some(class) => out.roads.push(Road { class, points, oneway, deck_m, lanes }),
                     None if deck_m > 0.0 => out.other_bridges.push(points),
                     None => {}
                 }
@@ -462,8 +492,9 @@ pub fn read_sgl(bytes: &[u8], size_m: f64) -> TileRoads {
                 SGL_ROADS if f.kind == GeomType::LineString && f.text("type") == Some("path") => {
                     let Some(class) = f.text("pathType").and_then(RoadClass::sgl) else { continue };
                     let oneway = f.flag("oneway");
+                    let lanes = Lanes::sgl(&f);
                     for line in f.lines() {
-                        out.roads.push(Road { class, points: line.into_iter().map(metres).collect(), oneway, deck_m: 0.0 });
+                        out.roads.push(Road { class, points: line.into_iter().map(metres).collect(), oneway, deck_m: 0.0, lanes });
                     }
                 }
                 _ => {}
@@ -660,7 +691,7 @@ fn length(points: &[[f64; 2]]) -> f64 {
 /// tile's bridge pieces joined where they share an end, as the ground joins them
 /// (`bridges::bridge_parts`): an end where the tile's edge cuts the bridge stays up, an end where
 /// a line on the ground goes on meets the ground, and so does an end no other piece shares.
-fn deck_reaches(roads: &TileRoads, size_m: f64) -> Vec<Option<Reach>> {
+pub fn deck_reaches(roads: &TileRoads, size_m: f64) -> Vec<Option<Reach>> {
     let mut out = vec![None; roads.roads.len()];
     let lit: Vec<usize> = (0..roads.roads.len()).filter(|&i| roads.roads[i].deck_m > 0.0 && roads.roads[i].points.len() >= 2).collect();
     if lit.is_empty() {
@@ -838,7 +869,7 @@ mod tests {
     const SIZE: f64 = 1250.0;
 
     fn road(class: RoadClass, points: &[[f64; 2]]) -> Road {
-        Road { class, points: points.to_vec(), oneway: false, deck_m: 0.0 }
+        Road { class, points: points.to_vec(), oneway: false, deck_m: 0.0, lanes: Lanes::default() }
     }
 
     /// A grid of houses every `step` metres over the tile.
@@ -1003,7 +1034,7 @@ mod tests {
     #[test]
     fn lamps_on_a_bridge_stand_on_its_deck() {
 
-        let bridge = Road { class: RoadClass::Primary, points: vec![[100.0, 600.0], [1100.0, 600.0]], oneway: false, deck_m: 6.0 };
+        let bridge = Road { class: RoadClass::Primary, points: vec![[100.0, 600.0], [1100.0, 600.0]], oneway: false, deck_m: 6.0, lanes: Lanes::default() };
         let lamps = lamps_on(TileRoads { roads: vec![bridge], buildings: houses(25.0), mapped: vec![], ..Default::default() });
         let middle = lamps.iter().filter(|l| (l.at[0] * SIZE - 600.0).abs() < 200.0);
         assert!(middle.clone().count() > 3 && middle.clone().all(|l| (l.base_m - 6.0).abs() < 1e-9));
@@ -1015,7 +1046,7 @@ mod tests {
     /// draws its deck (`bridges::bridge_parts`).
     #[test]
     fn a_bridge_of_several_ways_stays_up_where_they_meet() {
-        let deck = |points: &[[f64; 2]]| Road { class: RoadClass::Primary, points: points.to_vec(), oneway: false, deck_m: 8.0 };
+        let deck = |points: &[[f64; 2]]| Road { class: RoadClass::Primary, points: points.to_vec(), oneway: false, deck_m: 8.0, lanes: Lanes::default() };
         let ground = road(RoadClass::Primary, &[[0.0, 600.0], [100.0, 600.0]]);
         let first = deck(&[[100.0, 600.0], [600.0, 600.0]]);
         let second = deck(&[[600.0, 600.0], [SIZE, 600.0]]);
@@ -1039,7 +1070,7 @@ mod tests {
     fn a_motorway_s_carriageways_share_their_lamps() {
         let way = |y: f64, east: bool| {
             let (a, b) = if east { ([0.0, y], [SIZE - 1.0, y]) } else { ([SIZE - 1.0, y], [0.0, y]) };
-            Road { class: RoadClass::Motorway, points: vec![a, b], oneway: true, deck_m: 0.0 }
+            Road { class: RoadClass::Motorway, points: vec![a, b], oneway: true, deck_m: 0.0, lanes: Lanes::default() }
         };
         let one = lamps_on(TileRoads { roads: vec![way(600.0, true)], buildings: houses(20.0), ..Default::default() }).len();
         let twin = lamps_on(TileRoads { roads: vec![way(600.0, true), way(630.0, false), way(615.0, true)], buildings: houses(20.0), ..Default::default() }).len();

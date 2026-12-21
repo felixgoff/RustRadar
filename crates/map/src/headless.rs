@@ -260,7 +260,7 @@ mod tests {
             [
                 "sky", "earth", "terrain", "imagery", "ground-land", "ground-land-cover", "ground", "airport-paint", "ground-rails", "land", "hillshade", "clouds", "vector-map", "rail", "radar",
                 "night",
-                "buildings", "buildings-realistic", "trees", "airfield-lights", "street-lights", "ships", "blocks", "trains", "labels", "route", "markers", "aircraft", "selection-ring"
+                "buildings", "buildings-realistic", "trees", "traffic", "airfield-lights", "street-lights", "ships", "blocks", "trains", "labels", "route", "markers", "aircraft", "selection-ring"
             ]
         );
         assert!(!renderer.pending());

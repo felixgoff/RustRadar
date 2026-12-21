@@ -1,4 +1,5 @@
 //!include lib/project.wgsl
+//!include lib/traffic.wgsl
 // glow.wgsl: lights seen as glows (the realistic map at night: lamps, airfield lights, vehicle and
 // aircraft lights). One instance per light (`pipelines::glow::Instance`), a quad built from the
 // vertex index that faces the camera, added onto the map (blending One, One) and tested against
@@ -177,10 +178,19 @@ fn shape(radius: f32) -> vec4<f32> {
     return vec4<f32>(s2, dot(exp(radius * radius * s2), WEIGHTS));
 }
 
+// The quad's corner of the strip's vertex `index` (0 to 3).
+fn quad_corner(index: u32) -> vec2<f32> {
+    return vec2<f32>(f32(index & 1u) * 2.0 - 1.0, f32(index >> 1u) * 2.0 - 1.0);
+}
+
 @vertex
 fn vs(@builtin(vertex_index) index: u32, light: Light) -> Vary {
+    return light_quad(quad_corner(index), light);
+}
+
+// The corner `corner` of `light`'s quad.
+fn light_quad(corner: vec2<f32>, light: Light) -> Vary {
     var out: Vary;
-    let corner = vec2<f32>(f32(index & 1u) * 2.0 - 1.0, f32(index >> 1u) * 2.0 - 1.0);
     let p = project_local(light.position);
     let units_per_metre = globals.centre.z;
     let to_camera = globals.camera_render - p.rel;
@@ -235,6 +245,83 @@ fn vs(@builtin(vertex_index) index: u32, light: Light) -> Vary {
     out.radius = radius;
     out.shape = shape(radius);
     return out;
+}
+
+// ---------------------------------------------------------------- vehicles' lamps
+// `vs_vehicle`: a vehicle of the road traffic (`lib/traffic.wgsl`'s `CarIn`, `layers::traffic`)
+// as its four lamps, two head lamps and two tail lamps, each a light of its own made here at the
+// vehicle's place this frame: six vertices a lamp (a triangle list), lamp `index / 6`. A head lamp
+// shows white ahead of the vehicle and fades out seen from behind it, a tail lamp red behind it
+// (`twin::seen`'s split, black the other way); seen from above, both. They shrink away with the
+// vehicle at its lane's ends.
+
+// `layers::traffic`'s lamps: colour, glow's radius (metres), intensity, least and most pixels,
+// and the cosine (between the lamp's way and the way to the camera) under which it is out
+const HEAD_COLOUR: vec3<f32> = vec3<f32>(1.0, 0.9, 0.72);
+const HEAD_SIZE_M: f32 = 1.6;
+const HEAD_INTENSITY: f32 = 1.0;
+const HEAD_PX: vec2<f32> = vec2<f32>(1.6, 11.0);
+const TAIL_COLOUR: vec3<f32> = vec3<f32>(1.0, 0.07, 0.02);
+const TAIL_SIZE_M: f32 = 1.1;
+const TAIL_INTENSITY: f32 = 0.8;
+const TAIL_PX: vec2<f32> = vec2<f32>(1.3, 8.0);
+const LAMP_BEAM_COS: f32 = -0.3;
+// `scene::traffic::lamps`: each kind's head and tail lamps on its unit box (x forward, y left,
+// z up; mirrored across)
+const HEAD_SEDAN: vec3<f32> = vec3<f32>(0.5, 0.3351648351648352, 0.4206896551724138);
+const TAIL_SEDAN: vec3<f32> = vec3<f32>(-0.5, 0.3516483516483516, 0.4482758620689655);
+const HEAD_SUV: vec3<f32> = vec3<f32>(0.5, 0.34374999999999994, 0.4463276836158192);
+const TAIL_SUV: vec3<f32> = vec3<f32>(-0.5, 0.359375, 0.46892655367231634);
+const HEAD_VAN: vec3<f32> = vec3<f32>(0.5, 0.36, 0.3655913978494623);
+const TAIL_VAN: vec3<f32> = vec3<f32>(-0.5, 0.425, 0.3870967741935484);
+const HEAD_TRUCK: vec3<f32> = vec3<f32>(0.5, 0.376, 0.3416666666666667);
+const TAIL_TRUCK: vec3<f32> = vec3<f32>(-0.5, 0.41200000000000003, 0.3333333333333333);
+const HEAD_BUS: vec3<f32> = vec3<f32>(0.5, 0.39019607843137255, 0.20967741935483872);
+const TAIL_BUS: vec3<f32> = vec3<f32>(-0.5, 0.4254901960784314, 0.27419354838709675);
+
+fn vehicle_lamp(kind: u32, tail: bool) -> vec3<f32> {
+    switch kind {
+        case 1u: {
+            return select(HEAD_SUV, TAIL_SUV, tail);
+        }
+        case 2u: {
+            return select(HEAD_VAN, TAIL_VAN, tail);
+        }
+        case 3u: {
+            return select(HEAD_TRUCK, TAIL_TRUCK, tail);
+        }
+        case 4u: {
+            return select(HEAD_BUS, TAIL_BUS, tail);
+        }
+        default: {
+            return select(HEAD_SEDAN, TAIL_SEDAN, tail);
+        }
+    }
+}
+
+@vertex
+fn vs_vehicle(@builtin(vertex_index) index: u32, car: CarIn) -> Vary {
+    var quad = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
+    let lamp = index / 6u;
+    let tail = lamp >= 2u;
+    let place = car_place(car);
+    let size = car_size_m(car);
+    let spot = vehicle_lamp(car_kind(car), tail);
+    let side = select(-1.0, 1.0, (lamp & 1u) == 1u);
+    let m = vec3<f32>(spot.x, side * spot.y, spot.z) * size * place.shown;
+    let left = vec2<f32>(-place.way.y, place.way.x);
+    let en = place.way * m.x + left * m.y;
+    var light: Light;
+    light.position = vec3<f32>(place.at.xy + vec2<f32>(en.x, -en.y) * local_per_metre(), place.at.z + m.z);
+    light.size = select(HEAD_SIZE_M, TAIL_SIZE_M, tail);
+    light.intensity = select(HEAD_INTENSITY, TAIL_INTENSITY, tail) * place.shown;
+    light.colour = vec4<f32>(select(HEAD_COLOUR, TAIL_COLOUR, tail), 1.0);
+    light.flash = vec4<f32>(0.0);
+    light.pixels = select(HEAD_PX, TAIL_PX, tail);
+    light.alt = vec4<f32>(0.0);
+    let toward = select(place.way, -place.way, tail);
+    light.beam = vec4<f32>(toward, LAMP_BEAM_COS, 1.0);
+    return light_quad(quad_corner(quad[index % 6u]), light);
 }
 
 // The three Gaussians of `shape` at `r` pixels from the middle, 0 at the quad's edge

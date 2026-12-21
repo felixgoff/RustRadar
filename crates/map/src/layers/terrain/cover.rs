@@ -1217,7 +1217,20 @@ mod tests {
         // terrain off, the camera's target back on the sea (Z4)
         let off = realistic(ViewState { position: None, ..ZERMATT }, ZERMATT_SIZE, false);
         let mut renderer = renderer_on(&gpu, Arc::clone(&fixtures));
-        let first = render_with(&gpu, &mut renderer, &on, 1.0).expect("rendered");
+        // (the terrain coming in, and back, rendered until nothing waits: in a debug build on a
+        // busy machine "on again" was measured at 35 to 60 s, the harness's whole wait, and a
+        // picture cut off there is not the one compared; the comparisons are as they were)
+        let settled = |renderer: &mut MapRenderer, scene: &SceneInput| {
+            let mut image = render_with(&gpu, renderer, scene, 1.0).expect("rendered");
+            for _ in 0..2 {
+                if !renderer.pending() {
+                    break;
+                }
+                image = render_with(&gpu, renderer, scene, 1.0).expect("rendered");
+            }
+            image
+        };
+        let first = settled(&mut renderer, &on);
         first.save_png(&shots_dir().join("z2-zermatt-realistic.png")).expect("saved");
         let covers = renderer.terrain_covers().expect("the terrain's covers");
         let (textures, drawn) = (covers.textures(), covers.drawn());
@@ -1227,7 +1240,7 @@ mod tests {
         assert!(renderer.terrain_covers().is_none(), "no covers with the terrain off");
         let never = render_with(&gpu, &mut renderer_on(&gpu, Arc::clone(&fixtures)), &off, 1.0).expect("rendered");
         assert_eq!(differing(&flat, &never), 0, "off, the flat map as it always is");
-        let again = render_with(&gpu, &mut renderer, &on, 1.0).expect("rendered");
+        let again = settled(&mut renderer, &on);
         assert_eq!(differing(&first, &again), 0, "on again, the same picture");
         let changed = differing(&first, &flat);
         assert!(changed * 2 > first.rgba.len() / 4, "the terrain changes the picture: {changed} px");

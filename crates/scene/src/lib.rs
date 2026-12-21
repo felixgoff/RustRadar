@@ -48,6 +48,7 @@ pub mod text;
 pub mod tiles;
 pub mod train_models;
 pub mod track;
+pub mod traffic;
 pub mod trains;
 pub mod trees;
 pub mod tess;

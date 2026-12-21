@@ -31,6 +31,7 @@
 //! | [`buildings::Buildings`] | 7 city buildings (dark, satellite) | B7 |
 //! | [`buildings_realistic::BuildingsRealistic`] | 7 city buildings (realistic) | R4–R6 |
 //! | [`trees::Trees`] | 8 trees | R7 |
+//! | [`traffic::Traffic`] | the realistic map's road traffic: vehicles and their lamps | — |
 //! | [`airfield_lights::AirfieldLights`] | the realistic airports' runway, approach and taxiway lights | — |
 //! | [`street_lights::StreetLights`] | the realistic map's street lamps and their light on the ground | — |
 //! | [`ships::Ships`] | 9–11 ship halo, ships, ship ring | H2–H4 |
@@ -92,6 +93,7 @@ pub mod sightings;
 pub mod sky;
 pub mod street_lights;
 pub mod terrain;
+pub mod traffic;
 pub mod train_cars;
 pub mod train_route;
 pub mod trains;
@@ -386,7 +388,8 @@ pub trait Layer {
 
 /// Every layer, in draw order (the table above).
 pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
-    // (the airfield's lights and the street lamps are drawn with one glow pipeline)
+    // (the airfield's lights and the street lamps are drawn with one glow pipeline, the vehicles'
+    // lamps with its params)
     let glow = crate::pipelines::glow::Glow::new(init, "glows");
     vec![
         Box::new(sky::Sky::new(init)),
@@ -408,6 +411,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(buildings::Buildings::new(init)),
         Box::new(buildings_realistic::BuildingsRealistic::new(init)),
         Box::new(trees::Trees::new(init)),
+        Box::new(traffic::Traffic::with_glow(init, &glow)),
         Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
         Box::new(street_lights::StreetLights::with_glow(init, glow)),
 

@@ -18,8 +18,16 @@
 //! **Drawn** after the trees, so walls and trees in front hide a lamp and its pool (both test the
 //! depth without writing it); the glows are lit as the airfield lights' are. A lamp stands on the
 //! 3D terrain's ground (`Drape::Part`: its glow raised on the CPU by the ground under its tile,
-//! [`Footing`], again when that changes); its pool is a flat part, drawn into the terrain's covers
-//! while the terrain is shown and in the map pass otherwise.
+//! [`Footing`], again when that changes: written over its buffers, a few tiles a frame within the
+//! frame's upload budget); its pool is a flat part, drawn into the terrain's covers while the
+//! terrain is shown and in the map pass otherwise.
+//!
+//! **Light**: near, a lamp is a bright point with a halo; its light on the ground an ellipse along
+//! its road ([`pool_of`]), long enough that a road's lamps light it as a strip with brighter
+//! patches under the lamps, not a row of round spots. Far off, the lamps are a carpet
+//! (`Instance::carpet`, by each lamp's spread over the ground): as they crowd on the screen each
+//! dims, so a far town is an amber carpet of points, not a white glare. Through the blue hour the
+//! lamps are on but tell less against the evening ([`lamp_gain`], [`pool_gain`]).
 
 use rustradar_core::geo::Basemap;
 use rustradar_scene::lod::{Lod, TILE_SIZE};
@@ -42,17 +50,28 @@ pub const POOL_SHADER: &str = include_str!("../shaders/lamp_pool.wgsl");
 /// No lamps are drawn further than this from the camera, metres (the ground goes on to 80 km).
 pub const MAX_DISTANCE_M: f64 = 40_000.0;
 
-/// A lamp's glow: its radius as a share of its head's height and a metre more, and the least and
-/// most it is on the screen, CSS pixels.
-pub const GLOW_PER_HEAD: f64 = 0.3;
-pub const GLOW_PIXELS: [f64; 2] = [1.6, 12.0];
-/// A pool of light: its radius as a share of the lamp's head's height, and how bright its middle
-/// is against the lamp's colour.
-pub const POOL_PER_HEAD: f64 = 2.2;
-pub const POOL_STRENGTH: f64 = 0.3;
+/// A lamp's glow: its radius as a share of its head's height and [`GLOW_BASE_M`] more (a
+/// motorway's tall lamp hardly bigger than a side street's), and the least and most it is on the
+/// screen, CSS pixels (near, a residential street's lamp is a bright point with a halo some 20 px
+/// round).
+pub const GLOW_PER_HEAD: f64 = 0.45;
+pub const GLOW_BASE_M: f64 = 3.0;
+pub const GLOW_PIXELS: [f64; 2] = [1.6, 20.0];
+/// How much brighter a lamp's glow is than its intensity says (its halo tells round its white
+/// core near, as a street lamp's does).
+pub const GLOW_GAIN: f64 = 1.25;
+/// A pool of light: its half-width across the road as a share of the lamp's head's height, its
+/// half-length along the road as a share of the lamp's spacing (but at least its half-width and
+/// at most [`POOL_LONG`] of it), and how bright its middle is against the lamp's colour: a high
+/// lamp's light spread wider is dimmer ([`POOL_HIGH_M`]: from a head this high).
+pub const POOL_PER_HEAD: f64 = 1.4;
+pub const POOL_ALONG: f64 = 0.8;
+pub const POOL_LONG: f64 = 2.4;
+pub const POOL_STRENGTH: f64 = 0.26;
+pub const POOL_HIGH_M: f64 = 8.0;
 /// `lamp_pool.wgsl`'s `POOL_PX`, `POOL_FALLOFF` and `POOL_LIFT_M`.
 pub const POOL_PX: [f64; 2] = [2.0, 6.0];
-pub const POOL_FALLOFF: f64 = 2.0;
+pub const POOL_FALLOFF: f64 = 0.6;
 pub const POOL_LIFT_M: f64 = 0.3;
 
 /// The lamps' tiles by distance: the city ground's, but nothing past [`MAX_DISTANCE_M`].
@@ -73,9 +92,16 @@ pub fn decode(tile: TileIndex, bytes: &[u8]) -> Option<Vec<Lamp>> {
     (!lamps.is_empty()).then_some(lamps)
 }
 
-/// How much of the blue hour the pools of light show: the lamps are on through it
-/// ([`GlowStyle::lit`]), but their light on the ground hardly tells against the evening's.
-pub const POOL_TWILIGHT: f64 = 0.25;
+/// How much of the blue hour the lamps and their pools of light show: the lamps are on through it
+/// (from when [`GlowStyle::lit`] is), but they tell less against the evening's sky than the
+/// airfield's lights do, and their light on the ground hardly at all.
+pub const LAMP_TWILIGHT: f64 = 0.4;
+pub const POOL_TWILIGHT: f64 = 0.15;
+
+/// How bright the lamps are under `look`: at night, less in the blue hour, none by day.
+pub fn lamp_gain(look: &crate::look::Look) -> f64 {
+    rustradar_core::num::clamp01(look.night + LAMP_TWILIGHT * look.twilight)
+}
 
 /// How bright the pools are under `look`: at night, and a little in the blue hour.
 pub fn pool_gain(look: &crate::look::Look) -> f64 {
@@ -88,13 +114,15 @@ pub fn pool_gain(look: &crate::look::Look) -> f64 {
 pub struct Pool {
     /// The middle of its light: the tile's units (east, south) and metres up.
     pub position: [f32; 3],
-    /// Its radius in the tile's units.
+    /// Its half-width across its road in the tile's units.
     pub radius: f32,
+    /// Its half-length along its road: the way along (east, south) in the tile's units.
+    pub along: [f32; 2],
     /// Its colour (sRGB bytes; the last not read).
     pub colour: [u8; 4],
     /// How bright its middle is, against the colour.
     pub strength: f32,
-    /// Its radius in metres.
+    /// Its half-width in metres.
     pub radius_m: f32,
 }
 
@@ -102,7 +130,7 @@ impl Pool {
     pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: size_of::<Pool>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
-        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Unorm8x4, 3 => Float32, 4 => Float32],
+        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32, 2 => Float32x2, 3 => Unorm8x4, 4 => Float32, 5 => Float32],
     };
 }
 
@@ -110,24 +138,33 @@ impl Pool {
 pub fn glow_of(lamp: &Lamp, ground_m: f64) -> Instance {
     let [u, v] = lamp.at;
     let h = ground_m + lamp.base_m + lamp.head_m;
-    Instance::new([u as f32, v as f32, h as f32], lamp.kind.colour(), GLOW_PER_HEAD * lamp.head_m + 1.0, lamp.intensity)
+    Instance::new([u as f32, v as f32, h as f32], lamp.kind.colour(), GLOW_PER_HEAD * lamp.head_m + GLOW_BASE_M, GLOW_GAIN * lamp.intensity)
+
+
         .pixels(GLOW_PIXELS[0], GLOW_PIXELS[1])
         .detail(lamp.spacing_m)
+        .carpet(lamp.spread_m)
 }
 
-/// A lamp's pool of light in a tile `size_m` across, its road `ground_m` up.
+/// A lamp's pool of light in a tile `size_m` across, its road `ground_m` up: an ellipse along its
+/// road (round for a mapped lamp, whose road is not known).
 pub fn pool_of(lamp: &Lamp, size_m: f64, ground_m: f64) -> Pool {
     let [u, v] = lamp.pool_at;
     let [r, g, b] = lamp.kind.colour();
     let radius_m = POOL_PER_HEAD * lamp.head_m;
+    let long_m = (POOL_ALONG * lamp.spacing_m).clamp(radius_m, POOL_LONG * radius_m);
+    let way = lamp.along[0].hypot(lamp.along[1]);
+    let along = if way > 1e-9 { lamp.along.map(|a| a / way * long_m / size_m) } else { [radius_m / size_m, 0.0] };
     Pool {
         position: [u as f32, v as f32, (ground_m + lamp.base_m) as f32],
         radius: (radius_m / size_m) as f32,
+        along: along.map(|a| a as f32),
         colour: [r, g, b, 255],
-        strength: (POOL_STRENGTH * lamp.intensity.min(1.5)) as f32,
+        strength: (POOL_STRENGTH * lamp.intensity.min(1.5) * (POOL_HIGH_M / lamp.head_m).min(1.0)) as f32,
         radius_m: radius_m as f32,
     }
 }
+
 
 /// `lamp_pool.wgsl` in f64.
 pub mod twin {
@@ -172,19 +209,48 @@ impl TileLamps {
         &self.lamps
     }
 
-    /// Stands the lamps of `tile` on `footing` (the ground under it, none: the sea's level).
-    fn stand(&mut self, device: &wgpu::Device, tile: TileIndex, footing: Footing) {
+    /// The bytes its buffers hold.
+    fn bytes(&self) -> usize {
+        self.lamps.len() * (size_of::<Instance>() + size_of::<Pool>())
+    }
+
+    /// Stands the lamps of `tile` on `footing` (the ground under it, none: the sea's level): made
+    /// in `scratch` and written over its buffers (made the first time).
+    fn stand(&mut self, gpu: &crate::gpu::Gpu, tile: TileIndex, footing: Footing, scratch: &mut Scratch) {
         let size_m = rustradar_scene::bridges::metres_per_unit(rustradar_scene::bridges::TileIndex { x: tile.x, y: tile.y, z: tile.z });
         let ground = |at: [f64; 2]| if footing.is_empty() { 0.0 } else { footing.at(tile, at[0], at[1]) };
-        let glows: Vec<Instance> = self.lamps.iter().map(|l| glow_of(l, ground(l.at))).collect();
-        let pools: Vec<Pool> = self.lamps.iter().map(|l| pool_of(l, size_m, ground(l.pool_at))).collect();
-        self.glows = Some(glow::instance_buffer(device, "street lamps", &glows));
-        self.pools = Some(wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor { label: Some("street lamps' pools"), contents: bytemuck::cast_slice(&pools), usage: wgpu::BufferUsages::VERTEX },
-        ));
+        scratch.glows.clear();
+        scratch.glows.extend(self.lamps.iter().map(|l| glow_of(l, ground(l.at))));
+        scratch.pools.clear();
+        scratch.pools.extend(self.lamps.iter().map(|l| pool_of(l, size_m, ground(l.pool_at))));
+        match (&self.glows, &self.pools) {
+            (Some(glows), Some(pools)) => {
+                gpu.queue.write_buffer(glows, 0, bytemuck::cast_slice(&scratch.glows));
+                gpu.queue.write_buffer(pools, 0, bytemuck::cast_slice(&scratch.pools));
+            }
+            _ => {
+                self.glows = Some(glow::instance_buffer(&gpu.device, "street lamps", &scratch.glows));
+                self.pools = Some(wgpu::util::DeviceExt::create_buffer_init(
+                    &gpu.device,
+                    &wgpu::util::BufferInitDescriptor {
+                        label: Some("street lamps' pools"),
+                        contents: bytemuck::cast_slice(&scratch.pools),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    },
+                ));
+            }
+        }
         self.stood_on = Some(footing);
     }
+}
+
+/// What a tile's lamps are made in before they are written (kept from frame to frame), and this
+/// frame's tiles' list.
+#[derive(Default)]
+struct Scratch {
+    glows: Vec<Instance>,
+    pools: Vec<Pool>,
+    visible: Vec<TileIndex>,
 }
 
 /// The street lamps' layer.
@@ -201,14 +267,21 @@ pub struct StreetLights {
     /// This frame's tiles, each with its frame.
     drawn: Vec<(FrameSlot, TileIndex)>,
     /// The ground ([`super::terrain::ground::Ground::version`]) the tiles drawn were last checked
-    /// against.
+    /// against, and whether some still stand on an older one (the frame's budget ran out).
     checked: Option<u64>,
+    behind: bool,
+    scratch: Scratch,
 }
 
 impl StreetLights {
+    /// With a glow pipeline of its own (tests).
     pub fn new(init: &Init<'_>) -> Self {
+        Self::with_glow(init, Glow::new(init, "street lamps"))
+    }
+
+    /// Drawing its lamps with `glow` (the airfield lights' pipeline: one compiled for both).
+    pub fn with_glow(init: &Init<'_>, glow: Glow) -> Self {
         let device = &init.gpu.device;
-        let glow = Glow::new(init, "street lamps");
         let lights = Sprites::new(device, &glow, "street lamps");
         let pool_params = Sprites::new(device, &glow, "street lamps' pools");
         let module = shaders::module(device, "street lamps' pools", POOL_SHADER);
@@ -232,7 +305,7 @@ impl StreetLights {
             TileSetOptions { max_requests: MAX_REQUESTS, refinement: Refinement::KeepCoarserUntilIn, ..Default::default() },
             |tile, bytes, _cancel| Ok(decode(tile, &bytes)),
         );
-        StreetLights { tiles, glow, lights, pool_params, pools, on: false, drawn: Vec::new(), checked: None }
+        StreetLights { tiles, glow, lights, pool_params, pools, on: false, drawn: Vec::new(), checked: None, behind: false, scratch: Scratch::default() }
     }
 
     /// The tile set (tests).
@@ -267,26 +340,36 @@ impl Layer for StreetLights {
         // (uploaded within the frame's budget, standing on the ground of the moment; stood again
         // below when the ground under a tile changes: the 3D terrain's tiles coming in)
         let ground = scene.stands_on.clone();
+        let scratch = &mut self.scratch;
         let changed = cx.update_tiles(&mut self.tiles, |gpu, tile, lamps| {
             let mut t = TileLamps { lamps, glows: None, pools: None, stood_on: None };
-            t.stand(&gpu.device, tile, ground.footing(tile));
+            t.stand(gpu, tile, ground.footing(tile), scratch);
             t
         });
-        let check = changed || self.checked != Some(ground.version());
+        let check = changed || self.behind || self.checked != Some(ground.version());
         self.checked = Some(ground.version());
-        let visible: Vec<TileIndex> = self.tiles.visible().map(|(t, _)| t).collect();
-        for tile in visible {
+        self.behind = false;
+        let mut visible = std::mem::take(&mut self.scratch.visible);
+        visible.clear();
+        visible.extend(self.tiles.visible().map(|(t, _)| t));
+        for &tile in &visible {
             if check {
                 let footing = ground.footing(tile);
                 if let Some(t) = self.tiles.get_mut(tile)
                     && t.stood_on.as_ref() != Some(&footing)
                 {
-                    t.stand(&cx.gpu.device, tile, footing);
+                    // (stood again within the frame's budget, the rest the next frames)
+                    if cx.budget.take(t.bytes()) {
+                        t.stand(cx.gpu, tile, footing, &mut self.scratch);
+                    } else {
+                        self.behind = true;
+                    }
                 }
             }
             self.drawn.push((cx.tile_frame(tile, 0.0), tile));
         }
-        let params = Params::new(&cx.look, cx.local_now_ms, &style);
+        self.scratch.visible = visible;
+        let params = Params { gain: lamp_gain(&cx.look) as f32, ..Params::new(&cx.look, cx.local_now_ms, &style) };
         self.lights.set_params(&cx.gpu.queue, &params);
         self.pool_params.set_params(&cx.gpu.queue, &Params { gain: pool_gain(&cx.look) as f32, ..params });
     }
@@ -310,11 +393,11 @@ impl Layer for StreetLights {
         if cx.pass != super::Pass::Map {
             return;
         }
+        self.lights.bind(pass, &self.glow);
         for &(slot, tile) in &self.drawn {
             let Some(t) = self.tiles.get(tile) else { continue };
             let Some(glows) = &t.glows else { continue };
-            let count = (glows.size() / size_of::<Instance>() as u64) as u32;
-            self.lights.draw_buffer(pass, &self.glow, cx, slot, glows, count);
+            Sprites::draw_bound(pass, cx, slot, glows, t.lamps.len() as u32);
         }
     }
 
@@ -323,7 +406,7 @@ impl Layer for StreetLights {
     }
 
     fn pending(&self) -> bool {
-        self.on && self.tiles.loading()
+        self.on && (self.tiles.loading() || self.behind)
     }
 }
 
@@ -360,9 +443,9 @@ mod tests {
 
     #[test]
     fn the_layouts_are_the_shader_s() {
-        assert_eq!(size_of::<Pool>(), 28);
+        assert_eq!(size_of::<Pool>(), 36);
         let offsets: Vec<u64> = Pool::LAYOUT.attributes.iter().map(|a| a.offset).collect();
-        assert_eq!(offsets, [0, 12, 16, 20, 24]);
+        assert_eq!(offsets, [0, 12, 16, 24, 28, 32]);
         assert_eq!(wgsl_const(POOL_SHADER, "POOL_PX"), POOL_PX);
         assert_eq!(wgsl_const(POOL_SHADER, "POOL_FALLOFF"), [POOL_FALLOFF]);
         assert_eq!(wgsl_const(POOL_SHADER, "POOL_LIFT_M"), [POOL_LIFT_M]);
@@ -410,16 +493,75 @@ mod tests {
             kind: street_lights::LampKind::Sodium,
             intensity: 0.9,
             spacing_m: 30.0,
+            along: [0.0, 1.0],
+            spread_m: 40.0,
             mapped: false,
         };
         let g = glow_of(&lamp, 10.0);
         assert_eq!(g.position, [0.25, 0.5, 25.0]);
         assert_eq!(g.colour[..3], street_lights::LampKind::Sodium.colour());
         assert_eq!(g.alt[3], 30);
+        assert_eq!(g.beam, [0.0, 0.0, 40.0, glow::BEAM_ALL_ROUND]);
         let p = pool_of(&lamp, 1000.0, 10.0);
         assert_eq!(p.position, [0.25, 0.502, 16.0]);
-        assert!((f64::from(p.radius) - POOL_PER_HEAD * 9.0 / 1000.0).abs() < 1e-7);
-        assert!((f64::from(p.strength) - POOL_STRENGTH * 0.9).abs() < 1e-7);
+        let radius = POOL_PER_HEAD * 9.0;
+        assert!((f64::from(p.radius) - radius / 1000.0).abs() < 1e-7);
+        assert!((f64::from(p.strength) - POOL_STRENGTH * 0.9 * POOL_HIGH_M / 9.0).abs() < 1e-7);
+        // (along the road, south: its half-length a share of its spacing, within its bounds)
+        let long = (POOL_ALONG * 30.0).clamp(radius, POOL_LONG * radius);
+        assert!(long > radius);
+        assert_eq!(p.along[0], 0.0);
+        assert!((f64::from(p.along[1]) - long / 1000.0).abs() < 1e-7);
+        // a mapped lamp's is round; a low lamp's no dimmer than its intensity says
+        let mapped = pool_of(&Lamp { along: [0.0; 2], head_m: 4.5, mapped: true, ..lamp }, 1000.0, 0.0);
+        assert_eq!(mapped.along, [mapped.radius, 0.0]);
+        assert!((f64::from(mapped.strength) - POOL_STRENGTH * 0.9).abs() < 1e-7);
+    }
+
+    /// A main road's pools run into a strip of light along it: halfway between two lamps of a
+    /// motorway or of a main road the road is lit at least two fifths as much as under a lamp, and
+    /// no more than under it; across the road the light is gone within its pool's half-width. A
+    /// side street's lamps, further apart for their height, light pools of their own.
+    #[test]
+    fn a_road_s_pools_run_into_a_strip() {
+        use street_lights::RoadClass;
+        for class in [RoadClass::Motorway, RoadClass::Primary, RoadClass::Minor] {
+            let lamp = Lamp {
+                at: [0.0; 2],
+                pool_at: [0.0; 2],
+                base_m: 0.0,
+                head_m: class.head_m(),
+                kind: street_lights::LampKind::WarmLed,
+                intensity: 1.0,
+                spacing_m: class.spacing_m(),
+                along: [1.0, 0.0],
+                spread_m: 0.0,
+                mapped: false,
+            };
+            let p = pool_of(&lamp, 1.0, 0.0);
+            let (long, wide) = (f64::from(p.along[0]), f64::from(p.radius));
+            let at = |x: f64, y: f64| twin::pool(((x / long).powi(2) + (y / wide).powi(2)).sqrt());
+            let strip = |x: f64| at(x, 0.0) + at(x - lamp.spacing_m, 0.0) + at(x + lamp.spacing_m, 0.0);
+            let (under, between) = (strip(0.0), strip(0.5 * lamp.spacing_m));
+            eprintln!("{class:?}: {long:.1} m long, {wide:.1} m wide: {under:.2} under a lamp, {between:.2} between");
+            if class == RoadClass::Minor {
+                assert!(between < 0.2 * under, "{under} {between}");
+            } else {
+                assert!(between > 0.4 * under && between <= under, "{under} {between}");
+            }
+            assert_eq!(at(0.0, wide), 0.0);
+        }
+    }
+
+    /// The lamps are dimmer in the blue hour than the airfield's lights, their pools dimmer still;
+    /// all are out by day and full at night.
+    #[test]
+    fn the_lamps_tell_less_in_the_blue_hour() {
+        let look = |night: f64, twilight: f64| crate::look::Look { night, twilight, ..crate::look::Look::default() };
+        let dusk = look(0.0, 1.0);
+        assert!(lamp_gain(&dusk) < GlowStyle::NIGHT.gain(&dusk) && pool_gain(&dusk) < lamp_gain(&dusk) && pool_gain(&dusk) > 0.0);
+        assert_eq!((lamp_gain(&look(0.0, 0.0)), pool_gain(&look(0.0, 0.0))), (0.0, 0.0));
+        assert_eq!((lamp_gain(&look(1.0, 0.0)), pool_gain(&look(1.0, 0.0))), (1.0, 1.0));
     }
 
     fn scene(now: f64) -> SceneInput {
@@ -432,10 +574,12 @@ mod tests {
         scene
     }
 
-    /// The layer, telling how many lamps it drew in its last frame.
+    /// The layer, telling how many lamps it drew in its last frame, and of how many tiles drawn
+    /// they stood on the 3D terrain's ground.
     struct Probe {
         lights: StreetLights,
         lamps: Rc<Cell<usize>>,
+        on_terrain: Rc<Cell<usize>>,
     }
 
     impl Layer for Probe {
@@ -447,6 +591,7 @@ mod tests {
             self.lights.prepare(cx);
             let l = &self.lights;
             self.lamps.set(l.drawn().filter_map(|t| l.tiles().get(t)).map(TileLamps::len).sum());
+            self.on_terrain.set(l.drawn().filter_map(|t| l.tiles().get(t)).filter(|t| t.stood_on.as_ref().is_some_and(|f| !f.is_empty())).count());
         }
 
         fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -465,20 +610,60 @@ mod tests {
     /// V5 rendered with or without the lamps (drawn last: after the aircraft, which V5 has none
     /// of), how many lamps were drawn and whether the layer still waited.
     fn shot(now: f64, lit: bool, name: &str) -> Option<(Image, usize, bool)> {
+        shot_on(scene(now), Arc::new(DirTiles::fixtures()), lit, name).map(|(image, lamps, _, pending)| (image, lamps, pending))
+    }
+
+    /// `scene` rendered from `tiles` with or without the lamps: how many lamps were drawn, of how
+    /// many tiles on the 3D terrain, and whether the layer still waited.
+    fn shot_on(scene: SceneInput, tiles: Arc<dyn crate::io::TileFetcher>, lit: bool, name: &str) -> Option<(Image, usize, usize, bool)> {
         let gpu = gpu()?;
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
-        renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
+        renderer.set_tiles(tiles, None);
         renderer.remove_layer("street-lights");
         let lamps = Rc::new(Cell::new(0));
+        let on_terrain = Rc::new(Cell::new(0));
         if lit {
             let lights = StreetLights::new(&renderer.init(&gpu));
-            renderer.add_layer(Box::new(Probe { lights, lamps: lamps.clone() }));
+            renderer.add_layer(Box::new(Probe { lights, lamps: lamps.clone(), on_terrain: on_terrain.clone() }));
         }
-        let image = render_with(&gpu, &mut renderer, &scene(now), 1.0).expect("rendered");
+        let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
         image.save_png(&shots_dir().join(name)).expect("png");
         let pending = renderer.pending_layers().contains(&"street-lights");
-        Some((image, lamps.get(), pending))
+        Some((image, lamps.get(), on_terrain.get(), pending))
     }
+
+    /// Stockholm at night on the 3D terrain (V5 over a plateau 40 m up, the camera's target on
+    /// it): the lamps stand on the terrain's ground (stood again as its tiles come in, over their
+    /// buffers) and their pools are drawn into its covers: the picture warmer for them, as on the
+    /// flat map, and nothing left waiting to stand.
+    #[test]
+    fn v5_s_lamps_stand_on_the_terrain() {
+        const PLATEAU_M: f64 = 40.0;
+        let plateau = {
+            let v = ((PLATEAU_M + 32768.0) * 256.0).round() as u32;
+            let image = image::RgbImage::from_pixel(256, 256, image::Rgb([(v >> 16) as u8, (v >> 8) as u8, v as u8]));
+            let mut png = Vec::new();
+            image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).expect("a PNG");
+            png
+        };
+        let dir = DirTiles::fixtures();
+        let tiles: Arc<dyn crate::io::TileFetcher> = Arc::new(crate::io::FnFetcher(move |source: &str, tile: TileIndex| -> crate::io::FetchResult {
+            if source == io::MAPTERHORN { Ok(Some(plateau.clone())) } else { dir.read(source, tile) }
+        }));
+        // (closer in and smaller than V5: the 3D terrain is slow to settle on a software GPU)
+        let mut night = scene(NIGHT);
+        night.view = ViewState { zoom: 16.5, pitch: 50.0, position: Some([0.0, 0.0, PLATEAU_M]), ..V5 };
+        night.size = [800.0, 500.0];
+        night.terrain = crate::layers::terrain::Input { shown: true };
+        let Some((lit, lamps, on_terrain, pending)) = shot_on(night.clone(), tiles.clone(), true, "b5-street-lights-v5-terrain-night.png") else { return };
+        let (dark, _, _, _) = shot_on(night, tiles, false, "b5-street-lights-v5-terrain-night-before.png").expect("a GPU");
+        let warm = |img: &Image| img.rgba.chunks_exact(4).filter(|p| p[0] > 140 && i32::from(p[0]) > i32::from(p[2]) + 40).count();
+        eprintln!("{lamps} lamps, {on_terrain} tiles on the terrain; warm pixels {} -> {}", warm(&dark), warm(&lit));
+        assert!(!pending);
+        assert!(lamps > 300 && on_terrain > 2, "{lamps} {on_terrain}");
+        assert!(warm(&lit) > warm(&dark) + 1000, "{} -> {}", warm(&dark), warm(&lit));
+    }
+
 
     /// Stockholm at night (V5): thousands of lamps over the streets, the picture warmer and
     /// brighter for them; at noon nothing is drawn or waited for, and the picture is the one

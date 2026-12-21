@@ -39,6 +39,11 @@
 //   none) fades out where the row's lights stand under `DETAIL_PX.x` CSS pixels apart on the
 //   screen and shows whole from `DETAIL_PX.y`, so far centrelines and taxiways do not run together
 //   into solid lines.
+// - Carpet (`twin::carpet`): a light of a carpet of lights over the ground (all round, `beam.z`
+//   the metres between it and the next) dims by the share of a square `CARPET_PX` a side each has
+//   to itself on the screen (the ground foreshortened by the angle it is seen at, its sine at
+//   least `CARPET_GRAZING`), so a far town's lamps add up to a carpet as bright as a lamp, not a
+//   white glare of glows piled on glows.
 
 // `pipelines::glow::Params`
 struct Params {
@@ -114,6 +119,9 @@ const PAPI_SIDE: vec2<f32> = vec2<f32>(-0.2, 0.15);
 // `glow::DETAIL_PX`: a row's lights this many CSS pixels apart fade out below the first, show whole
 // from the second
 const DETAIL_PX: vec2<f32> = vec2<f32>(1.5, 4.0);
+// `glow::CARPET_PX` and `glow::CARPET_GRAZING`
+const CARPET_PX: f32 = 5.0;
+const CARPET_GRAZING: f32 = 0.08;
 
 // How much of the light gets through `d` metres of air: `rl_clear`'s, its square root (a bright
 // point of light outlasts the haze that greys a wall).
@@ -192,7 +200,18 @@ fn vs(@builtin(vertex_index) index: u32, light: Light) -> Vary {
     // a light of a row fades where the row's lights run together (`twin::detail`)
     let spacing = light.alt.a * 255.0;
     let detail = select(1.0, smoothstep(DETAIL_PX.x, DETAIL_PX.y, spacing * pixels_a_metre), spacing > 0.5);
-    let strength = light.intensity * params.gain * clear(d) * flash(light.flash) * far_fade(natural, light.pixels.x) * shown.w * detail;
+    var up = vec3<f32>(0.0, 0.0, 1.0);
+    if (globals.mode == MODE_GLOBE) {
+        up = normalize(p.rel + globals.centre_offset + vec3<f32>(0.0, -GLOBE_RADIUS, 0.0));
+    }
+    let sine = abs(dot(normalize(to_camera), up));
+    // a light of a carpet dims where the carpet crowds (`twin::carpet`)
+    var carpet = 1.0;
+    if (light.beam.w < 0.5 && light.beam.z > 0.0) {
+        let s = light.beam.z * pixels_a_metre / CARPET_PX;
+        carpet = min(s * s * max(sine, CARPET_GRAZING), 1.0);
+    }
+    let strength = light.intensity * params.gain * clear(d) * flash(light.flash) * far_fade(natural, light.pixels.x) * shown.w * detail * carpet;
     // nothing to draw (no light, or black this way): a quad of no size off the screen
     if (strength <= 0.0 || p.clip.w <= 0.0 || dot(shown.rgb, vec3<f32>(1.0)) <= 0.0) {
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -202,11 +221,8 @@ fn vs(@builtin(vertex_index) index: u32, light: Light) -> Vary {
     // under its glow's lower edge is nearer (its radius in metres, at most `PULL_SIZES` of its
     // size, over the sine of the angle the camera looks down onto the ground at, at most 4 times
     // it) and a metre, at most half way to the camera (`twin::pull`)
-    var up = vec3<f32>(0.0, 0.0, 1.0);
-    if (globals.mode == MODE_GLOBE) {
-        up = normalize(p.rel + globals.centre_offset + vec3<f32>(0.0, -GLOBE_RADIUS, 0.0));
-    }
-    let grazing = max(abs(dot(normalize(to_camera), up)), 0.25);
+    let grazing = max(sine, 0.25);
+
     let reach = min(radius / pixels_a_metre, PULL_SIZES * light.size);
     let pull = min((reach / grazing + 1.0) * units_per_metre, 0.5 * length(to_camera));
     let pulled = globals.centre_cam * vec4<f32>(p.rel + normalize(to_camera) * pull, 1.0);

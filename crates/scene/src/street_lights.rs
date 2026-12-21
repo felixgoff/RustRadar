@@ -6,10 +6,14 @@
 //! - **Roads.** OpenMapTiles' `transportation` lines (OpenFreeMap, zooms up to 14) or Streets GL's
 //!   `highways` (zoom 16, close in), read into a [`RoadClass`]: motorways to residential streets,
 //!   pedestrian streets and plain service roads (no driveways or parking aisles, no tracks, paths
-//!   or tunnels). A bridge's lamps stand on its deck (`bridges::omt_deck`, `bridges::rise`).
+//!   or tunnels). A bridge's lamps stand on its deck as the ground raises it
+//!   (`bridges::omt_deck`, `bridges::reaches`: pieces that share an end are one bridge, an end the
+//!   tile's edge cuts stays up, an end where a line on the ground goes on meets the ground).
 //! - **Spacing** by class ([`RoadClass::spacing_m`]): about 30 m on the main roads, 40 m on
 //!   residential streets, closer on pedestrian streets; staggered from side to side on two-way main
-//!   roads, along one side of a minor street, on the outer edge of a one-way carriageway. Each road
+//!   roads, along one side of a minor street, on the outer edge of a one-way carriageway; the
+//!   carriageways and links of a motorway or trunk road share one row of lamps where they run
+//!   close together, as the twin-armed lamps of a median do. Each road
 //!   starts at its own phase, so lamps on parallel streets do not line up. A coarser tile, seen from
 //!   further off, keeps fewer of them ([`thinning`]), so a far town is a carpet of points with dark
 //!   between them, not a glare.
@@ -20,15 +24,22 @@
 //!   fields stays dark, the same road through a village is lit; motorways are lit only in towns.
 //! - **Mapped lamps.** Streets GL's `streetLamp` points (OpenStreetMap's `highway=street_lamp`)
 //!   stand where they are mapped, whatever the density, and no lamp is made up near one.
+//! - **Airside** ([`Airside`]): no lamp stands on an apron or by a runway or taxiway; a service
+//!   road (the apron's edge roads, the field's perimeter roads) stays dark further off them still.
 //! - **Light.** High-pressure sodium orange, warm white or neutral white LEDs ([`LampKind`]), chosen
-//!   by neighbourhood (towns change their lamps a district at a time) and road (the main roads and
-//!   the side streets of a district apart), a little brighter or dimmer each; a few are out.
+//!   by neighbourhood (towns change their lamps a district at a time, [`kind_at`]: districts on a
+//!   grid of the world's own, the same from every tile) and road (the main roads and the side
+//!   streets of a district apart), a little brighter or dimmer each; a few are out.
+//! - **Spread** ([`Lamp::spread_m`]): how far apart the lamps round each one stand over the
+//!   ground, for the far field to be drawn as a carpet of light rather than glows piled on glows.
 //!
 //! Everything is a pure function of the tile's bytes and its index: the same lamps every time.
 
 use rustradar_core::mvt::{self, GeomType};
 
-use crate::bridges::{self, Properties, omt_deck, rise};
+use rustradar_core::geo::EARTH_CIRCUMFERENCE_M;
+
+use crate::bridges::{self, Properties, Reach, omt_deck, reaches_grounded};
 
 /// OpenMapTiles' roads' layer.
 pub const OMT_ROADS: &str = "transportation";
@@ -171,9 +182,9 @@ impl RoadClass {
         match self {
             RoadClass::Motorway | RoadClass::Trunk => 0.95,
             RoadClass::Primary | RoadClass::Secondary => 0.9,
-            RoadClass::Tertiary => 0.8,
-            RoadClass::Minor | RoadClass::Service => 0.7,
-            RoadClass::Pedestrian => 0.6,
+            RoadClass::Tertiary | RoadClass::Minor => 0.85,
+            RoadClass::Service => 0.8,
+            RoadClass::Pedestrian => 0.7,
         }
     }
 
@@ -185,6 +196,11 @@ impl RoadClass {
     /// Whether its streets count towards how built up a place is (not the through roads).
     fn counts(self) -> bool {
         self >= RoadClass::Primary
+    }
+
+    /// A through road whose carriageways and links share their lamps where they run close.
+    fn fast(self) -> bool {
+        self <= RoadClass::Trunk
     }
 }
 
@@ -226,6 +242,12 @@ pub struct Lamp {
     pub intensity: f64,
     /// How far apart its road's lamps stand, metres.
     pub spacing_m: f64,
+    /// Its road's way at it (a unit vector, east and south; none for a mapped lamp): its light
+    /// on the ground runs along the road.
+    pub along: [f64; 2],
+    /// How far apart the lamps round it stand over the ground, metres: the side of the square
+    /// each has to itself (the tile's lamps over a few hundred metres round it).
+    pub spread_m: f64,
     /// Mapped in OpenStreetMap.
     pub mapped: bool,
 }
@@ -254,29 +276,84 @@ pub struct TileRoads {
     /// by masts, taxiways by their own lights).
     pub aprons: Vec<Vec<[f64; 2]>>,
     pub taxiways: Vec<Vec<[f64; 2]>>,
+    /// The bridge pieces of the tile's other lines (no lamps on them, but a lit road's bridge may
+    /// go on over them) and the ends of all its lines on the ground: where its bridges are joined
+    /// and where they meet the ground, as the ground has it (`bridges::bridge_parts`).
+    pub other_bridges: Vec<Vec<[f64; 2]>>,
+    pub ground_ends: Vec<[f64; 2]>,
 }
 
 impl TileRoads {
-    /// Whether `p` is airside: on an apron or within [`AIRSIDE_M`] of a runway's or taxiway's
-    /// line.
-    pub fn airside(&self, p: [f64; 2]) -> bool {
-        let inside = self.aprons.iter().filter(|r| within_box(r, p)).filter(|r| contains(r, p)).count() % 2 == 1;
-        inside || self.taxiways.iter().any(|l| distance_to(l, p).is_some_and(|d| d < AIRSIDE_M))
+    /// Whether a lamp of `class` at `p` would stand airside ([`Airside::at`]).
+    pub fn airside(&self, p: [f64; 2], class: RoadClass) -> bool {
+        Airside::new(self).at(p, class)
     }
 }
 
-/// No street lamp stands within this many metres of a runway's or taxiway's line.
+/// No street lamp stands within this many metres of a runway's or taxiway's line...
 pub const AIRSIDE_M: f64 = 45.0;
+/// ...nor a service road's within these of one, or of an apron's edge: the airfield's own roads
+/// (round the aprons, along the taxiways, round the field) are lit by the aprons' masts or not at
+/// all.
+pub const AIRSIDE_SERVICE_M: f64 = 120.0;
+pub const APRON_SERVICE_M: f64 = 80.0;
 
-/// Whether `p` is within the box round `ring`.
-fn within_box(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
+/// A box: the least and the most x and y.
+type Bounds = [[f64; 2]; 2];
+
+/// The box round `points`, grown by `grow` each way.
+fn bounds(points: &[[f64; 2]], grow: f64) -> Bounds {
     let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-    for q in ring {
+    for q in points {
         lo = [lo[0].min(q[0]), lo[1].min(q[1])];
         hi = [hi[0].max(q[0]), hi[1].max(q[1])];
     }
+    [[lo[0] - grow, lo[1] - grow], [hi[0] + grow, hi[1] + grow]]
+}
+
+fn within([lo, hi]: &Bounds, p: [f64; 2]) -> bool {
     p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1]
 }
+
+/// A tile's airside, each apron's ring and each runway's and taxiway's line with its box (grown by
+/// the most a lamp is kept off it), so that most lamps are told apart by the boxes alone.
+pub struct Airside<'a> {
+    aprons: Vec<(Bounds, &'a [[f64; 2]])>,
+    lines: Vec<(Bounds, &'a [[f64; 2]])>,
+}
+
+impl<'a> Airside<'a> {
+    pub fn new(roads: &'a TileRoads) -> Self {
+        Airside {
+            aprons: roads.aprons.iter().filter(|r| r.len() >= 3).map(|r| (bounds(r, APRON_SERVICE_M), r.as_slice())).collect(),
+            lines: roads.taxiways.iter().filter(|l| l.len() >= 2).map(|l| (bounds(l, AIRSIDE_SERVICE_M), l.as_slice())).collect(),
+        }
+    }
+
+    /// Whether a lamp of `class` at `p` would stand airside: on an apron (inside an odd number of
+    /// the aprons' rings) or within [`AIRSIDE_M`] of a runway's or taxiway's line; a service
+    /// road's lamp within [`AIRSIDE_SERVICE_M`] of one or [`APRON_SERVICE_M`] of an apron too.
+    pub fn at(&self, p: [f64; 2], class: RoadClass) -> bool {
+        let service = class == RoadClass::Service;
+        let mut inside = false;
+        for (_, ring) in self.aprons.iter().filter(|(b, _)| within(b, p)) {
+            if contains(ring, p) {
+                inside = !inside;
+            } else if service && distance_to_ring(ring, p) < APRON_SERVICE_M {
+                return true;
+            }
+        }
+        let clear = if service { AIRSIDE_SERVICE_M } else { AIRSIDE_M };
+        inside || self.lines.iter().any(|(b, l)| within(b, p) && distance_to(l, p).is_some_and(|d| d < clear))
+    }
+}
+
+/// How far `p` is from the edge of `ring` (closed or not), metres.
+fn distance_to_ring(ring: &[[f64; 2]], p: [f64; 2]) -> f64 {
+    let closing = [ring[ring.len() - 1], ring[0]];
+    distance_to(ring, p).unwrap_or(f64::INFINITY).min(distance_to(&closing, p).unwrap_or(f64::INFINITY))
+}
+
 
 /// Whether `p` is inside `ring` (even-odd).
 fn contains(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
@@ -328,23 +405,36 @@ pub fn read_omt(bytes: &[u8], size_m: f64) -> TileRoads {
             }
             if layer.name == OMT_BUILDINGS {
                 if f.kind == GeomType::Polygon {
-                    out.buildings.extend(f.rings().iter().filter(|r| ring_area(r).abs() > 0.0).filter_map(|r| r.first().copied().map(metres)));
+                    out.buildings.extend(outer_rings(&f.rings()).filter_map(|r| r.first().copied().map(metres)));
                 }
                 continue;
             }
-            if f.kind != GeomType::LineString || f.text("brunnel") == Some("tunnel") {
+            if f.kind != GeomType::LineString {
                 continue;
             }
-            let Some(class) = f.text("class").and_then(|c| RoadClass::omt(c, f.text("subclass"), f.text("service"))) else { continue };
+            // (every line's deck, as the ground raises it: lamps or not, a tunnel's 0)
             let deck_m = if f.text("brunnel") == Some("bridge") {
                 let p: Properties = f.json_properties();
-                omt_deck(&p, &|key| f.num(key))
+                omt_deck(&p, &|key| f.num(key)).max(0.0)
             } else {
                 0.0
             };
+            let class = f.text("class").and_then(|c| RoadClass::omt(c, f.text("subclass"), f.text("service")));
+            let lit = class.filter(|_| f.text("brunnel") != Some("tunnel"));
             let oneway = f.num("oneway").is_some_and(|o| o != 0.0);
             for line in f.lines() {
-                out.roads.push(Road { class, points: line.into_iter().map(metres).collect(), oneway, deck_m });
+                let points: Vec<[f64; 2]> = line.into_iter().map(metres).collect();
+                if points.len() < 2 {
+                    continue;
+                }
+                if deck_m == 0.0 {
+                    out.ground_ends.extend([points[0], points[points.len() - 1]]);
+                }
+                match lit {
+                    Some(class) => out.roads.push(Road { class, points, oneway, deck_m }),
+                    None if deck_m > 0.0 => out.other_bridges.push(points),
+                    None => {}
+                }
             }
         }
     }
@@ -360,7 +450,7 @@ pub fn read_sgl(bytes: &[u8], size_m: f64) -> TileRoads {
         for f in layer.features() {
             match layer.name {
                 SGL_BUILDINGS if f.kind == GeomType::Polygon => {
-                    out.buildings.extend(f.rings().iter().filter(|r| ring_area(r).abs() > 0.0).filter_map(|r| r.first().copied().map(metres)));
+                    out.buildings.extend(outer_rings(&f.rings()).filter_map(|r| r.first().copied().map(metres)));
                 }
                 SGL_POINTS if f.text("type") == Some("streetLamp") => out.mapped.extend(f.points().map(metres)),
                 SGL_AREAS if f.kind == GeomType::Polygon && f.text("type") == Some("apron") => {
@@ -383,10 +473,17 @@ pub fn read_sgl(bytes: &[u8], size_m: f64) -> TileRoads {
     out
 }
 
-/// A ring's area by the shoelace in tile units, y down (positive for an outer ring by MVT's rule,
-/// but Streets GL winds its rings either way: each ring with an area counts as a building).
+/// A ring's area by the shoelace in tile units, y down (positive for an outer ring by MVT's rule).
 fn ring_area(ring: &[(f64, f64)]) -> f64 {
     ring.windows(2).map(|w| w[0].0 * w[1].1 - w[1].0 * w[0].1).sum::<f64>() / 2.0
+}
+
+/// A polygon's outer rings, each a building (not its courtyards): those wound as its first ring
+/// is (MVT's outer rings are wound one way, its holes the other; Streets GL winds a polygon's
+/// rings either way, but each polygon's outer ones alike).
+fn outer_rings(rings: &[Vec<(f64, f64)>]) -> impl Iterator<Item = &Vec<(f64, f64)>> {
+    let first = rings.iter().map(|r| ring_area(r)).find(|a| *a != 0.0).unwrap_or(0.0);
+    rings.iter().filter(move |r| ring_area(r) * first > 0.0)
 }
 
 /// How built up a tile is, place by place: its buildings and its streets' length on a grid, summed
@@ -413,7 +510,8 @@ impl Density {
             let (i, j) = ((x / cell_m).floor(), (y / cell_m).floor());
             (i >= 0.0 && j >= 0.0 && i < cells as f64 && j < cells as f64).then(|| j as usize * cells + i as usize)
         };
-        for &b in roads.buildings.iter().chain(&roads.mapped) {
+        for &b in &roads.buildings {
+
             if let Some(i) = index(b) {
                 buildings[i] += 1.0;
             }
@@ -477,24 +575,39 @@ fn unit(parts: &[u64]) -> f64 {
     (h >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Where in the world a tile's place is, in whole cells of `cell_m` metres (the tile's own metres
-/// a unit: near enough the same at every zoom for districts).
-fn world_cell(tile: TileIndex, size_m: f64, [x, y]: [f64; 2], cell_m: f64) -> [u64; 2] {
-    let wx = f64::from(tile.x) * size_m + x;
-    let wy = f64::from(tile.y) * size_m + y;
-    [(wx / cell_m).floor() as i64 as u64, (wy / cell_m).floor() as i64 as u64]
+/// The place `[x, y]` metres into a tile `size_m` across on the Earth: its latitude and longitude,
+/// radians.
+fn lat_lon(tile: TileIndex, size_m: f64, [x, y]: [f64; 2]) -> [f64; 2] {
+    use std::f64::consts::PI;
+    let n = 2f64.powi(tile.z as i32);
+    let (u, v) = ((f64::from(tile.x) + x / size_m) / n, (f64::from(tile.y) + y / size_m) / n);
+    [(PI * (1.0 - 2.0 * v)).sinh().atan(), 2.0 * PI * u - PI]
+}
+
+/// Which cell of about `cell_m` metres a side the world's place `[lat, lon]` (radians) is in: rows
+/// of `cell_m` from the equator, each cut into cells `cell_m` wide at its middle's latitude. The
+/// same place falls in the same cell from every tile of every zoom, and the cells are about as
+/// wide everywhere but by the poles.
+fn world_cell([lat, lon]: [f64; 2], cell_m: f64) -> [u64; 2] {
+    let radius = EARTH_CIRCUMFERENCE_M / std::f64::consts::TAU;
+    let row = (lat * radius / cell_m).floor();
+    let middle = (row + 0.5) * cell_m / radius;
+    let width = cell_m / (radius * middle.cos().max(0.01));
+    [(lon / width).floor() as i64 as u64, row as i64 as u64]
 }
 
 /// The kind of lamps in the district round `p` on a main road or a side street: sodium in some
-/// districts, LEDs, warm or neutral, in others.
+/// districts, LEDs, warm or neutral, in others (more warm than cold, as a town's lamps are).
 pub fn kind_at(tile: TileIndex, size_m: f64, p: [f64; 2], major: bool) -> LampKind {
-    let [cx, cy] = world_cell(tile, size_m, p, 2500.0);
-    let sodium_share = 0.15 + 0.7 * unit(&[cx, cy, 1]);
-    let [dx, dy] = world_cell(tile, size_m, p, 700.0);
+    let place = lat_lon(tile, size_m, p);
+    let [cx, cy] = world_cell(place, 2500.0);
+    let sodium_share = 0.25 + 0.6 * unit(&[cx, cy, 1]);
+    let [dx, dy] = world_cell(place, 700.0);
     let r = unit(&[dx, dy, u64::from(major)]);
     if r < sodium_share {
         LampKind::Sodium
-    } else if unit(&[dx, dy, 7 + u64::from(major)]) < 0.65 {
+    } else if unit(&[dx, dy, 7 + u64::from(major)]) < 0.75 {
+
         LampKind::WarmLed
     } else {
         LampKind::NeutralLed
@@ -530,9 +643,51 @@ impl Placed {
     }
 }
 
+/// A lamp of a motorway or trunk road keeps off the lamps of the others (their other carriageway,
+/// their links) by this share of its spacing: rows a carriageway apart are one row.
+pub const FAST_APART: f64 = 0.85;
+
+/// The neighbourhood over which a lamp's [`Lamp::spread_m`] is counted: a square of 3 × 3 cells of
+/// this size round its own (within its tile).
+pub const SPREAD_CELL_M: f64 = 100.0;
+
+/// The length of the line `points`, metres.
+fn length(points: &[[f64; 2]]) -> f64 {
+    points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum()
+}
+
+/// Each road's reach on its bridge ([`bridges::reaches`], none for a road on the ground): the
+/// tile's bridge pieces joined where they share an end, as the ground joins them
+/// (`bridges::bridge_parts`): an end where the tile's edge cuts the bridge stays up, an end where
+/// a line on the ground goes on meets the ground, and so does an end no other piece shares.
+fn deck_reaches(roads: &TileRoads, size_m: f64) -> Vec<Option<Reach>> {
+    let mut out = vec![None; roads.roads.len()];
+    let lit: Vec<usize> = (0..roads.roads.len()).filter(|&i| roads.roads[i].deck_m > 0.0 && roads.roads[i].points.len() >= 2).collect();
+    if lit.is_empty() {
+        return out;
+    }
+    let pieces: Vec<&[[f64; 2]]> =
+        lit.iter().map(|&i| roads.roads[i].points.as_slice()).chain(roads.other_bridges.iter().filter(|p| p.len() >= 2).map(Vec::as_slice)).collect();
+    let key = |q: [f64; 2]| (q[0].to_bits(), q[1].to_bits());
+    let end = |b: usize, k: usize| if k == 0 { pieces[b][0] } else { pieces[b][pieces[b].len() - 1] };
+    let lengths: Vec<f64> = pieces.iter().map(|p| length(p)).collect();
+    let ends: Vec<[(u64, u64); 2]> = (0..pieces.len()).map(|b| [key(end(b, 0)), key(end(b, 1))]).collect();
+    let edge = 0.001 * size_m;
+    let cut = |q: [f64; 2]| q[0] <= edge || q[0] >= size_m - edge || q[1] <= edge || q[1] >= size_m - edge;
+    let on_ground = roads.roads.iter().filter(|r| r.deck_m == 0.0 && r.points.len() >= 2).flat_map(|r| [r.points[0], r.points[r.points.len() - 1]]);
+    let ground: std::collections::HashSet<(u64, u64)> = roads.ground_ends.iter().copied().chain(on_ground).map(key).collect();
+    let reach = reaches_grounded(&lengths, &ends, |b, k| !cut(end(b, k)), |b, k| ground.contains(&key(end(b, k))));
+    for (b, &i) in lit.iter().enumerate() {
+        out[i] = Some(reach[b]);
+    }
+    out
+}
+
 /// The lamps of a tile `size_m` across from what it holds.
 pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads) -> Vec<Lamp> {
     let density = Density::new(roads, size_m);
+    let airside = Airside::new(roads);
+    let decks = deck_reaches(roads, size_m);
     let thin = thinning(tile.z);
     let tile_seed = [u64::from(tile.x), u64::from(tile.y), u64::from(tile.z)];
     let inside = |[x, y]: [f64; 2]| x >= 0.0 && y >= 0.0 && x < size_m && y < size_m;
@@ -540,6 +695,8 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads) -> Vec<Lamp> {
     let mut lamps = Vec::new();
     let mut placed = Placed::new(16.0);
     let mut mapped = Placed::new(16.0);
+    // (the motorways' and trunk roads' own)
+    let mut fast = Placed::new(32.0);
 
     // the mapped lamps, as the nearest road's (a park's path lamps where there is none)
     for (n, &p) in roads.mapped.iter().enumerate() {
@@ -550,10 +707,11 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads) -> Vec<Lamp> {
         let class = near.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c)| c);
         let (kind, head_m, intensity, spacing_m) = match class {
             Some(c) => (kind_at(tile, size_m, p, c.major()), c.head_m(), c.intensity(), c.spacing_m()),
-            None => (LampKind::WarmLed, RoadClass::Pedestrian.head_m(), 0.6, RoadClass::Pedestrian.spacing_m()),
+            None => (LampKind::WarmLed, RoadClass::Pedestrian.head_m(), RoadClass::Pedestrian.intensity(), RoadClass::Pedestrian.spacing_m()),
         };
         let jitter = 0.85 + 0.3 * unit(&[tile_seed[0], tile_seed[1], tile_seed[2], n as u64, 3]);
-        lamps.push(Lamp { at: share(p), pool_at: share(p), base_m: 0.0, head_m, kind, intensity: intensity * jitter, spacing_m, mapped: true });
+        let at = share(p);
+        lamps.push(Lamp { at, pool_at: at, base_m: 0.0, head_m, kind, intensity: intensity * jitter, spacing_m, along: [0.0; 2], spread_m: 0.0, mapped: true });
         mapped.add(p);
         placed.add(p);
     }
@@ -566,7 +724,7 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads) -> Vec<Lamp> {
         let spacing = class.spacing_m() * thin;
         let intensity = class.intensity();
         let seed = unit(&[tile_seed[0], tile_seed[1], tile_seed[2], i as u64, 11]);
-        let total: f64 = road.points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+        let total = length(&road.points);
         // one side of a minor street, staggered on a two-way main road, the outer edge of a
         // one-way carriageway
         let side_of = |k: usize| -> f64 {
@@ -593,7 +751,8 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads) -> Vec<Lamp> {
             // (right of the way along, y south)
             let right = [-t[1], t[0]];
             while next <= along + len {
-                let s = next - along;
+                let d = next;
+                let s = d - along;
                 let side = side_of(k);
                 let off = class.offset_m() * side;
                 let p = [a[0] + t[0] * s + right[0] * off, a[1] + t[1] * s + right[1] * off];
@@ -601,14 +760,17 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads) -> Vec<Lamp> {
                 let n = k as u64;
                 k += 1;
                 next += spacing;
-                if !inside(p) || density.at(p) < class.needs() || roads.airside(p) {
+                if !inside(p) || density.at(p) < class.needs() || airside.at(p, class) {
                     continue;
                 }
                 let r = unit(&[tile_seed[0], tile_seed[1], tile_seed[2], i as u64, n]);
                 if r < OUT || mapped.near(p, (0.6 * spacing).max(14.0)) || placed.near(p, (0.45 * spacing).max(8.0)) {
                     continue;
                 }
-                let base_m = if road.deck_m > 0.0 { rise(next - spacing, total, road.deck_m, [false, false]) } else { 0.0 };
+                if class.fast() && fast.near(p, FAST_APART * spacing) {
+                    continue;
+                }
+                let base_m = decks[i].map_or(0.0, |reach| reach.height(d, total, road.deck_m));
                 let jitter = 0.85 + 0.3 * unit(&[r.to_bits(), 5]);
                 lamps.push(Lamp {
                     at: share(p),
@@ -618,14 +780,40 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads) -> Vec<Lamp> {
                     kind: kind_at(tile, size_m, p, class.major()),
                     intensity: intensity * jitter,
                     spacing_m: spacing,
+                    along: t,
+                    spread_m: 0.0,
                     mapped: false,
                 });
                 placed.add(p);
+                if class.fast() {
+                    fast.add(p);
+                }
             }
             along += len;
         }
     }
+    spread(&mut lamps, size_m);
     lamps
+}
+
+/// Each lamp's [`Lamp::spread_m`]: the side of the square each lamp has to itself over the 3 × 3
+/// cells of [`SPREAD_CELL_M`] round its own (within the tile).
+fn spread(lamps: &mut [Lamp], size_m: f64) {
+    let cells = (size_m / SPREAD_CELL_M).round().clamp(1.0, 64.0) as usize;
+    let cell_m = size_m / cells as f64;
+    let index = |at: [f64; 2]| at.map(|a| ((a * cells as f64).floor().max(0.0) as usize).min(cells - 1));
+    let mut count = vec![0u32; cells * cells];
+    for l in lamps.iter() {
+        let [i, j] = index(l.at);
+        count[j * cells + i] += 1;
+    }
+    for l in lamps.iter_mut() {
+        let [i, j] = index(l.at);
+        let (i0, i1, j0, j1) = (i.saturating_sub(1), (i + 2).min(cells), j.saturating_sub(1), (j + 2).min(cells));
+        let n: u32 = (j0..j1).flat_map(|b| (i0..i1).map(move |a| (a, b))).map(|(a, b)| count[b * cells + a]).sum();
+        let area = (i1 - i0) as f64 * (j1 - j0) as f64 * cell_m * cell_m;
+        l.spread_m = (area / f64::from(n.max(1))).sqrt();
+    }
 }
 
 /// How far `p` is from the line `points`, metres; none for a line of no segment.
@@ -771,9 +959,50 @@ mod tests {
         assert!(decode(TileIndex { z: 11, ..TILE }, &[], false).is_empty());
     }
 
+    /// The same place has the same kind of lamps seen from any tile: from a tile of zoom 14 or of
+    /// zoom 16, and either side of the seam between two rows of tiles.
+    #[test]
+    fn districts_are_the_world_s_not_the_tile_s() {
+        let coarse = TileIndex { x: 9006, y: 4816, z: 14 };
+        let size14 = bridges::metres_per_unit(coarse);
+        let mut differ = 0;
+        for a in 0..16u32 {
+            for b in 0..16u32 {
+                // a zoom 16 tile inside, and a place in it
+                let fine = TileIndex { x: coarse.x * 4 + a % 4, y: coarse.y * 4 + b % 4, z: 16 };
+                let size16 = bridges::metres_per_unit(fine);
+                let p16 = [(f64::from(a) + 0.5) / 16.0 * size16, (f64::from(b) + 0.37) / 16.0 * size16];
+                let share = [(f64::from(fine.x - coarse.x * 4) + p16[0] / size16) / 4.0, (f64::from(fine.y - coarse.y * 4) + p16[1] / size16) / 4.0];
+                let p14 = [share[0] * size14, share[1] * size14];
+                for major in [false, true] {
+                    assert_eq!(kind_at(coarse, size14, p14, major), kind_at(fine, size16, p16, major), "{a} {b}");
+                }
+            }
+        }
+        // across the seam: the same places from the row above (past its foot) and the row below
+        let below = TileIndex { y: coarse.y + 1, ..coarse };
+        let size_below = bridges::metres_per_unit(below);
+        for k in 0..400 {
+            let x = f64::from(k) / 400.0;
+            for dy in [-30.0, -5.0, 5.0, 30.0] {
+                let above_p = [x * size14, size14 + dy * size14 / size_below];
+                let below_p = [x * size_below, dy];
+                if kind_at(coarse, size14, above_p, false) != kind_at(below, size_below, below_p, false) {
+                    differ += 1;
+                }
+            }
+        }
+        assert_eq!(differ, 0);
+        // (districts of about 700 m: a tile of 1.2 km holds a few)
+        let kinds: std::collections::HashSet<[u64; 2]> =
+            (0..50).flat_map(|i| (0..50).map(move |j| [f64::from(i) * 25.0, f64::from(j) * 25.0])).map(|p| world_cell(lat_lon(coarse, size14, p), 700.0)).collect();
+        assert!((2..=12).contains(&kinds.len()), "{}", kinds.len());
+    }
+
     /// A bridge's lamps stand on its deck.
     #[test]
     fn lamps_on_a_bridge_stand_on_its_deck() {
+
         let bridge = Road { class: RoadClass::Primary, points: vec![[100.0, 600.0], [1100.0, 600.0]], oneway: false, deck_m: 6.0 };
         let lamps = lamps_on(TileRoads { roads: vec![bridge], buildings: houses(25.0), mapped: vec![], ..Default::default() });
         let middle = lamps.iter().filter(|l| (l.at[0] * SIZE - 600.0).abs() < 200.0);
@@ -781,20 +1010,125 @@ mod tests {
         assert!(lamps.iter().all(|l| l.base_m <= 6.0 + 1e-9 && l.base_m >= 0.0));
     }
 
-    /// No lamp stands on an apron or by a taxiway, but the service road outside them is lit.
+    /// A bridge of two ways joined end to end, going on past the tile's edge, rises from where a
+    /// road on the ground meets it and stays up where its ways meet and at the edge, as the ground
+    /// draws its deck (`bridges::bridge_parts`).
+    #[test]
+    fn a_bridge_of_several_ways_stays_up_where_they_meet() {
+        let deck = |points: &[[f64; 2]]| Road { class: RoadClass::Primary, points: points.to_vec(), oneway: false, deck_m: 8.0 };
+        let ground = road(RoadClass::Primary, &[[0.0, 600.0], [100.0, 600.0]]);
+        let first = deck(&[[100.0, 600.0], [600.0, 600.0]]);
+        let second = deck(&[[600.0, 600.0], [SIZE, 600.0]]);
+        let lamps = lamps_on(TileRoads { roads: vec![ground, first, second], buildings: houses(25.0), ..Default::default() });
+        let x = |l: &Lamp| l.at[0] * SIZE;
+        let on = |from: f64, to: f64| lamps.iter().filter(move |l| (from..to).contains(&x(l)));
+        assert!(on(500.0, 700.0).count() >= 4 && on(500.0, 700.0).all(|l| (l.base_m - 8.0).abs() < 1e-9), "where the ways meet");
+        assert!(on(1100.0, SIZE).count() >= 3 && on(1100.0, SIZE).all(|l| (l.base_m - 8.0).abs() < 1e-9), "by the tile's edge");
+        assert!(on(100.0, 150.0).all(|l| l.base_m < 4.0), "rising from the ground");
+        assert!(on(0.0, 100.0).all(|l| l.base_m == 0.0));
+        // the heights the ground gives the deck there, piece by piece
+        let reach = deck_reaches(&TileRoads { roads: vec![deck(&[[100.0, 600.0], [600.0, 600.0]]), deck(&[[600.0, 600.0], [SIZE, 600.0]])], ..Default::default() }, SIZE);
+        let first = reach[0].expect("on a bridge");
+        assert_eq!(first.ends[0], 0.0);
+        assert!((first.ends[1] - 500.0).abs() < 1e-9 && reach[1].expect("on a bridge").ends[1].is_finite());
+    }
+
+    /// Two carriageways of a motorway 30 m apart and a link beside them share one row of lamps;
+    /// two motorways far apart keep theirs.
+    #[test]
+    fn a_motorway_s_carriageways_share_their_lamps() {
+        let way = |y: f64, east: bool| {
+            let (a, b) = if east { ([0.0, y], [SIZE - 1.0, y]) } else { ([SIZE - 1.0, y], [0.0, y]) };
+            Road { class: RoadClass::Motorway, points: vec![a, b], oneway: true, deck_m: 0.0 }
+        };
+        let one = lamps_on(TileRoads { roads: vec![way(600.0, true)], buildings: houses(20.0), ..Default::default() }).len();
+        let twin = lamps_on(TileRoads { roads: vec![way(600.0, true), way(630.0, false), way(615.0, true)], buildings: houses(20.0), ..Default::default() }).len();
+        let apart = lamps_on(TileRoads { roads: vec![way(300.0, true), way(900.0, false)], buildings: houses(20.0), ..Default::default() }).len();
+        assert!(one > 15 && twin <= one + 2, "{one} {twin}");
+        assert!(apart + 4 >= 2 * one, "{one} {apart}");
+    }
+
+    /// A building's courtyard is not another building; the outer rings of a polygon of several
+    /// are, whichever way they are wound.
+    #[test]
+    fn courtyards_are_not_buildings() {
+        let square = |x: f64, s: f64, cw: bool| {
+            let r = vec![(x, 0.0), (x + s, 0.0), (x + s, s), (x, s), (x, 0.0)];
+            if cw { r } else { r.into_iter().rev().collect() }
+        };
+        for cw in [true, false] {
+            let rings = vec![square(0.0, 10.0, cw), square(2.0, 4.0, !cw), square(20.0, 10.0, cw)];
+            assert_eq!(outer_rings(&rings).count(), 2);
+        }
+    }
+
+    /// A lamp's spread is about the side of the square each lamp of a grid of streets has to
+    /// itself; a lone road's lamps have far more room.
+    #[test]
+    fn spread_is_the_room_each_lamp_has() {
+        let grid: Vec<Road> = (0..12).flat_map(|i| [road(RoadClass::Minor, &[[0.0, i as f64 * 100.0 + 50.0], [1249.0, i as f64 * 100.0 + 50.0]]), road(RoadClass::Minor, &[[i as f64 * 100.0 + 50.0, 0.0], [i as f64 * 100.0 + 50.0, 1249.0]])]).collect();
+        let lamps = lamps_on(TileRoads { roads: grid, buildings: houses(25.0), ..Default::default() });
+        let middle: Vec<f64> = lamps.iter().filter(|l| (0.3..0.7).contains(&l.at[0]) && (0.3..0.7).contains(&l.at[1])).map(|l| l.spread_m).collect();
+        let mean = middle.iter().sum::<f64>() / middle.len() as f64;
+        // (two streets of lamps 42 m apart a 100 m block: 100² / (2 · 100 / 42) m² each)
+        let expected = (100.0f64 * 100.0 / (200.0 / RoadClass::Minor.spacing_m())).sqrt();
+        assert!((mean / expected - 1.0).abs() < 0.25, "{mean} {expected}");
+        let lone = lamps_on(TileRoads { roads: vec![road(RoadClass::Minor, &[[0.0, 600.0], [1249.0, 600.0]])], buildings: houses(25.0), ..Default::default() });
+        assert!(lone.iter().all(|l| l.spread_m > 2.0 * expected), "{}", lone[0].spread_m);
+    }
+
+
+    /// No lamp stands on an apron or by a taxiway, but the street outside them is lit; a service
+    /// road stays dark further off them (the apron's edge road, the perimeter road), and is lit
+    /// clear of them.
     #[test]
     fn no_lamps_airside() {
-        let service = road(RoadClass::Service, &[[100.0, 600.0], [1100.0, 600.0]]);
+        let street = road(RoadClass::Minor, &[[100.0, 600.0], [1100.0, 600.0]]);
         let apron = vec![[300.0, 500.0], [500.0, 500.0], [500.0, 700.0], [300.0, 700.0]];
         let taxiway = vec![[800.0, 0.0], [800.0, 1249.0]];
-        let roads = TileRoads { roads: vec![service], buildings: houses(20.0), aprons: vec![apron], taxiways: vec![taxiway], ..Default::default() };
+        let roads = TileRoads { roads: vec![street], buildings: houses(20.0), aprons: vec![apron], taxiways: vec![taxiway], ..Default::default() };
         let lamps = lamps_on(roads.clone());
         assert!(lamps.len() > 10, "{}", lamps.len());
         for l in &lamps {
             let x = l.at[0] * SIZE;
             assert!(!(300.0..=500.0).contains(&x) && (x - 800.0).abs() >= AIRSIDE_M - 5.0, "{x}");
         }
-        assert!(roads.airside([400.0, 600.0]) && roads.airside([820.0, 100.0]) && !roads.airside([200.0, 600.0]));
+        let minor = RoadClass::Minor;
+        assert!(roads.airside([400.0, 600.0], minor) && roads.airside([820.0, 100.0], minor) && !roads.airside([200.0, 600.0], minor));
+        // the service road along the apron's edge, 50 m off it, and the one 100 m off the
+        // taxiway are airside; the one 200 m off both is not
+        let service = RoadClass::Service;
+        assert!(!roads.airside([250.0, 600.0], minor) && roads.airside([250.0, 600.0], service));
+        assert!(!roads.airside([900.0, 100.0], minor) && roads.airside([900.0, 100.0], service));
+        assert!(!roads.airside([1050.0, 1000.0], service));
+        let edge = road(RoadClass::Service, &[[260.0, 750.0], [540.0, 750.0]]);
+        let away = road(RoadClass::Service, &[[100.0, 1000.0], [600.0, 1000.0]]);
+        let lamps = lamps_on(TileRoads { roads: vec![edge, away], ..roads });
+        assert!(lamps.len() > 8 && lamps.iter().all(|l| l.at[1] * SIZE > 900.0), "{}", lamps.len());
+    }
+
+    /// The airside of SFO (an OpenFreeMap tile at zoom 14 of the night views', when they are
+    /// fetched: `RUSTRADAR_NIGHT_TILES` the folder of their tiles): no lamp on its aprons or
+    /// within reach of its taxiways, and the service roads round its piers are dark, while the
+    /// streets of San Bruno beside it are lit.
+    #[test]
+    fn sfo_s_airside_is_dark() {
+        let Some(dir) = std::env::var_os("RUSTRADAR_NIGHT_TILES") else { return };
+        let tile = TileIndex { x: 2621, y: 6341, z: 14 };
+        let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join("openfreemap/14/2621/6341.pbf")) else { return };
+        let size = bridges::metres_per_unit(tile);
+        let roads = read_omt(&bytes, size);
+        let lamps = decode(tile, &bytes, false);
+        assert!(!roads.aprons.is_empty() && !roads.taxiways.is_empty());
+        let airside = Airside::new(&roads);
+        let at = |l: &Lamp| [l.at[0] * size, l.at[1] * size];
+        let near_apron = |p: [f64; 2]| roads.aprons.iter().any(|r| distance_to_ring(r, p) < APRON_SERVICE_M);
+        let near_taxiway = |p: [f64; 2]| roads.taxiways.iter().any(|l| distance_to(l, p).is_some_and(|d| d < AIRSIDE_M));
+        let service: Vec<&Lamp> = lamps.iter().filter(|l| !l.mapped && l.head_m == RoadClass::Service.head_m()).collect();
+        eprintln!("{} lamps, {} on service roads", lamps.len(), service.len());
+        assert!(lamps.len() > 500, "{}", lamps.len());
+        assert!(lamps.iter().all(|l| !near_taxiway(at(l)) && !airside.at(at(l), RoadClass::Minor)));
+        assert!(service.iter().all(|l| !near_apron(at(l))));
     }
 
     fn fixture(path: &str) -> Option<Vec<u8>> {

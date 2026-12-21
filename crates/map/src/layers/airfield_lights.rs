@@ -160,9 +160,15 @@ pub struct AirfieldLights {
 }
 
 impl AirfieldLights {
+    /// With a glow pipeline of its own (tests).
     pub fn new(init: &Init<'_>) -> Self {
-        let glow = Glow::new(init, "airfield lights");
+        Self::with_glow(init, Glow::new(init, "airfield lights"))
+    }
+
+    /// Drawing its lights with `glow` (shared with the street lamps).
+    pub fn with_glow(init: &Init<'_>, glow: Glow) -> Self {
         let device = &init.gpu.device;
+
         AirfieldLights {
             steady: Sprites::new(device, &glow, "airfield lights"),
             flashing: Sprites::new(device, &glow, "airfield flashers"),

@@ -1,13 +1,16 @@
 //!include lib/project.wgsl
 // lamp_pool.wgsl: the light street lamps throw on the ground round them at night (the realistic
-// map's `street_lights` layer). One instance per lamp (`layers::street_lights::Pool`), a square
-// lying on the ground round the middle of its light, built from the vertex index, its light added
-// onto the map (blending One, One, as the glows) and tested against the depth without writing it,
-// so walls and trees in front hide it. Its brightness follows the lamps' (`pipelines::glow`'s
+// map's `street_lights` layer). One instance per lamp (`layers::street_lights::Pool`), an ellipse
+// along its road (its half-width across, its half-length along: the way along the road) in a
+// rectangle lying on the ground round the middle of its light, built from the vertex index, its
+// light added onto the map (blending One, One, as the glows) and tested against the depth without
+// writing it, so walls and trees in front hide it. Its brightness follows the lamps' (`pipelines::glow`'s
+
 // `Params` at group 2: the night's gain and the air's haze).
 //
-// - Falloff (`street_lights::twin::pool`): `(1 − r²)² · e^(−k r²)` over the pool's radius `r`
-//   (0 in the middle, 1 at the edge): bright under the lamp, soft and gone at the edge.
+// - Falloff (`street_lights::twin::pool`): `(1 − r²)² · e^(−k r²)` over the ellipse's radius `r`
+//   (0 in the middle, 1 at the edge): bright under the lamp, soft and gone at the edge; flat
+//   enough that a road's pools, each about its lamps' spacing long, run into a strip.
 // - Far off a pool narrower than a few pixels fades out (`POOL_PX`): the lamps' own glows carry
 //   the light there, and a field of sub-pixel pools would only shimmer.
 
@@ -28,14 +31,16 @@ struct Params {
 struct Pool {
     // the middle of the light: local u, v (frame units) and metres up
     @location(0) position: vec3<f32>,
-    // its radius in frame units
+    // its half-width across its road, frame units
     @location(1) radius: f32,
+    // its half-length along its road: the way along (u, v) in frame units
+    @location(2) along: vec2<f32>,
     // its colour as the screen shows it (sRGB bytes)
-    @location(2) colour: vec4<f32>,
+    @location(3) colour: vec4<f32>,
     // how bright at its middle (0 to 1 of the colour)
-    @location(3) strength: f32,
-    // its radius in metres
-    @location(4) radius_m: f32,
+    @location(4) strength: f32,
+    // its half-width in metres
+    @location(5) radius_m: f32,
 }
 
 struct Vary {
@@ -51,7 +56,7 @@ const AERIAL_RAMP: f32 = 0.4;
 // whole from the second
 const POOL_PX: vec2<f32> = vec2<f32>(2.0, 6.0);
 // `street_lights::POOL_FALLOFF`
-const POOL_FALLOFF: f32 = 2.0;
+const POOL_FALLOFF: f32 = 0.6;
 // `street_lights::POOL_LIFT_M`: the pool lies this far over its ground (a bridge's deck writes
 // its depth)
 const POOL_LIFT_M: f32 = 0.3;
@@ -76,7 +81,9 @@ fn vs(@builtin(vertex_index) index: u32, pool: Pool) -> Vary {
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
-    let p = project_local(vec3<f32>(pool.position.xy + corner * pool.radius, pool.position.z + POOL_LIFT_M));
+    let across = vec2<f32>(-pool.along.y, pool.along.x) * (pool.radius / max(length(pool.along), 1e-12));
+    let p = project_local(vec3<f32>(pool.position.xy + corner.x * pool.along + corner.y * across, pool.position.z + POOL_LIFT_M));
+
     out.position = p.clip;
     out.at = corner;
     out.light = pool.colour.rgb * strength;

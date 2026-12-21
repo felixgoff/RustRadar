@@ -86,6 +86,13 @@ pub const PAPI_SIDE: [f64; 2] = [-0.2, 0.15];
 /// A light in a row ([`Instance::detail`]) fades out where its row's lights stand closer than the
 /// first of these many CSS pixels apart on the screen, and shows whole from the second.
 pub const DETAIL_PX: [f64; 2] = [1.5, 4.0];
+/// A light of a carpet of lights ([`Instance::carpet`]) dims as the carpet crowds on the screen:
+/// by the share of a square this many CSS pixels a side that each light has to itself there
+/// ([`twin::carpet`]), so a far town's lights, piled glow on glow, add up to a lit carpet no
+/// brighter than its lights, not a white glare.
+pub const CARPET_PX: f64 = 5.0;
+/// The least sine of the angle a carpet is seen at that crowds it ([`twin::carpet`]).
+pub const CARPET_GRAZING: f64 = 0.08;
 
 /// How a light's colour depends on where it is seen from ([`Instance::beam`]).
 pub const BEAM_ALL_ROUND: f32 = 0.0;
@@ -180,6 +187,16 @@ impl Instance {
         let mut alt = self.alt;
         alt[3] = spacing_m.round().clamp(0.0, 255.0) as u8;
         Instance { alt, ..self }
+    }
+
+    /// One of a carpet of lights over the ground, each with a square `spread_m` metres a side to
+    /// itself: it dims where they crowd on the screen ([`twin::carpet`]). Only for a light that
+    /// shows the same all round (its beam's number holds the spread).
+    pub fn carpet(self, spread_m: f64) -> Self {
+        debug_assert!(self.beam[3] == BEAM_ALL_ROUND);
+        let mut beam = self.beam;
+        beam[2] = spread_m.max(0.0) as f32;
+        Instance { beam, ..self }
     }
 
     /// Flashing sharply every `period` seconds ([`flash_period`]), on for `duty` of it from
@@ -317,7 +334,8 @@ pub fn seconds(now_ms: f64) -> f64 {
     (now_ms / 1000.0).rem_euclid(SECONDS_WRAP)
 }
 
-/// The glow pipeline for the map pass.
+/// The glow pipeline for the map pass (shared: clones are the same pipeline).
+#[derive(Clone)]
 pub struct Glow {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -444,9 +462,24 @@ impl Sprites {
         if count == 0 || self.gain <= 0.0 {
             return;
         }
+        self.bind(pass, glow);
+        Self::draw_bound(pass, cx, slot, buffer, count);
+    }
+
+    /// Sets `glow`'s pipeline and these sprites' [`Params`], for several [`Sprites::draw_bound`]s
+    /// after it.
+    pub fn bind(&self, pass: &mut wgpu::RenderPass<'_>, glow: &Glow) {
         pass.set_pipeline(&glow.pipeline);
-        cx.bind_frame(pass, slot);
         pass.set_bind_group(PARAMS_GROUP, &self.group, &[]);
+    }
+
+    /// Draws `count` lights of `buffer` in the frame `slot`, with the pipeline and params of the
+    /// last [`Sprites::bind`].
+    pub fn draw_bound(pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, slot: FrameSlot, buffer: &wgpu::Buffer, count: u32) {
+        if count == 0 {
+            return;
+        }
+        cx.bind_frame(pass, slot);
         pass.set_vertex_buffer(0, buffer.slice(..u64::from(count) * size_of::<Instance>() as u64));
         pass.draw(0..QUAD_VERTICES, 0..count);
     }
@@ -494,7 +527,10 @@ pub fn next_flash_ms([period, phase, duty, smooth]: [f64; 4], now_ms: f64) -> Op
 pub mod twin {
     use glam::DVec3;
 
-    use super::{BEAM_PAPI, BEAM_SPLIT, BEAM_SPLIT_BLEND, DETAIL_PX, FAR_FADE_FLOOR, PAPI_BLEND, PAPI_SIDE, PULL_SIZES, SIGMA_MIN, SIGMA_SHARE, WEIGHTS, WHITEN};
+    use super::{
+        BEAM_PAPI, BEAM_SPLIT, BEAM_SPLIT_BLEND, CARPET_GRAZING, CARPET_PX, DETAIL_PX, FAR_FADE_FLOOR, PAPI_BLEND, PAPI_SIDE, PULL_SIZES, SIGMA_MIN, SIGMA_SHARE, WEIGHTS,
+        WHITEN,
+    };
     use rustradar_scene::look::AERIAL_RAMP;
 
     /// The glow's radius on the screen, CSS pixels: `size` metres at `pixels_a_metre`, within
@@ -517,6 +553,20 @@ pub mod twin {
         }
         smoothstep(DETAIL_PX[0], DETAIL_PX[1], spacing_m * pixels_a_metre)
     }
+
+    /// How much of a light of a carpet shows, each light `spread_m` metres from the next over the
+    /// ground (0: no carpet, all of it), at `pixels_a_metre` (CSS pixels) seen at `grazing` (the
+    /// sine of the angle the camera looks down onto the ground at): the share of a square of
+    /// [`CARPET_PX`] a side that each has to itself on the screen (the ground foreshortened by the
+    /// grazing angle, at least [`CARPET_GRAZING`]), at most all.
+    pub fn carpet(spread_m: f64, pixels_a_metre: f64, grazing: f64) -> f64 {
+        if spread_m <= 0.0 {
+            return 1.0;
+        }
+        let s = spread_m * pixels_a_metre / CARPET_PX;
+        (s * s * grazing.max(CARPET_GRAZING)).min(1.0)
+    }
+
 
     /// How far (metres) the glow's lower corners are pulled towards the camera: its `radius` in
     /// metres at `pixels_a_metre`, but at most [`PULL_SIZES`] of the light's `size`, over `grazing`
@@ -690,6 +740,8 @@ pub(crate) mod tests {
         assert_eq!(wgsl_const(SHADER, "PAPI_BLEND"), [PAPI_BLEND]);
         assert_eq!(wgsl_const(SHADER, "PAPI_SIDE"), PAPI_SIDE);
         assert_eq!(wgsl_const(SHADER, "DETAIL_PX"), DETAIL_PX);
+        assert_eq!(wgsl_const(SHADER, "CARPET_PX"), [CARPET_PX]);
+        assert_eq!(wgsl_const(SHADER, "CARPET_GRAZING"), [CARPET_GRAZING]);
         let offsets: Vec<u64> = Instance::LAYOUT.attributes.iter().map(|a| a.offset).collect();
         assert_eq!(offsets, [0, 12, 16, 20, 24, 40, 48, 52]);
         let (size, members) = wgsl_members(SHADER, "Params");
@@ -923,6 +975,45 @@ pub(crate) mod tests {
         assert_eq!(near.rgba, near_plain.rgba, "near: whole");
         assert!(middle(&near)[0] > near.pixel(2, 2)[0] + 40);
     }
+
+    /// A light of a carpet 40 m apart dims where the carpet crowds on the screen (`twin::carpet`):
+    /// seen from straight above at zoom 11 (about 2 px apart) to a sixth or so, at zoom 15 (30 px)
+    /// not at all; a lower angle crowds it more.
+    #[test]
+    fn a_carpet_s_light_dims_where_the_carpet_crowds() {
+        assert_eq!(twin::carpet(0.0, 0.01, 1.0), 1.0);
+        assert_eq!(twin::carpet(40.0, 1.0, 1.0), 1.0);
+        assert!((twin::carpet(40.0, CARPET_PX / 80.0, 1.0) - 0.25).abs() < 1e-9);
+        assert!(twin::carpet(40.0, 0.2, 0.2) < twin::carpet(40.0, 0.2, 1.0));
+        assert_eq!(twin::carpet(40.0, 0.2, 0.0), twin::carpet(40.0, 0.2, CARPET_GRAZING));
+        let Some(gpu) = gpu() else { return };
+        let size = [120.0, 100.0];
+        let middle = |image: &Image| image.pixel(size[0] as u32 / 2, size[1] as u32 / 2);
+        let shot = |zoom: f64, spread: f64| {
+            let scene = SceneInput::new(view(ARLANDA, zoom, 0.0, 0.0), size, 1.0, Basemap::Dark);
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            let mut light = Instance::new([0.0; 3], [255, 238, 208], 2.4, 1.0).pixels(1.8, 7.0);
+            if spread > 0.0 {
+                light = light.carpet(spread);
+            }
+            let init = renderer.init(&gpu);
+            renderer.add_layer(Box::new(Lights::new(&init, ARLANDA, vec![([ARLANDA[0], ARLANDA[1], 0.0], light)], Some(plain(0.0)))));
+            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            let pixels_a_metre = renderer.view().viewport.distance_scales.units_per_meter[2] * renderer.view().viewport.scale;
+            (image, pixels_a_metre)
+        };
+        let (far, far_px) = shot(11.0, 40.0);
+        let (far_plain, _) = shot(11.0, 0.0);
+        let (near, _) = shot(15.0, 40.0);
+        let (near_plain, _) = shot(15.0, 0.0);
+        let lit = |image: &Image| f64::from(middle(image)[0]) - f64::from(image.pixel(2, 2)[0]);
+        let share = twin::carpet(40.0, far_px, 1.0);
+        eprintln!("40 m: {:.2} px at zoom 11: {share:.3} of it; {:.1} -> {:.1}", 40.0 * far_px, lit(&far_plain), lit(&far));
+        assert!(share < 0.3 && share > 0.02);
+        assert!(lit(&far) < 0.5 * lit(&far_plain) && lit(&far) > 0.0, "{} {}", lit(&far), lit(&far_plain));
+        assert_eq!(near.rgba, near_plain.rgba, "near: whole");
+    }
+
 
     /// A flashing light: on when its share of the period is on at the local clock, gone a half
     /// period later; and while it may flash, the map asks for a frame at its next edge (the frame

@@ -386,6 +386,8 @@ pub trait Layer {
 
 /// Every layer, in draw order (the table above).
 pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
+    // (the airfield's lights and the street lamps are drawn with one glow pipeline)
+    let glow = crate::pipelines::glow::Glow::new(init, "glows");
     vec![
         Box::new(sky::Sky::new(init)),
         Box::new(earth::Earth::new(init)),
@@ -406,8 +408,9 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(buildings::Buildings::new(init)),
         Box::new(buildings_realistic::BuildingsRealistic::new(init)),
         Box::new(trees::Trees::new(init)),
-        Box::new(airfield_lights::AirfieldLights::new(init)),
-        Box::new(street_lights::StreetLights::new(init)),
+        Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
+        Box::new(street_lights::StreetLights::with_glow(init, glow)),
+
         Box::new(ships::Ships::new(init)),
         Box::new(blocks::Blocks::new(init)),
         Box::new(trains::Trains::new(init)),

@@ -305,6 +305,9 @@ pub struct TileRoads {
     /// by masts, taxiways by their own lights).
     pub aprons: Vec<Vec<[f64; 2]>>,
     pub taxiways: Vec<Vec<[f64; 2]>>,
+    /// Car parks' rings (Streets GL's `parking` areas): their aisles carry no traffic
+    /// (`traffic`'s; the lamps do not read them).
+    pub parking: Vec<Vec<[f64; 2]>>,
     /// The bridge pieces of the tile's other lines (no lamps on them, but a lit road's bridge may
     /// go on over them) and the ends of all its lines on the ground: where its bridges are joined
     /// and where they meet the ground, as the ground has it (`bridges::bridge_parts`).
@@ -385,7 +388,7 @@ fn distance_to_ring(ring: &[[f64; 2]], p: [f64; 2]) -> f64 {
 
 
 /// Whether `p` is inside `ring` (even-odd).
-fn contains(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
+pub(crate) fn contains(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
     let mut inside = false;
     let n = ring.len();
     for i in 0..n {
@@ -485,6 +488,9 @@ pub fn read_sgl(bytes: &[u8], size_m: f64) -> TileRoads {
                 SGL_POINTS if f.text("type") == Some("streetLamp") => out.mapped.extend(f.points().map(metres)),
                 SGL_AREAS if f.kind == GeomType::Polygon && f.text("type") == Some("apron") => {
                     out.aprons.extend(f.rings().into_iter().map(|r| r.into_iter().map(metres).collect()));
+                }
+                SGL_AREAS if f.kind == GeomType::Polygon && f.text("type") == Some("parking") => {
+                    out.parking.extend(f.rings().into_iter().map(|r| r.into_iter().map(metres).collect()));
                 }
                 SGL_ROADS if f.kind == GeomType::LineString && matches!(f.text("pathType"), Some("runway" | "taxiway")) => {
                     out.taxiways.extend(f.lines().into_iter().map(|l| l.into_iter().map(metres).collect()));
@@ -848,7 +854,7 @@ fn spread(lamps: &mut [Lamp], size_m: f64) {
 }
 
 /// How far `p` is from the line `points`, metres; none for a line of no segment.
-fn distance_to(points: &[[f64; 2]], p: [f64; 2]) -> Option<f64> {
+pub(crate) fn distance_to(points: &[[f64; 2]], p: [f64; 2]) -> Option<f64> {
     points
         .windows(2)
         .map(|w| {

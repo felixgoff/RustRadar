@@ -253,19 +253,35 @@ fn light_quad(corner: vec2<f32>, light: Light) -> Vary {
 // vehicle's place this frame: six vertices a lamp (a triangle list), lamp `index / 6`. A head lamp
 // shows white ahead of the vehicle and fades out seen from behind it, a tail lamp red behind it
 // (`twin::seen`'s split, black the other way); seen from above, both. They shrink away with the
-// vehicle at its lane's ends.
+// vehicle at its lane's ends. Far off, so that a busy road reads as fine dotted lines of white and
+// red rather than a wall of glows (`layers::traffic::lamp_twin`):
+// - a pair of lamps closer than `LAMP_MERGE_PX` on the screen runs into one sprite of one lamp's
+//   light (the second fades out as it slides onto the first);
+// - a lane's lamps dim as they crowd along it on the screen (its mean spacing at the hour,
+//   `car_spacing_m` over the hour's share, under `LAMP_CROWD_PX` apart), to `LAMP_CROWD_FLOOR`, so
+//   a dense far stream adds up to a line of light about as bright as one lamp;
+// - a head lamp, seen from off its beam, is warmer and dimmer once its glow is under
+//   `HEAD_FAR_PX` (`HEAD_FAR_COLOUR`, `HEAD_FAR_DIM`).
 
 // `layers::traffic`'s lamps: colour, glow's radius (metres), intensity, least and most pixels,
 // and the cosine (between the lamp's way and the way to the camera) under which it is out
 const HEAD_COLOUR: vec3<f32> = vec3<f32>(1.0, 0.9, 0.72);
-const HEAD_SIZE_M: f32 = 1.6;
-const HEAD_INTENSITY: f32 = 1.0;
-const HEAD_PX: vec2<f32> = vec2<f32>(1.6, 11.0);
+const HEAD_SIZE_M: f32 = 0.7;
+const HEAD_INTENSITY: f32 = 2.0;
+const HEAD_PX: vec2<f32> = vec2<f32>(1.8, 8.0);
 const TAIL_COLOUR: vec3<f32> = vec3<f32>(1.0, 0.07, 0.02);
-const TAIL_SIZE_M: f32 = 1.1;
-const TAIL_INTENSITY: f32 = 0.8;
-const TAIL_PX: vec2<f32> = vec2<f32>(1.3, 8.0);
+const TAIL_SIZE_M: f32 = 0.5;
+const TAIL_INTENSITY: f32 = 1.8;
+const TAIL_PX: vec2<f32> = vec2<f32>(1.6, 6.0);
 const LAMP_BEAM_COS: f32 = -0.3;
+// `layers::traffic`'s `LAMP_MERGE_PX`, `LAMP_CROWD_PX`, `LAMP_CROWD_FLOOR`, `HEAD_FAR_PX`,
+// `HEAD_FAR_COLOUR`, `HEAD_FAR_DIM`
+const LAMP_MERGE_PX: vec2<f32> = vec2<f32>(1.5, 3.0);
+const LAMP_CROWD_PX: f32 = 10.0;
+const LAMP_CROWD_FLOOR: f32 = 0.08;
+const HEAD_FAR_PX: vec2<f32> = vec2<f32>(0.3, 2.0);
+const HEAD_FAR_COLOUR: vec3<f32> = vec3<f32>(1.0, 0.78, 0.52);
+const HEAD_FAR_DIM: f32 = 0.7;
 // `scene::traffic::lamps`: each kind's head and tail lamps on its unit box (x forward, y left,
 // z up; mirrored across)
 const HEAD_SEDAN: vec3<f32> = vec3<f32>(0.5, 0.3351648351648352, 0.4206896551724138);
@@ -299,23 +315,47 @@ fn vehicle_lamp(kind: u32, tail: bool) -> vec3<f32> {
     }
 }
 
+// CSS pixels between two clip positions on the screen.
+fn screen_apart(a: vec4<f32>, b: vec4<f32>) -> f32 {
+    let d = a.xy / max(a.w, 1e-6) - b.xy / max(b.w, 1e-6);
+    return length(d * 0.5 * globals.viewport.xy);
+}
+
 @vertex
 fn vs_vehicle(@builtin(vertex_index) index: u32, car: CarIn) -> Vary {
     var quad = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
     let lamp = index / 6u;
     let tail = lamp >= 2u;
+    let second = (lamp & 1u) == 1u;
     let place = car_place(car);
     let size = car_size_m(car);
     let spot = vehicle_lamp(car_kind(car), tail);
-    let side = select(-1.0, 1.0, (lamp & 1u) == 1u);
-    let m = vec3<f32>(spot.x, side * spot.y, spot.z) * size * place.shown;
     let left = vec2<f32>(-place.way.y, place.way.x);
+    // (east, north metres to the place's local units: v runs south)
+    let k = local_per_metre();
+    let mid = project_local(place.at);
+    // a metre across the vehicle and along its lane, on the screen
+    let across = screen_apart(mid.clip, project_local(place.at + vec3<f32>(vec2<f32>(left.x, -left.y) * k, 0.0)).clip);
+    let along = screen_apart(mid.clip, project_local(place.at + vec3<f32>(vec2<f32>(place.way.x, -place.way.y) * k, 0.0)).clip);
+    // the pair runs into one as it closes up on the screen
+    let pair = smoothstep(LAMP_MERGE_PX.x, LAMP_MERGE_PX.y, 2.0 * spot.y * size.y * across);
+    let side = select(-1.0, 1.0, second);
+    let m = vec3<f32>(spot.x, side * spot.y * pair, spot.z) * size * place.shown;
     let en = place.way * m.x + left * m.y;
+    // the lane's lamps dim as they crowd along it
+    let spacing = car_spacing_m(car) / max(traffic.share, 0.05);
+    let crowd = clamp(spacing * along / LAMP_CROWD_PX, LAMP_CROWD_FLOOR, 1.0);
+    let size_m = select(HEAD_SIZE_M, TAIL_SIZE_M, tail);
+    let w = max(mid.clip.w, 1e-6);
+    let focal_w = (globals.centre_cam * vec4<f32>(0.0, 0.0, 0.0, 1.0)).w;
+    let natural = size_m * globals.pixels_per_unit * globals.centre.z * focal_w / w;
+    // a head lamp far off: warmer, dimmer
+    let far = select(1.0 - smoothstep(HEAD_FAR_PX.x, HEAD_FAR_PX.y, natural), 0.0, tail);
     var light: Light;
-    light.position = vec3<f32>(place.at.xy + vec2<f32>(en.x, -en.y) * local_per_metre(), place.at.z + m.z);
-    light.size = select(HEAD_SIZE_M, TAIL_SIZE_M, tail);
-    light.intensity = select(HEAD_INTENSITY, TAIL_INTENSITY, tail) * place.shown;
-    light.colour = vec4<f32>(select(HEAD_COLOUR, TAIL_COLOUR, tail), 1.0);
+    light.position = vec3<f32>(place.at.xy + vec2<f32>(en.x, -en.y) * k, place.at.z + m.z);
+    light.size = size_m;
+    light.intensity = select(HEAD_INTENSITY, TAIL_INTENSITY, tail) * place.shown * crowd * car_far(mid.rel) * select(1.0, pair, second) * (1.0 - (1.0 - HEAD_FAR_DIM) * far);
+    light.colour = vec4<f32>(select(mix(HEAD_COLOUR, HEAD_FAR_COLOUR, far), TAIL_COLOUR, tail), 1.0);
     light.flash = vec4<f32>(0.0);
     light.pixels = select(HEAD_PX, TAIL_PX, tail);
     light.alt = vec4<f32>(0.0);

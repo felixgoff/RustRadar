@@ -6,7 +6,9 @@
 // `s = fract(s₀ + laps · seconds / wrap) · L`, so the CPU does nothing a frame but write the clock.
 // Its place is the two texels round `s`, its way the texels round those blended along (so it turns
 // smoothly); it grows in over `FADE_M` at its lane's start and shrinks away at its end, and drives
-// only while the hour's share of the traffic is over its rank.
+// only while the hour's share of the traffic is over its rank. Each texel's `w` is how lit its
+// road is (`scene::traffic::lit`: 1 where the street lamps stand). The traffic fades out over the
+// last `FAR_SHARE` of `MAX_DISTANCE_M` from the camera (`car_far`), where its tiles end.
 
 // `layers::traffic::TrafficUniform`
 struct Traffic {
@@ -23,7 +25,10 @@ struct Traffic {
 @group(3) @binding(0) var lane_texels: texture_2d<f32>;
 @group(3) @binding(1) var<uniform> traffic: Traffic;
 
-// `scene::traffic`'s `LANE_STEP_M`, `LANE_ROW`, `WRAP_S`, `FADE_M`, `RANK_FADE`
+// `scene::traffic`'s `LANE_STEP_M`, `LANE_ROW`, `WRAP_S`, `FADE_M`, `RANK_FADE`; `layers::traffic`'s
+// `MAX_DISTANCE_M` and `FAR_SHARE`
+const MAX_DISTANCE_M: f32 = 8000.0;
+const FAR_SHARE: f32 = 0.25;
 const LANE_STEP_M: f32 = 4.0;
 const LANE_ROW: u32 = 1024u;
 const TRAFFIC_WRAP_S: f32 = 3600.0;
@@ -38,7 +43,8 @@ struct CarIn {
     @location(4) motion: vec2<f32>,
     // its colour, and in `a` its rank
     @location(5) colour: vec4<f32>,
-    // its length (×25.5 m), width and height (×5.1 m), its kind (×255)
+    // its length (×25.5 m), width and height (×5.1 m); its kind and its lane's spacing (×255:
+    // the low 3 bits and the high 5, `scene::traffic::Car::size`)
     @location(6) size: vec4<f32>,
 }
 
@@ -49,6 +55,8 @@ struct CarPlace {
     way: vec2<f32>,
     // how much of it shows (0 to 1: its lane's ends, the hour's traffic)
     shown: f32,
+    // how lit its road is (0 to 1)
+    lit: f32,
 }
 
 fn lane_texel(i: u32) -> vec4<f32> {
@@ -62,7 +70,19 @@ fn car_size_m(car: CarIn) -> vec3<f32> {
 
 // Its kind (`scene::traffic::VehicleKind` as a number).
 fn car_kind(car: CarIn) -> u32 {
-    return u32(car.size.w * 255.0 + 0.5);
+    return u32(car.size.w * 255.0 + 0.5) & 7u;
+}
+
+// Its lane's mean spacing at the busiest hour, metres (`scene::traffic::spacing_of`).
+fn car_spacing_m(car: CarIn) -> f32 {
+    return 4.0 * exp2(f32(u32(car.size.w * 255.0 + 0.5) >> 3u) * 0.25);
+}
+
+// How much of the traffic `rel` (the render frame) shows by its distance from the camera: all of
+// it to `1 − FAR_SHARE` of `MAX_DISTANCE_M`, none past it (`layers::traffic::far`).
+fn car_far(rel: vec3<f32>) -> f32 {
+    let d = length(globals.camera_render - rel) / globals.centre.z;
+    return 1.0 - smoothstep((1.0 - FAR_SHARE) * MAX_DISTANCE_M, MAX_DISTANCE_M, d);
 }
 
 // Local units a metre in this draw's frame.
@@ -85,6 +105,7 @@ fn car_place(car: CarIn) -> CarPlace {
     let before = lane_texel(base + select(i - 1u, 0u, i == 0u));
     let after = lane_texel(base + min(i + 2u, n - 1u));
     out.at = mix(a.xyz, b.xyz, f);
+    out.lit = mix(a.w, b.w, f);
     let d = mix(b.xy - before.xy, after.xy - a.xy, f);
     // (the tile's v runs south)
     out.way = normalize(vec2<f32>(d.x, -d.y) + vec2<f32>(1e-12, 0.0));

@@ -1228,6 +1228,8 @@ mod tests {
                 }
                 image = render_with(&gpu, renderer, scene, 1.0).expect("rendered");
             }
+            // (a picture that never settles fails here, not as a difference further on)
+            assert!(!renderer.pending(), "still waiting on {:?}", renderer.pending_layers());
             image
         };
         let first = settled(&mut renderer, &on);

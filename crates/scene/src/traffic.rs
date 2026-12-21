@@ -9,38 +9,51 @@
 //!   tile's square, and laid out into lanes ([`lanes_of`]): a one-way road's lanes side by side
 //!   about its line, a two-way road's each way on its own side (the right, or the left in the
 //!   countries that drive on the left, [`drives_left`]). Lane counts as tagged (Streets GL's
-//!   `lanes`, `lanesForward`, `lanesBackward`), else by class ([`per_way`]); widths by class.
+//!   `lanes`, `lanesForward`, `lanesBackward`), else by class ([`per_way`]: a motorway's or trunk
+//!   road's carriageway three); widths by class. Car parks' aisles and short or dead-end service
+//!   roads carry no traffic ([`strands`]).
 //! - **Texels.** Each lane is resampled every [`LANE_STEP_M`] metres into a run of texels (tile
-//!   units east and south, metres up: a bridge's deck as the ground raises it,
-//!   `street_lights::deck_reaches`), so the GPU finds a vehicle's place with two texture reads.
+//!   units east and south, metres up: on OpenFreeMap's tiles a bridge's deck as the ground raises
+//!   it, `street_lights::deck_reaches`; Streets GL's roads, which the ground draws flat, on the
+//!   ground; and how lit the road is, [`lit`]), so the GPU finds a vehicle's place with two
+//!   texture reads.
 //! - **Vehicles.** A conveyor per lane ([`twin::along`]): `s(t) = (s₀ + v·t) mod L`, every vehicle
 //!   of a lane at the same speed, so none overtakes or runs into another; a vehicle shrinks away
 //!   over [`FADE_M`] at the lane's ends (a junction, the tile's edge) and grows in at its start.
-//!   How many by class ([`RoadClass`]: cars a km a lane at the busiest hour, [`per_km`]), spaced
-//!   with jitter and no closer than their lengths allow; speeds by class ([`speed_mps`]), each lane
-//!   a little faster or slower, a lane's laps a whole number an hour ([`laps`]) so the motion runs
-//!   on without a jump when the GPU's clock wraps. The mix by class ([`kind_of`]): sedans, SUVs,
-//!   vans, trucks on the main roads, buses; colours from a palette weighted as the world's cars
-//!   are ([`PALETTE`]).
-//! - **Time of day** ([`hour_share`]): each vehicle has a rank, and only those under the hour's
-//!   share of the busiest hour's traffic drive, so the roads empty at night without new tiles.
+//!   How many by class ([`RoadClass`]: cars a km a lane at the busiest hour, [`per_km`]) and
+//!   place ([`busy`]: side streets busier in town, an airport's access roads near its runways, a
+//!   road of many lanes no busier in all than its class's usual), spaced with jitter and no closer
+//!   than their lengths allow; speeds by class ([`speed_mps`]), each lane a little faster or
+//!   slower, a lane's laps a whole number an hour ([`laps`]) so the motion runs on without a jump
+//!   when the GPU's clock wraps. The mix by class ([`kind_of`]): sedans, SUVs, vans, trucks on the
+//!   main roads, buses; colours from a palette weighted as the world's cars are ([`PALETTE`]).
+//! - **Time of day** ([`hour_share`], by the clock where the view is, [`local_hour`]): each
+//!   vehicle has a rank, and only those under the hour's share of the busiest hour's traffic
+//!   drive, so the roads empty at night without new tiles.
 //! - **Meshes** ([`mesh`]): low-poly bodies made here, a unit box scaled by each vehicle's size,
 //!   with the parts that the shader tells apart ([`Part`]): paint, glass, tyres and trim, head and
 //!   tail lamps, a truck's box.
 //!
-//! Everything is a pure function of the tile's bytes and its index: the same traffic every time.
+//! Everything is a pure function of the tile's bytes, its index and the runways near it: the same
+//! traffic every time.
+
+pub mod world;
+
+pub use world::{drives_left, local_hour};
 
 use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 
 use crate::bridges::{self, TileIndex};
-use crate::street_lights::{self, Airside, Lanes, RoadClass, TileRoads, mix};
+use crate::street_lights::{self, Airside, Density, Lanes, RoadClass, TileRoads, mix};
 
 /// Metres between a lane's texels.
 pub const LANE_STEP_M: f64 = 4.0;
 /// Texels a row of a tile's lane texture.
 pub const LANE_ROW: u32 = 1024;
+/// At most this many rows of texels a tile (WebGL2 allows 2048): lanes past them are left out.
+pub const MAX_LANE_ROWS: u32 = 64;
 /// The GPU clock's wrap, seconds (`pipelines::glow::SECONDS_WRAP`).
 pub const WRAP_S: f64 = 3600.0;
 /// Over how many metres a vehicle grows in at the start of its lane and shrinks away at its end.
@@ -180,7 +193,9 @@ pub fn lane_width_m(class: RoadClass) -> f64 {
     }
 }
 
-/// Lanes each way when the road does not say: (along its points, against them).
+/// Lanes each way, as tagged or, where the road does not say, by class (OpenFreeMap never says: a
+/// motorway's or trunk road's carriageway three, about what Streets GL's tags give the busy
+/// ones): (along its points, against them).
 pub fn per_way(class: RoadClass, oneway: bool, lanes: &Lanes) -> (u8, u8) {
     let both = |total: u8| (total.div_ceil(2).max(1), (total / 2).max(1));
     if oneway {
@@ -190,7 +205,7 @@ pub fn per_way(class: RoadClass, oneway: bool, lanes: &Lanes) -> (u8, u8) {
             1
         } else {
             match class {
-                RoadClass::Motorway | RoadClass::Trunk => 2,
+                RoadClass::Motorway | RoadClass::Trunk => 3,
                 RoadClass::Primary => 2,
                 _ => 1,
             }
@@ -203,7 +218,8 @@ pub fn per_way(class: RoadClass, oneway: bool, lanes: &Lanes) -> (u8, u8) {
         (0, b, t) if b > 0 && t > b => (t - b, b),
         (_, _, t) if t > 1 => both(t),
         _ => match class {
-            RoadClass::Motorway | RoadClass::Trunk => (2, 2),
+            RoadClass::Motorway => (3, 3),
+            RoadClass::Trunk => (2, 2),
             _ => (1, 1),
         },
     };
@@ -211,68 +227,17 @@ pub fn per_way(class: RoadClass, oneway: bool, lanes: &Lanes) -> (u8, u8) {
 }
 
 /// The share of the busiest hour's traffic on the roads at the local hour `hour` (0 to 24):
-/// little at night, the mornings' and evenings' rush full.
+/// the mornings' and evenings' rush full, half of it still at ten at night, little in the small
+/// hours.
 pub fn hour_share(hour: f64) -> f64 {
     // (each hour's share at its start, linear in between)
     const SHARE: [f64; 25] = [
-        0.22, 0.16, 0.13, 0.12, 0.14, 0.25, 0.5, 0.85, 1.0, 0.85, 0.72, 0.72, 0.75, 0.75, 0.75, 0.82, 0.95, 1.0, 0.92, 0.7, 0.55, 0.47, 0.4, 0.3,
-        0.22,
+        0.3, 0.22, 0.17, 0.14, 0.16, 0.28, 0.5, 0.85, 1.0, 0.85, 0.75, 0.75, 0.78, 0.78, 0.78, 0.8, 0.92, 1.0, 0.92, 0.75, 0.64, 0.56, 0.5, 0.4, 0.3,
     ];
     let h = hour.rem_euclid(24.0);
     let i = h.floor() as usize;
     let f = h - i as f64;
     SHARE[i] + (SHARE[i + 1] - SHARE[i]) * f
-}
-
-/// The local hour (0 to 24) at longitude `lon` (degrees) at Unix ms `now_ms`: the sun's, near
-/// enough the clock's for how busy the roads are.
-pub fn local_hour(now_ms: f64, lon: f64) -> f64 {
-    (now_ms / 3_600_000.0 + lon / 15.0).rem_euclid(24.0)
-}
-
-/// Whether traffic keeps to the left at `[lat, lon]` (degrees): the British Isles, Japan, the
-/// Indian subcontinent, much of south-east Asia, Australia and New Zealand, southern and eastern
-/// Africa and a few islands, by boxes (with the right-hand places inside them cut out). Coarse at
-/// the borders.
-pub fn drives_left(lat: f64, lon: f64) -> bool {
-    // [south, west, north, east]
-    const LEFT: [[f64; 4]; 19] = [
-        [49.9, -8.2, 60.9, 1.8],     // Great Britain
-        [51.3, -10.7, 55.5, -5.4],   // Ireland
-        [24.0, 122.9, 34.0, 132.0],  // Kyushu, Okinawa
-        [33.0, 130.8, 41.6, 142.2],  // Honshu, Shikoku
-        [41.3, 139.3, 45.6, 146.0],  // Hokkaido
-        [-44.0, 112.0, -9.5, 154.0], // Australia
-        [-47.5, 166.0, -34.0, 179.0], // New Zealand
-        [-11.0, 95.0, 7.0, 141.1],   // Indonesia, Malaysia, Singapore, Timor, New Guinea
-        [5.6, 98.0, 20.5, 105.7],    // Thailand
-        [6.0, 68.0, 30.0, 92.7],     // India, Bangladesh, Sri Lanka
-        [23.5, 60.8, 37.0, 78.0],    // Pakistan, northern India
-        [26.3, 80.0, 30.5, 92.2],    // Nepal, Bhutan
-        [22.1, 113.8, 22.6, 114.5],  // Hong Kong
-        [-35.0, 11.7, -17.4, 41.0],  // southern Africa
-        [-18.0, 22.0, -8.2, 33.7],   // Zambia, Malawi
-        [-11.7, 30.5, 5.0, 42.0],    // Tanzania, Kenya
-        [-1.5, 29.6, 4.2, 34.0],     // Uganda
-        [34.5, 32.2, 35.8, 34.6],    // Cyprus
-        [1.2, -61.4, 8.6, -54.0],    // Guyana, Suriname
-    ];
-    // the right-hand places within them
-    const RIGHT: [[f64; 4]; 11] = [
-        [33.0, 126.0, 33.7, 127.1],  // Jeju
-        [7.4, 116.9, 21.0, 127.0],   // the Philippines
-        [4.5, 119.5, 7.4, 127.0],    // Mindanao's south-west
-        [9.5, 92.7, 20.0, 98.8],     // Myanmar's south
-        [20.0, 92.7, 28.5, 101.2],   // Myanmar's north
-        [17.5, 100.1, 23.4, 110.0],  // Laos, northern Vietnam
-        [10.4, 102.3, 14.7, 107.6],  // Cambodia
-        [8.4, 104.4, 17.5, 110.0],   // southern Vietnam
-        [-18.0, 11.7, -4.0, 22.0],   // Angola
-        [-4.6, 28.8, -1.0, 30.9],    // Rwanda, Burundi
-        [22.53, 113.8, 22.6, 114.6],  // Shenzhen
-    ];
-    let inside = |b: &[f64; 4]| lat >= b[0] && lon >= b[1] && lat <= b[2] && lon <= b[3];
-    LEFT.iter().any(inside) && !RIGHT.iter().any(inside)
 }
 
 /// The whole number of laps of a lane `length_m` long an hour nearest `speed_mps` (at least one):
@@ -291,9 +256,21 @@ pub struct Car {
     pub motion: [f32; 2],
     /// Its colour (sRGB) and in `a` its rank (0 to 255: it drives where the hour's share is more).
     pub colour: [u8; 4],
-    /// Its length (decimetres), width and height (2 cm steps), and its kind ([`VehicleKind`] as a
-    /// number).
+    /// Its length (decimetres), width and height (2 cm steps), and in `w` its kind
+    /// ([`VehicleKind`] as a number, the low 3 bits) and its lane's mean spacing at the busiest
+    /// hour ([`spacing_code`], the high 5).
     pub size: [u8; 4],
+}
+
+/// A lane's mean spacing between its vehicles at the busiest hour, `m` metres, as 5 bits: a
+/// quarter of a doubling a step from 4 m (to about 860 m).
+pub fn spacing_code(m: f64) -> u8 {
+    (4.0 * (m.max(4.0) / 4.0).log2()).round().clamp(0.0, 31.0) as u8
+}
+
+/// The spacing, metres, of [`spacing_code`]'s `code` (`lib/traffic.wgsl`'s `car_spacing_m`).
+pub fn spacing_of(code: u8) -> f64 {
+    4.0 * 2f64.powf(f64::from(code) / 4.0)
 }
 
 impl Car {
@@ -304,7 +281,12 @@ impl Car {
 
     /// Its kind.
     pub fn kind(&self) -> VehicleKind {
-        VehicleKind::ALL[usize::from(self.size[3]).min(4)]
+        VehicleKind::ALL[usize::from(self.size[3] & 7).min(4)]
+    }
+
+    /// Its lane's mean spacing at the busiest hour, metres ([`spacing_code`]).
+    pub fn spacing_m(&self) -> f64 {
+        spacing_of(self.size[3] >> 3)
     }
 
     /// Its rank, 0 to 1 ([`twin::shown`]).
@@ -313,7 +295,7 @@ impl Car {
     }
 }
 
-/// A tile's traffic: its lanes' texels (u, v in tile units, metres up, 1) in rows of
+/// A tile's traffic: its lanes' texels (u, v in tile units, metres up, how lit, [`lit`]) in rows of
 /// [`LANE_ROW`], and its vehicles by kind ([`VehicleKind::ALL`]'s order).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TileTraffic {
@@ -357,22 +339,143 @@ pub struct Strand {
     pub oneway: bool,
     /// Lanes along its points and against them.
     pub lanes: (u8, u8),
-    /// How much busier than its class it is ([`LANDSIDE`] by an aerodrome's aprons, else 1).
-    pub busy: f64,
+    /// Its lanes' share of their class's density, as it has more lanes than its class's usual
+    /// ([`thinning`]).
+    pub thin: f64,
     /// x east, y south (metres in the tile), metres up.
     pub points: Vec<[f64; 3]>,
 }
 
-/// An airport's own roads (its terminals' kerbs, its car parks' and access roads: tertiary and
-/// below and the links within [`LANDSIDE_M`] of an apron or a taxiway in the tile) are this much
-/// busier than their class, as the kerbs in front of a terminal are.
-pub const LANDSIDE: f64 = 4.0;
-pub const LANDSIDE_M: f64 = 700.0;
+/// A road with more lanes than its class's usual ([`per_way`]'s untagged count) carries no more
+/// traffic in all than its class's usual lanes would, down to half a lane's density: Streets GL's
+/// six-lane motorway as busy as OpenFreeMap's three-lane one, so the traffic does not halve where
+/// the two meet.
+pub fn thinning(class: RoadClass, oneway: bool, link: bool, lanes: (u8, u8)) -> f64 {
+    let usual = per_way(class, oneway, &Lanes { link, ..Lanes::default() });
+    let (u, n) = (f64::from(usual.0 + usual.1), f64::from(lanes.0 + lanes.1));
+    (u / n.max(1.0)).clamp(0.5, 1.0)
+}
 
-/// Whether `p` is within [`LANDSIDE_M`] of an apron's or a taxiway's points in `roads`.
-fn landside(roads: &TileRoads, p: [f64; 2]) -> bool {
-    let near = |q: &[f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]) < LANDSIDE_M;
-    roads.aprons.iter().chain(&roads.taxiways).any(|line| line.iter().any(near))
+/// An airport's own roads (its terminals' access roads and kerbs: primary, secondary and tertiary
+/// roads, not their links, motorways, trunk roads, side streets or service roads) are up to this
+/// much busier than their class...
+pub const LANDSIDE: f64 = 2.0;
+/// ...within the first of these many metres of a runway's centreline (the aerodrome: its
+/// terminals, car parks and access roads), fading to their class's by the second.
+pub const LANDSIDE_M: [f64; 2] = [1400.0, 2200.0];
+
+/// How much busier than its class a road of `class` (`link`) is `d_m` metres from the nearest
+/// runway's centreline ([`LANDSIDE`]).
+pub fn landside(class: RoadClass, link: bool, d_m: f64) -> f64 {
+    if link || !matches!(class, RoadClass::Primary | RoadClass::Secondary | RoadClass::Tertiary) {
+        return 1.0;
+    }
+    let t = ((LANDSIDE_M[1] - d_m) / (LANDSIDE_M[1] - LANDSIDE_M[0])).clamp(0.0, 1.0);
+    1.0 + (LANDSIDE - 1.0) * t * t * (3.0 - 2.0 * t)
+}
+
+/// How much busier than its class a side street or tertiary road is in a place as built up as
+/// `built` (`street_lights::Density::at`: 1 a lit suburb): quieter in the country, busier in town.
+pub fn urban(class: RoadClass, built: f64) -> f64 {
+    match class {
+        RoadClass::Minor => (0.3 + 1.2 * built).clamp(0.5, 4.0),
+        RoadClass::Tertiary => (0.5 + 0.6 * built).clamp(0.7, 2.2),
+        _ => 1.0,
+    }
+}
+
+/// How much busier than its class a lane of `class` (`link`) is: the airport's ([`landside`],
+/// `d_m` from the nearest runway), the town's ([`urban`], `built`) and its road's lanes'
+/// ([`thinning`], `thin`), never denser than a motorway's.
+pub fn busy(class: RoadClass, link: bool, d_m: f64, built: f64, thin: f64) -> f64 {
+    let b = landside(class, link, d_m) * urban(class, built) * thin;
+    let k = per_km(class, link);
+    if k > 0.0 { b.min(per_km(RoadClass::Motorway, false) / k) } else { b }
+}
+
+/// How lit a road of `class` is where the place is as built up as `built` (1 where the street
+/// lamps stand, `RoadClass::needs`; 0 where they do not), eased over a fifth either side.
+pub fn lit(class: RoadClass, built: f64) -> f64 {
+    let t = ((built / class.needs() - 0.8) / 0.4).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// A runway's two ends, `[lat, lon]` degrees each.
+pub type RunwayEnds = [[f64; 2]; 2];
+
+/// `[lat, lon]` in `tile`'s metres (x east, y south from its north-west corner, `size_m` across).
+pub fn tile_metres(tile: TileIndex, size_m: f64, [lat, lon]: [f64; 2]) -> [f64; 2] {
+    use std::f64::consts::PI;
+    let n = 2f64.powi(tile.z as i32);
+    let u = (lon + 180.0) / 360.0 * n - f64::from(tile.x);
+    let phi = lat.clamp(-85.06, 85.06).to_radians();
+    let v = (1.0 - (phi.tan() + 1.0 / phi.cos()).ln() / PI) / 2.0 * n - f64::from(tile.y);
+    [u * size_m, v * size_m]
+}
+
+/// The runways' centrelines in `tile`'s metres that come within [`LANDSIDE_M`]'s reach of it.
+fn runways_near(tile: TileIndex, size_m: f64, runways: &[RunwayEnds]) -> Vec<[[f64; 2]; 2]> {
+    let reach = LANDSIDE_M[1];
+    runways
+        .iter()
+        .map(|r| r.map(|end| tile_metres(tile, size_m, end)))
+        .filter(|[a, b]| {
+            let (lo, hi) = ([a[0].min(b[0]), a[1].min(b[1])], [a[0].max(b[0]), a[1].max(b[1])]);
+            hi[0] > -reach && hi[1] > -reach && lo[0] < size_m + reach && lo[1] < size_m + reach
+        })
+        .collect()
+}
+
+/// Whether any of `runways` comes near enough `tile` to make its roads busier ([`landside`]).
+pub fn runways_reach(tile: TileIndex, runways: &[RunwayEnds]) -> bool {
+    !runways_near(tile, bridges::metres_per_unit(tile), runways).is_empty()
+}
+
+/// How far `p` is from the nearest of `runways` (centrelines in the tile's metres), metres.
+fn runway_distance(runways: &[[[f64; 2]; 2]], p: [f64; 2]) -> f64 {
+    runways.iter().filter_map(|r| street_lights::distance_to(r, p)).fold(f64::INFINITY, f64::min)
+}
+
+/// A service road shorter than this carries no traffic (a driveway, a car park's aisle, a yard).
+pub const SERVICE_MIN_M: f64 = 60.0;
+/// A road's end within this of another road's line meets it.
+const MEET_M: f64 = 1.5;
+
+/// Whether `roads`' road `i` is a dead end: an end within the tile (not where it runs over its
+/// edge) that meets no other road a vehicle drives on.
+fn dead_end(roads: &TileRoads, i: usize, size_m: f64) -> bool {
+    let road = &roads.roads[i];
+    let ends = [road.points[0], road.points[road.points.len() - 1]];
+    ends.iter().any(|&e| {
+        let inside = e[0] > MEET_M && e[1] > MEET_M && e[0] < size_m - MEET_M && e[1] < size_m - MEET_M;
+        inside
+            && !roads.roads.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && other.class != RoadClass::Pedestrian
+                    && other.points.iter().any(|q| (q[0] - e[0]).abs() < 400.0 && (q[1] - e[1]).abs() < 400.0)
+                    && street_lights::distance_to(&other.points, e).is_some_and(|d| d < MEET_M)
+            })
+    })
+}
+
+/// The point half way along `points`.
+fn halfway(points: &[[f64; 2]]) -> [f64; 2] {
+    let total: f64 = points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum();
+    let mut left = 0.5 * total;
+    for w in points.windows(2) {
+        let len = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        if len >= left && len > 0.0 {
+            let t = left / len;
+            return [w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t];
+        }
+        left -= len;
+    }
+    points[points.len() / 2]
+}
+
+/// Whether `p` is in a car park (inside an odd number of `roads`' parking rings).
+fn in_car_park(roads: &TileRoads, p: [f64; 2]) -> bool {
+    roads.parking.iter().filter(|r| r.len() >= 3 && street_lights::contains(r, p)).count() % 2 == 1
 }
 
 /// The points of `road` no more than [`LANE_STEP_M`] apart, each `height(d)` up at `d` metres
@@ -404,7 +507,8 @@ fn dense(points: &[[f64; 2]], height: impl Fn(f64, f64) -> f64) -> Vec<[f64; 3]>
 }
 
 /// The strands of a tile's roads that carry traffic: no pedestrian streets, no service roads
-/// airside; from a coarse tile (`main_only`) tertiary roads and up.
+/// airside, in a car park or ending nowhere (Streets GL's service roads are driveways and car
+/// parks' aisles as often as roads); from a coarse tile (`main_only`) tertiary roads and up.
 pub fn strands(roads: &TileRoads, size_m: f64, main_only: bool) -> Vec<Strand> {
     let airside = Airside::new(roads);
     let decks = street_lights::deck_reaches(roads, size_m);
@@ -416,6 +520,9 @@ pub fn strands(roads: &TileRoads, size_m: f64, main_only: bool) -> Vec<Strand> {
         }
         let mid = road.points[road.points.len() / 2];
         if [road.points[0], mid, road.points[road.points.len() - 1]].iter().any(|&p| airside.at(p, class)) {
+            continue;
+        }
+        if class == RoadClass::Service && (in_car_park(roads, halfway(&road.points)) || dead_end(roads, i, size_m)) {
             continue;
         }
         let reach = decks[i];
@@ -431,8 +538,8 @@ pub fn strands(roads: &TileRoads, size_m: f64, main_only: bool) -> Vec<Strand> {
         if !road.oneway && lanes.1 == 0 {
             lanes.1 = 1;
         }
-        let busy = if (class >= RoadClass::Tertiary || road.lanes.link) && landside(roads, mid) { LANDSIDE } else { 1.0 };
-        out.push(Strand { class, link: road.lanes.link, oneway: road.oneway, lanes, busy, points });
+        let link = road.lanes.link;
+        out.push(Strand { class, link, oneway: road.oneway, lanes, thin: thinning(class, road.oneway, link, lanes), points });
     }
     out
 }
@@ -457,7 +564,7 @@ pub fn chain(strands: Vec<Strand>) -> Vec<Strand> {
         nodes.entry(key(s.points[0])).or_default().push((i, 0));
         nodes.entry(key(s.points[s.points.len() - 1])).or_default().push((i, 1));
     }
-    let same = |a: &Strand, b: &Strand| a.class == b.class && a.link == b.link && a.oneway == b.oneway && a.busy == b.busy;
+    let same = |a: &Strand, b: &Strand| a.class == b.class && a.link == b.link && a.oneway == b.oneway;
     // the pairs that may join, straightest first
     // (how straight, and the two ends: a strand and which of its ends)
     type End = (usize, usize);
@@ -663,7 +770,8 @@ pub struct Lane {
     pub link: bool,
     /// Its place from the slow side (0) to the fast side, 0 to 1.
     pub fast: f64,
-    /// Its road's [`Strand::busy`].
+    /// How much busier than its class it is ([`busy`]; its strand's [`Strand::thin`] as laid
+    /// out).
     pub busy: f64,
     pub points: Vec<[f64; 3]>,
 }
@@ -682,7 +790,7 @@ pub fn lanes_of(s: &Strand, left: bool) -> Vec<Lane> {
     let mut add = |points: Vec<[f64; 3]>, by: f64, fast: f64| {
         let points = resample(&offset(&points, by));
         if points.len() >= 2 {
-            out.push(Lane { class: s.class, link: s.link, fast, busy: s.busy, points });
+            out.push(Lane { class: s.class, link: s.link, fast, busy: s.thin, points });
         }
     };
     if s.oneway {
@@ -709,21 +817,32 @@ pub fn lanes_of(s: &Strand, left: bool) -> Vec<Lane> {
 }
 
 /// A tile's traffic from its roads (its index for the seeds, its size in metres; `left` where
-/// traffic keeps left; `main_only` for a coarse tile).
-pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads, left: bool, main_only: bool) -> TileTraffic {
+/// traffic keeps left; `main_only` for a coarse tile; the `runways` of the airports the app knows
+/// of, for their access roads, [`landside`]).
+pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads, left: bool, main_only: bool, runways: &[RunwayEnds]) -> TileTraffic {
     let seed = [u64::from(tile.x), u64::from(tile.y), u64::from(tile.z)];
+    let density = Density::new(roads, size_m);
+    let runways = runways_near(tile, size_m, runways);
     let mut texels: Vec<[f32; 4]> = Vec::new();
     let mut by_kind: [Vec<Car>; 5] = Default::default();
     let mut lanes = 0usize;
     let pieces = chain(strands(roads, size_m, main_only));
+    let most = (LANE_ROW * MAX_LANE_ROWS) as usize;
     for (ci, strand) in pieces.iter().enumerate() {
+        // (a service road's chain too short to be more than a driveway or an aisle)
+        if strand.class == RoadClass::Service && polyline_m(&strand.points) < SERVICE_MIN_M {
+            continue;
+        }
         for (pi, points) in clip(&strand.points, size_m).into_iter().enumerate() {
             let s = Strand { points, ..strand.clone() };
-            for (li, lane) in lanes_of(&s, left).into_iter().enumerate() {
+            for (li, mut lane) in lanes_of(&s, left).into_iter().enumerate() {
                 let length = lane.length_m();
-                if length < MIN_LANE_M {
+                if length < MIN_LANE_M || texels.len() + lane.points.len() > most {
                     continue;
                 }
+                let mid = lane.points[lane.points.len() / 2];
+                let mid = [mid[0], mid[1]];
+                lane.busy = busy(lane.class, lane.link, runway_distance(&runways, mid), density.at(mid), s.thin);
                 let lane_seed = [seed[0], seed[1], seed[2], ci as u64, pi as u64, li as u64];
                 let r = |k: u64| unit(&[lane_seed[0], lane_seed[1], lane_seed[2], lane_seed[3], lane_seed[4], lane_seed[5], k]);
                 let start = texels.len() as u32;
@@ -733,13 +852,15 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads, left: bool, main_o
                     continue;
                 }
                 lanes += 1;
-                texels.extend(lane.points.iter().map(|p| [(p[0] / size_m) as f32, (p[1] / size_m) as f32, p[2] as f32, 1.0]));
+                let class = lane.class;
+                texels.extend(lane.points.iter().map(|p| [(p[0] / size_m) as f32, (p[1] / size_m) as f32, p[2] as f32, lit(class, density.at([p[0], p[1]])) as f32]));
+                let spacing = spacing_code(length / cars.len() as f64) << 3;
                 for (phase, laps, kind, size, colour, rank) in cars {
                     let size = [
                         (size[0] * 10.0).round().clamp(1.0, 255.0) as u8,
                         (size[1] * 50.0).round().clamp(1.0, 255.0) as u8,
                         (size[2] * 50.0).round().clamp(1.0, 255.0) as u8,
-                        kind as u8,
+                        kind as u8 | spacing,
                     ];
                     by_kind[kind as usize].push(Car { lane: [start, count], motion: [phase as f32, laps as f32], colour: [colour[0], colour[1], colour[2], rank], size });
                 }
@@ -753,6 +874,11 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads, left: bool, main_o
         kinds[k + 1] = cars.len() as u32;
     }
     TileTraffic { texels, cars, kinds, lanes }
+}
+
+/// The length of `points` along the ground, metres.
+fn polyline_m(points: &[[f64; 3]]) -> f64 {
+    points.windows(2).map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1])).sum()
 }
 
 /// The vehicles of a lane, `r(k)` its random numbers: each one's place along it (a share), its
@@ -802,15 +928,15 @@ fn cars_of(lane: &Lane, r: impl Fn(u64) -> f64) -> Vec<(f64, f64, VehicleKind, [
 }
 
 /// A tile's traffic from its bytes: Streets GL's (`sgl`: every street) or OpenMapTiles' (the main
-/// roads); none below [`MIN_TILE_ZOOM`].
-pub fn decode(tile: TileIndex, bytes: &[u8], sgl: bool) -> TileTraffic {
+/// roads), with the `runways` the app knows of; none below [`MIN_TILE_ZOOM`].
+pub fn decode(tile: TileIndex, bytes: &[u8], sgl: bool, runways: &[RunwayEnds]) -> TileTraffic {
     if tile.z < MIN_TILE_ZOOM {
         return TileTraffic::default();
     }
     let size_m = bridges::metres_per_unit(tile);
     let roads = if sgl { street_lights::read_sgl(bytes, size_m) } else { street_lights::read_omt(bytes, size_m) };
     let [lat, lon] = centre(tile);
-    place(tile, size_m, &roads, drives_left(lat, lon), !sgl)
+    place(tile, size_m, &roads, drives_left(lat, lon), !sgl, runways)
 }
 
 /// A tile's middle, `[lat, lon]` degrees.
@@ -1047,6 +1173,16 @@ pub fn mesh(kind: VehicleKind) -> (Vec<MeshVertex>, Vec<u16>) {
     (m.vertices, m.indices)
 }
 
+/// The mesh of every vehicle too small on the screen for its shape to tell (a few pixels): a
+/// painted body and a glazed cabin over it, two boxes of the unit box (20 triangles).
+pub fn box_mesh() -> (Vec<MeshVertex>, Vec<u16>) {
+    use Part::*;
+    let mut m = Maker { size: [1.0; 3], vertices: Vec::new(), indices: Vec::new() };
+    m.cuboid([-0.5, 0.5], 0.5, [0.1, 0.6], Faces { top: Paint, front: Paint, back: Paint, sides: Paint });
+    m.cuboid([-0.3, 0.2], 0.42, [0.6, 1.0], Faces { top: Paint, front: Glass, back: Glass, sides: Glass });
+    (m.vertices, m.indices)
+}
+
 /// Where a vehicle's lamps are on its unit box: the head lamps' middle (x forward, y either side,
 /// z up) and the tail lamps'.
 pub fn lamps(kind: VehicleKind) -> [[f64; 3]; 2] {
@@ -1080,7 +1216,8 @@ mod tests {
     const TILE: TileIndex = TileIndex { x: 36032, y: 19158, z: 16 };
 
     /// The busiest hour's vehicles a km a lane on a long straight road of each class come close to
-    /// the class's density, every lane its way, the traffic the same every time.
+    /// the class's density (in open country: no buildings, so the side streets and tertiary roads
+    /// at their least, [`urban`]), every lane its way, the traffic the same every time.
     #[test]
     fn density_by_class_and_lane() {
         for class in [RoadClass::Motorway, RoadClass::Primary, RoadClass::Tertiary, RoadClass::Minor] {
@@ -1089,37 +1226,133 @@ mod tests {
             let mut km = 0.0;
             for row in 0..10 {
                 let y = 30.0 + 55.0 * f64::from(row);
-                let t = place(TILE, SIZE, &tile_of(vec![road(class, &[[0.0, y], [SIZE, y]], false)]), false, false);
+                let t = place(TILE, SIZE, &tile_of(vec![road(class, &[[0.0, y], [SIZE, y]], false)]), false, false, &[]);
                 total += t.cars.len();
                 lanes += t.lanes;
                 km += 2.0 * f64::from(per_way(class, false, &Lanes::default()).0) * SIZE / 1000.0;
-                assert_eq!(t, place(TILE, SIZE, &tile_of(vec![road(class, &[[0.0, y], [SIZE, y]], false)]), false, false));
+                assert_eq!(t, place(TILE, SIZE, &tile_of(vec![road(class, &[[0.0, y], [SIZE, y]], false)]), false, false, &[]));
             }
             let density = total as f64 / km;
-            eprintln!("{class:?}: {total} vehicles on {lanes} lanes, {density:.1} a km a lane (aim {})", per_km(class, false));
-            assert!((density - per_km(class, false)).abs() < 0.3 * per_km(class, false) + 0.5, "{density}");
+            let aim = per_km(class, false) * urban(class, 0.0);
+            eprintln!("{class:?}: {total} vehicles on {lanes} lanes, {density:.1} a km a lane (aim {aim})");
+            assert!((density - aim).abs() < 0.3 * aim + 0.5, "{density}");
         }
         // no traffic on pedestrian streets; a coarse tile only on the main roads
         let walk = tile_of(vec![road(RoadClass::Pedestrian, &[[0.0, 300.0], [SIZE, 300.0]], false)]);
-        assert!(place(TILE, SIZE, &walk, false, false).is_empty());
+        assert!(place(TILE, SIZE, &walk, false, false, &[]).is_empty());
         let side = tile_of(vec![road(RoadClass::Minor, &[[0.0, 300.0], [SIZE, 300.0]], false); 20]);
-        assert!(!place(TILE, SIZE, &side, false, false).is_empty());
-        assert!(place(TILE, SIZE, &side, false, true).is_empty());
+        assert!(!place(TILE, SIZE, &side, false, false, &[]).is_empty());
+        assert!(place(TILE, SIZE, &side, false, true, &[]).is_empty());
     }
 
-    /// An airport's own roads by its aprons are busier than their class; a motorway past it is not.
+    /// Side streets are busier in town than in the country; a lane is as lit as the street lamps
+    /// make it (none in open country, full where they stand); a road of more lanes than its class's
+    /// usual is no busier in all, down to half a lane's density; nothing is denser than a motorway.
+    #[test]
+    fn busy_by_place_and_lanes() {
+        assert!(urban(RoadClass::Minor, 3.0) > 3.0 * urban(RoadClass::Minor, 0.0));
+        assert_eq!(urban(RoadClass::Motorway, 3.0), 1.0);
+        assert_eq!(lit(RoadClass::Minor, 0.0), 0.0);
+        assert_eq!(lit(RoadClass::Minor, RoadClass::Minor.needs() * 1.25), 1.0);
+        let n = 200;
+        let houses: Vec<[f64; 2]> = (0..n * n).map(|k| [SIZE * f64::from(k % n) / f64::from(n), SIZE * f64::from(k / n) / f64::from(n)]).collect();
+        let street = |y: f64| road(RoadClass::Minor, &[[0.0, y], [SIZE, y]], false);
+        let town = TileRoads { roads: (0..10).map(|k| street(30.0 + 55.0 * f64::from(k))).collect(), buildings: houses, ..Default::default() };
+        let per_lane_km = |t: &TileTraffic| t.cars.len() as f64 / (t.texels.len() as f64 * LANE_STEP_M / 1000.0);
+        let in_town = place(TILE, SIZE, &town, false, false, &[]);
+        // (a lone lane in the country: a few tiles' worth)
+        let out: Vec<TileTraffic> = (0..10).map(|k| place(TileIndex { x: TILE.x + k, ..TILE }, SIZE, &tile_of(vec![street(300.0)]), false, false, &[])).collect();
+        let country = out.iter().map(|t| t.cars.len()).sum::<usize>() as f64 / (out.iter().map(|t| t.texels.len()).sum::<usize>() as f64 * LANE_STEP_M / 1000.0);
+        assert!(per_lane_km(&in_town) > 3.0 * country, "{} {country}", per_lane_km(&in_town));
+        assert!(in_town.texels.iter().all(|t| t[3] == 1.0) && out.iter().all(|t| t.texels.iter().all(|t| t[3] == 0.0)));
+        // (OpenFreeMap's three lanes a carriageway and Streets GL's six: the same flow)
+        assert_eq!(per_way(RoadClass::Motorway, true, &Lanes::default()), (3, 0));
+        assert_eq!(thinning(RoadClass::Motorway, true, false, (3, 0)), 1.0);
+        assert_eq!(thinning(RoadClass::Motorway, true, false, (6, 0)), 0.5);
+        assert_eq!(thinning(RoadClass::Motorway, true, false, (12, 0)), 0.5);
+        assert_eq!(thinning(RoadClass::Minor, false, false, (1, 1)), 1.0);
+        let carriageway = |lanes: u8| {
+            let mut r = road(RoadClass::Motorway, &[[0.0, 300.0], [SIZE, 300.0]], true);
+            r.lanes.total = lanes;
+            (0..20).map(|k| place(TileIndex { x: TILE.x + k, ..TILE }, SIZE, &tile_of(vec![r.clone()]), false, false, &[]).cars.len()).sum::<usize>() as f64
+        };
+        let (three, six) = (carriageway(3), carriageway(6));
+        assert!((six / three - 1.0).abs() < 0.15, "{three} {six}");
+        assert!(busy(RoadClass::Primary, false, 0.0, 9.0, 1.0) * per_km(RoadClass::Primary, false) <= per_km(RoadClass::Motorway, false) + 1e-9);
+    }
+
+    /// `tile`'s metres `p` as `[lat, lon]` (the inverse of [`tile_metres`]).
+    fn lat_lon(tile: TileIndex, size_m: f64, p: [f64; 2]) -> [f64; 2] {
+        let n = 2f64.powi(tile.z as i32);
+        let (u, v) = ((f64::from(tile.x) + p[0] / size_m) / n, (f64::from(tile.y) + p[1] / size_m) / n);
+        [(std::f64::consts::PI * (1.0 - 2.0 * v)).sinh().atan().to_degrees(), 360.0 * u - 180.0]
+    }
+
+    /// An airport's access roads near its runways are busier than their class, up to
+    /// [`LANDSIDE`], fading out past [`LANDSIDE_M`]; its motorways, side streets and service roads
+    /// are not; the runways are the world's, so a road running over a tile's edge is as busy
+    /// either side of it (whichever tile holds the aprons).
     #[test]
     fn an_airport_s_roads_are_busy() {
-        let count = |class: RoadClass, apron: bool| {
-            let mut roads = tile_of((0..10).map(|k| road(class, &[[0.0, 30.0 + 55.0 * f64::from(k)], [SIZE, 30.0 + 55.0 * f64::from(k)]], false)).collect());
-            if apron {
-                roads.aprons.push(vec![[900.0, 900.0], [1000.0, 900.0], [1000.0, 1000.0], [900.0, 1000.0], [900.0, 900.0]]);
-            }
-            place(TILE, SIZE, &roads, false, false).cars.len() as f64
+        assert_eq!(landside(RoadClass::Tertiary, false, 500.0), LANDSIDE);
+        assert_eq!(landside(RoadClass::Tertiary, false, LANDSIDE_M[1]), 1.0);
+        assert_eq!(landside(RoadClass::Tertiary, true, 0.0), 1.0);
+        for class in [RoadClass::Motorway, RoadClass::Trunk, RoadClass::Minor, RoadClass::Service] {
+            assert_eq!(landside(class, false, 0.0), 1.0, "{class:?}");
+        }
+        // two tiles side by side, ten tertiary roads running from one into the other over their
+        // edge, a runway 600 m north of them; an apron in the west tile only
+        let (west, east) = (TILE, TileIndex { x: TILE.x + 1, ..TILE });
+        let size = bridges::metres_per_unit(TILE);
+        let runway = [lat_lon(west, size, [size - 1000.0, -600.0]), lat_lon(west, size, [size + 1000.0, -600.0])];
+        let rows = |dx: f64| (0..10).map(|k| road(RoadClass::Tertiary, &[[size - 300.0 + dx, 30.0 + 30.0 * f64::from(k)], [size + 300.0 + dx, 30.0 + 30.0 * f64::from(k)]], false)).collect::<Vec<_>>();
+        let per_lane_km = |t: &TileTraffic| t.cars.len() as f64 / (t.texels.len() as f64 * LANE_STEP_M / 1000.0);
+        let (mut w, mut e, mut plain) = (0.0, 0.0, 0.0);
+        for seed in 0..12u32 {
+            let shift = |t: TileIndex| TileIndex { y: t.y + 2 * seed, ..t };
+            let (west, east) = (shift(west), shift(east));
+            let runway = runway.map(|end| lat_lon(west, size, tile_metres(TILE, size, end)));
+            let mut west_roads = tile_of(rows(0.0));
+            west_roads.aprons.push(vec![[size - 200.0, 400.0], [size - 100.0, 400.0], [size - 100.0, 500.0], [size - 200.0, 500.0]]);
+            w += per_lane_km(&place(west, size, &west_roads, false, false, &[runway]));
+            e += per_lane_km(&place(east, size, &tile_of(rows(-size)), false, false, &[runway]));
+            plain += per_lane_km(&place(west, size, &west_roads, false, false, &[]));
+        }
+        eprintln!("vehicles a lane-km: west {:.1}, east {:.1}, with no runway {:.1}", w / 12.0, e / 12.0, plain / 12.0);
+        assert!((w / e - 1.0).abs() < 0.15, "{w} {e}");
+        // (busier, as far as a motorway's density: the town's tertiary roads are near it already)
+        let most = per_km(RoadClass::Motorway, false) / per_km(RoadClass::Tertiary, false);
+        assert!(w > 1.15 * plain && w < 1.15 * most * plain, "{w} {plain}");
+        assert_eq!(busy(RoadClass::Tertiary, false, 0.0, 0.0, 1.0), LANDSIDE * urban(RoadClass::Tertiary, 0.0));
+        assert_eq!(busy(RoadClass::Tertiary, false, 0.0, 9.0, 1.0), most);
+        // a motorway past the runway is not busier
+        let motorway = tile_of(vec![road(RoadClass::Motorway, &[[0.0, 300.0], [size, 300.0]], true)]);
+        assert_eq!(place(west, size, &motorway, false, false, &[runway]).cars.len(), place(west, size, &motorway, false, false, &[]).cars.len());
+    }
+
+    /// Service roads carry traffic where they are roads: not in a car park (its aisles), not where
+    /// they end nowhere (a driveway), not when shorter than [`SERVICE_MIN_M`]; a service road from
+    /// one street to another does.
+    #[test]
+    fn driveways_and_car_parks_stay_still() {
+        let street = |x: f64| road(RoadClass::Minor, &[[x, 0.0], [x, SIZE]], false);
+        let through = road(RoadClass::Service, &[[100.0, 300.0], [400.0, 300.0]], false);
+        let blind = road(RoadClass::Service, &[[100.0, 200.0], [300.0, 200.0]], false);
+        let short = road(RoadClass::Service, &[[100.0, 100.0], [140.0, 100.0]], false);
+        let service = |roads: Vec<Road>, parking: Vec<Vec<[f64; 2]>>| {
+            let t = TileRoads { roads, parking, ..Default::default() };
+            strands(&t, SIZE, false).iter().filter(|s| s.class == RoadClass::Service).count()
         };
-        let (plain, busy) = (count(RoadClass::Minor, false), count(RoadClass::Minor, true));
-        assert!(busy > 0.6 * LANDSIDE * plain, "{plain} {busy}");
-        assert_eq!(count(RoadClass::Motorway, true), count(RoadClass::Motorway, false));
+        assert_eq!(service(vec![street(100.0), street(400.0), through.clone()], vec![]), 1);
+        assert_eq!(service(vec![street(100.0), street(400.0), blind], vec![]), 0);
+        let car_park = vec![vec![[150.0, 250.0], [350.0, 250.0], [350.0, 350.0], [150.0, 350.0]]];
+        assert_eq!(service(vec![street(100.0), street(400.0), through.clone()], car_park), 0);
+        // (one running over the tile's edge meets what lies beyond)
+        let out = road(RoadClass::Service, &[[100.0, 300.0], [SIZE + 20.0, 300.0]], false);
+        assert_eq!(service(vec![street(100.0), out], vec![]), 1);
+        let tile = TileRoads { roads: vec![street(100.0), street(140.0), short], ..Default::default() };
+        let t = place(TILE, SIZE, &tile, false, false, &[]);
+        assert!(t.texels.iter().all(|p| f64::from(p[0]) * SIZE < 120.0 || f64::from(p[0]) * SIZE > 130.0 || f64::from(p[1]) * SIZE > 120.0));
     }
 
     /// A two-way road's lanes keep to the right of their way (south of a road driven east), or to
@@ -1127,7 +1360,7 @@ mod tests {
     /// a one-way road tagged against its points is driven the other way.
     #[test]
     fn lanes_keep_to_their_side() {
-        let s = Strand { class: RoadClass::Primary, link: false, oneway: false, lanes: (1, 1), busy: 1.0, points: vec![[0.0, 100.0, 0.0], [200.0, 100.0, 0.0]] };
+        let s = Strand { class: RoadClass::Primary, link: false, oneway: false, lanes: (1, 1), thin: 1.0, points: vec![[0.0, 100.0, 0.0], [200.0, 100.0, 0.0]] };
         let right = lanes_of(&s, false);
         assert_eq!(right.len(), 2);
         let east = &right[0];
@@ -1160,7 +1393,7 @@ mod tests {
             link: false,
             oneway,
             lanes: if oneway { (1, 0) } else { (1, 1) },
-            busy: 1.0,
+            thin: 1.0,
             points: points.iter().map(|p| [p[0], p[1], 0.0]).collect(),
         };
         // three pieces east, the middle one drawn backwards, and one turning off south
@@ -1242,67 +1475,27 @@ mod tests {
         // the hour's share: ranks under it drive
         assert_eq!(twin::shown(0.1, 0.5), 1.0);
         assert_eq!(twin::shown(0.6, 0.5), 0.0);
+        // a lane's spacing rides in its vehicles' kind byte, within a tenth
+        for m in [4.0, 10.0, 62.5, 300.0, 800.0] {
+            let c = Car { size: [45, 90, 72, VehicleKind::Van as u8 | spacing_code(m) << 3], ..car };
+            assert_eq!(c.kind(), VehicleKind::Van);
+            assert!((c.spacing_m() / m - 1.0).abs() < 0.1, "{m}: {}", c.spacing_m());
+        }
     }
 
-    /// Busy at the rush hours, quiet in the small hours; the local hour by the sun.
+    /// Busy at the rush hours, quiet in the small hours, half the rush still at ten at night (the
+    /// town's evening: this was 0.4, which left Stockholm's streets all but empty at 22:00); the
+    /// local hour by the clock (`world::local_hour`; this was the sun's, an hour off at San
+    /// Francisco in June's summer time).
     #[test]
     fn the_roads_empty_at_night() {
         assert_eq!(hour_share(8.0), 1.0);
         assert_eq!(hour_share(17.0), 1.0);
-        assert!(hour_share(3.0) < 0.15 && hour_share(22.0) < 0.45 && hour_share(13.0) > 0.7);
+        assert!(hour_share(3.0) < 0.2 && hour_share(22.0) >= 0.5 && hour_share(13.0) > 0.7);
         assert!((hour_share(23.999) - hour_share(0.0)).abs() < 0.01);
         // 22:00 at Stockholm in December, 13:00 at San Francisco in June
-        assert!((local_hour(1_797_800_400_000.0, 18.07) - 22.2).abs() < 0.1);
-        assert!((local_hour(1_782_072_000_000.0, -122.39) - 11.84).abs() < 0.1);
-    }
-
-    /// Which side of the road the world keeps to.
-    #[test]
-    fn the_side_by_country() {
-        let left = [
-            (51.5, -0.12, "London"),
-            (53.35, -6.26, "Dublin"),
-            (35.68, 139.69, "Tokyo"),
-            (43.06, 141.35, "Sapporo"),
-            (33.59, 130.4, "Fukuoka"),
-            (-33.87, 151.21, "Sydney"),
-            (-36.85, 174.76, "Auckland"),
-            (19.08, 72.88, "Mumbai"),
-            (28.61, 77.21, "Delhi"),
-            (23.81, 90.41, "Dhaka"),
-            (1.35, 103.82, "Singapore"),
-            (-6.2, 106.85, "Jakarta"),
-            (13.76, 100.5, "Bangkok"),
-            (22.32, 114.17, "Hong Kong"),
-            (-26.2, 28.05, "Johannesburg"),
-            (-1.29, 36.82, "Nairobi"),
-            (24.86, 67.0, "Karachi"),
-        ];
-        let right = [
-            (59.33, 18.07, "Stockholm"),
-            (37.62, -122.38, "San Francisco"),
-            (50.95, 1.86, "Calais"),
-            (48.86, 2.35, "Paris"),
-            (35.1, 129.04, "Busan"),
-            (37.57, 126.98, "Seoul"),
-            (14.6, 120.98, "Manila"),
-            (16.8, 96.15, "Yangon"),
-            (21.03, 105.85, "Hanoi"),
-            (39.9, 116.4, "Beijing"),
-            (22.54, 114.06, "Shenzhen"),
-            (-8.84, 13.23, "Luanda"),
-            (-1.95, 30.06, "Kigali"),
-            (9.0, 38.75, "Addis Ababa"),
-            (-23.55, -46.63, "São Paulo"),
-            (40.71, -74.0, "New York"),
-            (43.11, 131.89, "Vladivostok"),
-        ];
-        for (lat, lon, name) in left {
-            assert!(drives_left(lat, lon), "{name}");
-        }
-        for (lat, lon, name) in right {
-            assert!(!drives_left(lat, lon), "{name}");
-        }
+        assert!((local_hour(1_797_800_400_000.0, 59.33, 18.07) - 22.2).abs() < 0.1);
+        assert!((local_hour(1_782_072_000_000.0, 37.62, -122.39) - 12.84).abs() < 0.1);
     }
 
     /// The mix: trucks on the main roads, not on side streets; colours mostly white, black and
@@ -1324,9 +1517,18 @@ mod tests {
     }
 
     /// Each mesh fills its unit box, its normals point out of it, its lamps on its front and back,
-    /// low-poly (a few dozen triangles).
+    /// low-poly (a few dozen triangles); the far box too, of 20 triangles.
     #[test]
     fn meshes_fill_their_box() {
+        let (v, i) = box_mesh();
+        assert_eq!(i.len(), 60);
+        for t in i.chunks(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|k| v[usize::from(k)].position);
+            let g = [(b[1] - a[1]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[1] - a[1]), (b[2] - a[2]) * (c[0] - a[0]) - (b[0] - a[0]) * (c[2] - a[2]), (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])];
+            let n = v[usize::from(t[0])].normal.map(f32::from);
+            assert!(g[0] * n[0] + g[1] * n[1] + g[2] * n[2] > 0.0);
+        }
+        assert!(v.iter().all(|p| p.position.iter().all(|c| c.abs() <= 1.0)) && v.iter().any(|p| p.position[2] == 1.0));
         for kind in VehicleKind::ALL {
             let (v, i) = mesh(kind);
             assert_eq!(i.len() % 3, 0);
@@ -1383,7 +1585,7 @@ mod tests {
                     continue;
                 }
                 let Ok(bytes) = std::fs::read(path) else { continue };
-                let t = decode(TileIndex { x, y, z }, &bytes, sgl);
+                let t = decode(TileIndex { x, y, z }, &bytes, sgl, &[]);
                 // (a lane beside a road cut at the tile's edge a few metres over it at most)
                 let over = 12.0 / bridges::metres_per_unit(TileIndex { x, y, z });
                 let within = |a: f32| (-over..=1.0 + over).contains(&f64::from(a));

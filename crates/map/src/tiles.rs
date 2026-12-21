@@ -703,6 +703,19 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         self.states_dirty = true;
     }
 
+    /// [`Self::reload_all`] for the tiles `wants` names only: those not selected dropped, the
+    /// selected ones requested again (their old content drawn until the new is in).
+    pub fn reload_where(&mut self, wants: impl Fn(TileIndex) -> bool) {
+        let keep: Vec<bool> = self.tiles.iter().map(|t| t.is_selected || !wants(t.index)).collect();
+        self.remove(&keep);
+        for tile in self.tiles.iter_mut().filter(|t| wants(t.index)) {
+            tile.load = Load::Idle;
+            tile.needs_reload = true;
+        }
+        self.queue.retain(|&q| !wants(q));
+        self.states_dirty = true;
+    }
+
     /// Drops everything, cancelling every request (`finalize`).
     pub fn clear(&mut self) {
         self.tiles.clear();

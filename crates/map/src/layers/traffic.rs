@@ -4,33 +4,46 @@
 //! frame costs the CPU one small uniform and a few draws a tile.
 //!
 //! **When**: on the realistic basemap with its ground shown, on the flat map, from zoom
-//! [`MIN_ZOOM`]; the bodies from [`MESH_ZOOM`] (further out they are under a pixel), the lamps
-//! through the blue hour and at night ([`lamp_gain`]). The traffic follows the hour where the
-//! view is ([`scene::traffic::hour_share`]): busy at the rush hours, thin at night.
+//! [`MIN_ZOOM`] (the bodies from [`MESH_ZOOM`]), within [`MAX_DISTANCE_M`] of the camera: a
+//! pitched view's near streets from zoom 13, a top-down one's from about 14 (at 13 its camera is
+//! further off than that); the lamps through the blue hour and at night ([`lamp_gain`]). The
+//! traffic follows the clock where the view is (`scene::traffic::local_hour`,
+//! `scene::traffic::hour_share`): busy at the rush hours, half of it at ten at night, thin in the
+//! small hours; it fades out over the last [`FAR_SHARE`] of its distance ([`far`]).
 //!
 //! **Tiles**: Streets GL's zoom 16 close in (every street), OpenFreeMap's zoom 14 further off (the
-//! main roads), picked by distance as the ground's are ([`traffic_lod`]), nothing past
-//! [`MAX_DISTANCE_M`]. A tile is its lanes' texels in a texture of its own (group 3, with the
-//! frame's [`TrafficUniform`]) and its vehicles' instances (`scene::traffic::Car`), by kind.
+//! main roads), picked by distance as the ground's are ([`traffic_lod`]). A tile is its lanes'
+//! texels in a texture of its own (group 3, with the frame's [`TrafficUniform`]) and its vehicles'
+//! instances (`scene::traffic::Car`), by kind. An airport's access roads are busier near its
+//! runways: the runways the app hands the airport paint, kept as they come
+//! (`scene::traffic::landside`); the tiles they reach are made again when new ones come.
 //!
 //! **Drawn** after the trees and before the airfield's lights and the street lamps (the bodies are
-//! solid: glows drawn before them would be cut by them): each tile's contact shadows (a soft dark
-//! patch under each vehicle, `DrawState::SHADOW`), its bodies (`shaders/car.wgsl`: one instanced
-//! draw a kind, lit by the realistic light, the lamps' lenses alight at night) and at night its
-//! lamps (`glow.wgsl`'s `vs_vehicle`, the glow pipeline's look: two white lamps ahead, two red
-//! ones behind, each seen from its own side). On the 3D terrain the lanes stand on the ground
-//! under them (`Drape::Offset`: the texels raised on the CPU by the ground under their tile,
-//! again when it changes, within the frame's upload budget).
+//! solid: glows drawn before them would be cut by them), each tile as far as its nearest vehicles
+//! show on the screen ([`Detail`]): its contact shadows (a soft dark patch under each vehicle,
+//! `DrawState::SHADOW`) and bodies (`shaders/car.wgsl`: one instanced draw a kind, lit by the
+//! realistic light, the lamps' lenses alight at night, the street lamps' light on them on a lit
+//! road; a tile whose cars are a few pixels long draws them all as one box,
+//! `scene::traffic::box_mesh`; none where they are under a pixel), the head lamps' light on the
+//! road close in, and at night its lamps (`glow.wgsl`'s `vs_vehicle`, the glow pipeline's look:
+//! two white lamps ahead, two red ones behind, each seen from its own side; far off a pair runs
+//! into one and a busy lane's dim to a fine line, [`lamp_twin`]). On the 3D terrain the lanes stand
+//! on the ground under them (`Drape::Offset`: the texels raised on the CPU by the ground under
+//! their tile, again when it changes, within the frame's upload budget).
 //!
-//! **Frames**: while vehicles are drawn the layer asks for frames ([`Layer::next_frame_ms`]) as
-//! often as their motion on the screen needs ([`frame_ms`]: 60 a second close in, fewer further
-//! out, where they crawl across the pixels); when none is (zoomed out, another basemap, by day out
-//! of the bodies' zooms) the loop sleeps.
+//! **Frames**: while vehicles show the layer asks for frames ([`Layer::next_frame_ms`]) as often
+//! as their motion on the screen needs ([`frame_ms`]: the fastest at the nearest drawn tile a pixel
+//! a frame, 30 a second at most); when none shows (zoomed out, another basemap, by day where the
+//! bodies are under a pixel) the loop sleeps.
+
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rustradar_core::geo::Basemap;
-use rustradar_scene::lod::{Lod, TILE_SIZE};
+use rustradar_core::model::Runway;
+use rustradar_scene::camera::CAMERA_HEIGHTS;
+use rustradar_scene::lod::{Lod, LodViewport, TILE_SIZE, tile_distance_m};
 use rustradar_scene::streets_gl::SGL_ZOOM;
-use rustradar_scene::traffic::{self, Car, MeshVertex, TileTraffic, VehicleKind};
+use rustradar_scene::traffic::{self, Car, MeshVertex, RunwayEnds, TileTraffic, VehicleKind};
 
 use super::terrain::ground::Footing;
 use super::{ByteSize, DrawCx, Drape, Init, Layer, LodSelect, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
@@ -50,29 +63,71 @@ pub const SHADER: &str = include_str!("../shaders/car.wgsl");
 pub const MIN_ZOOM: f64 = 13.0;
 /// The bodies are drawn from this zoom (the lamps from [`MIN_ZOOM`]).
 pub const MESH_ZOOM: f64 = 14.0;
-/// No traffic further than this from the camera, metres.
+/// No traffic further than this from the camera, metres (`lib/traffic.wgsl`'s `MAX_DISTANCE_M`)...
 pub const MAX_DISTANCE_M: f64 = 8_000.0;
+/// ...fading out over this last share of it (`FAR_SHARE`).
+pub const FAR_SHARE: f64 = 0.25;
+
+/// How much of the traffic shows `d_m` metres from the camera (`lib/traffic.wgsl`'s `car_far`).
+pub fn far(d_m: f64) -> f64 {
+    let t = ((d_m - (1.0 - FAR_SHARE) * MAX_DISTANCE_M) / (FAR_SHARE * MAX_DISTANCE_M)).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
 /// `car.wgsl`'s `MIN_PX`: a vehicle shorter than this on the screen, CSS pixels, has no body.
 pub const MIN_PX: f64 = 1.2;
-/// How often the layer asks for a frame while vehicles drive, ms: often enough that the fastest
-/// near the camera move at most [`FRAME_PX`] a frame ([`frame_ms`]), 60 a second at most, 10 at
-/// least.
-pub const FRAME_MS: [f64; 2] = [1000.0 / 60.0, 100.0];
+/// The longest vehicle, metres: no tile's bodies are drawn where it would be under [`MIN_PX`].
+pub const LONGEST_M: f64 = 12.5;
+/// A tile's vehicles are drawn as boxes where a car this long, metres, is under [`BOX_PX`] at the
+/// tile's nearest.
+pub const BOX_CAR_M: f64 = 4.6;
+pub const BOX_PX: f64 = 6.0;
+/// How long between frames while vehicles show, ms: often enough that the fastest at the nearest
+/// tile drawn moves at most [`FRAME_PX`] a frame ([`frame_ms`]), 30 a second at most, 10 at least.
+pub const FRAME_MS: [f64; 2] = [1000.0 / 30.0, 100.0];
 pub const FRAME_PX: f64 = 1.0;
-/// The fastest vehicle, m/s, and how much nearer the camera the nearest are than the view's
-/// centre (their pixels a metre that many times the centre's, tilted).
+/// The fastest vehicle, m/s.
 pub const FASTEST_MPS: f64 = 32.0;
-pub const NEAR: f64 = 2.5;
 
-/// How long between frames while vehicles drive in a view of `metres_per_pixel` at its centre.
-pub fn frame_ms(metres_per_pixel: f64) -> f64 {
-    let px_per_s = FASTEST_MPS * NEAR / metres_per_pixel.max(1e-6);
+/// How long between frames while vehicles show, `pixels_a_metre` at the nearest tile drawn.
+pub fn frame_ms(pixels_a_metre: f64) -> f64 {
+    let px_per_s = FASTEST_MPS * pixels_a_metre.max(1e-9);
     (1000.0 * FRAME_PX / px_per_s).clamp(FRAME_MS[0], FRAME_MS[1])
 }
+
+/// How many CSS pixels a metre is at most in `tile` (at its nearest to the camera) in `viewport`:
+/// the focal length (deck's camera is [`CAMERA_HEIGHTS`] viewport heights from its target) over
+/// the distance, half again for the screen's edges, where a point at a distance is nearer the
+/// camera's plane.
+pub fn tile_pixels_a_metre<V: LodViewport>(viewport: &V, tile: TileIndex) -> f64 {
+    1.5 * CAMERA_HEIGHTS * viewport.height() / tile_distance_m(viewport, tile).max(1.0)
+}
+
+/// What of a tile is drawn, by how many CSS pixels a metre its nearest vehicles are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detail {
+    /// The bodies and their shadows (the longest vehicle over [`MIN_PX`]).
+    pub bodies: bool,
+    /// As boxes (a car under [`BOX_PX`]).
+    pub boxes: bool,
+    /// The head lamps' light on the road (its length over `BEAM_PX`'s first).
+    pub beams: bool,
+}
+
+impl Detail {
+    pub fn at(pixels_a_metre: f64) -> Detail {
+        Detail { bodies: LONGEST_M * pixels_a_metre >= MIN_PX, boxes: BOX_CAR_M * pixels_a_metre < BOX_PX, beams: BEAM_M * pixels_a_metre >= BEAM_PX[0] }
+    }
+}
+
 /// How much of the blue hour the lamps show (they come on as the street lamps do).
 pub const LAMP_TWILIGHT: f64 = 0.55;
-/// `car.wgsl`'s `NIGHT_FILL`: the street's light on the vehicles at night (linear, as the sky's).
+/// `car.wgsl`'s `NIGHT_FILL`: the street's light on the vehicles at night (linear, as the sky's);
+/// `LAMP_FILL`, the street lamps' more on a lit road, and `LAMP_SHINE`, how much of it their clear
+/// coat mirrors.
 pub const NIGHT_FILL: [f64; 3] = [0.05, 0.042, 0.032];
+pub const LAMP_FILL: [f64; 3] = [0.3, 0.24, 0.16];
+pub const LAMP_SHINE: f64 = 2.5;
 /// The contact shadows' darkness by day, and the share of it left at night.
 pub const SHADE: f64 = 0.5;
 pub const SHADE_NIGHT: f64 = 0.45;
@@ -87,10 +142,19 @@ pub fn sources() -> Vec<Source> {
     vec![Source::at(io::OPENFREEMAP, vec![traffic::MIN_TILE_ZOOM]), Source::at(io::STREETS_GL, vec![SGL_ZOOM])]
 }
 
-/// The decode step, on the worker pool: a tile's traffic (none: nothing drives there).
-pub fn decode(tile: TileIndex, bytes: &[u8]) -> Option<TileTraffic> {
-    let t = traffic::decode(tile, bytes, tile.z >= SGL_ZOOM);
+/// The decode step, on the worker pool: a tile's traffic with the `runways` known (none: nothing
+/// drives there).
+pub fn decode(tile: TileIndex, bytes: &[u8], runways: &[RunwayEnds]) -> Option<TileTraffic> {
+    let t = traffic::decode(tile, bytes, tile.z >= SGL_ZOOM, runways);
     (!t.is_empty()).then_some(t)
+}
+
+/// At most this many runways are kept for the traffic (the oldest go first).
+pub const MAX_RUNWAYS: usize = 64;
+
+/// A runway's ends as the traffic takes them.
+pub fn runway_ends(r: &Runway) -> RunwayEnds {
+    [[r.ends[0].lat, r.ends[0].lon], [r.ends[1].lat, r.ends[1].lon]]
 }
 
 /// How bright the lamps are under `look`: at night, more than half in the blue hour, none by day.
@@ -110,11 +174,11 @@ pub struct TrafficUniform {
 }
 
 impl TrafficUniform {
-    /// The frame's: the local clock `now_ms` at the view's longitude `lon`, under `look`.
-    pub fn new(now_ms: f64, lon: f64, look: &crate::look::Look) -> Self {
+    /// The frame's: the clock `now_ms` where the view is (`lat`, `lon`), under `look`.
+    pub fn new(now_ms: f64, lat: f64, lon: f64, look: &crate::look::Look) -> Self {
         TrafficUniform {
             seconds: glow::seconds(now_ms) as f32,
-            share: traffic::hour_share(traffic::local_hour(now_ms, lon)) as f32,
+            share: traffic::hour_share(traffic::local_hour(now_ms, lat, lon)) as f32,
             lamps: lamp_gain(look) as f32,
             shade: (SHADE * (1.0 - SHADE_NIGHT * look.night)) as f32,
         }
@@ -143,11 +207,57 @@ pub const BEAM_PX: [f64; 2] = [8.0, 24.0];
 pub const BEAM_STRENGTH: f64 = 0.16;
 pub const BEAM_COLOUR: [f64; 3] = [1.0, 0.9, 0.72];
 
-/// `glow.wgsl`'s vehicles' lamps: the head lamps' and the tail lamps' colours, and the cosine
-/// (between a lamp's way and the way to the camera) under which it is out.
+/// `glow.wgsl`'s vehicles' lamps: the head lamps' and the tail lamps' colours, glows' radii
+/// (metres) and least and most CSS pixels, and the cosine (between a lamp's way and the way to
+/// the camera) under which it is out.
 pub const HEAD_COLOUR: [f64; 3] = [1.0, 0.9, 0.72];
+pub const HEAD_SIZE_M: f64 = 0.7;
+pub const HEAD_PX: [f64; 2] = [1.8, 8.0];
 pub const TAIL_COLOUR: [f64; 3] = [1.0, 0.07, 0.02];
+pub const TAIL_SIZE_M: f64 = 0.5;
+pub const TAIL_PX: [f64; 2] = [1.6, 6.0];
 pub const LAMP_BEAM_COS: f64 = -0.3;
+/// A vehicle's pair of lamps runs into one sprite as it closes from the second to the first of
+/// these, CSS pixels apart on the screen ([`lamp_twin::pair`]).
+pub const LAMP_MERGE_PX: [f64; 2] = [1.5, 3.0];
+/// A lane's lamps dim as they crowd under this many CSS pixels apart along it, to at least the
+/// floor ([`lamp_twin::crowd`]).
+pub const LAMP_CROWD_PX: f64 = 10.0;
+pub const LAMP_CROWD_FLOOR: f64 = 0.08;
+/// A head lamp whose glow's natural size goes from the second to the first of these CSS pixels
+/// turns to this colour and dims to this share ([`lamp_twin::head_far`]).
+pub const HEAD_FAR_PX: [f64; 2] = [0.3, 2.0];
+pub const HEAD_FAR_COLOUR: [f64; 3] = [1.0, 0.78, 0.52];
+pub const HEAD_FAR_DIM: f64 = 0.7;
+
+/// `glow.wgsl`'s `vs_vehicle` in f64: how a vehicle's lamps thin out far off.
+pub mod lamp_twin {
+    use super::{HEAD_FAR_DIM, HEAD_FAR_PX, LAMP_CROWD_FLOOR, LAMP_CROWD_PX, LAMP_MERGE_PX};
+
+    fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// How far apart a pair of lamps `apart_px` CSS pixels apart on the screen stand (1 where
+    /// they are, 0 run into one) and how much of its light the second keeps (the same).
+    pub fn pair(apart_px: f64) -> f64 {
+        smoothstep(LAMP_MERGE_PX[0], LAMP_MERGE_PX[1], apart_px)
+    }
+
+    /// How much of its light a lamp of a lane keeps where the lane's vehicles stand `spacing_m`
+    /// apart at the busiest hour, `share` of them driving, a metre along it `along_px` CSS pixels.
+    pub fn crowd(spacing_m: f64, share: f64, along_px: f64) -> f64 {
+        (spacing_m / share.max(0.05) * along_px / LAMP_CROWD_PX).clamp(LAMP_CROWD_FLOOR, 1.0)
+    }
+
+    /// How far a head lamp whose glow is `natural_px` CSS pixels round is (0 near, 1 far: warm
+    /// and dim), and how much of its light it keeps.
+    pub fn head_far(natural_px: f64) -> (f64, f64) {
+        let far = 1.0 - smoothstep(HEAD_FAR_PX[0], HEAD_FAR_PX[1], natural_px);
+        (far, 1.0 - (1.0 - HEAD_FAR_DIM) * far)
+    }
+}
 
 /// Each vehicle is drawn as four lamps of six vertices (`glow.wgsl`'s `vs_vehicle`).
 pub const LAMP_VERTICES: u32 = 24;
@@ -158,25 +268,27 @@ impl ByteSize for TileTraffic {
     }
 }
 
-/// The five meshes in one buffer: each kind's first vertex and its indices.
+/// The five meshes and the far box in one buffer: each one's first vertex and its indices.
 struct Meshes {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     ranges: [(i32, std::ops::Range<u32>); 5],
+    boxed: (i32, std::ops::Range<u32>),
 }
 
 impl Meshes {
     fn new(device: &wgpu::Device) -> Self {
         let mut vertices: Vec<MeshVertex> = Vec::new();
         let mut indices: Vec<u16> = Vec::new();
-        let ranges = VehicleKind::ALL.map(|kind| {
-            let (v, i) = traffic::mesh(kind);
+        let mut add = |(v, i): (Vec<MeshVertex>, Vec<u16>)| {
             let base = vertices.len() as i32;
             let start = indices.len() as u32;
             vertices.extend(v);
             indices.extend(i);
             (base, start..indices.len() as u32)
-        });
+        };
+        let ranges = VehicleKind::ALL.map(|kind| add(traffic::mesh(kind)));
+        let boxed = add(traffic::box_mesh());
         // (an even count of u16s: buffers are copied 4 bytes at a time)
         if indices.len() % 2 == 1 {
             indices.push(0);
@@ -188,6 +300,7 @@ impl Meshes {
             vertices: init("vehicles' meshes", bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX),
             indices: init("vehicles' triangles", bytemuck::cast_slice(&indices), wgpu::BufferUsages::INDEX),
             ranges,
+            boxed,
         }
     }
 }
@@ -244,6 +357,9 @@ impl TileCars {
     }
 }
 
+/// The runways the tiles are made with, shared with the decoding on the worker pool.
+type SharedRunways = Arc<Mutex<Arc<Vec<RunwayEnds>>>>;
+
 /// The traffic's layer.
 pub struct Traffic {
     tiles: TileSet<TileTraffic, TileCars>,
@@ -257,14 +373,20 @@ pub struct Traffic {
     light: LightUniform,
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
+    /// The runways known (oldest first), shared with the decoding, and the scene's last list.
+    runways: Vec<RunwayEnds>,
+    shared: SharedRunways,
+    seen: Option<Arc<Vec<Runway>>>,
     /// What is drawn this frame: anything, the bodies, the lamps.
     on: bool,
     bodies_on: bool,
     lamps_on: bool,
-    drawn: Vec<(FrameSlot, TileIndex)>,
+    drawn: Vec<(FrameSlot, TileIndex, Detail)>,
     /// How many vehicles the tiles drawn hold.
     vehicles: u32,
-    /// How long until the next frame while they drive ([`frame_ms`]).
+    /// Whether any shows this frame (a body over a pixel, or a lamp), and how long until the next
+    /// frame then ([`frame_ms`]).
+    moving: bool,
     frame_ms: f64,
     checked: Option<u64>,
     behind: bool,
@@ -361,11 +483,16 @@ impl Traffic {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let shared: SharedRunways = Arc::default();
+        let for_decode = Arc::clone(&shared);
         let tiles = init.tile_set(
             sources(),
             LodSelect::new(traffic_lod(), TILE_SIZE),
             TileSetOptions { max_requests: MAX_REQUESTS, refinement: Refinement::KeepCoarserUntilIn, ..Default::default() },
-            |tile, bytes, _cancel| Ok(decode(tile, &bytes)),
+            move |tile, bytes, _cancel| {
+                let runways = Arc::clone(&for_decode.lock().unwrap_or_else(PoisonError::into_inner));
+                Ok(decode(tile, &bytes, &runways))
+            },
         );
         Traffic {
             tiles,
@@ -378,11 +505,15 @@ impl Traffic {
             light,
             layout,
             uniform,
+            runways: Vec::new(),
+            shared,
+            seen: None,
             on: false,
             bodies_on: false,
             lamps_on: false,
             drawn: Vec::new(),
             vehicles: 0,
+            moving: false,
             frame_ms: FRAME_MS[0],
             checked: None,
             behind: false,
@@ -400,6 +531,104 @@ impl Traffic {
     pub fn vehicles(&self) -> u32 {
         self.vehicles
     }
+
+    /// The runways known (tests).
+    pub fn runways(&self) -> &[RunwayEnds] {
+        &self.runways
+    }
+
+    /// Takes in the scene's runways: the new ones kept (the oldest past [`MAX_RUNWAYS`] let go),
+    /// handed to the decoding, and the tiles they or those let go reach made again.
+    fn take_runways(&mut self, runways: &Arc<Vec<Runway>>) {
+        if self.seen.as_ref().is_some_and(|seen| Arc::ptr_eq(seen, runways)) {
+            return;
+        }
+        self.seen = Some(Arc::clone(runways));
+        let mut changed: Vec<RunwayEnds> = Vec::new();
+        for r in runways.iter().map(runway_ends) {
+            if !self.runways.contains(&r) && !changed.contains(&r) {
+                changed.push(r);
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        self.runways.extend_from_slice(&changed);
+        while self.runways.len() > MAX_RUNWAYS {
+            changed.push(self.runways.remove(0));
+        }
+        *self.shared.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(self.runways.clone());
+        self.tiles.reload_where(|tile| traffic::runways_reach(tile, &changed));
+    }
+
+    /// The frame's uniform, light and lamps' params, `lamps` their brightness.
+    fn write_frame(&mut self, cx: &mut PrepareCx<'_>, lamps: f64) {
+        let view = &cx.view.view;
+        let uniform = TrafficUniform::new(cx.local_now_ms, view.latitude, view.longitude, &cx.look);
+        cx.gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        if self.bodies_on {
+            self.light.prepare(cx);
+        }
+        let params = Params { gain: lamps as f32, ..Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT) };
+        self.lamp_params.set_params(&cx.gpu.queue, &params);
+    }
+
+    /// Draws `drawn`'s tiles, each found by `tile`.
+    fn draw_tiles<'a>(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, tile: &dyn Fn(TileIndex) -> Option<&'a TileCars>) {
+        let each = |pass: &mut wgpu::RenderPass<'_>, which: &dyn Fn(Detail) -> bool, draw: &dyn Fn(&mut wgpu::RenderPass<'_>, &TileCars, Detail)| {
+            for &(slot, index, detail) in &self.drawn {
+                let Some(t) = tile(index) else { continue };
+                if t.is_empty() || !which(detail) {
+                    continue;
+                }
+                cx.bind_frame(pass, slot);
+                pass.set_bind_group(3, &t.group, &[]);
+                draw(pass, t, detail);
+            }
+        };
+        if self.bodies_on {
+            pass.set_pipeline(&self.shadows);
+            self.light.bind(pass);
+            each(pass, &|d| d.bodies, &|pass, t, _| {
+                pass.set_vertex_buffer(0, t.cars.slice(..));
+                pass.draw(0..glow::QUAD_VERTICES, 0..t.len());
+            });
+            pass.set_pipeline(&self.bodies);
+            self.light.bind(pass);
+            pass.set_vertex_buffer(0, self.meshes.vertices.slice(..));
+            pass.set_index_buffer(self.meshes.indices.slice(..), wgpu::IndexFormat::Uint16);
+            each(pass, &|d| d.bodies, &|pass, t, detail| {
+                pass.set_vertex_buffer(1, t.cars.slice(..));
+                if detail.boxes {
+                    let (base, indices) = &self.meshes.boxed;
+                    pass.draw_indexed(indices.clone(), *base, 0..t.len());
+                    return;
+                }
+                for (k, (base, indices)) in self.meshes.ranges.iter().enumerate() {
+                    let (from, to) = (t.kinds[k], t.kinds[k + 1]);
+                    if to > from {
+                        pass.draw_indexed(indices.clone(), *base, from..to);
+                    }
+                }
+            });
+        }
+        if self.bodies_on && self.lamps_on {
+            pass.set_pipeline(&self.beams);
+            self.light.bind(pass);
+            each(pass, &|d| d.bodies && d.beams, &|pass, t, _| {
+                pass.set_vertex_buffer(0, t.cars.slice(..));
+                pass.draw(0..glow::QUAD_VERTICES, 0..t.len());
+            });
+        }
+        if self.lamps_on {
+            pass.set_pipeline(&self.lamps);
+            pass.set_bind_group(glow::PARAMS_GROUP, self.lamp_params.params_group(), &[]);
+            each(pass, &|_| true, &|pass, t, _| {
+                pass.set_vertex_buffer(0, t.cars.slice(..));
+                pass.draw(0..LAMP_VERTICES, 0..t.len());
+            });
+        }
+    }
 }
 
 impl Layer for Traffic {
@@ -410,6 +639,7 @@ impl Layer for Traffic {
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
         self.drawn.clear();
         self.vehicles = 0;
+        self.moving = false;
         let scene = cx.scene;
         let zoom = cx.view.view.zoom;
         let shown = scene.ground.shown && scene.basemap == Basemap::Realistic && !cx.view.is_globe() && zoom >= MIN_ZOOM;
@@ -423,6 +653,7 @@ impl Layer for Traffic {
             }
             return;
         }
+        self.take_runways(&scene.airport_paint.runways);
         let ground = scene.stands_on.clone();
         let mut scratch = std::mem::take(&mut self.scratch);
         // (the tile set is borrowed by its update: the upload builds from what it needs of self)
@@ -434,6 +665,7 @@ impl Layer for Traffic {
         let mut visible = std::mem::take(&mut self.visible);
         visible.clear();
         visible.extend(self.tiles.visible().map(|(t, _)| t));
+        let mut nearest = 0.0f64;
         for &tile in &visible {
             if check {
                 let footing = ground.footing(tile);
@@ -447,75 +679,27 @@ impl Layer for Traffic {
                     }
                 }
             }
-            if let Some(t) = self.tiles.get(tile) {
-                self.vehicles += t.len();
+            let Some(t) = self.tiles.get(tile).filter(|t| !t.is_empty()) else { continue };
+            let px = tile_pixels_a_metre(&cx.view.viewport, tile);
+            let detail = Detail::at(px);
+            if (self.bodies_on && detail.bodies) || self.lamps_on {
+                self.moving = true;
+                nearest = nearest.max(px);
             }
-            self.drawn.push((cx.tile_frame(tile, 0.0), tile));
+            self.vehicles += t.len();
+            self.drawn.push((cx.tile_frame(tile, 0.0), tile, detail));
         }
         self.visible = visible;
         self.scratch = scratch;
-        self.frame_ms = frame_ms(f64::from(cx.view.globals.metres_per_pixel));
-        let uniform = TrafficUniform::new(cx.local_now_ms, cx.view.view.longitude, &cx.look);
-        cx.gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
-        if self.bodies_on {
-            self.light.prepare(cx);
-        }
-        let params = Params { gain: lamps as f32, ..Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT) };
-        self.lamp_params.set_params(&cx.gpu.queue, &params);
+        self.frame_ms = frame_ms(nearest);
+        self.write_frame(cx, lamps);
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
         if !self.on || cx.pass != super::Pass::Map || self.vehicles == 0 {
             return;
         }
-        let each = |pass: &mut wgpu::RenderPass<'_>, draw: &dyn Fn(&mut wgpu::RenderPass<'_>, &TileCars)| {
-            for &(slot, tile) in &self.drawn {
-                let Some(t) = self.tiles.get(tile) else { continue };
-                if t.is_empty() {
-                    continue;
-                }
-                cx.bind_frame(pass, slot);
-                pass.set_bind_group(3, &t.group, &[]);
-                draw(pass, t);
-            }
-        };
-        if self.bodies_on {
-            pass.set_pipeline(&self.shadows);
-            self.light.bind(pass);
-            each(pass, &|pass, t| {
-                pass.set_vertex_buffer(0, t.cars.slice(..));
-                pass.draw(0..glow::QUAD_VERTICES, 0..t.len());
-            });
-            pass.set_pipeline(&self.bodies);
-            self.light.bind(pass);
-            pass.set_vertex_buffer(0, self.meshes.vertices.slice(..));
-            pass.set_index_buffer(self.meshes.indices.slice(..), wgpu::IndexFormat::Uint16);
-            each(pass, &|pass, t| {
-                pass.set_vertex_buffer(1, t.cars.slice(..));
-                for (k, (base, indices)) in self.meshes.ranges.iter().enumerate() {
-                    let (from, to) = (t.kinds[k], t.kinds[k + 1]);
-                    if to > from {
-                        pass.draw_indexed(indices.clone(), *base, from..to);
-                    }
-                }
-            });
-        }
-        if self.bodies_on && self.lamps_on {
-            pass.set_pipeline(&self.beams);
-            self.light.bind(pass);
-            each(pass, &|pass, t| {
-                pass.set_vertex_buffer(0, t.cars.slice(..));
-                pass.draw(0..glow::QUAD_VERTICES, 0..t.len());
-            });
-        }
-        if self.lamps_on {
-            pass.set_pipeline(&self.lamps);
-            pass.set_bind_group(glow::PARAMS_GROUP, self.lamp_params.params_group(), &[]);
-            each(pass, &|pass, t| {
-                pass.set_vertex_buffer(0, t.cars.slice(..));
-                pass.draw(0..LAMP_VERTICES, 0..t.len());
-            });
-        }
+        self.draw_tiles(pass, cx, &|tile| self.tiles.get(tile));
     }
 
     fn drape(&self) -> Drape {
@@ -527,7 +711,7 @@ impl Layer for Traffic {
     }
 
     fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
-        (self.on && self.vehicles > 0).then_some(now_ms + self.frame_ms)
+        (self.on && self.moving).then_some(now_ms + self.frame_ms)
     }
 }
 
@@ -538,9 +722,22 @@ struct Uploader<'a> {
 }
 
 impl Uploader<'_> {
-    /// A tile's traffic uploaded: its lanes' texture and bind group, its vehicles' buffer.
-    fn upload(&self, gpu: &crate::gpu::Gpu, tile: TileIndex, t: TileTraffic, footing: Footing, scratch: &mut Vec<[f32; 4]>) -> TileCars {
+    /// A tile's traffic uploaded: its lanes' texture and bind group, its vehicles' buffer (a tile
+    /// of more lanes than the GPU's textures hold rows keeps the vehicles of those it holds).
+    fn upload(&self, gpu: &crate::gpu::Gpu, tile: TileIndex, mut t: TileTraffic, footing: Footing, scratch: &mut Vec<[f32; 4]>) -> TileCars {
         let device = &gpu.device;
+        let most = (gpu.device.limits().max_texture_dimension_2d.min(traffic::MAX_LANE_ROWS) * traffic::LANE_ROW) as usize;
+        if t.texels.len() > most {
+            t.texels.truncate(most);
+            let mut kinds = [0u32; 6];
+            let mut kept = Vec::with_capacity(t.cars.len());
+            for k in 0..5 {
+                kept.extend(t.cars[t.kinds[k] as usize..t.kinds[k + 1] as usize].iter().filter(|c| (c.lane[0] + c.lane[1]) as usize <= most));
+                kinds[k + 1] = kept.len() as u32;
+            }
+            t.cars = kept;
+            t.kinds = kinds;
+        }
         let (w, h) = TileCars::extent(t.texels.len());
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("traffic lanes"),
@@ -625,8 +822,12 @@ mod tests {
         assert_eq!(traffic::WRAP_S, glow::SECONDS_WRAP);
         assert_eq!(wgsl_const(lib(), "FADE_M"), [traffic::FADE_M]);
         assert_eq!(wgsl_const(lib(), "RANK_FADE"), [traffic::RANK_FADE]);
+        assert_eq!(wgsl_const(lib(), "MAX_DISTANCE_M"), [MAX_DISTANCE_M]);
+        assert_eq!(wgsl_const(lib(), "FAR_SHARE"), [FAR_SHARE]);
         assert_eq!(wgsl_const(SHADER, "MIN_PX"), [MIN_PX]);
         assert_eq!(wgsl_const(SHADER, "NIGHT_FILL"), NIGHT_FILL);
+        assert_eq!(wgsl_const(SHADER, "LAMP_FILL"), LAMP_FILL);
+        assert_eq!(wgsl_const(SHADER, "LAMP_SHINE"), [LAMP_SHINE]);
         assert_eq!(wgsl_const(SHADER, "BEAM_M"), [BEAM_M]);
         assert_eq!(wgsl_const(SHADER, "BEAM_SPREAD_M"), [BEAM_SPREAD_M]);
         assert_eq!(wgsl_const(SHADER, "BEAM_PX"), BEAM_PX);
@@ -635,6 +836,20 @@ mod tests {
         assert_eq!(wgsl_const(glow::SHADER, "HEAD_COLOUR"), HEAD_COLOUR);
         assert_eq!(wgsl_const(glow::SHADER, "TAIL_COLOUR"), TAIL_COLOUR);
         assert_eq!(wgsl_const(glow::SHADER, "LAMP_BEAM_COS"), [LAMP_BEAM_COS]);
+        assert_eq!(wgsl_const(glow::SHADER, "HEAD_SIZE_M"), [HEAD_SIZE_M]);
+        assert_eq!(wgsl_const(glow::SHADER, "TAIL_SIZE_M"), [TAIL_SIZE_M]);
+        assert_eq!(wgsl_const(glow::SHADER, "HEAD_PX"), HEAD_PX);
+        assert_eq!(wgsl_const(glow::SHADER, "TAIL_PX"), TAIL_PX);
+        assert_eq!(wgsl_const(glow::SHADER, "LAMP_MERGE_PX"), LAMP_MERGE_PX);
+        assert_eq!(wgsl_const(glow::SHADER, "LAMP_CROWD_PX"), [LAMP_CROWD_PX]);
+        assert_eq!(wgsl_const(glow::SHADER, "LAMP_CROWD_FLOOR"), [LAMP_CROWD_FLOOR]);
+        assert_eq!(wgsl_const(glow::SHADER, "HEAD_FAR_PX"), HEAD_FAR_PX);
+        assert_eq!(wgsl_const(glow::SHADER, "HEAD_FAR_COLOUR"), HEAD_FAR_COLOUR);
+        assert_eq!(wgsl_const(glow::SHADER, "HEAD_FAR_DIM"), [HEAD_FAR_DIM]);
+        // (a lane's spacing in its vehicles' kind byte, as `car_spacing_m` reads it)
+        for code in [0u8, 7, 31] {
+            assert!((rustradar_scene::traffic::spacing_of(code) - 4.0 * 2f64.powf(f64::from(code) * 0.25)).abs() < 1e-9);
+        }
         // (each kind's lamps where its mesh has them)
         for (kind, name) in VehicleKind::ALL.iter().zip(["SEDAN", "SUV", "VAN", "TRUCK", "BUS"]) {
             let [head, tail] = lamps(*kind);
@@ -648,16 +863,50 @@ mod tests {
         }
     }
 
-    /// Frames come as often as the vehicles' motion on the screen needs: 60 a second close in, a
-    /// few far out.
+    /// Frames come as often as the vehicles' motion on the screen needs: 30 a second close in
+    /// (this was 60, which made the whole map render two or three times as often as the app's own
+    /// refresh close in), a few far out; a tile draws its vehicles as far as they show (bodies
+    /// over a pixel, boxes under a few, the beams from a few pixels long); the traffic fades out
+    /// over the last quarter of its distance.
     #[test]
-    fn frames_follow_the_motion() {
-        assert_eq!(frame_ms(0.3), FRAME_MS[0]);
-        assert_eq!(frame_ms(100.0), FRAME_MS[1]);
-        let mid = frame_ms(2.0);
+    fn frames_and_detail_follow_the_screen() {
+        assert_eq!(FRAME_MS[0], 1000.0 / 30.0);
+        assert_eq!(frame_ms(10.0), FRAME_MS[0]);
+        assert_eq!(frame_ms(0.01), FRAME_MS[1]);
+        let mid = frame_ms(0.5);
         assert!(mid > FRAME_MS[0] && mid < FRAME_MS[1]);
-        // (the fastest near the camera a pixel a frame)
-        assert!((FASTEST_MPS * NEAR / 2.0 * mid / 1000.0 - FRAME_PX).abs() < 1e-9);
+        // (the fastest at the nearest tile a pixel a frame)
+        assert!((FASTEST_MPS * 0.5 * mid / 1000.0 - FRAME_PX).abs() < 1e-9);
+        assert_eq!(Detail::at(10.0), Detail { bodies: true, boxes: false, beams: true });
+        assert_eq!(Detail::at(0.5), Detail { bodies: true, boxes: true, beams: true });
+        assert_eq!(Detail::at(0.2), Detail { bodies: true, boxes: true, beams: false });
+        assert_eq!(Detail::at(0.05), Detail { bodies: false, boxes: true, beams: false });
+        assert_eq!(far(0.0), 1.0);
+        assert_eq!(far(0.75 * MAX_DISTANCE_M), 1.0);
+        assert!((far(0.875 * MAX_DISTANCE_M) - 0.5).abs() < 1e-9);
+        assert_eq!(far(MAX_DISTANCE_M), 0.0);
+    }
+
+    /// Far off a vehicle's lamps thin out: a pair runs into one lamp's light, not two; a lane's
+    /// lamps crowding along it dim so that the light a pixel of the lane stays about one lamp's
+    /// over a few pixels, however dense it is; a far head lamp is warmer and dimmer.
+    #[test]
+    fn far_lamps_thin_to_fine_lines() {
+        assert_eq!(lamp_twin::pair(4.0), 1.0);
+        assert_eq!(lamp_twin::pair(1.0), 0.0);
+        // (two lamps 1 px apart: the first whole, the second gone: one lamp's light)
+        let merged = 1.0 + lamp_twin::pair(1.0);
+        assert_eq!(merged, 1.0);
+        for (spacing, along) in [(20.0, 0.05), (40.0, 0.05), (20.0, 0.1), (60.0, 0.02)] {
+            let apart = spacing * along;
+            let per_px = lamp_twin::crowd(spacing, 1.0, along) / apart;
+            assert!((per_px - 1.0 / LAMP_CROWD_PX).abs() < 1e-9 || lamp_twin::crowd(spacing, 1.0, along) == LAMP_CROWD_FLOOR, "{spacing} {along}: {per_px}");
+        }
+        assert_eq!(lamp_twin::crowd(60.0, 1.0, 1.0), 1.0);
+        // (at night half the vehicles drive: twice as far apart)
+        assert!(lamp_twin::crowd(40.0, 0.5, 0.05) > lamp_twin::crowd(40.0, 1.0, 0.05));
+        assert_eq!(lamp_twin::head_far(5.0), (0.0, 1.0));
+        assert_eq!(lamp_twin::head_far(0.1), (1.0, HEAD_FAR_DIM));
     }
 
     /// The lamps come on through the blue hour and are full at night, off by day; the roads are
@@ -668,8 +917,8 @@ mod tests {
         assert_eq!(lamp_gain(&look(0.0, 0.0)), 0.0);
         assert_eq!(lamp_gain(&look(1.0, 0.0)), 1.0);
         assert!(lamp_gain(&look(0.0, 1.0)) > 0.4);
-        let noon = TrafficUniform::new(NOON, V5.longitude, &look(0.0, 0.0));
-        let night = TrafficUniform::new(NIGHT, V5.longitude, &look(1.0, 0.0));
+        let noon = TrafficUniform::new(NOON, V5.latitude, V5.longitude, &look(0.0, 0.0));
+        let night = TrafficUniform::new(NIGHT, V5.latitude, V5.longitude, &look(1.0, 0.0));
         assert!(noon.share > night.share + 0.2 && night.share > 0.2, "{noon:?} {night:?}");
         assert!(night.shade < noon.shade && night.shade > 0.0);
         assert_eq!(f64::from(noon.seconds), glow::seconds(NOON).round());
@@ -751,8 +1000,8 @@ mod tests {
     /// later they have moved; an hour later (the clock's wrap) they are back where they were.
     #[test]
     fn v5_s_traffic_drives_by_day() {
-        // (13:00 by the clock, 12:12 by the sun, a fixed sun: only the traffic moves over the hour,
-        // whose share of the day's traffic is the same from 12 to 14)
+        // (13:12 by the sun's hour and summer time, a fixed sun: only the traffic moves over the
+        // hour, whose share of the day's traffic is the same from 12 to 14)
         let t0 = NOON + 3_600_000.0;
         let mut noon = scene(t0);
         noon.sky.daylight = false;
@@ -788,5 +1037,134 @@ mod tests {
         let (without, _, _, _) = shot(&dark, false, "b6-traffic-v5-dark-before.png").expect("a GPU");
         assert_eq!((vehicles, pending, next), (0, false, None));
         assert!(with.rgba == without.rgba, "the dark map's picture is the one without traffic");
+    }
+
+    /// One synthetic tile's traffic drawn by itself: the GPU's vehicles against their CPU twin.
+    struct OneTile {
+        traffic: Traffic,
+        tile: TileIndex,
+        data: Option<TileTraffic>,
+        cars: Option<TileCars>,
+    }
+
+    impl Layer for OneTile {
+        fn name(&self) -> &'static str {
+            "one tile's traffic"
+        }
+
+        fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
+            if let Some(data) = self.data.take() {
+                let uploader = Uploader { layout: &self.traffic.layout, uniform: &self.traffic.uniform };
+                self.cars = Some(uploader.upload(cx.gpu, self.tile, data, Footing::default(), &mut Vec::new()));
+            }
+            let lamps = lamp_gain(&cx.look);
+            let t = &mut self.traffic;
+            (t.on, t.bodies_on, t.lamps_on, t.vehicles) = (true, true, lamps > 0.0, 1);
+            t.drawn = vec![(cx.tile_frame(self.tile, 0.0), self.tile, Detail { bodies: true, boxes: false, beams: false })];
+            t.write_frame(cx, lamps);
+        }
+
+        fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
+            if cx.pass == crate::layers::Pass::Map {
+                self.traffic.draw_tiles(pass, cx, &|tile| self.cars.as_ref().filter(|_| tile == self.tile));
+            }
+        }
+    }
+
+    /// `[lat, lon]` of the share `(u, v)` of `tile`.
+    fn lat_lon(tile: TileIndex, [u, v]: [f64; 2]) -> [f64; 2] {
+        let n = 2f64.powi(tile.z as i32);
+        let (x, y) = ((f64::from(tile.x) + u) / n, (f64::from(tile.y) + v) / n);
+        [(std::f64::consts::PI * (1.0 - 2.0 * y)).sinh().atan().to_degrees(), 360.0 * x - 180.0]
+    }
+
+    /// A car on a lane east across a tile in Stockholm drawn on the GPU lands where its twin
+    /// (`scene::traffic::twin::along`, `twin::place`) puts it, within a pixel, seen from above by
+    /// day; at night its head lamps (white) lie ahead of its tail lamps (red) seen from above, and
+    /// seen along the lane only its tail lamps show from behind and its head lamps from ahead.
+    #[test]
+    fn a_vehicle_on_the_gpu_drives_where_its_twin_does() {
+        let Some(gpu) = gpu() else { return };
+        let tile = TileIndex { x: 36058, y: 19112, z: 16 };
+        let size = rustradar_scene::bridges::metres_per_unit(tile);
+        let step = traffic::LANE_STEP_M / size;
+        let texels: Vec<[f32; 4]> = (0..120).map(|i| [(0.1 + step * f64::from(i)) as f32, 0.5, 0.0, 0.0]).collect();
+        let car = Car { lane: [0, 120], motion: [0.37, 40.0], colour: [200, 40, 40, 0], size: [45, 90, 72, VehicleKind::Sedan as u8] };
+        let data = TileTraffic { texels: texels.clone(), cars: vec![car], kinds: [0, 1, 1, 1, 1, 1], lanes: 1 };
+        let render = |now: f64, pitch: f64, bearing: f64, with: bool, centre: [f64; 2], name: &str| -> (Image, crate::renderer::MapRenderer) {
+            let view = ViewState { latitude: centre[0], longitude: centre[1], zoom: 19.0, pitch, bearing, position: None };
+            let mut scene = SceneInput::new(view, [600.0, 400.0], 1.0, Basemap::Dark);
+            scene.local_now_ms = now;
+            scene.feed_now_ms = now;
+            // (the sun where it is at `now`: day or night)
+            scene.sky = sky::Input { shown: false, weather: Some(PRESETS.sunny), daylight: true };
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            renderer.remove_layer("traffic");
+            if with {
+                let traffic = Traffic::new(&renderer.init(&gpu));
+                renderer.add_layer(Box::new(OneTile { traffic, tile, data: Some(data.clone()), cars: None }));
+            }
+            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            image.save_png(&shots_dir().join(name)).expect("png");
+            (image, renderer)
+        };
+        let twin_at = |now: f64| {
+            let seconds = f64::from(glow::seconds(now) as f32);
+            let (at, way) = traffic::twin::place(&texels, traffic::twin::along(&car, seconds));
+            (lat_lon(tile, [at[0], at[1]]), way)
+        };
+        let (at, way) = twin_at(NOON);
+        assert!(way[0] > 0.99, "{way:?}");
+        // (the view centred on the twin's place, so the body's height does not move it on the
+        // screen: an error along the lane or across it shows as the car off the middle)
+        let centre = at;
+        let (day, renderer) = render(NOON, 0.0, 0.0, true, centre, "b6-twin-day.png");
+        let (plain, _) = render(NOON, 0.0, 0.0, false, centre, "b6-twin-day-before.png");
+        let vp = &renderer.view().viewport;
+        let [x, y, _] = vp.world_to_pixels(vp.project_position([at[1], at[0], 0.7]));
+        let (mut n, mut sx, mut sy) = (0.0, 0.0, 0.0);
+        for py in 0..400u32 {
+            for px in 0..600u32 {
+                let (a, b) = (day.pixel(px, py), plain.pixel(px, py));
+                if a.iter().zip(b.iter()).any(|(p, q)| p.abs_diff(*q) > 12) {
+                    n += 1.0;
+                    sx += f64::from(px) + 0.5;
+                    sy += f64::from(py) + 0.5;
+                }
+            }
+        }
+        let (gx, gy) = (sx / n, sy / n);
+        eprintln!("the car: twin ({x:.2}, {y:.2}), GPU ({gx:.2}, {gy:.2}) of {n} px");
+        assert!(n > 100.0, "{n}");
+        assert!((gx - x).abs() < 1.0 && (gy - y).abs() < 1.0, "twin ({x}, {y}), GPU ({gx}, {gy})");
+
+        // at night: the head lamps ahead (east, right on the screen) of the tail lamps
+        let centre = twin_at(NIGHT).0;
+        let white = |p: [u8; 4]| p[0] > 150 && p[1] > 130 && p[2] > 90 && i32::from(p[0]) - i32::from(p[2]) < 110;
+        let redp = |p: [u8; 4]| p[0] > 110 && i32::from(p[0]) > 2 * i32::from(p[1]) + 20 && i32::from(p[0]) > 2 * i32::from(p[2]) + 20;
+        let centroid = |img: &Image, f: &dyn Fn([u8; 4]) -> bool| {
+            let (mut n, mut sx) = (0.0f64, 0.0f64);
+            for py in 0..400u32 {
+                for px in 0..600u32 {
+                    if f(img.pixel(px, py)) {
+                        n += 1.0;
+                        sx += f64::from(px);
+                    }
+                }
+            }
+            (n, sx / n.max(1.0))
+        };
+        let (top, _) = render(NIGHT, 0.0, 0.0, true, centre, "b6-twin-night-top.png");
+        let ((nw, xw), (nr, xr)) = (centroid(&top, &white), centroid(&top, &redp));
+        eprintln!("from above: {nw} white px at x {xw:.1}, {nr} red px at x {xr:.1}");
+        assert!(nw > 4.0 && nr > 4.0 && xw > xr + 10.0, "{nw} {xw} {nr} {xr}");
+        // seen from behind (looking east, the way it drives) and from ahead
+        let behind = render(NIGHT, 60.0, 90.0, true, centre, "b6-twin-night-behind.png").0;
+        let ahead = render(NIGHT, 60.0, 270.0, true, centre, "b6-twin-night-ahead.png").0;
+        let (wb, rb) = (centroid(&behind, &white).0, centroid(&behind, &redp).0);
+        let (wa, ra) = (centroid(&ahead, &white).0, centroid(&ahead, &redp).0);
+        eprintln!("from behind: {wb} white, {rb} red; from ahead: {wa} white, {ra} red");
+        assert!(rb > 4.0 && wb == 0.0, "behind: {wb} white, {rb} red");
+        assert!(wa > 4.0 && ra == 0.0, "ahead: {wa} white, {ra} red");
     }
 }

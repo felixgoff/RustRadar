@@ -3,9 +3,10 @@
 // car.wgsl: the realistic map's road traffic (`layers::traffic`): each vehicle a low-poly mesh of
 // `scene::traffic::mesh` (a unit box scaled to the vehicle), driven along its lane by
 // `lib/traffic.wgsl` and lit by `lib/rlight.wgsl` (paint with a clear coat, glass that mirrors the
-// sky, dark tyres and trim, the lamps' lenses glowing at night); and its contact shadow, a soft
-// dark patch on the road under it. A vehicle smaller on the screen than `MIN_PX` is not drawn
-// (its lamps still are, by `glow.wgsl`'s `vs_vehicle`).
+// sky, dark tyres and trim, the lamps' lenses glowing at night; under the street lamps at night
+// lit by their light, `LAMP_FILL`, its clear coat and glass mirroring it); and its contact shadow,
+// a soft dark patch on the road under it. A vehicle smaller on the screen than `MIN_PX` is not
+// drawn (its lamps still are, by `glow.wgsl`'s `vs_vehicle`).
 
 // `scene::traffic::MeshVertex`
 struct VertexIn {
@@ -28,6 +29,8 @@ struct CarOut {
     @location(4) normal: vec3<f32>,
     // the body's colour (sRGB) and in `a` the part
     @location(5) @interpolate(flat) colour: vec4<f32>,
+    // how lit its road is (`CarPlace::lit`)
+    @location(6) @interpolate(flat) lit: f32,
 }
 
 // `layers::traffic::MIN_PX`: a vehicle shorter than this on the screen, CSS pixels, is not drawn
@@ -35,9 +38,13 @@ const MIN_PX: f32 = 1.2;
 // `layers::traffic`'s lenses' light at night (as the screen shows it)
 const HEAD_LENS: vec3<f32> = vec3<f32>(1.0, 0.93, 0.78);
 const TAIL_LENS: vec3<f32> = vec3<f32>(0.85, 0.06, 0.03);
-// `layers::traffic::NIGHT_FILL`: at night a vehicle is lit a little by the street (lamps, shop
-// windows), as linear light added to its sky's
+// `layers::traffic::NIGHT_FILL`: at night a vehicle is lit a little by the street (shop windows,
+// the lamps further off), as linear light added to its sky's...
 const NIGHT_FILL: vec3<f32> = vec3<f32>(0.05, 0.042, 0.032);
+// ...and `layers::traffic::LAMP_FILL` more on a lit road, under the street lamps, whose light
+// its clear coat and glass mirror too (`LAMP_SHINE`: from above, by Fresnel)
+const LAMP_FILL: vec3<f32> = vec3<f32>(0.3, 0.24, 0.16);
+const LAMP_SHINE: f32 = 2.5;
 // the contact shadow reaches this far past the vehicle's sides and ends, metres
 const SHADOW_PAD_M: vec2<f32> = vec2<f32>(0.45, 0.3);
 
@@ -53,14 +60,15 @@ fn vs_car(v: VertexIn, car: CarIn) -> CarOut {
     let place = car_place(car);
     let size = car_size_m(car);
     let ground = project_local(place.at);
-    if (place.shown <= 0.0 || ground.clip.w <= 0.0 || size.x * pixels_a_metre(ground.clip.w) < MIN_PX) {
+    let shown = place.shown * car_far(ground.rel);
+    if (shown <= 0.0 || ground.clip.w <= 0.0 || size.x * pixels_a_metre(ground.clip.w) < MIN_PX) {
         out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
     let way = place.way;
     let left = vec2<f32>(-way.y, way.x);
     // (grown in and shrunk away about its middle on the road)
-    let m = v.position * size * place.shown;
+    let m = v.position * size * shown;
     let offset = vec3<f32>(way * m.x + left * m.y, m.z) * globals.centre.z;
     let rel = ground.rel + offset;
     let rl = rl_vertex(rel, rl_mercator(local_offset(place.at.xy) + offset.xy));
@@ -72,6 +80,7 @@ fn vs_car(v: VertexIn, car: CarIn) -> CarOut {
     let n = normalize(v.normal.xyz / size);
     out.normal = vec3<f32>(way * n.x + left * n.y, n.z);
     out.colour = vec4<f32>(car.colour.rgb, v.part.x);
+    out.lit = place.lit;
     return out;
 }
 
@@ -128,7 +137,13 @@ fn fs_car(f: CarOut) -> @location(0) vec4<f32> {
         default: {}
     }
     let sun = rl_sun_visible(rl);
-    let lit = rl_shade(rl, albedo, n, v, rough, metal, 1.0, sun, 1.0) + albedo * NIGHT_FILL * traffic.lamps * (0.6 + 0.4 * max(n.z, 0.0));
+    // at night: the street's light on it, the lamps' over a lit road, and their light mirrored
+    // from above by its clear coat or glass (none on the tyres and trim)
+    let fill = (NIGHT_FILL + LAMP_FILL * f.lit) * traffic.lamps;
+    let fresnel = 0.04 + 0.96 * pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 5.0);
+    let coat = select(0.0, 1.0, part <= 1u || part == 5u);
+    let mirrored = LAMP_FILL * (f.lit * traffic.lamps * LAMP_SHINE * coat * fresnel) * pow(max(reflect(-v, n).z, 0.0), 3.0);
+    let lit = rl_shade(rl, albedo, n, v, rough, metal, 1.0, sun, 1.0) + albedo * fill * (0.6 + 0.4 * max(n.z, 0.0)) + mirrored;
     let shown = rl_display(rl_aerial(rl, lit));
     return vec4<f32>(min(shown + lens * traffic.lamps * rl_clear(rl), vec3<f32>(1.0)), 1.0);
 }
@@ -147,13 +162,14 @@ fn vs_shadow(@builtin(vertex_index) index: u32, car: CarIn) -> ShadowOut {
     let place = car_place(car);
     let size = car_size_m(car);
     let ground = project_local(place.at);
-    if (place.shown <= 0.0 || traffic.shade <= 0.0 || ground.clip.w <= 0.0 || size.x * pixels_a_metre(ground.clip.w) < MIN_PX) {
+    let shown = place.shown * car_far(ground.rel);
+    if (shown <= 0.0 || traffic.shade <= 0.0 || ground.clip.w <= 0.0 || size.x * pixels_a_metre(ground.clip.w) < MIN_PX) {
         out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }
     let way = place.way;
     let left = vec2<f32>(-way.y, way.x);
-    let half = (0.5 * size.xy + SHADOW_PAD_M) * place.shown;
+    let half = (0.5 * size.xy + SHADOW_PAD_M) * shown;
     let en = way * corner.x * half.x + left * corner.y * half.y;
     let rel = ground.rel + vec3<f32>(en, 0.04) * globals.centre.z;
     out.clip = globals.centre_cam * vec4<f32>(rel, 1.0);
@@ -198,7 +214,7 @@ fn vs_beam(@builtin(vertex_index) index: u32, car: CarIn) -> BeamOut {
     let size = car_size_m(car);
     let ground = project_local(place.at);
     let px = BEAM_M * pixels_a_metre(ground.clip.w);
-    let strength = BEAM_STRENGTH * traffic.lamps * place.shown * smoothstep(BEAM_PX.x, BEAM_PX.y, px);
+    let strength = BEAM_STRENGTH * traffic.lamps * place.shown * car_far(ground.rel) * smoothstep(BEAM_PX.x, BEAM_PX.y, px);
     if (strength <= 0.0 || ground.clip.w <= 0.0) {
         out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;

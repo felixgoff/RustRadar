@@ -112,6 +112,8 @@ pub fn parse(csv: &str) -> Result<HashMap<String, Vec<Runway>>, String> {
     let width = column("width_ft")?;
     let surface = column("surface")?;
     let closed = column("closed")?;
+    // (an optional column: a list without it leaves the runways' lights unknown)
+    let lighted = column("lighted").ok();
     let end_columns = |prefix: &str| -> Result<[usize; 5], String> {
         Ok([
             column(&format!("{prefix}_ident"))?,
@@ -156,6 +158,11 @@ pub fn parse(csv: &str) -> Result<HashMap<String, Vec<Runway>>, String> {
             width_ft: number(&row, width),
             surface: row.get(surface).cloned().unwrap_or_default(),
             ends: [a, b],
+            lighted: lighted.and_then(|i| match row.get(i).map(|s| s.trim()) {
+                Some("1") => Some(true),
+                Some("0") => Some(false),
+                _ => None,
+            }),
         });
     }
     if out.is_empty() {
@@ -171,7 +178,7 @@ mod tests {
     const SAMPLE: &str = r#""id","airport_ref","airport_ident","length_ft","width_ft","surface","lighted","closed","le_ident","le_latitude_deg","le_longitude_deg","le_elevation_ft","le_heading_degT","le_displaced_threshold_ft","he_ident","he_latitude_deg","he_longitude_deg","he_elevation_ft","he_heading_degT","he_displaced_threshold_ft"
 269408,6523,"00A",80,80,"ASPH-G",1,0,"H1",,,,,,,,,,,
 2412,2183,"EKCH",11811,148,"ASP",1,0,"04L",55.592201,12.603536,13,41,,"22R",55.6168,12.6524,10,221,
-2413,2183,"EKCH",9186,148,"ASP, CON",1,0,"12",55.626293,12.633331,13,123,2313,"30",55.6127,12.6704,17,303,
+2413,2183,"EKCH",9186,148,"ASP, CON",0,0,"12",55.626293,12.633331,13,123,2313,"30",55.6127,12.6704,17,303,
 2414,2183,"EKCH",5000,100,"ASP",1,1,"09",55.6,12.6,13,90,,"27",55.6,12.7,13,270,
 "#;
 
@@ -191,6 +198,9 @@ mod tests {
         assert_eq!(ekch[1].surface, "ASP, CON");
         assert_eq!(ekch[1].ends[0].displaced_ft, 2313.0);
         assert_eq!(ekch[1].ends[1].elevation_ft, Some(17.0));
+        // whether each has lights
+        assert_eq!(ekch[0].lighted, Some(true));
+        assert_eq!(ekch[1].lighted, Some(false));
     }
 
     #[test]

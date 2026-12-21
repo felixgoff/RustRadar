@@ -15,7 +15,7 @@ fn runway_end(ident: &str, lat: f64, lon: f64, elevation_ft: f64, displaced_ft: 
 }
 
 fn runway(length_ft: f64, surface: &str, ends: [RunwayEnd; 2]) -> Runway {
-    Runway { length_ft: Some(length_ft), width_ft: Some(148.0), surface: surface.into(), ends }
+    Runway { length_ft: Some(length_ft), width_ft: Some(148.0), surface: surface.into(), ends, lighted: None }
 }
 
 /// Copenhagen Kastrup's runways, as OurAirports lists them.

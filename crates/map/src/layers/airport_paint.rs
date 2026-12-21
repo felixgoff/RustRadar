@@ -194,7 +194,7 @@ mod tests {
     /// Arlanda's three runways as OurAirports has them, 01R's threshold displaced 300 m for the
     /// shot's sake.
     fn essa() -> Vec<Runway> {
-        let r = |a: RunwayEnd, b: RunwayEnd, ft: f64| Runway { length_ft: Some(ft), width_ft: Some(148.0), surface: "ASP".into(), ends: [a, b] };
+        let r = |a: RunwayEnd, b: RunwayEnd, ft: f64| Runway { length_ft: Some(ft), width_ft: Some(148.0), surface: "ASP".into(), ends: [a, b], lighted: None };
         vec![
             r(end("01L", 59.637298583984375, 17.91320037841797, 0.0), end("19R", 59.66640090942383, 17.923799514770508, 0.0), 10830.0),
             r(end("01R", 59.626399993896484, 17.950700759887695, 1000.0), end("19L", 59.64849853515625, 17.95870018005371, 0.0), 8201.0),

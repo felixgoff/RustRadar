@@ -31,6 +31,7 @@
 //! | [`buildings::Buildings`] | 7 city buildings (dark, satellite) | B7 |
 //! | [`buildings_realistic::BuildingsRealistic`] | 7 city buildings (realistic) | R4–R6 |
 //! | [`trees::Trees`] | 8 trees | R7 |
+//! | [`airfield_lights::AirfieldLights`] | the realistic airports' runway, approach and taxiway lights | — |
 //! | [`ships::Ships`] | 9–11 ship halo, ships, ship ring | H2–H4 |
 //! | [`blocks::Blocks`] | 12 signal blocks | T5 |
 //! | [`trains::Trains`] | 13–17 train route, halo, trains, sightings, ring | T2, T3, T6, T9 |
@@ -66,6 +67,7 @@
 //! scene refresh, G:2723) and hands it to its mesh pipelines with [`PrepareCx::set_lights`].
 
 pub mod aircraft;
+pub mod airfield_lights;
 pub mod airport_paint;
 pub mod blocks;
 pub mod building_shadows;
@@ -402,6 +404,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(buildings::Buildings::new(init)),
         Box::new(buildings_realistic::BuildingsRealistic::new(init)),
         Box::new(trees::Trees::new(init)),
+        Box::new(airfield_lights::AirfieldLights::new(init)),
         Box::new(ships::Ships::new(init)),
         Box::new(blocks::Blocks::new(init)),
         Box::new(trains::Trains::new(init)),

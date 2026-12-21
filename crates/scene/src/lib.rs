@@ -7,6 +7,7 @@ pub mod aircraft;
 pub mod aircraft_assets;
 pub mod aircraft_labels;
 pub mod aircraft_models;
+pub mod airfield_lights;
 pub mod airport_paint;
 pub mod atlas;
 pub mod blocks;

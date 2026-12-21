@@ -179,7 +179,7 @@ impl Feeds for Canned {
 
 fn runway(a: (&str, f64, f64), b: (&str, f64, f64)) -> Runway {
     let end = |(ident, lat, lon): (&str, f64, f64)| RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: Some(20.0), displaced_ft: 0.0 };
-    Runway { length_ft: Some(11_000.0), width_ft: Some(150.0), surface: "ASP".into(), ends: [end(a), end(b)] }
+    Runway { length_ft: Some(11_000.0), width_ft: Some(150.0), surface: "ASP".into(), ends: [end(a), end(b)], lighted: None }
 }
 
 /// The follow stream (its sender kept); runways and OpenSky's track when asked for.

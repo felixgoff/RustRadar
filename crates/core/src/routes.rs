@@ -326,12 +326,14 @@ mod tests {
                 width_ft: Some(148.0),
                 surface: "ASP".into(),
                 ends: [end("01L", 59.6372, 17.9133, 120.0), end("19R", 59.6661, 17.9237, 137.0)],
+                lighted: None,
             },
             Runway {
                 length_ft: Some(8202.0),
                 width_ft: Some(148.0),
                 surface: "ASP".into(),
                 ends: [end("08", 59.6604, 17.9367, 115.0), end("26", 59.6634, 17.9805, 137.0)],
+                lighted: None,
             },
         ]
     }

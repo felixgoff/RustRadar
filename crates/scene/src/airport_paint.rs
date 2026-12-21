@@ -328,6 +328,7 @@ mod tests {
             width_ft: Some(148.0),
             surface: "ASP".into(),
             ends: [end("01L", 59.637298583984375, 17.91320037841797, 0.0), end("19R", 59.66640090942383, 17.923799514770508, 0.0)],
+            lighted: None,
         }
     }
 
@@ -400,6 +401,7 @@ mod tests {
             width_ft: Some(100.0),
             surface: "CON".into(),
             ends: [end("09", 0.0, 0.0, 0.0), end("27", 0.0, 0.02, 500.0)],
+            lighted: None,
         };
         let q = RunwayQuad::of(&r).expect("paved");
         assert!((q.length_m - EARTH_CIRCUMFERENCE_M * 0.02 / 360.0).abs() < 0.01);

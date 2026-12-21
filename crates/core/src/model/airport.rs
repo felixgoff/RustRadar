@@ -119,6 +119,9 @@ pub struct Runway {
     pub surface: String,
     /// The two ends, low-numbered first.
     pub ends: [RunwayEnd; 2],
+    /// Whether it has lights (OurAirports' `lighted`); `None` where not known (older caches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lighted: Option<bool>,
 }
 
 /// What a [`TaxiLine`] is.

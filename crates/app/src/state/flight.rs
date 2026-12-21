@@ -1581,7 +1581,7 @@ mod tests {
         let before = route.clone();
         // EKCH's runways arrive: the route is made again with them
         let end = |ident: &str, lat: f64, lon: f64| RunwayEnd { ident: ident.into(), lat, lon, ..Default::default() };
-        let runway = Runway { length_ft: Some(11_811.0), width_ft: None, surface: "ASP".into(), ends: [end("04R", 55.6003, 12.6260), end("22L", 55.6290, 12.6668)] };
+        let runway = Runway { length_ft: Some(11_811.0), width_ft: None, surface: "ASP".into(), ends: [end("04R", 55.6003, 12.6260), end("22L", 55.6290, 12.6668)], lighted: None };
         let found = HashMap::from([("EKCH".to_owned(), vec![runway])]);
         w.log.lock().unwrap().runways[1].1.send(Ok(found)).unwrap();
         // ESSA's download fails: asked again a minute later, at a route that wants it

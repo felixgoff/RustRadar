@@ -5,7 +5,10 @@
 //! - [`Instance`]: one light, a point of a local Mercator frame ([`Anchor`]) with its height in
 //!   metres (the terrain's height already in it: a layer stands its lights itself, as
 //!   [`crate::layers::Drape::Offset`] layers do), its glow's radius in metres, intensity, colour,
-//!   flash and the least and most it may be on the screen.
+//!   flash and the least and most it may be on the screen; its colour may depend on the way it is
+//!   seen from ([`Instance::split`]: a runway's edge light white one way and yellow the other, a
+//!   threshold green to the approach and red to the runway; [`Instance::papi`]: a PAPI box white
+//!   from above its angle and red from below, unseen from behind).
 //! - [`GlowStyle`]: how bright a set of lights is by day and at night; [`Params`] is a frame's
 //!   values of it on the GPU (group 2), with the clock the flashes run on and the air's haze.
 //! - [`Sprites`]: a layer's lights on the GPU (an instance buffer and its [`Params`]); [`Glow`]: the
@@ -71,6 +74,21 @@ pub const FAR_FADE_FLOOR: f64 = 0.6;
 /// sizes (over the grazing angle's sine: [`twin::pull`]).
 pub const PULL_SIZES: f64 = 2.0;
 
+/// A split light ([`Instance::split`]) changes colour over this much of the cosine either side of
+/// its number (`glow.wgsl`'s `BEAM_SPLIT_BLEND`).
+pub const BEAM_SPLIT_BLEND: f64 = 0.12;
+/// A PAPI box ([`Instance::papi`]) goes from red to white over this much of the tangent of the
+/// camera's angle over it either side of its own (about a twentieth of a degree each way).
+pub const PAPI_BLEND: f64 = 0.0012;
+/// ...and is out from behind, from where the cosine of the angle off its beam along the ground is
+/// the first, fully in from the second (seen from straight above, about two thirds in).
+pub const PAPI_SIDE: [f64; 2] = [-0.2, 0.15];
+
+/// How a light's colour depends on where it is seen from ([`Instance::beam`]).
+pub const BEAM_ALL_ROUND: f32 = 0.0;
+pub const BEAM_SPLIT: f32 = 1.0;
+pub const BEAM_PAPI: f32 = 2.0;
+
 /// Seen through the depth, but never writing it: lights do not hide what is drawn after them.
 pub const STATE: DrawState = DrawState::SURFACE_NO_CULL;
 
@@ -99,16 +117,22 @@ pub struct Instance {
     pub flash: [f32; 4],
     /// The glow's radius on the screen at least and at most, CSS pixels.
     pub pixels: [f32; 2],
+    /// The colour seen from other ways ([`Instance::beam`]; sRGB bytes, the last not read).
+    pub alt: [u8; 4],
+    /// A direction along the ground (east, north: a unit vector), a number and how the colour
+    /// depends on the way to the camera: [`BEAM_ALL_ROUND`], [`BEAM_SPLIT`] ([`Instance::split`])
+    /// or [`BEAM_PAPI`] ([`Instance::papi`]); [`twin::seen`].
+    pub beam: [f32; 4],
 }
 
 impl Instance {
-    /// The instance buffer layout: position, size, intensity, colour, flash and pixels at locations
-    /// 0 to 5.
+    /// The instance buffer layout: position, size, intensity, colour, flash, pixels, the other
+    /// colour and the beam at locations 0 to 7.
     pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: size_of::<Instance>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &wgpu::vertex_attr_array![
-            0 => Float32x3, 1 => Float32, 2 => Float32, 3 => Unorm8x4, 4 => Float32x4, 5 => Float32x2
+            0 => Float32x3, 1 => Float32, 2 => Float32, 3 => Unorm8x4, 4 => Float32x4, 5 => Float32x2, 6 => Unorm8x4, 7 => Float32x4
         ],
     };
 
@@ -122,7 +146,26 @@ impl Instance {
             colour: [colour[0], colour[1], colour[2], 255],
             flash: [0.0; 4],
             pixels: DEFAULT_PIXELS,
+            alt: [0; 4],
+            beam: [0.0; 4],
         }
+    }
+
+    /// Showing `alt` instead of its colour seen from away from `toward` (east, north): its colour
+    /// where the cosine of the angle between `toward` and the way to the camera is over
+    /// `boundary`, `alt` where it is under it (a runway's edge light white one way and yellow the
+    /// other; seen from straight above, the cosine is 0).
+    pub fn split(self, alt: [u8; 3], toward: [f64; 2], boundary: f64) -> Self {
+        let [x, y] = unit(toward);
+        Instance { alt: [alt[0], alt[1], alt[2], 255], beam: [x, y, boundary as f32, BEAM_SPLIT], ..self }
+    }
+
+    /// A PAPI box aimed along `toward` (east, north: out along the approach): from in front, its
+    /// colour (white) where the camera is higher over it than the angle whose tangent is `tan`,
+    /// `alt` (red) where lower; from behind, nothing.
+    pub fn papi(self, alt: [u8; 3], toward: [f64; 2], tan: f64) -> Self {
+        let [x, y] = unit(toward);
+        Instance { alt: [alt[0], alt[1], alt[2], 255], beam: [x, y, tan as f32, BEAM_PAPI], ..self }
     }
 
     /// Flashing sharply every `period` seconds ([`flash_period`]), on for `duty` of it from
@@ -146,6 +189,15 @@ impl Instance {
     pub fn flashes(&self) -> bool {
         self.flash[0] > 0.0
     }
+}
+
+/// `v` made a unit vector (as f32), `[1, 0]` for none.
+fn unit([x, y]: [f64; 2]) -> [f32; 2] {
+    let l = x.hypot(y);
+    if l.is_nan() || l <= 1e-12 {
+        return [1.0, 0.0];
+    }
+    [(x / l) as f32, (y / l) as f32]
 }
 
 /// The flash period nearest `period` seconds that divides [`SECONDS_WRAP`] (a whole number of
@@ -389,7 +441,9 @@ pub fn next_flash_ms([period, phase, duty, smooth]: [f64; 4], now_ms: f64) -> Op
 
 /// `glow.wgsl` in f64.
 pub mod twin {
-    use super::{FAR_FADE_FLOOR, PULL_SIZES, SIGMA_MIN, SIGMA_SHARE, WEIGHTS, WHITEN};
+    use glam::DVec3;
+
+    use super::{BEAM_PAPI, BEAM_SPLIT, BEAM_SPLIT_BLEND, FAR_FADE_FLOOR, PAPI_BLEND, PAPI_SIDE, PULL_SIZES, SIGMA_MIN, SIGMA_SHARE, WEIGHTS, WHITEN};
     use rustradar_scene::look::AERIAL_RAMP;
 
     /// The glow's radius on the screen, CSS pixels: `size` metres at `pixels_a_metre`, within
@@ -433,6 +487,30 @@ pub mod twin {
             return 0.5 - 0.5 * (std::f64::consts::TAU * k).cos();
         }
         1.0
+    }
+
+    fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// The colour (0–1) a light of `colour`, `alt` and `beam` shows towards `to_camera` (a unit
+    /// vector; east, north, up), and how much of it shows: `glow.wgsl`'s `seen`.
+    pub fn seen(colour: [f64; 3], alt: [f64; 3], beam: [f64; 4], to_camera: DVec3) -> ([f64; 3], f64) {
+        let mode = beam[3] as f32;
+        if mode < 0.5 * BEAM_SPLIT {
+            return (colour, 1.0);
+        }
+        let dir = DVec3::new(beam[0], beam[1], 0.0).normalize_or(DVec3::X);
+        let c = to_camera.dot(dir);
+        let mix = |t: f64| std::array::from_fn(|i| alt[i] + (colour[i] - alt[i]) * t);
+        if mode < 0.5 * (BEAM_SPLIT + BEAM_PAPI) {
+            return (mix(smoothstep(beam[2] - BEAM_SPLIT_BLEND, beam[2] + BEAM_SPLIT_BLEND, c)), 1.0);
+        }
+        let rise = to_camera.z;
+        let level = (to_camera - DVec3::Z * rise).length().max(1e-4);
+        let white = smoothstep(beam[2] - PAPI_BLEND, beam[2] + PAPI_BLEND, rise / level);
+        (mix(white), smoothstep(PAPI_SIDE[0], PAPI_SIDE[1], c / level))
     }
 
     /// The falloff at `r` pixels from the middle of a quad `radius` pixels round: the core alone,
@@ -539,7 +617,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_layouts_are_the_shader_s() {
-        assert_eq!(size_of::<Instance>(), 48);
+        assert_eq!(size_of::<Instance>(), 68);
         assert_eq!(wgsl_const(SHADER, "WHITEN"), [WHITEN]);
         assert_eq!(wgsl_const(SHADER, "AERIAL_RAMP"), [rustradar_scene::look::AERIAL_RAMP]);
         assert_eq!(wgsl_const(SHADER, "SIGMA_SHARE"), SIGMA_SHARE);
@@ -547,8 +625,11 @@ pub(crate) mod tests {
         assert_eq!(wgsl_const(SHADER, "WEIGHTS"), WEIGHTS);
         assert_eq!(wgsl_const(SHADER, "FAR_FADE_FLOOR"), [FAR_FADE_FLOOR]);
         assert_eq!(wgsl_const(SHADER, "PULL_SIZES"), [PULL_SIZES]);
+        assert_eq!(wgsl_const(SHADER, "BEAM_SPLIT_BLEND"), [BEAM_SPLIT_BLEND]);
+        assert_eq!(wgsl_const(SHADER, "PAPI_BLEND"), [PAPI_BLEND]);
+        assert_eq!(wgsl_const(SHADER, "PAPI_SIDE"), PAPI_SIDE);
         let offsets: Vec<u64> = Instance::LAYOUT.attributes.iter().map(|a| a.offset).collect();
-        assert_eq!(offsets, [0, 12, 16, 20, 24, 40]);
+        assert_eq!(offsets, [0, 12, 16, 20, 24, 40, 48, 52]);
         let (size, members) = wgsl_members(SHADER, "Params");
         assert_eq!(size as usize, size_of::<Params>());
         let names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
@@ -1126,5 +1207,83 @@ fn fs() -> @location(0) vec4<f32> {
         let bright = image.rgba.chunks_exact(4).filter(|p| p[0].max(p[1]).max(p[2]) > 200).count();
         eprintln!("{count} lights, {bright} bright pixels");
         assert!(bright > count, "{bright}");
+    }
+
+    /// A light's colour by the way it is seen from (`twin::seen`): a split light its colour towards
+    /// its direction and the other away from it, half and half from straight above unless its
+    /// boundary leans; a PAPI box white from above its angle, red from below, nothing from behind.
+    #[test]
+    fn beams_show_their_colours_by_the_way_they_are_seen() {
+        use glam::DVec3;
+        let (white, red) = ([1.0, 1.0, 1.0], [1.0, 0.0, 0.0]);
+        let split = [0.0, -1.0, 0.0, f64::from(BEAM_SPLIT)];
+        let from = |east: f64, north: f64, up: f64| DVec3::new(east, north, up).normalize();
+        assert_eq!(twin::seen(white, red, split, from(0.0, -1.0, 0.5)), (white, 1.0));
+        assert_eq!(twin::seen(white, red, split, from(0.0, 1.0, 0.5)), (red, 1.0));
+        let (above, _) = twin::seen(white, red, split, from(0.0, 0.0, 1.0));
+        assert!((above[1] - 0.5).abs() < 1e-12, "{above:?}");
+        let leaning = [0.0, -1.0, -0.3, f64::from(BEAM_SPLIT)];
+        assert_eq!(twin::seen(white, red, leaning, from(0.0, 0.0, 1.0)), (white, 1.0));
+        assert_eq!(twin::seen(white, red, [0.0; 4], from(0.0, 1.0, 0.0)), (white, 1.0));
+        // a PAPI box aimed south at 3°: white from 4° up, red from 2°, half from 3°; from behind
+        // nothing, from above most of it
+        let papi = [0.0, -1.0, 3f64.to_radians().tan(), f64::from(BEAM_PAPI)];
+        let at = |deg: f64| from(0.0, -deg.to_radians().cos(), deg.to_radians().sin());
+        assert_eq!(twin::seen(white, red, papi, at(4.0)), (white, 1.0));
+        assert_eq!(twin::seen(white, red, papi, at(2.0)), (red, 1.0));
+        assert!((twin::seen(white, red, papi, at(3.0)).0[1] - 0.5).abs() < 0.05);
+        assert_eq!(twin::seen(white, red, papi, from(0.0, 1.0, 0.1)).1, 0.0);
+        let (colour, shown) = twin::seen(white, red, papi, from(0.0, 0.0, 1.0));
+        assert!(colour == white && shown > 0.5 && shown < 1.0, "{colour:?} {shown}");
+        // the instance's builders
+        let i = Instance::new([0.0; 3], [255; 3], 3.0, 1.0).split([255, 0, 0], [0.0, -2.0], -0.3);
+        assert_eq!((i.alt, i.beam), ([255, 0, 0, 255], [0.0, -1.0, -0.3, BEAM_SPLIT]));
+        let p = Instance::new([0.0; 3], [255; 3], 3.0, 1.0).papi([255, 0, 0], [3.0, 4.0], 0.05);
+        assert_eq!(p.beam, [0.6, 0.8, 0.05, BEAM_PAPI]);
+    }
+
+    /// The beams on the GPU, seen from the south at 60°: a split light shows its colour towards
+    /// the camera, another turned away its other colour; a PAPI box aimed at the camera is white
+    /// seen from above its angle and red from below, one aimed away is not drawn.
+    #[test]
+    fn beams_on_the_gpu_show_the_colour_their_twin_does() {
+        let Some(gpu) = gpu() else { return };
+        let v = view(ARLANDA, 17.0, 60.0, 0.0);
+        let size = [320.0, 160.0];
+        let scene = SceneInput::new(v, size, 1.0, Basemap::Dark);
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        let init = renderer.init(&gpu);
+        let light = |colour: [u8; 3]| Instance::new([0.0; 3], colour, 3.0, 1.0).pixels(4.0, 8.0);
+        let (green, red, white) = ([0, 255, 0], [255, 0, 0], [255, 255, 255]);
+        let lights = [
+            (-40.0, light(green).split(red, [0.0, -1.0], 0.0)),
+            (-20.0, light(green).split(red, [0.0, 1.0], 0.0)),
+            (0.0, light(white).papi(red, [0.0, -1.0], 0.2)),
+            (20.0, light(white).papi(red, [0.0, -1.0], 2.0)),
+            (40.0, light(white).papi(red, [0.0, 1.0], 0.2)),
+        ];
+        let places: Vec<([f64; 3], Instance)> = lights
+            .iter()
+            .map(|(east, i)| {
+                let [lon, lat] = offset(ARLANDA, *east, 0.0);
+                ([lon, lat, 0.0], *i)
+            })
+            .collect();
+        renderer.add_layer(Box::new(Lights::new(&init, ARLANDA, places.clone(), Some(plain(0.0)))));
+        let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+        image.save_png(&shots_dir().join("b3-glow-beams.png")).expect("png");
+        let vp = &renderer.view().viewport;
+        let at = |i: usize| {
+            let [x, y, _] = vp.world_to_pixels(vp.project_position(places[i].0));
+            image.pixel(x as u32, y as u32)
+        };
+        let background = image.pixel(2, 2);
+        let (a, b, c, d, e) = (at(0), at(1), at(2), at(3), at(4));
+        eprintln!("{a:?} {b:?} {c:?} {d:?} {e:?} on {background:?}");
+        assert!(a[1] > 200 && a[0] < 100, "towards the camera: green {a:?}");
+        assert!(b[0] > 200 && b[1] < 100, "away: red {b:?}");
+        assert!(c[..3].iter().all(|&x| x > 200), "above its angle: white {c:?}");
+        assert!(d[0] > 200 && d[1] < 100, "below its angle: red {d:?}");
+        assert_eq!(e, background, "from behind: nothing");
     }
 }

@@ -597,6 +597,12 @@ impl MapRenderer {
         self.layers.push(layer);
     }
 
+    /// Leaves out the layer named `name` (tests: a picture with and without it).
+    #[cfg(test)]
+    pub(crate) fn remove_layer(&mut self, name: &str) {
+        self.layers.retain(|l| l.name() != name);
+    }
+
     /// The layers' names in draw order.
     pub fn layer_names(&self) -> Vec<&'static str> {
         self.layers.iter().map(|l| l.name()).collect()

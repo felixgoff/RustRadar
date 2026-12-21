@@ -1,8 +1,9 @@
-//! The realistic map's painted airports (`map::layers::airport_paint`): from zoom
-//! [`MIN_ZOOM`] on the realistic basemap, the airports nearest the view hand over their runways
-//! (OurAirports', asked for as the selected flight's route asks for them) and, for the nearest
-//! [`TAXI_AIRPORTS`], their OSM taxi lines (wanted from the taxiway state, which also hands them to
-//! the motion model). The input keeps its `Arc`s while what it is made from is the same, so the
+//! The realistic map's painted and lit airports (`map::layers::airport_paint`,
+//! `map::layers::airfield_lights`): from zoom [`LIGHTS_MIN_ZOOM`] on the realistic basemap, the
+//! airports nearest the view hand over their runways (OurAirports', asked for as the selected
+//! flight's route asks for them) and, for the nearest [`TAXI_AIRPORTS`], their OSM taxi lines
+//! (wanted from the taxiway state, which also hands them to the motion model, from the paint's
+//! [`MIN_ZOOM`] on; further out the lines it already has). The input keeps its `Arc`s while what it is made from is the same, so the
 //! map makes its paint again only when something arrived or the airports in view changed.
 
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use rustradar_core::geo::{Basemap, meters_per_pixel};
 use rustradar_core::model::{Airport, Runway, TaxiLine};
 use rustradar_map::SceneInput;
+use rustradar_map::layers::airfield_lights::MIN_ZOOM as LIGHTS_MIN_ZOOM;
 use rustradar_map::layers::airport_paint::{Input, MIN_ZOOM};
 
 use crate::state::AppState;
@@ -51,11 +53,19 @@ pub fn airports_near(airports: &[Arc<Airport>], centre: [f64; 2], radius_m: f64,
     near.into_iter().take(n).map(|(_, a)| a).collect()
 }
 
+/// Whether at `zoom` on `basemap` the airports in view hand over their runways (to be lit, and
+/// painted from the paint's zoom), and whether their taxi lines are asked for.
+pub fn wanted(basemap: Basemap, zoom: f64) -> (bool, bool) {
+    let realistic = basemap == Basemap::Realistic;
+    (realistic && zoom >= LIGHTS_MIN_ZOOM.min(MIN_ZOOM), realistic && zoom >= MIN_ZOOM)
+}
+
 impl Airfields {
     /// Fills `scene.airport_paint` from `state`.
     pub fn build(&mut self, state: &mut AppState, scene: &mut SceneInput) {
         let view = scene.view;
-        if scene.basemap != Basemap::Realistic || view.zoom < MIN_ZOOM {
+        let (runways, taxi) = wanted(scene.basemap, view.zoom);
+        if !runways {
             scene.airport_paint = Input::default();
             return;
         }
@@ -70,7 +80,7 @@ impl Airfields {
         for (i, airport) in near.iter().enumerate() {
             let code = airport.icao.trim().to_uppercase();
             let (ptr, len) = flight.field_runways(airport, now).map_or((0, 0), |r| (r.as_ptr() as usize, r.len()));
-            if i < TAXI_AIRPORTS {
+            if i < TAXI_AIRPORTS && taxi {
                 taxiways.want(airport, now);
             }
             let lines = taxiways.lines(&code).map_or(0, |l| Arc::as_ptr(l) as usize);
@@ -97,6 +107,17 @@ mod tests {
 
     fn airport(icao: &str, lat: f64, lon: f64) -> Arc<Airport> {
         Arc::new(Airport { icao: icao.into(), lat, lon, ..Airport::default() })
+    }
+
+    /// The runways from the lights' zoom on (further out than the paint's), the taxi lines asked
+    /// for from the paint's; on the realistic map only.
+    #[test]
+    fn runways_from_the_lights_zoom_and_taxi_lines_from_the_paints() {
+        assert_eq!(wanted(Basemap::Realistic, 10.9), (false, false));
+        assert_eq!(wanted(Basemap::Realistic, 11.5), (true, false));
+        assert_eq!(wanted(Basemap::Realistic, 12.0), (true, true));
+        assert_eq!(wanted(Basemap::Dark, 15.0), (false, false));
+        const { assert!(LIGHTS_MIN_ZOOM < MIN_ZOOM) };
     }
 
     #[test]
@@ -133,7 +154,7 @@ mod fixture_tests {
         let reference = ReferenceData { fetched_at: 1, airlines: Vec::new(), airports: vec![essa] };
         std::fs::write(dir.join(crate::state::aircraft::FIXTURE_REFERENCE), serde_json::to_vec(&reference).unwrap()).unwrap();
         let end = |ident: &str, lat: f64, lon: f64| RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft: 0.0 };
-        let runway = Runway { length_ft: Some(10830.0), width_ft: Some(148.0), surface: "ASP".into(), ends: [end("01L", 59.6373, 17.9132), end("19R", 59.6664, 17.9238)] };
+        let runway = Runway { length_ft: Some(10830.0), width_ft: Some(148.0), surface: "ASP".into(), ends: [end("01L", 59.6373, 17.9132), end("19R", 59.6664, 17.9238)], lighted: None };
         let runways = std::collections::HashMap::from([("ESSA".to_string(), vec![runway.clone()])]);
         std::fs::write(dir.join(crate::state::flight::FIXTURE_RUNWAYS), serde_json::to_vec(&runways).unwrap()).unwrap();
 

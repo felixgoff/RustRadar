@@ -5,7 +5,7 @@
 //! cargo run -p rustradar --release --example perf -- frame [--aircraft N] [--view LAT,LON,ZOOM[,PITCH[,BEARING]]]
 //!                                                            [--size WxH] [--frames N] [--drawn N] [--warmup N] [--labels] [--pan] [--trace]
 //!                                                            [--basemap B] [--no-map-labels] [--no-night] [--draw-settle]
-//!                                                            [--now MS] [--tiles DIR]
+//!                                                            [--now MS] [--tiles DIR] [--airfields DIR]
 //! cargo run -p rustradar --release --example perf -- fixture DIR [--aircraft N] [--view …] [--size WxH]
 //! ```
 //!
@@ -23,7 +23,10 @@
 //!   builders alone (`SceneBuilder::build`) and of the map's CPU side alone (`MapRenderer::update`
 //!   and `prepare`). `--pan` moves the camera every frame (nothing laid out for the last frame is
 //!   kept), `--labels` turns the aircraft labels on. `--now` sets the clock (Unix ms; default
-//!   2026-06-21 10:00 UTC), `--tiles` a tile folder other than the committed set.
+//!   2026-06-21 10:00 UTC), `--tiles` a tile folder other than the committed set, `--airfields` a
+//!   folder whose airports, runways and taxi lines (`reference_data.json`, `runways.json`,
+//!   `taxiways/`, as a `--fixture` folder holds them) the feed hands over (the realistic map's
+//!   painted and lit airports).
 //!
 //! - `fixture`: a `--fixture` folder for the app's `--screenshot` with `N` synthetic aircraft over
 //!   the view (as `frame` makes them) and the committed tiles linked in as `tiles`.
@@ -317,6 +320,15 @@ fn frame(args: &[String]) -> Result<(), Error> {
     let bounds = visible_bounds(&view, css);
     let start_ms: f64 = arg(args, "--now").unwrap_or(NOW_MS);
     let dir = fixture_dir(&snapshot(count, bounds, start_ms))?;
+    if let Some(airfields) = args.iter().position(|a| a == "--airfields").and_then(|i| args.get(i + 1)) {
+        for name in ["reference_data.json", "runways.json", "taxiways"] {
+            let from = PathBuf::from(airfields).join(name);
+            #[cfg(unix)]
+            if from.exists() {
+                std::os::unix::fs::symlink(std::fs::canonicalize(&from)?, dir.join(name))?;
+            }
+        }
+    }
     let startup = Startup { basemap: Some(basemap), fixture: Some(dir.clone()), demo: false };
     let mut state = AppState::new(startup, None, None, None, view, css);
     state.persisted.settings.aircraft_labels = labels;

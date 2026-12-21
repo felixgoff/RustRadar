@@ -28,6 +28,13 @@
 //   a coloured light keeps its colour.
 // - Light: the instance's colour × intensity × the style's gain (by night, `Params::gain`) × how
 //   much gets through the air (`twin::clear`) × its flash (`twin::flash`).
+// - Beam (`twin::seen`): a light may show another colour (`alt`) from some ways. Its `beam` is a
+//   direction along the ground (east, north), a number and a mode: 0 the same all round; 1 split,
+//   `colour` towards the direction and `alt` away from it, changing over where the cosine of the
+//   angle between the direction and the way to the camera crosses the number (a runway's edge
+//   lights white one way and yellow the other, a threshold green to the approach and red to the
+//   runway); 2 a PAPI box, seen from in front only, `colour` (white) where the camera is higher
+//   over it than the number (the tangent of its angle) and `alt` (red) below.
 
 // `pipelines::glow::Params`
 struct Params {
@@ -61,6 +68,11 @@ struct Light {
     @location(4) flash: vec4<f32>,
     // the glow's radius on the screen at least and at most, CSS pixels
     @location(5) pixels: vec2<f32>,
+    // the colour seen from other ways (sRGB bytes; `beam`)
+    @location(6) alt: vec4<f32>,
+    // a direction along the ground (east, north), a number and a mode (0 all round, 1 split, 2 a
+    // PAPI box)
+    @location(7) beam: vec4<f32>,
 }
 
 struct Vary {
@@ -88,6 +100,12 @@ const SIGMA_MIN: vec3<f32> = vec3<f32>(0.7, 1.2, 2.5);
 const WEIGHTS: vec3<f32> = vec3<f32>(1.0, 0.35, 0.1);
 const FAR_FADE_FLOOR: f32 = 0.6;
 const PULL_SIZES: f32 = 2.0;
+// `glow::BEAM_SPLIT_BLEND`: over how much of the cosine a split light changes colour, either side
+// of its number; `glow::PAPI_BLEND`: over how much of the tangent a PAPI box goes from red to
+// white; `glow::PAPI_SIDE`: the cosine from in front at which a PAPI box is out and fully in
+const BEAM_SPLIT_BLEND: f32 = 0.12;
+const PAPI_BLEND: f32 = 0.0012;
+const PAPI_SIDE: vec2<f32> = vec2<f32>(-0.2, 0.15);
 
 // How much of the light gets through `d` metres of air: `rl_clear`'s, its square root (a bright
 // point of light outlasts the haze that greys a wall).
@@ -116,6 +134,25 @@ fn far_fade(natural: f32, least: f32) -> f32 {
     return clamp(FAR_FADE_FLOOR + (1.0 - FAR_FADE_FLOOR) * natural / max(least, 1e-3), FAR_FADE_FLOOR, 1.0);
 }
 
+// The light's colour seen from `to_camera` (a unit vector), with its beam along the ground `dir`
+// (a unit vector) and `up` (`twin::seen`): its colour and how much of it shows.
+fn seen(light: Light, to_camera: vec3<f32>, dir: vec3<f32>, up: vec3<f32>) -> vec4<f32> {
+    let mode = light.beam.w;
+    if (mode < 0.5) {
+        return vec4<f32>(light.colour.rgb, 1.0);
+    }
+    let c = dot(to_camera, dir);
+    if (mode < 1.5) {
+        let t = smoothstep(light.beam.z - BEAM_SPLIT_BLEND, light.beam.z + BEAM_SPLIT_BLEND, c);
+        return vec4<f32>(mix(light.alt.rgb, light.colour.rgb, t), 1.0);
+    }
+    let rise = dot(to_camera, up);
+    let level = max(length(to_camera - up * rise), 1e-4);
+    let white = smoothstep(light.beam.z - PAPI_BLEND, light.beam.z + PAPI_BLEND, rise / level);
+    let front = smoothstep(PAPI_SIDE.x, PAPI_SIDE.y, c / level);
+    return vec4<f32>(mix(light.alt.rgb, light.colour.rgb, white), front);
+}
+
 // −½/σ² of the core, the halo and the skirt of a quad `radius` pixels round, and their weighted
 // sum at its edge (`twin::falloff`).
 fn shape(radius: f32) -> vec4<f32> {
@@ -137,7 +174,11 @@ fn vs(@builtin(vertex_index) index: u32, light: Light) -> Vary {
     let pixels_a_metre = globals.pixels_per_unit * units_per_metre * focal_w / w;
     let natural = light.size * pixels_a_metre;
     let radius = clamp(natural, light.pixels.x, light.pixels.y);
-    let strength = light.intensity * params.gain * clear(d) * flash(light.flash) * far_fade(natural, light.pixels.x);
+    // the colour this way (east, north and up here in the render frame)
+    let basis = local_basis(light.position.xy);
+    let beam = normalize(basis[0] * light.beam.x + basis[1] * light.beam.y + vec3<f32>(1e-6, 0.0, 0.0));
+    let shown = seen(light, normalize(to_camera), beam, basis[2]);
+    let strength = light.intensity * params.gain * clear(d) * flash(light.flash) * far_fade(natural, light.pixels.x) * shown.w;
     // nothing to draw: a quad of no size off the screen
     if (strength <= 0.0 || p.clip.w <= 0.0) {
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -160,7 +201,7 @@ fn vs(@builtin(vertex_index) index: u32, light: Light) -> Vary {
     let z = select(p.clip.z / w, pulled.z / pulled.w, corner.y > 0.0);
     out.position = vec4<f32>(ndc * w, z * w, w);
     out.at = corner * radius;
-    out.light = light.colour.rgb * strength;
+    out.light = shown.rgb * strength;
     out.radius = radius;
     out.shape = shape(radius);
     return out;

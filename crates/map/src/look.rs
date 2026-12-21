@@ -8,7 +8,7 @@
 //!   runs in the layers' `prepare`, not in the scene refresh, so the light keeps up with the camera
 //!   between refreshes as today's `onBeforeRender` does. What it is made from is the scene's
 //!   [`crate::layers::sky::Input`] (the chosen or live weather and the *daylight* setting).
-//! - **The uniform** ([`RLight`]): doc 04 §4.1's `rlightUniforms` block, 192 bytes, `lib/rlight.wgsl`'s
+//! - **The uniform** ([`RLight`]): doc 04 §4.1's `rlightUniforms` block and the rooms lit at night, 208 bytes, `lib/rlight.wgsl`'s
 //!   `RLight`, made by [`RLight::new`] from the look and the frame's view (`rlightProps`,
 //!   `realistic.ts:493-554`); [`LightUniform`] holds it on the GPU as bind group 2 of every realistic
 //!   pipeline ([`RLIGHT_GROUP`]) and writes it each frame ([`LightUniform::prepare`]).
@@ -42,6 +42,7 @@ use rustradar_core::sun::{local_sun, sun_direction};
 use rustradar_core::weather::{Conditions, PRESETS, mix_conditions};
 use rustradar_scene::camera::{ViewState, Viewport, lng_lat_to_world};
 pub use rustradar_scene::look::{Look, display_rgb, from_local, look_for, scene_sun};
+use rustradar_scene::night_windows::{rooms_lit, solar_hour};
 
 use crate::frame::{RENDER_FRAME_MAX_LATITUDE, ViewFrame};
 use crate::layers::{PrepareCx, sky};
@@ -100,11 +101,14 @@ pub fn sun_at(daylight: bool, now_ms: f64, view: &ViewState) -> [f64; 3] {
 }
 
 /// The light of a frame (`updateLook`'s `setLook`, G:3654-3658): `input`'s weather and daylight,
-/// the camera `view` on a canvas of `size` CSS pixels, the local clock `now_ms`.
+/// the camera `view` on a canvas of `size` CSS pixels, the local clock `now_ms`; the rooms lit at
+/// night by the view centre's own hour (its mean solar time).
 pub fn frame_look(input: &sky::Input, view: &ViewState, size: [f64; 2], now_ms: f64) -> Look {
     let sun = sun_at(input.daylight, now_ms, view);
     let weather = weather_here(input.weather, camera_altitude(view, size[1]));
-    look_for(&weather, sun, camera_metres(view, size[1]))
+    let mut look = look_for(&weather, sun, camera_metres(view, size[1]));
+    look.rooms_lit = rooms_lit(solar_hour(now_ms, view.longitude));
+    look
 }
 
 /// `((v % p) + p) % p`.
@@ -160,6 +164,9 @@ pub struct RLight {
     pub twilight: f32,
     pub eye: [f32; 3],
     pub pad1: f32,
+    /// The share of rooms lit by kind of building (`Look::rooms_lit`: homes, offices, shops,
+    /// halls), for `building.wgsl`'s windows at night (the port's own, after doc 04's block).
+    pub rooms: [f32; 4],
 }
 
 fn f3(v: [f64; 3]) -> [f32; 3] {
@@ -215,6 +222,7 @@ impl RLight {
             twilight: look.twilight as f32,
             eye: [0.0; 3],
             pad1: 0.0,
+            rooms: look.rooms_lit.map(|r| r as f32),
         }
     }
 }
@@ -448,15 +456,16 @@ mod tests {
     }
 
     /// doc 04 §4.1: the block's members at their std140 offsets (`globe` 160, `cover` 164, `eye`
-    /// 176, 192 bytes), the Rust struct's the same; the port's `twilight` in the block's spare slot
-    /// at 172, so the size and every other offset stay doc 04's.
+    /// 176), the Rust struct's the same; the port's `twilight` in the block's spare slot at 172, so
+    /// every offset of doc 04's stays; after its 192 bytes the port's own `rooms` (the rooms lit
+    /// at night by kind of building, the lit-windows rework), 208 bytes in all.
     #[test]
     fn the_uniform_is_the_block_of_doc_04() {
         let (size, members) = wgsl_members(shaders::RLIGHT, "RLight");
-        assert_eq!(size, 192);
-        assert_eq!(size_of::<RLight>(), 192);
+        assert_eq!(size, 208);
+        assert_eq!(size_of::<RLight>(), 208);
         let offset = |name: &str| members.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
-        assert_eq!((offset("globe"), offset("cover"), offset("twilight"), offset("eye")), (160, 164, 172, 176));
+        assert_eq!((offset("globe"), offset("cover"), offset("twilight"), offset("eye"), offset("rooms")), (160, 164, 172, 176, 192));
         macro_rules! same {
             ($($f:ident),*) => {
                 let rust = vec![$((stringify!($f).to_string(), std::mem::offset_of!(RLight, $f) as u32)),*];
@@ -465,7 +474,7 @@ mod tests {
         }
         same!(sun_dir, sun_up, sun_color, ambient, sky_zenith, exposure, sky_horizon, haze_density, haze_color, wet,
             ground_color, snow, sun_globe, haze_start, origin, period, period_metres, cloud_origin, cloud_period,
-            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, eye);
+            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, eye, rooms);
     }
 
     /// The weather gives way to a fine day between 3 and 10 km up (G:3656), and `None` (no sky yet,
@@ -495,7 +504,7 @@ mod tests {
 
     /// With *daylight* off the light comes from the fixed afternoon sun (`sceneSun`); on, from the
     /// real one over the view's centre at the local clock; the look is `lookFor` of the weather
-    /// there with the camera's distance.
+    /// there with the camera's distance, the rooms lit at night those of the view centre's hour.
     #[test]
     fn a_frame_is_lit_by_the_scene_sun_in_the_weather_there() {
         let v = view(59.33, 18.07, 15.5, 60.0);
@@ -504,8 +513,11 @@ mod tests {
         let look = frame_look(&off, &v, size, MIDSUMMER);
         let fixed = scene_sun(false, [0.0, 0.0, 1.0]);
         assert_eq!(look.sun_dir, fixed);
-        let expected = look_for(&weather_here(Some(PRESETS.cloudy), camera_altitude(&v, 900.0)), fixed, camera_metres(&v, 900.0));
+        let mut expected = look_for(&weather_here(Some(PRESETS.cloudy), camera_altitude(&v, 900.0)), fixed, camera_metres(&v, 900.0));
+        // (noon in Stockholm, by its sun: offices full, few homes lit)
+        expected.rooms_lit = rustradar_scene::night_windows::rooms_lit(rustradar_scene::night_windows::solar_hour(MIDSUMMER, 18.07));
         assert_eq!(look, expected);
+        assert!(look.rooms_lit[1] > 0.7 && look.rooms_lit[0] < 0.2, "{:?}", look.rooms_lit);
         // close in, under the clouds: the chosen weather's own grey sky
         assert_eq!(look.sun_color, [0.0; 3]);
         let on = sky::Input { shown: true, weather: None, daylight: true };

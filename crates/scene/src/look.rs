@@ -86,6 +86,10 @@ pub struct Look {
     /// 0 close in to 1 from far out over the globe, where each place has its own day: its sky's
     /// light only where the sun is up there, its towns' lights where it isn't.
     pub globe: f64,
+    /// The share of rooms lit by kind of building at the place's hour (homes, offices, shops,
+    /// halls: [`crate::night_windows::rooms_lit`]); [`look_for`] has no clock and gives the
+    /// evening's, the map's frame light the hour's.
+    pub rooms_lit: [f64; 4],
 }
 
 /// The sun's light above the air, as the shading's units go.
@@ -250,6 +254,7 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
         // dim scenes are taken brighter, through the evening more, but less again into the night
         exposure: EXPOSURE * adapt * (1.0 + 2.2 * (1.0 - day) * (1.0 - (1.0 - NIGHT_BRIGHTENING) * night)),
         globe,
+        rooms_lit: crate::night_windows::rooms_lit(crate::night_windows::EVENING_HOUR),
     }
 }
 

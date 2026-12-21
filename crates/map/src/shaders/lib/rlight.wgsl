@@ -44,8 +44,8 @@ const RL_NIGHT_TINT: vec3<f32> = vec3<f32>(0.5, 0.8, 1.6);
 // (`rl_irradiance` over `ambient`, about 1) is worth; at night it dims with the sky's own light
 const RL_SKY_LIGHT: f32 = 0.26;
 
-// `look::RLight`: doc 04 §4.1's block, member for member (192 bytes; `globe` at 160, `cover` at 164,
-// `haze_aerial` at 168, `twilight` at 172, `eye` at 176).
+// `look::RLight`: doc 04 §4.1's block, member for member (208 bytes; `globe` at 160, `cover` at 164,
+// `haze_aerial` at 168, `twilight` at 172, `eye` at 176, `rooms` at 192).
 struct RLight {
     sun_dir: vec3<f32>,
     sun_up: f32,
@@ -77,6 +77,9 @@ struct RLight {
     // the blue hour, 0 to 1 (`scene::look::Look::twilight`; in doc 04's block a spare slot)
     twilight: f32,
     eye: vec3<f32>,
+    // the share of rooms lit at the place's hour by kind of building: homes, offices, shops, halls
+    // (`scene::night_windows::rooms_lit`; `building.wgsl`'s windows at night)
+    rooms: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> rlight: RLight;

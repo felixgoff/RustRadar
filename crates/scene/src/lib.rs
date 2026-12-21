@@ -28,6 +28,7 @@ pub mod landcover;
 pub mod landcover_ground;
 pub mod lod;
 pub mod look;
+pub mod night_windows;
 pub mod overture;
 pub mod pick;
 pub mod radar;

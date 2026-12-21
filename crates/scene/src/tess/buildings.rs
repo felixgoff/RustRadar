@@ -71,6 +71,7 @@ use crate::clouds::CLOUD_HEIGHT_M;
 use crate::lod::{distance_tile_indices, tile_distance_m};
 use crate::geom::earcut::earcut;
 use crate::lod::Lod;
+use crate::night_windows::{self, WindowKind, window_kind};
 use crate::roofs::pitched;
 use crate::streets_gl::{Facade, Properties, RoofMaterial, SglBuilding, sgl_building};
 use crate::tiles::{TileIndex, osm_tile_to_lng_lat};
@@ -1025,14 +1026,23 @@ pub const STYLE_WALL: u8 = 1;
 /// ... a wall with a window to each bay (`rb_bays > 0.5`).
 pub const STYLE_BAYS: u8 = 2;
 /// ... a wall of a building whose windows stay dark at night (the port's own, `building.wgsl`'s
-/// night): a big low box ([`dark_at_night`]).
+/// night): one of [`WindowKind::Dark`] ([`dark_at_night`]).
 pub const STYLE_DARK: u8 = 4;
 
-/// Whether a building with a footprint of `area_m2` and `height` metres is a big low box (a
-/// hangar, a shed, a warehouse, an airport terminal's long plain walls) whose walls carry no
-/// lit windows at night: the map data seldom says what a building is, but its shape does.
+/// Whether a building with a footprint of `area_m2` and `height` metres, of no mapped kind, is a
+/// big low box (a shed, a warehouse) whose walls carry no lit windows at night: the map data
+/// seldom says what a building is, but its shape does. (Until the lit-windows rework big halls
+/// 15 to 25 m high, an airport's terminals among them, were dark too; they now light their glazing:
+/// [`window_kind`].)
 pub fn dark_at_night(area_m2: f64, height: f64) -> bool {
-    (area_m2 > 2000.0 && height < 10.0) || (area_m2 > 6000.0 && height < 25.0)
+    window_kind(None, area_m2, height, 0.0) == WindowKind::Dark
+}
+
+/// A wall's third style byte ([`RealisticVertex::style`]): its building's [`WindowKind`] in the low
+/// bits, five bits of the building's `seed` over them (with its colour, the seed of its lit
+/// windows in `building.wgsl`).
+pub fn wall_windows(kind: WindowKind, seed: i32) -> u8 {
+    kind as u8 | (((style_hash(seed, 7) * 32.0) as u8 & 31) << night_windows::SEED_SHIFT)
 }
 
 /// The area of a ring (closed, tile units), square tile units.
@@ -1062,7 +1072,8 @@ pub struct RealisticVertex {
     /// The building's RGBA as [`building_style`] gives it (deck's `fillColors`): sRGB, alpha
     /// `255 − (façade + 5 · roof)` (a far tile's flat footprint is drawn in it as it is).
     pub tint: [u8; 4],
-    /// Façade, roof, [`ROOF_WORLD`] (or R6's kinds), and [`STYLE_WALL`] | [`STYLE_BAYS`].
+    /// Façade, roof, [`ROOF_WORLD`] (or R6's kinds; a wall's: [`wall_windows`]), and
+    /// [`STYLE_WALL`] | [`STYLE_BAYS`] | [`STYLE_DARK`].
     pub style: [u8; 4],
 }
 
@@ -1113,6 +1124,9 @@ pub struct RealisticBuilding<'a> {
     /// Its look's seed ([`style_seed`] of its outline as the tile gives it, before a far tile's
     /// is simplified).
     pub seed: i32,
+    /// What the map says it is (Streets GL's `buildingType`; none from OpenFreeMap): how its
+    /// windows are lit at night ([`window_kind`]).
+    pub building_type: Option<&'a str>,
 }
 
 /// Builds one realistic tile.
@@ -1148,7 +1162,9 @@ impl RealisticBuilder {
                 let levels = (height / STOREY_M as f32 + 0.5).floor().max(1.0);
                 // (the outline less its holes)
                 let area = b.rings.iter().enumerate().map(|(i, r)| if i == 0 { footprint_area(r) } else { -footprint_area(r) }).sum::<f64>() * self.metres_per_unit * self.metres_per_unit;
-                let dark = if dark_at_night(area, f64::from(height)) { STYLE_DARK } else { 0 };
+                let kind = window_kind(b.building_type, area, f64::from(height), style_hash(b.seed, 8));
+                let dark = if kind == WindowKind::Dark { STYLE_DARK } else { 0 };
+                let windows = wall_windows(kind, b.seed);
                 for ring in b.rings {
                     for edge in ring.windows(2) {
                         let ([u0, v0], [u1, v1]) = (edge[0], edge[1]);
@@ -1161,7 +1177,7 @@ impl RealisticBuilder {
                         let bays = (length / BAY_M as f32 + 0.5).floor();
                         let across = if bays > 0.5 { bays } else { length / BAY_M as f32 };
                         let normal = [dv, du, 0.0];
-                        let style = [facade, roof, ROOF_WORLD, STYLE_WALL | if bays > 0.5 { STYLE_BAYS } else { 0 } | dark];
+                        let style = [facade, roof, windows, STYLE_WALL | if bays > 0.5 { STYLE_BAYS } else { 0 } | dark];
                         let base = out.vertices.len() as u32;
                         // deck's side of a counter-clockwise ring (`RING_WINDING_ORDER_CW` 0) runs
                         // from the edge's end back to its start (`pos` is the next vertex), so its
@@ -1244,6 +1260,7 @@ pub fn tessellate_realistic_with(
                 adjust(index, &mut p);
                 let sgl = sgl_building(&p);
                 let height = realistic_height(&p, &sgl);
+                let building_type = p.get("buildingType").and_then(serde_json::Value::as_str);
                 for (rings, &seed) in polygons.iter().zip(&seeds) {
                     b.building(&RealisticBuilding {
                         rings,
@@ -1253,6 +1270,7 @@ pub fn tessellate_realistic_with(
                         colour: sgl.colour.as_deref(),
                         look: sgl_look(&sgl),
                         seed,
+                        building_type,
                     });
                 }
             } else {
@@ -1270,6 +1288,7 @@ pub fn tessellate_realistic_with(
                         colour,
                         seed,
                         look: BuildingLook::default(),
+                        building_type: None,
                     });
                 }
             }
@@ -1825,16 +1844,24 @@ mod tests {
     /// façade and roof.
     #[test]
     fn big_low_boxes_are_dark_at_night() {
-        // a town house, a block of flats, a tower: lit windows; a shed, a hangar, a terminal: none
+        // a town house, a block of flats, a tower: lit windows; a shed, a warehouse: none. (Since
+        // the lit-windows rework a terminal's or a hangar's big hall 15 to 45 m high is no longer
+        // dark: it lights its glazing, `night_windows::WindowKind::Hall`.)
         assert!(!dark_at_night(150.0, 9.0) && !dark_at_night(1500.0, 22.0) && !dark_at_night(9000.0, 60.0));
-        assert!(dark_at_night(2500.0, 8.0) && dark_at_night(12_000.0, 12.0) && dark_at_night(40_000.0, 20.0));
-        // the plain tests' square (some 600 m a side) 20 m high is one, 30 m high is not
+        assert!(dark_at_night(2500.0, 8.0) && dark_at_night(12_000.0, 12.0) && !dark_at_night(40_000.0, 20.0));
+        // the plain tests' square (some 600 m a side) 12 m high is one, 20 m high a hall; each wall
+        // carries its kind and five bits of its building's seed
         let square: &[&[(i64, i64)]] = &[&SQUARE];
         let style = |h: f64| {
             let tile = mvt_tile("building", &[(&[("render_height", Value::Num(h))], square)]);
-            tessellate_realistic(Z14, &tile, CITY_CLOSE_ZOOM, &|| false).expect("not cancelled").vertices[0].style[3]
+            let v = tessellate_realistic(Z14, &tile, CITY_CLOSE_ZOOM, &|| false).expect("not cancelled").vertices[0];
+            (v.style[2] & night_windows::KIND_BITS, v.style[3])
         };
-        assert_eq!((style(20.0), style(30.0)), (STYLE_WALL | STYLE_BAYS | STYLE_DARK, STYLE_WALL | STYLE_BAYS));
+        assert_eq!(style(12.0), (WindowKind::Dark as u8, STYLE_WALL | STYLE_BAYS | STYLE_DARK));
+        assert_eq!(style(20.0), (WindowKind::Hall as u8, STYLE_WALL | STYLE_BAYS));
+        assert_eq!(WindowKind::from_code(wall_windows(WindowKind::Office, 12345)), WindowKind::Office);
+        let seeds: std::collections::HashSet<u8> = (0..200).map(|s| wall_windows(WindowKind::Residential, s) >> night_windows::SEED_SHIFT).collect();
+        assert!(seeds.len() > 25, "{}", seeds.len());
         assert_eq!(footprint_area(&[[0.0, 0.0], [2.0, 0.0], [2.0, 3.0], [0.0, 3.0], [0.0, 0.0]]), 6.0);
     }
 
@@ -1859,8 +1886,10 @@ mod tests {
             assert_eq!(wall.iter().map(|v| v.uv).collect::<Vec<_>>(), [[0.0, 0.0], [bays, 0.0], [bays, levels], [0.0, levels]]);
             assert_eq!(wall.iter().map(|v| v.position[2]).collect::<Vec<_>>(), [0.0, 0.0, 20.0, 20.0]);
             let code = 255 - tint[3];
-            // (a square some 600 m a side, 20 m high: a big low box, dark at night)
-            assert!(wall.iter().all(|v| v.tint == tint && v.style == [code % FACADES, code / FACADES, ROOF_WORLD, STYLE_WALL | STYLE_BAYS | STYLE_DARK]));
+            // (a square some 600 m a side, 20 m high: a big hall, its glazing lit at night)
+            let windows = wall[0].style[2];
+            assert_eq!(WindowKind::from_code(windows), WindowKind::Hall);
+            assert!(wall.iter().all(|v| v.tint == tint && v.style == [code % FACADES, code / FACADES, windows, STYLE_WALL | STYLE_BAYS]));
             // out of the square (its middle at 0.375, 0.375; v south)
             let mid = [(wall[0].position[0] + wall[1].position[0]) / 2.0, (wall[0].position[1] + wall[1].position[1]) / 2.0];
             let n = wall[0].normal;

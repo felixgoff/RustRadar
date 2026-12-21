@@ -45,23 +45,59 @@
 // `RealisticVertex::style`'s fourth byte
 const STYLE_WALL: u32 = 1u;
 const STYLE_BAYS: u32 = 2u;
-// ...a wall of a building with no lit windows at night (a big low box: a hangar, a shed, a
-// terminal's plain walls; `scene::tess::buildings::STYLE_DARK`)
+// ...a wall of a building with no lit windows at night (a shed, a warehouse, a big low box:
+// `scene::tess::buildings::STYLE_DARK`)
 const STYLE_DARK: u32 = 4u;
-// At night (the port's own): each building lights a share of its rooms (`NIGHT_LIT_SHARE`, by its
-// own hash) in blocks of `NIGHT_BLOCK` bays by storeys, most windows of a lit block lit
-// (`NIGHT_ON`) and a few of the others (`NIGHT_OFF`); far off, where the windows are too small
-// to tell apart, each window's light is its mean times `NIGHT_FAR`, then each block's, and where
-// the blocks are too small too, the building's
-const NIGHT_LIT_SHARE: vec2<f32> = vec2<f32>(0.15, 0.7);
-const NIGHT_BLOCK: vec2<f32> = vec2<f32>(3.0, 2.0);
-const NIGHT_ON: f32 = 0.88;
-const NIGHT_OFF: f32 = 0.1;
-const NIGHT_FAR: f32 = 0.3;
-// ...where each window shows on its own (from 3 px a bay), a pane in the middle of its bay (its
-// corners, in the bay's) as bright as `NIGHT_PANE` of a lit window close in
+// ...and, for a wall, its third: the building's kind of lit windows (`scene::night_windows::WindowKind`)
+// in its low bits, five bits of the building's seed over them
+const KIND_BITS: u32 = 7u;
+const SEED_SHIFT: u32 = 3u;
+const KIND_HALL: u32 = 3u;
+const KIND_DARK: u32 = 4u;
+// At night (the port's own; `scene::night_windows` is the CPU twin, bit for bit where it hashes, and
+// the map's tests hold these constants to it): each building lights its kind's share of rooms at the
+// place's hour (`rlight.rooms`) round its own (`BUILDING_SPREAD`), in suites of a few bays on a
+// storey, each lit as a whole or not (by kind `SUITE_ON` of a lit suite's windows, `SUITE_OFF` of
+// the building's share of a dark one's), each storey a little more or less lit (`FLOOR_SPREAD`);
+// each suite in its own light, warm (some amber) or cool white by kind; glazing (a hall's, its
+// storeys `HALL_STOREYS` of the wall's, or a glass tower's) `GLAZED_LIGHT` as bright; far off,
+// blocks of `2ⁿ` windows and storeys at least `BLOCK_PX` wide, each in the mean light of the suite
+// of the window at its middle, spread over it
+const BUILDING_SPREAD: vec4<f32> = vec4<f32>(1.2, 1.2, 1.2, 0.4);
+const MAX_SHARE: f32 = 0.97;
+const SUITE_ON: vec4<f32> = vec4<f32>(0.9, 0.9, 0.9, 1.0);
+const SUITE_OFF: vec4<f32> = vec4<f32>(0.15, 0.15, 0.15, 0.0);
+const FLOOR_SPREAD: f32 = 0.5;
+const SUITE_BAYS: vec2<f32> = vec2<f32>(2.0, 4.0);
+const HALL_SUITE_BAYS: vec2<f32> = vec2<f32>(4.0, 6.0);
+const HALL_STOREYS: f32 = 2.0;
+const WARM_SHARE: vec4<f32> = vec4<f32>(0.85, 0.4, 0.6, 0.75);
+const AMBER_SHARE: f32 = 0.4;
+const AMBER: vec3<f32> = vec3<f32>(1.0, 0.5, 0.2);
+const WARM_WHITE: vec3<f32> = vec3<f32>(1.0, 0.72, 0.42);
+const COOL_WHITE: vec3<f32> = vec3<f32>(0.75, 0.85, 1.0);
+const PANE_BRIGHT: vec2<f32> = vec2<f32>(0.7, 0.6);
+const PANE_AREA: f32 = 0.25;
+const GLAZED_AREA: f32 = 0.67;
+const GLAZED_LIGHT: f32 = 0.45;
+const BLOCK_PX: f32 = 2.5;
+const MAX_LEVEL: f32 = 5.0;
+const SALT_SHARE: u32 = 1u;
+const SALT_SUITE_BAYS: u32 = 2u;
+const SALT_FLOOR_SHIFT: u32 = 3u;
+const SALT_FLOOR: u32 = 4u;
+const SALT_SUITE: u32 = 5u;
+const SALT_PANE: u32 = 6u;
+const SALT_TINT: u32 = 7u;
+const SALT_BRIGHT: u32 = 8u;
+// ...a window in a wall: a pane in the middle of its bay (its corners, in the bay's; `PANE_AREA` of
+// it); a hall's or a glass tower's glazing: three panes to a bay between thin mullions, most of
+// each storey's height (`GLAZED_AREA`), brightest at the top, where a strip of ceiling lights shows
 const WINDOW_PANE: vec4<f32> = vec4<f32>(0.25, 0.3, 0.75, 0.8);
-const NIGHT_PANE: f32 = 0.6;
+const GLAZED_PANE: vec4<f32> = vec4<f32>(0.08, 0.1, 0.92, 0.9);
+const CEILING_STRIP: vec2<f32> = vec2<f32>(0.88, 0.05);
+// ...and how bright a lit window is (linear, before the exposure)
+const NIGHT_WINDOW: f32 = 0.45;
 // ...and its third, for a roof: the face's own coordinates, and its own mapped colour
 const ROOF_FACE: u32 = 1u;
 const ROOF_OWN_COLOUR: u32 = 2u;
@@ -222,8 +258,10 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
     let du = dpdx(uv);
     let dv = dpdy(uv);
     let cell_px = inverseSqrt(max(abs(du.x * dv.y - du.y * dv.x), 1e-12));
-    // windows from 10 px a bay, fading out under that, gone under 5 px: there the plain wall
-    let near = smoothstep(5.0, 10.0, cell_px);
+    // windows from 6 px a bay, fading out under that, gone under 3 px: there the plain wall (until
+    // the lit-windows rework from 10 and 5 px, so no wall at zoom 16 showed its windows, an airport
+    // terminal's among them; the texture's mipmaps even out windows a few pixels big)
+    let near = smoothstep(3.0, 6.0, cell_px);
     // the samples' gradients: the coordinates' own, the bias as a scale (`2^detail`)
     let bias = exp2(detail);
     let gx = vec2<f32>(du.x, -du.y) * bias;
@@ -259,40 +297,173 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
     }
     let roughness = mix(m.r, 0.18, rlight.wet * 0.5);
     var lit = rl_shade(rl, albedo, n, v, roughness, m.g, ao, rl_sun_visible(rl), 1.0);
-    // at night some of the windows are lit: by blocks of rooms, as many as the building's own
-    // share, in its own colour of light (some warm, a few white or cool); where they are too small
-    // to tell apart, their light evened out over the blocks, and over the building further off;
-    // none on the walls of a big low box (no windows to light)
-    if (rlight.night > 0.0 && wall && (b.style.w & STYLE_DARK) == 0u) {
-        let own = b.tint.rgb * 255.0;
-        let share = mix(NIGHT_LIT_SHARE.x, NIGHT_LIT_SHARE.y, rl_hash(own.rg + own.b * 0.37, 1021.0));
-        let warmth = rl_hash(own.gb + 17.0, 1021.0);
-        let light = select(select(vec3<f32>(0.8, 0.88, 1.0), vec3<f32>(1.0, 0.84, 0.62), warmth < 0.88), vec3<f32>(1.0, 0.62, 0.3), warmth < 0.6);
-        let block = floor(uv / NIGHT_BLOCK) + own.rg * 0.13;
-        let on = rl_hash(block, 1021.0) < share;
-        let pick = rl_hash(floor(uv) + b.tint.xy * 41.0, 1021.0);
-        let window_lit = select(step(1.0 - NIGHT_OFF, pick), step(1.0 - NIGHT_ON, pick), on);
+    // at night the lit windows (`night_light`); none on a dark building's walls, nor on the back
+    // of a wall (seen through a gap at a roof's edge), fading out as a wall turns edge on
+    let facing = dot(n_face, v);
+    if (rlight.night > 0.0 && wall && bays && facing > 0.0 && (b.style.w & STYLE_DARK) == 0u && (b.style.z & KIND_BITS) < KIND_DARK) {
         let glow = textureSampleGrad(building_glow, building_sampler, at, index, gx, gy).r;
-        let each = glow * window_lit * mix(light, vec3<f32>(1.0, 0.84, 0.62), step(0.93, pick) * 0.6);
-        let mean_glow = textureSampleLevel(building_glow, building_sampler, vec2<f32>(0.5, 0.5), index, 16.0).r;
-        // each window lit or not from 3 px a bay, the blocks' share from 1.5 px (a block spans about
-        // 2.5 bays' squares), the building's mean from 0.6 px
-        let blocks = smoothstep(0.6, 1.5, cell_px);
-        let windows = smoothstep(1.5, 3.0, cell_px);
-        let building_share = share * NIGHT_ON + (1.0 - share) * NIGHT_OFF;
-        // (the pane cut out of the bay antialiased over the pixel, its light as the bay's mean)
-        let f = fract(uv);
-        let reach = max(abs(du) + abs(dv), vec2<f32>(1e-4));
-        let edge = clamp(min(f - WINDOW_PANE.xy, WINDOW_PANE.zw - f) / reach + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
-        let pane = edge.x * edge.y / ((WINDOW_PANE.z - WINDOW_PANE.x) * (WINDOW_PANE.w - WINDOW_PANE.y));
-        let lit_share = mix(mix(building_share, select(NIGHT_OFF, NIGHT_ON, on), blocks), window_lit * pane, windows);
-        let far = mean_glow * lit_share * mix(NIGHT_FAR, NIGHT_PANE, windows) * light;
-        lit += mix(far, each, near) * rlight.night * 0.65;
+        lit += night_light(b, uv, du, dv, glow, facade > 3.5) * (NIGHT_WINDOW * rlight.night * smoothstep(0.0, 0.15, facing));
     }
     if ((clipped && outside_tile(b.tile)) || lod_dissolved(b.clip.xy)) {
         discard;
     }
     return vec4<f32>(rl_display(rl_aerial(rl, lit)), 1.0);
+}
+
+// `scene::night_windows::win_mix`: Chris Wellons' `lowbias32`
+fn win_mix(x0: u32) -> u32 {
+    var x = x0;
+    x = x ^ (x >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return x;
+}
+
+// `win_hash`: 0 to 1, 24 bits
+fn win_hash(a: u32, b: u32, c: u32) -> f32 {
+    return f32(win_mix(a ^ win_mix(b ^ win_mix(c))) >> 8u) / 16777216.0;
+}
+
+fn salted(salt: u32, storey: u32) -> u32 {
+    return (salt << 24u) | (storey & 0x00ffffffu);
+}
+
+// A wall's windows (`night_windows::Wall`): its building's kind, seed and share of rooms lit, the
+// share of its suites lit, their width, the wall's own seed, and how bright its lit windows are.
+struct NightWall {
+    kind: u32,
+    seed: u32,
+    own: u32,
+    share: f32,
+    suites: f32,
+    bays: f32,
+    on: f32,
+    off: f32,
+    strength: f32,
+}
+
+fn night_wall(b: BuildingOut, glass: bool) -> NightWall {
+    var w: NightWall;
+    w.kind = min(b.style.z & KIND_BITS, KIND_HALL);
+    let rgb = vec3<u32>(round(b.tint.rgb * 255.0));
+    w.seed = (rgb.r << 16u) | (rgb.g << 8u) | rgb.b | ((b.style.z >> SEED_SHIFT) << 24u);
+    // which way the wall faces, in fifths of a radian (`wall_of`)
+    let facing = u32(floor(atan2(b.normal.y, b.normal.x) * 5.0) + 16.0);
+    w.own = w.seed ^ (facing * 0x632be5abu);
+    let spread = BUILDING_SPREAD;
+    let rooms = rlight.rooms;
+    w.share = clamp(rooms[w.kind] * (1.0 + spread[w.kind] * (win_hash(w.seed, salted(SALT_SHARE, 0u), 0u) - 0.5)), 0.0, MAX_SHARE);
+    let on = SUITE_ON;
+    let off = SUITE_OFF;
+    w.on = on[w.kind];
+    w.off = off[w.kind] * w.share;
+    w.suites = clamp((w.share - w.off) / (w.on - w.off), 0.0, 1.0);
+    let suite = select(SUITE_BAYS, HALL_SUITE_BAYS, w.kind == KIND_HALL);
+    w.bays = suite.x + floor(win_hash(w.seed, salted(SALT_SUITE_BAYS, 0u), 0u) * suite.y);
+    w.strength = select(1.0, GLAZED_LIGHT, glass || w.kind == KIND_HALL);
+    return w;
+}
+
+// The suite the window `bay` along `storey` is in: its lit share of windows (`Wall::suite`) in its
+// light (`Wall::tint`), times the wall's strength.
+struct NightSuite {
+    lit: f32,
+    light: vec3<f32>,
+}
+
+fn night_suite(w: NightWall, bay: u32, storey: u32) -> NightSuite {
+    let shift = floor(win_hash(w.seed, salted(SALT_FLOOR_SHIFT, storey), 0u) * w.bays);
+    let suite = u32(floor((f32(bay) + shift) / w.bays));
+    let floor_bias = (win_hash(w.seed, salted(SALT_FLOOR, storey), 0u) - 0.5) * FLOOR_SPREAD;
+    let on = win_hash(w.own, salted(SALT_SUITE, storey), suite) < w.suites + floor_bias;
+    let t = win_hash(w.own, salted(SALT_TINT, storey), suite);
+    let shares = WARM_SHARE;
+    let warm = shares[w.kind];
+    var light = COOL_WHITE;
+    if (t < warm * AMBER_SHARE) {
+        light = AMBER;
+    } else if (t < warm) {
+        light = WARM_WHITE;
+    }
+    return NightSuite(select(w.off, w.on, on), light * w.strength);
+}
+
+// The light of the window `bay` along `storey` (`Wall::window`): 0 when dark, else its suite's
+// light times its own brightness.
+fn night_window(w: NightWall, bay: u32, storey: u32) -> vec3<f32> {
+    let suite = night_suite(w, bay, storey);
+    if (win_hash(w.own, salted(SALT_PANE, storey), bay) >= suite.lit) {
+        return vec3<f32>(0.0);
+    }
+    return suite.light * (PANE_BRIGHT.x + PANE_BRIGHT.y * win_hash(w.own, salted(SALT_BRIGHT, storey), bay));
+}
+
+// The block of level `level` (`2^level` windows and storeys) that the grid's point `g` is in: the
+// mean light of the suite of the window at its middle, spread over it (`Wall::block_light`).
+fn night_block(w: NightWall, level: f32, g: vec2<f32>, area: f32) -> vec3<f32> {
+    let size = exp2(level);
+    let middle = max(floor(g / size) * size + size * 0.5, vec2<f32>(0.0));
+    let suite = night_suite(w, u32(middle.x), u32(middle.y));
+    return suite.light * (suite.lit * area);
+}
+
+// The lit windows' light at a wall's point `uv` (bays, storeys; `du`, `dv` its derivatives across
+// the screen): each window from `BLOCK_PX` across its narrower side on the screen (so a wall seen
+// edge on counts as far off) a pane cut out of its bay, each side antialiased and evened out
+// where it is under a couple of pixels, giving way close in to the façade texture's window
+// (`texture_window`); a hall's or a glass tower's glazing in three panes a bay, a strip of ceiling
+// lights at the top; blocks of them under that, two levels blended. A hall's grid of windows has
+// storeys `HALL_STOREYS` of the wall's (`Wall::grid`).
+fn night_light(b: BuildingOut, uv: vec2<f32>, du: vec2<f32>, dv: vec2<f32>, texture_window: f32, glass: bool) -> vec3<f32> {
+    let w = night_wall(b, glass);
+    if (w.share <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let glazed = glass || w.kind == KIND_HALL;
+    let area = select(PANE_AREA, GLAZED_AREA, glazed);
+    let tall = select(1.0, HALL_STOREYS, w.kind == KIND_HALL);
+    let g = vec2<f32>(uv.x, uv.y / tall);
+    // how far the grid moves a pixel along each of its axes at most, and a window's pixels across
+    let reach = max(abs(du) + abs(dv), vec2<f32>(1e-6)) * vec2<f32>(1.0, 1.0 / tall);
+    let px = 1.0 / max(reach.x, reach.y);
+    let level = clamp(log2(BLOCK_PX / px), 0.0, MAX_LEVEL);
+    let low = floor(level);
+    let blend = level - low;
+    var near_light = vec3<f32>(0.0);
+    if (low < 0.5) {
+        // each window: its pane (in the grid; a glazed bay's three across it)
+        var f = fract(g);
+        var rect = WINDOW_PANE;
+        var span = reach;
+        if (glazed) {
+            f.x = fract(g.x * 3.0);
+            rect = GLAZED_PANE;
+            span.x = reach.x * 3.0;
+        }
+        let size = rect.zw - rect.xy;
+        let edge = clamp(min(f - rect.xy, rect.zw - f) / span + 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+        let cover = mix(size, edge, smoothstep(vec2<f32>(1.0), vec2<f32>(2.5), size / span));
+        var pane = cover.x * cover.y;
+        if (glazed) {
+            // brighter towards the ceiling, a strip of its lights at the top (evened out where it is
+            // under a couple of pixels high), the pane's mean kept
+            let y = clamp((f.y - rect.y) / (rect.w - rect.y), 0.0, 1.0);
+            let strip_px = CEILING_STRIP.y * 2.0 * (rect.w - rect.y) / span.y;
+            let strip = mix(CEILING_STRIP.y, 1.0 - smoothstep(0.0, CEILING_STRIP.y, abs(y - CEILING_STRIP.x)), smoothstep(1.0, 3.0, strip_px));
+            pane *= 1.0 + 0.5 * (y - 0.5) + 1.4 * (strip - CEILING_STRIP.y);
+        } else {
+            pane = mix(pane, texture_window, smoothstep(5.0, 10.0, px));
+        }
+        near_light = night_window(w, u32(max(g.x, 0.0)), u32(max(g.y, 0.0))) * pane;
+    } else {
+        near_light = night_block(w, low, g, area);
+    }
+    if (blend <= 0.0) {
+        return near_light;
+    }
+    return mix(near_light, night_block(w, min(low + 1.0, MAX_LEVEL), g, area), blend);
 }
 
 // The level-of-detail dissolve (`layers::buildings::LodFade`): a tile draws only the pixels whose

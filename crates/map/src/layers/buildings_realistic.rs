@@ -516,6 +516,39 @@ mod tests {
         }
     }
 
+    /// The night windows' constants are their CPU twin's (`scene::night_windows`), so the GPU
+    /// tests can hold the picture to it.
+    #[test]
+    fn the_night_windows_constants_are_the_twin_s() {
+        use crate::pipelines::fill::tests::wgsl_const;
+        use rustradar_scene::night_windows as nw;
+        let one = |name: &str| wgsl_const(SHADER, name);
+        assert_eq!(one("KIND_BITS"), [f64::from(nw::KIND_BITS)]);
+        assert_eq!(one("SEED_SHIFT"), [f64::from(nw::SEED_SHIFT)]);
+        assert_eq!(one("KIND_HALL"), [f64::from(nw::WindowKind::Hall as u8)]);
+        assert_eq!(one("KIND_DARK"), [f64::from(nw::WindowKind::Dark as u8)]);
+        assert_eq!(one("BUILDING_SPREAD"), nw::BUILDING_SPREAD);
+        assert_eq!(one("MAX_SHARE"), [nw::MAX_SHARE]);
+        assert_eq!(one("SUITE_ON"), nw::SUITE_ON);
+        assert_eq!(one("SUITE_OFF"), nw::SUITE_OFF);
+        assert_eq!(one("HALL_STOREYS"), [nw::HALL_STOREYS]);
+        assert_eq!(one("GLAZED_LIGHT"), [nw::GLAZED_LIGHT]);
+        assert_eq!(one("FLOOR_SPREAD"), [nw::FLOOR_SPREAD]);
+        assert_eq!(one("SUITE_BAYS"), nw::SUITE_BAYS);
+        assert_eq!(one("HALL_SUITE_BAYS"), nw::HALL_SUITE_BAYS);
+        assert_eq!(one("WARM_SHARE"), nw::WARM_SHARE);
+        assert_eq!(one("AMBER_SHARE"), [nw::AMBER_SHARE]);
+        assert_eq!(one("AMBER"), nw::AMBER);
+        assert_eq!(one("WARM_WHITE"), nw::WARM_WHITE);
+        assert_eq!(one("COOL_WHITE"), nw::COOL_WHITE);
+        assert_eq!(one("PANE_BRIGHT"), nw::PANE_BRIGHT);
+        assert_eq!(one("PANE_AREA"), [nw::PANE_AREA]);
+        assert_eq!(one("GLAZED_AREA"), [nw::GLAZED_AREA]);
+        assert_eq!(one("BLOCK_PX"), [nw::BLOCK_PX]);
+        assert_eq!(one("MAX_LEVEL"), [nw::MAX_LEVEL]);
+        // (the hash's salts and multipliers are pinned by the GPU read-back test of the windows)
+    }
+
     /// The buildings of the realistic map ask for Streets GL's tiles (G:2694) only on the realistic
     /// basemap, on the flat map, with the setting on: at V5 every one the distance LOD picks (all
     /// zoom 16, none coarser); on the dark map, with the setting off or on the globe, none.
@@ -548,8 +581,8 @@ mod tests {
 
     /// V5 from the fixtures by day and at night, beside the same shots without the buildings (the
     /// pixels that change are the buildings'): they stand over much of the view; at night their
-    /// walls carry their windows' light evened out (a pixel spans 1.7 m: a bay is too small to
-    /// tell its windows apart), warm and brighter than the ground beside them. (Since the night
+    /// walls carry their windows' light (a pixel spans 1.7 m: blocks of windows, each lit as a
+    /// suite of them is), warmer and brighter than the ground beside them, the lights mostly warm. (Since the night
     /// batch's dark night the roofs are as dark as the ground: the lit walls are the brightest
     /// quarter of the buildings' pixels, not all of them.)
     #[test]
@@ -603,18 +636,31 @@ mod tests {
         let brightest = &building[..building.len() / 4];
         let lit_walls = brightest.iter().map(|p| p.0).sum::<f64>() / brightest.len() as f64;
         let lit_warmth = brightest.iter().map(|p| p.1).sum::<f64>() / brightest.len() as f64;
-        eprintln!("the brightest quarter: luma {lit_walls:.1} (r − b {lit_warmth:.1})");
+        // the lights themselves: the buildings' pixels well over the ground, warm and cool
+        let lights: Vec<&(f64, f64)> = building.iter().filter(|p| p.0 > open + 60.0).collect();
+        let warm_lights = lights.iter().filter(|p| p.1 > 10.0).count();
+        let cool_lights = lights.iter().filter(|p| p.1 < -10.0).count();
+        eprintln!(
+            "the brightest quarter: luma {lit_walls:.1} (r − b {lit_warmth:.1}); {} px of lights, {warm_lights} warm, {cool_lights} cool",
+            lights.len()
+        );
         assert!(covered * 3 > pixels, "{covered} of {pixels}");
         // Deliberately looser means than when every wall glowed one flat beige: now each building
-        // lights 15 to 70 % of its windows, some in cool white, and big low boxes stay dark, while
-        // the paved streets between them take the town's light. The brightest quarter stays strict.
+        // lights its kind's share of rooms at the hour (at 23:00 few offices, a third of the homes),
+        // in suites of warm or cool light, and big low boxes stay dark, while the paved streets
+        // between them take the town's light. (Since the lit-windows rework the brightest quarter
+        // is no longer all warm, offices and halls being lit in cool white: the lights are mostly
+        // warm, some cool.)
         assert!(warmth > cold + 5.0, "warm: {warmth} against the ground's {cold}");
-        assert!(lit_warmth > 10.0 && lit_warmth > cold + 15.0, "warm: {lit_warmth} against the ground's {cold}");
+        assert!(lit_warmth > cold + 15.0, "warm: {lit_warmth} against the ground's {cold}");
+        assert!(lights.len() > 5000, "{} px of lights", lights.len());
+        assert!(warm_lights > 2 * cool_lights && cool_lights * 20 > lights.len(), "{warm_lights} warm and {cool_lights} cool of {}", lights.len());
         assert!(walls > under + 12.0 && walls > open + 12.0, "{walls} against {under} and {open}");
         assert!(lit_walls > under + 40.0 && lit_walls > open + 40.0, "{lit_walls} against {under} and {open}");
     }
 
-    /// One wall of a decoded tile: its ends (tile units), height, bays, storeys and façade.
+    /// One wall of a decoded tile: its ends (tile units), height, bays, storeys and façade, and
+    /// its building's colour and lit windows' byte (`tess::wall_windows`).
     #[derive(Debug, Clone, Copy)]
     struct Wall {
         tile: TileIndex,
@@ -625,6 +671,8 @@ mod tests {
         levels: f64,
         normal: [f64; 2],
         facade: u8,
+        tint: [u8; 3],
+        windows: u8,
     }
 
     impl Wall {
@@ -665,6 +713,8 @@ mod tests {
                     levels: f64::from(q[2].uv[1]),
                     normal: [f64::from(q[0].normal[0]), f64::from(q[0].normal[1])],
                     facade: q[0].style[0],
+                    tint: [q[0].tint[0], q[0].tint[1], q[0].tint[2]],
+                    windows: q[0].style[2],
                 });
             }
             i += 4;
@@ -712,10 +762,14 @@ mod tests {
     /// its top storey: by day, on each of them that faces the sun, the middle of each bay (its
     /// window: dark glass in the façade's texture) differs from the bay's edges (the wall) by much
     /// more than the wall varies (on a wall in the shade the two are close, as the texture has
-    /// them); at midwinter night about half of the windows are lit (`step(0.48, pick)`), warm and
-    /// well above the wall between them.
+    /// them). At midwinter night (23:00 there) the windows lit are the ones the CPU twin of the
+    /// windows (`scene::night_windows`) lights for that building's kind at that hour, in its light
+    /// (warm or cool), well above the wall between them. (Until the lit-windows rework this asked
+    /// for about half of the windows lit, warm, whatever the hour: each building's share now comes
+    /// from its kind and the hour, so the test holds the GPU to the model window by window.)
     #[test]
-    fn close_in_each_bay_has_a_window_and_at_night_half_of_them_are_lit() {
+    fn close_in_each_bay_has_a_window_and_at_night_the_twin_s_are_lit() {
+        use rustradar_scene::night_windows as nw;
         let Some(gpu) = gpu() else { return };
         let fixtures = Arc::new(DirTiles::fixtures());
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
@@ -747,31 +801,36 @@ mod tests {
         // towards the sun at noon, east and north, at the view's centre
         let to_sun = rustradar_core::sun::local_sun(rustradar_core::sun::sun_direction(MIDSUMMER), CLOSE.latitude, CLOSE.longitude);
         let sun = glam::DVec2::new(to_sun[0], to_sun[1]).normalize();
+        // the rooms lit there at that hour, as the frame's light has them
+        let rooms = nw::rooms_lit(nw::solar_hour(MIDWINTER_NIGHT, CLOSE.longitude));
         let (mut sunny, mut windowed) = (0, 0);
-        let (mut lit, mut bays, mut lit_luma, mut lit_warmth, mut wall_luma) = (0usize, 0usize, Vec::new(), Vec::new(), Vec::new());
+        let mut windows = Vec::new();
+        let mut dark_wall = Vec::new();
         for wall in walls.iter().take(6) {
             let mut differences = Vec::new();
             let mut spread = Vec::new();
+            let kind = nw::WindowKind::from_code(wall.windows);
+            let twin = nw::Wall::new(kind, nw::building_seed(wall.tint, wall.windows), nw::wall_of(wall.normal), rooms, false);
+            let [_, storey] = twin.grid(0.0, wall.levels - 0.5);
             for k in 0..wall.bays as u32 {
-                let k = f64::from(k);
-                let (Some(window), Some(edge)) = (sample(&day, wall, k, &WINDOW), sample(&day, wall, k, &EDGES)) else { continue };
+                let (Some(window), Some(edge)) = (sample(&day, wall, f64::from(k), &WINDOW), sample(&day, wall, f64::from(k), &EDGES)) else { continue };
                 differences.push(window[3] - edge[3]);
                 spread.push(edge[3]);
-                let (Some(window), Some(edge)) = (sample(&night, wall, k, &WINDOW), sample(&night, wall, k, &EDGES)) else { continue };
-                bays += 1;
-                wall_luma.push(edge[3]);
-                if window[3] > edge[3] + 30.0 {
-                    lit += 1;
-                    lit_luma.push(window[3]);
-                    lit_warmth.push(window[0] - window[2]);
+                let (Some(window), Some(edge)) = (sample(&night, wall, f64::from(k), &WINDOW), sample(&night, wall, f64::from(k), &EDGES)) else { continue };
+                if !twin.glazed {
+                    dark_wall.push(edge[3]);
                 }
+                windows.push((twin.window(k, storey.floor() as u32), window));
             }
             let n = differences.len() as f64;
             let mean = differences.iter().sum::<f64>() / n;
             let edge_mean = spread.iter().sum::<f64>() / n;
             let edge_sd = (spread.iter().map(|e| (e - edge_mean).powi(2)).sum::<f64>() / n).sqrt();
             let facing = glam::DVec2::from_array(wall.normal).normalize().dot(sun);
-            eprintln!("wall of façade {} ({} bays, {} storeys, {facing:.2} to the sun): window − wall {mean:.1} by day, the wall's own spread {edge_sd:.1}", wall.facade, wall.bays, wall.levels);
+            eprintln!(
+                "wall of façade {} ({} bays, {} storeys, {facing:.2} to the sun, {kind:?}, {:.2} lit): window − wall {mean:.1} by day, the wall's own spread {edge_sd:.1}",
+                wall.facade, wall.bays, wall.levels, twin.share
+            );
             if facing > 0.6 {
                 sunny += 1;
                 if mean.abs() > 12.0 && mean.abs() > 3.0 * edge_sd {
@@ -783,17 +842,31 @@ mod tests {
             v.sort_by(f64::total_cmp);
             v[v.len() / 2]
         };
-        let share = lit as f64 / bays as f64;
+        let wall_luma = median(&mut dark_wall);
+        // lit on the GPU: well above the wall between the windows
+        let (mut agree, mut lit, mut lit_luma, mut tinted) = (0usize, 0usize, Vec::new(), 0usize);
+        for (twin, gpu) in &windows {
+            let on = gpu[3] > wall_luma + 30.0;
+            let expected = *twin != [0.0; 3];
+            agree += usize::from(on == expected);
+            if on && expected {
+                lit += 1;
+                lit_luma.push(gpu[3]);
+                // warm light warm on the screen, cool cool
+                tinted += usize::from((twin[0] > twin[2]) == (gpu[0] > gpu[2] + 5.0));
+            }
+        }
+        let share = agree as f64 / windows.len() as f64;
         eprintln!(
-            "by day {windowed} of the {sunny} nearest walls in the sun show a window to each bay; at night {lit} of {bays} windows lit ({share:.2}), median luma {:.1} (r − b {:.1}) against the wall's {:.1}",
-            median(&mut lit_luma.clone()),
-            median(&mut lit_warmth.clone()),
-            median(&mut wall_luma.clone())
+            "by day {windowed} of the {sunny} nearest walls in the sun show a window to each bay; at night {agree} of {} windows as the twin has them ({share:.2}), {lit} lit ({tinted} in its light), median luma {:.1} against the wall's {wall_luma:.1}",
+            windows.len(),
+            median(&mut lit_luma.clone())
         );
         assert!(sunny >= 2 && windowed == sunny, "{windowed} of {sunny} walls in the sun with windows");
-        assert!((0.3..=0.75).contains(&share), "{lit} of {bays} lit");
-        assert!(median(&mut lit_luma) > median(&mut wall_luma) + 40.0);
-        assert!(median(&mut lit_warmth) > 20.0, "warm light");
+        assert!(windows.len() >= 20 && share >= 0.9, "{agree} of {} windows as the twin has them", windows.len());
+        assert!(lit >= 3 && lit < windows.len(), "{lit} of {} lit", windows.len());
+        assert!(tinted * 10 >= lit * 9, "{tinted} of {lit} in their light");
+        assert!(median(&mut lit_luma) > wall_luma + 40.0);
     }
 
     /// V4's place just onto the flat map (zoom 12.1): every building tile is a far one of zoom 13,

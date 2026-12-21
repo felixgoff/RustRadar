@@ -5,16 +5,17 @@
 //! ICAO Annex 14 Vol. I §5.3, simplified to what reads from above:
 //!
 //! - **Runway edge** lights every [`EDGE_SPACING_M`] (at most) just outside both edges, white, and
-//!   yellow over the last 600 m (a third of a short runway) towards the end a pilot rolls to; red
-//!   towards the approach before a displaced threshold.
+//!   yellow over the last 600 m (a third of a short runway) towards the end a pilot rolls to (seen
+//!   from above white: the yellow only looking along the runway from its far end); red towards the
+//!   approach before a displaced threshold.
 //! - **Threshold and end** bars across the runway at each end, a light every
 //!   [`BAR_SPACING_M`]: green towards the approach, red towards the runway (a displaced threshold:
-//!   green wing bars at the threshold, a red bar at the runway's end).
+//!   green wing bars at the threshold, a red bar at the runway's end), a glow every few lights.
 //! - **Centreline** lights (on Cat II/III runways: 44 m wide or more and 2400 m long) every 15 m:
 //!   white, alternating red and white from 900 m to
 //!   300 m before the end a pilot rolls towards, red over the last 300 m.
 //! - **Touchdown zone** barrettes, three white lights each side every 30 m over the first 900 m,
-//!   seen from the approach.
+//!   seen from the approach (a glow a barrette).
 //! - **Approach lights** ([`Approach`]) from the threshold out: in the Americas (FAA practice)
 //!   ALSF-2 on long precision runways (barrettes every 100 ft to 2400 ft, crossbars at 500 and
 //!   1000 ft, red side rows, sequenced flashers over the outer 1400 ft: "the rabbit"), MALSR on
@@ -22,20 +23,30 @@
 //!   flashers out to 2400 ft); elsewhere (ICAO) Calvert: centreline lights every 30 m to 900 m,
 //!   distance-coded by how many lights each has, five crossbars, and on Cat II runways barrettes
 //!   and red side barrettes over the inner 300 m. Short runways get the simple system (420 m, one
-//!   crossbar) or none, with runway end identifier strobes (REIL) instead. An approach system that
-//!   would run over another runway stops short of it, or is left out when most of it would.
+//!   crossbar) or none, with runway end identifier strobes (REIL) instead. A precision system (Cat
+//!   I or II) stands at one end of a runway only, the one landed on into the prevailing wind
+//!   ([`prevailing_wind_from`]); the other end gets the simple system (ICAO) or strobes (FAA). An
+//!   approach system that would run over another runway stops short of it, or is left out when
+//!   most of it would. A barrette, or a piece of a crossbar, is one glow ([`Light::count`]).
 //! - **PAPI**: four boxes left of the runway at the aiming point, white seen from above their
 //!   angle and red below (3.5°, 3.17°, 2.83°, 2.5° from the runway outwards: two white and two red
 //!   on a 3° path).
-//! - **Taxiways**: green centreline lights every 30 m (15 m on curves), alternating green and
-//!   yellow where they cross a runway's strip (lead-off and lead-on lights), none on the runway
-//!   itself; blue edge lights every 60 m (20 m on curves) either side of taxiways (not apron
-//!   taxilanes), left out where they would stand on another taxiway's or a runway's pavement;
-//!   runway guard lights, a pair of yellow lights flashing in turn, where a taxiway holds short of
-//!   a runway.
+//! - **Taxiways**, lit by one or the other: at airports with a Cat II/III runway green centreline
+//!   lights every 30 m (15 m on curves), alternating green and yellow where they cross a runway's
+//!   strip (lead-off and lead-on lights), none on the runway itself, and blue edge lights round
+//!   bends only; elsewhere blue edge lights every 60 m (20 m on curves) either side of taxiways
+//!   (not apron taxilanes) alone; edge lights left out where they would stand on another taxiway's
+//!   or a runway's pavement; runway guard lights, a pair of yellow lights flashing in turn across
+//!   the taxiway, where it holds short of a runway.
+//!
+//! No light of a runway's edges, ends or touchdown zone stands on another runway's pavement (where
+//! runways cross); centrelines run on. Rows of lights close together on the ground (centrelines,
+//! touchdown zones, taxiways, approach side rows) carry their spacing ([`Light::spacing_m`]) so
+//! the map fades them where they would run together on the screen.
 //!
 //! Which systems a runway has is not in the data the app has worldwide, so [`plan`] chooses them by
-//! its length and width; runways OurAirports marks unlit get none.
+//! its length and width, and [`build`] its precision end by the wind; runways OurAirports marks
+//! unlit get none, nor do helipads and runways under [`MIN_LIT_RUNWAY_M`].
 
 use std::collections::HashMap;
 
@@ -63,6 +74,12 @@ pub const CENTRE_RED_M: f64 = 300.0;
 pub const CENTRE_ALTERNATE_M: f64 = 900.0;
 /// Edge lights are yellow over this many metres before the end (or a third of the runway).
 pub const EDGE_CAUTION_M: f64 = 600.0;
+/// An edge light white one way and yellow the other shows white from above: yellow only seen
+/// along the runway from its far end, where the cosine of the angle from the runway is under minus
+/// this ([`Beam::Split`]'s boundary).
+pub const EDGE_WHITE_ABOVE: f64 = 0.75;
+/// A crossbar's lights are drawn as glows of at most this many lights each.
+pub const CROSSBAR_PIECE: usize = 5;
 /// PAPI: the inner box this far outside the runway's edge, the boxes this far apart, metres;
 /// their angles from the inner box out, degrees.
 pub const PAPI_EDGE_M: f64 = 15.0;
@@ -74,15 +91,20 @@ pub const TAXI_CENTRE_M: [f64; 2] = [30.0, 15.0];
 /// the pavement.
 pub const TAXI_EDGE_M: [f64; 2] = [60.0, 20.0];
 pub const TAXI_EDGE_OUTSIDE_M: f64 = 1.5;
+/// A taxiway belongs to the airport of a runway whose middle is within this many metres.
+pub const AIRPORT_REACH_M: f64 = 5000.0;
 /// A taxi line bends this sharply (a radius under this many metres) where its lights close up.
 pub const CURVE_RADIUS_M: f64 = 400.0;
 /// The sequenced flashers run from the outermost in twice a second.
 pub const RABBIT_PERIOD_S: f64 = 0.5;
-/// ...their flashes on a clock of this many steps a period (so a frame is drawn 24 times a second
-/// while they run, not at every flasher's edge)...
-pub const RABBIT_STEPS: u32 = 12;
+/// ...their flashes on a clock of this many steps a period (so a frame is drawn 32 times a second
+/// while they run and are seen, not at every flasher's edge), at least as many steps in the run as
+/// ALSF-2's 15 flashers (one at a time)...
+pub const RABBIT_STEPS: u32 = 16;
 /// ...and the run over this share of the period (the rest dark before the next).
-pub const RABBIT_SWEEP: f64 = 0.85;
+pub const RABBIT_SWEEP: f64 = 15.0 / 16.0;
+/// Runways shorter than this (metres), and helipads (idents starting with `H`), have no lights.
+pub const MIN_LIT_RUNWAY_M: f64 = 300.0;
 
 const FT: f64 = 0.3048;
 
@@ -168,6 +190,33 @@ pub struct Light {
     pub colour: [u8; 3],
     pub beam: Beam,
     pub flash: Option<Flash>,
+    /// How many lights it stands for: a barrette or a piece of a crossbar, its lights a metre or
+    /// two apart, is one glow (as it reads from more than a few metres off), as bright as
+    /// [`Light::count`]'s square root of them; 1 for one light.
+    pub count: u32,
+    /// How far its lights spread either side of `at`, metres (0 for one light).
+    pub spread_m: f64,
+    /// How far apart lights of its row stand, metres: the map fades it out where they would run
+    /// together on the screen (centreline, touchdown zone and taxiway lights seen from afar); 0 for
+    /// a light that always shows (edges, ends, approach centrelines).
+    pub spacing_m: f64,
+}
+
+impl Light {
+    /// One light, always shown.
+    pub fn one(kind: Kind, at: [f64; 2], height_m: f64, colour: [u8; 3], beam: Beam, flash: Option<Flash>) -> Self {
+        Light { kind, at, height_m, colour, beam, flash, count: 1, spread_m: 0.0, spacing_m: 0.0 }
+    }
+
+    /// Standing for `count` lights spread `spread_m` either side.
+    pub fn group(self, count: usize, spread_m: f64) -> Self {
+        Light { count: count.max(1) as u32, spread_m, ..self }
+    }
+
+    /// In a row of lights `spacing_m` apart ([`Light::spacing_m`]).
+    pub fn spaced(self, spacing_m: f64) -> Self {
+        Light { spacing_m, ..self }
+    }
 }
 
 /// An approach lighting system.
@@ -219,10 +268,27 @@ pub struct Plan {
     pub reil: [bool; 2],
 }
 
-/// Whether a place follows FAA practice (the Americas north of the tropics' south: the US,
-/// Canada, Mexico and the Caribbean) rather than ICAO's.
+/// Whether a place follows FAA practice (North America north of 10° N: the US with Alaska's
+/// Aleutians, Canada, Mexico and the Caribbean) rather than ICAO's (Greenland, Chukotka).
 pub fn faa_region([lon, lat]: [f64; 2]) -> bool {
-    (-170.0..=-50.0).contains(&lon) && lat > 10.0
+    let americas = (-170.0..=-50.0).contains(&lon) && lat > 10.0;
+    let greenland = lat > 59.0 && lon > -60.0;
+    let chukotka = lat > 60.0 && lon < -168.0;
+    let aleutians = (50.0..=56.0).contains(&lat) && !(-170.0..=170.0).contains(&lon);
+    (americas && !greenland && !chukotka) || aleutians
+}
+
+/// Where the wind mostly blows from at a place, degrees from north: the trade winds' north-east
+/// (south-east south of the equator) within 30° of it, the westerlies' west-south-west
+/// (west-north-west) to 66°, the polar east-north-east (east-south-east) beyond. A runway's
+/// precision approach is mostly the one into it (see [`build`]).
+pub fn prevailing_wind_from([_, lat]: [f64; 2]) -> f64 {
+    let north = lat >= 0.0;
+    match lat.abs() {
+        a if a < 30.0 => if north { 45.0 } else { 135.0 },
+        a if a < 66.0 => if north { 240.0 } else { 300.0 },
+        _ => if north { 60.0 } else { 120.0 },
+    }
 }
 
 /// The lights a runway `length_m` long and `width_m` wide has, by FAA or ICAO practice.
@@ -245,6 +311,30 @@ pub fn plan(length_m: f64, width_m: f64, faa: bool) -> Plan {
         papi: [length_m >= 800.0; 2],
         reil: [matches!(approach, Approach::None | Approach::Simple) && length_m >= 600.0; 2],
     }
+}
+
+impl Plan {
+    /// With its precision approach (Cat I or II) only at the `primary` end (0 or 1): the other gets
+    /// the simple system (ICAO) or runway end strobes (FAA), and no touchdown zone. A runway mostly
+    /// has its precision approach one way only, the one most used (into the prevailing wind) and
+    /// over open ground; the data has neither which nor the ground, so [`build`] takes the wind.
+    pub fn one_precision_end(mut self, primary: usize, faa: bool) -> Self {
+        let other = 1 - primary.min(1);
+        if !matches!(self.approach[other], Approach::None | Approach::Simple) {
+            self.approach[other] = if faa { Approach::None } else { Approach::Simple };
+            self.touchdown[other] = false;
+            self.reil[other] = faa;
+        }
+        self
+    }
+}
+
+/// The end (0 or 1) of a runway running `dir` (east, north) from its first end whose landings head
+/// most into the wind blowing from `wind_from` (degrees): end 0's land towards `dir`.
+pub fn into_wind_end(dir: [f64; 2], wind_from: f64) -> usize {
+    let (s, c) = wind_from.to_radians().sin_cos();
+    // landing at end 0 heads along `dir`: into the wind when `dir` points where it comes from
+    if dir[0] * s + dir[1] * c >= 0.0 { 0 } else { 1 }
 }
 
 /// A runway's frame in metres: its quad, world units per metre and the unit vector along it (a
@@ -306,21 +396,47 @@ pub fn centre_colour(remaining: f64, index: usize) -> [u8; 3] {
     if red { RED } else { WHITE }
 }
 
+/// A row of lights at `run` (metres, in order) cut into pieces of at most [`CROSSBAR_PIECE`] as
+/// even as they go: `piece(first, last, count)` for each.
+fn pieces(run: &[f64], piece: &mut dyn FnMut(f64, f64, usize)) {
+    let count = run.len();
+    let n = count.div_ceil(CROSSBAR_PIECE);
+    let mut first = 0;
+    for p in 0..n {
+        let next = count * (p + 1) / n;
+        piece(run[first], run[next - 1], next - first);
+        first = next;
+    }
+}
+
 /// How many lights, evenly apart at most `spacing` metres, span `length` metres (both ends lit).
 fn span_count(length: f64, spacing: f64) -> usize {
     (length / spacing).ceil().max(1.0) as usize + 1
 }
 
 /// A runway's lights (`plan` for it, `displaced` its ends' displaced thresholds in metres, its
-/// approach lights at most `reach` metres out from each threshold).
-fn runway_lights(f: &Frame, plan: &Plan, displaced: [f64; 2], reach: [f64; 2], out: &mut Vec<Light>) {
+/// approach lights at most `reach` metres out from each threshold). Its edge, threshold and
+/// touchdown zone lights stand nowhere on the pavement of the `others` (a crossing runway); its
+/// centreline runs on across them.
+fn runway_lights(f: &Frame, plan: &Plan, displaced: [f64; 2], reach: [f64; 2], others: &[Frame], out: &mut Vec<Light>) {
     let l = f.quad.length_m;
     let half = 0.5 * f.quad.width_m;
     let to_b = east_north(f.dir);
     let to_a = east_north(-f.dir);
-    let steady = |kind, at, colour, beam| Light { kind, at, height_m: 0.4, colour, beam, flash: None };
-    // (a split light whose two colours both matter: from above, the code of the nearer end shows)
-    let bias = |s: f64| if s < 0.5 * l { -0.3 } else { 0.3 };
+    let clear = |s: f64, r: f64| {
+        let w = f.world(s, r);
+        !others.iter().any(|o| o.covers(w, 0.5))
+    };
+    let steady = |kind, s: f64, r: f64, colour, beam| Light::one(kind, f.at(s, r), 0.4, colour, beam, None);
+    // Which colour a split light shows from straight above (the cosine 0; [`Beam::Split`]): of
+    // white and yellow, white (a runway reads white from above, its caution zone only looking
+    // along it from the far end); else the nearer end's code (a centreline's red ends).
+    let above = |colour: [u8; 3], alt: [u8; 3], s: f64| match (colour, alt) {
+        (WHITE, YELLOW) => -EDGE_WHITE_ABOVE,
+        (YELLOW, WHITE) => EDGE_WHITE_ABOVE,
+        _ if s < 0.5 * l => -0.3,
+        _ => 0.3,
+    };
 
     // edge lights: the colour towards B is what a pilot rolling towards A sees (A `s` metres on)
     let caution = EDGE_CAUTION_M.min(l / 3.0);
@@ -330,32 +446,45 @@ fn runway_lights(f: &Frame, plan: &Plan, displaced: [f64; 2], reach: [f64; 2], o
         let towards_a = edge_colour(s, caution, l - s < displaced[1]);
         let towards_b = edge_colour(l - s, caution, s < displaced[0]);
         for side in [-1.0, 1.0] {
-            let beam = Beam::Split { alt: towards_b, toward: to_b, boundary: bias(s) };
-            out.push(steady(Kind::Edge, f.at(s, side * (half + EDGE_OUTSIDE_M)), towards_a, beam));
+            let r = side * (half + EDGE_OUTSIDE_M);
+            if clear(s, r) {
+                let beam = Beam::Split { alt: towards_b, toward: to_b, boundary: above(towards_a, towards_b, s) };
+                out.push(steady(Kind::Edge, s, r, towards_a, beam));
+            }
         }
     }
 
-    // the ends: threshold (green, to the approach) and end (red, to the runway) bars
+    // the ends: threshold (green, to the approach) and end (red, to the runway) bars, in pieces of
+    // at most `CROSSBAR_PIECE` lights a glow, none on another runway
+    let bar = |out: &mut Vec<Light>, s: f64, rs: &mut dyn Iterator<Item = f64>, colour: [u8; 3], beam: Beam| {
+        let mut run: Vec<f64> = Vec::new();
+        let flush = |run: &mut Vec<f64>, out: &mut Vec<Light>| {
+            pieces(run, &mut |first, last, n| out.push(steady(Kind::Threshold, s, 0.5 * (first + last), colour, beam).group(n, 0.5 * (last - first).abs())));
+            run.clear();
+        };
+        for r in rs {
+            if clear(s, r) {
+                run.push(r);
+            } else {
+                flush(&mut run, out);
+            }
+        }
+        flush(&mut run, out);
+    };
     let across = span_count(2.0 * half, BAR_SPACING_M);
     for (e, &d) in displaced.iter().enumerate() {
         let (s_end, inward, outward) = if e == 0 { (0.0, to_b, to_a) } else { (l, to_a, to_b) };
         let sign = if e == 0 { 1.0 } else { -1.0 };
-        for j in 0..across {
-            let r = -half + 2.0 * half * j as f64 / (across - 1) as f64;
-            if d > 0.0 {
-                out.push(steady(Kind::Threshold, f.at(s_end, r), RED, Beam::Split { alt: BLACK, toward: inward, boundary: -0.3 }));
-            } else {
-                out.push(steady(Kind::Threshold, f.at(s_end, r), GREEN, Beam::Split { alt: RED, toward: outward, boundary: -0.3 }));
-            }
-        }
+        let rs = &mut (0..across).map(|j| -half + 2.0 * half * j as f64 / (across - 1) as f64);
         if d > 0.0 {
+            bar(out, s_end, rs, RED, Beam::Split { alt: BLACK, toward: inward, boundary: -0.3 });
             // green wing bars outside the edges at the displaced threshold
             for side in [-1.0, 1.0] {
-                for j in 0..5 {
-                    let r = side * (half + EDGE_OUTSIDE_M + BAR_SPACING_M * j as f64);
-                    out.push(steady(Kind::Threshold, f.at(s_end + sign * d, r), GREEN, Beam::Split { alt: BLACK, toward: outward, boundary: -0.3 }));
-                }
+                let wing = &mut (0..5).map(|j| side * (half + EDGE_OUTSIDE_M + BAR_SPACING_M * f64::from(j)));
+                bar(out, s_end + sign * d, wing, GREEN, Beam::Split { alt: BLACK, toward: outward, boundary: -0.3 });
             }
+        } else {
+            bar(out, s_end, rs, GREEN, Beam::Split { alt: RED, toward: outward, boundary: -0.3 });
         }
     }
 
@@ -367,8 +496,9 @@ fn runway_lights(f: &Frame, plan: &Plan, displaced: [f64; 2], reach: [f64; 2], o
         let start = 0.5 * (l - (n - 1) as f64 * c);
         for k in 0..n {
             let s = start + c * k as f64;
-            let beam = Beam::Split { alt: centre_colour(l - s, k), toward: to_b, boundary: bias(s) };
-            out.push(steady(Kind::Centre, f.at(s, 0.0), centre_colour(s, k), beam));
+            let (colour, alt) = (centre_colour(s, k), centre_colour(l - s, k));
+            let beam = Beam::Split { alt, toward: to_b, boundary: above(colour, alt, s) };
+            out.push(steady(Kind::Centre, s, 0.0, colour, beam).spaced(c));
         }
     }
 
@@ -381,13 +511,18 @@ fn runway_lights(f: &Frame, plan: &Plan, displaced: [f64; 2], reach: [f64; 2], o
         let inside = |x: f64, y: f64| f.at(threshold + sign * x, sign * y);
         let landing = l - displaced[e];
         if plan.touchdown[e] {
+            // a barrette of three each side every row, one glow each (its middle light's place)
+            let y = TDZ_INNER_M + TDZ_LIGHT_SPACING_M;
             let mut x = TDZ_ROW_M;
             while x <= TDZ_LENGTH_M.min(0.5 * landing) + 1e-6 {
                 for side in [-1.0, 1.0] {
-                    for j in 0..3 {
-                        let y = side * (TDZ_INNER_M + TDZ_LIGHT_SPACING_M * j as f64);
-                        out.push(steady(Kind::Touchdown, inside(x, y), WHITE, Beam::Split { alt: BLACK, toward: east_north(outward), boundary: -0.4 }));
+                    if !clear(threshold + sign * x, sign * side * y) {
+                        continue;
                     }
+                    let beam = Beam::Split { alt: BLACK, toward: east_north(outward), boundary: -0.4 };
+                    let light = Light::one(Kind::Touchdown, inside(x, side * y), 0.4, WHITE, beam, None);
+                    // (faded where it runs into the centreline on the screen)
+                    out.push(light.group(3, TDZ_LIGHT_SPACING_M).spaced(y));
                 }
                 x += TDZ_ROW_M;
             }
@@ -404,13 +539,13 @@ fn runway_lights(f: &Frame, plan: &Plan, displaced: [f64; 2], reach: [f64; 2], o
             for (i, angle) in PAPI_ANGLES_DEG.iter().enumerate() {
                 let y = -(half + PAPI_EDGE_M + PAPI_SPACING_M * i as f64);
                 let beam = Beam::Papi { red: RED, toward: east_north(outward), tan: angle.to_radians().tan() };
-                out.push(Light { kind: Kind::Papi, at: inside(aim, y), height_m: 0.8, colour: WHITE, beam, flash: None });
+                out.push(Light::one(Kind::Papi, inside(aim, y), 0.8, WHITE, beam, None));
             }
         }
         if plan.reil[e] {
             for side in [-1.0, 1.0] {
                 let flash = Flash { period_s: 0.5, phase: 0.0, duty: 0.08 };
-                out.push(Light { kind: Kind::Strobe, at: inside(0.0, side * (half + 12.0)), height_m: 0.8, colour: FLASH_WHITE, beam: Beam::AllRound, flash: Some(flash) });
+                out.push(Light::one(Kind::Strobe, inside(0.0, side * (half + 12.0)), 0.8, FLASH_WHITE, Beam::AllRound, Some(flash)));
             }
         }
         // the approach lights, out from the threshold (x metres out, y right of the inbound pilot)
@@ -419,21 +554,34 @@ fn runway_lights(f: &Frame, plan: &Plan, displaced: [f64; 2], reach: [f64; 2], o
     }
 }
 
+/// A group of an approach system's lights drawn as one glow: `n` lights `spacing` metres apart
+/// across, centred `x` metres out and `y` right, in `colour`; `detail` as [`Light::spacing_m`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Barrette {
+    pub x: f64,
+    pub y: f64,
+    pub n: usize,
+    pub spacing: f64,
+    pub colour: [u8; 3],
+    pub detail: f64,
+}
+
 /// An approach system's lights, placed by `at(metres out from the threshold, metres right)`, those
-/// at most `reach` metres out.
+/// at most `reach` metres out: a glow a barrette or a piece of a crossbar ([`Barrette`]), and its
+/// sequenced flashers.
 pub fn approach_lights(system: Approach, at: &dyn Fn(f64, f64) -> [f64; 2], reach: f64, out: &mut Vec<Light>) {
-    let mut all: Vec<(f64, Light)> = Vec::new();
-    approach_lights_all(system, &mut |x, y, colour| {
-        all.push((x, Light { kind: Kind::Approach, at: at(x, y), height_m: 1.0, colour, beam: Beam::AllRound, flash: None }));
+    approach_barrettes(system, &mut |b| {
+        if b.x <= reach + 1.0 {
+            let light = Light::one(Kind::Approach, at(b.x, b.y), 1.0, b.colour, Beam::AllRound, None);
+            out.push(light.group(b.n, 0.5 * (b.n - 1) as f64 * b.spacing).spaced(b.detail));
+        }
     });
-    all.retain(|(x, _)| *x <= reach + 1.0);
-    out.extend(all.into_iter().map(|(_, l)| l));
     // the sequenced flashers left, outermost first
     let mut xs: Vec<f64> = flasher_stations(system).into_iter().filter(|x| *x <= reach + 1.0).collect();
     xs.sort_by(|a, b| b.total_cmp(a));
     let n = xs.len();
     for (i, x) in xs.iter().enumerate() {
-        out.push(Light { kind: Kind::Strobe, at: at(*x, 0.0), height_m: 2.0, colour: FLASH_WHITE, beam: Beam::AllRound, flash: Some(rabbit_flash(i, n)) });
+        out.push(Light::one(Kind::Strobe, at(*x, 0.0), 2.0, FLASH_WHITE, Beam::AllRound, Some(rabbit_flash(i, n))));
     }
 }
 
@@ -447,37 +595,39 @@ pub fn flasher_stations(system: Approach) -> Vec<f64> {
     }
 }
 
-/// An approach system's steady lights, each as `light(metres out, metres right, colour)`.
-fn approach_lights_all(system: Approach, light: &mut dyn FnMut(f64, f64, [u8; 3])) {
+/// An approach system's steady lights, as barrettes and pieces of crossbars ([`Barrette`]).
+pub fn approach_barrettes(system: Approach, light: &mut dyn FnMut(Barrette)) {
     // a barrette of `n` lights `spacing` apart across, centred on `y`
-    fn barrette(light: &mut dyn FnMut(f64, f64, [u8; 3]), x: f64, y: f64, n: usize, spacing: f64, colour: [u8; 3]) {
-        for j in 0..n {
-            light(x, y + (j as f64 - 0.5 * (n - 1) as f64) * spacing, colour);
-        }
-    }
-    // a crossbar from `inner` to `outer` metres either side, lights `spacing` apart
-    fn crossbar(light: &mut dyn FnMut(f64, f64, [u8; 3]), x: f64, inner: f64, outer: f64, spacing: f64) {
-        let mut y = inner;
-        while y <= outer + 1e-6 {
-            light(x, y, APPROACH_WHITE);
-            light(x, -y, APPROACH_WHITE);
-            y += spacing;
-        }
-    }
-    // red side barrettes at the touchdown zone's lights' offset
-    fn side_rows(light: &mut dyn FnMut(f64, f64, [u8; 3]), xs: impl Iterator<Item = f64>) {
+    let barrette = |light: &mut dyn FnMut(Barrette), x: f64, y: f64, n: usize, spacing: f64, colour: [u8; 3]| {
+        light(Barrette { x, y, n, spacing, colour, detail: 0.0 });
+    };
+    // a crossbar from `inner` to `outer` metres either side, lights `spacing` apart, in pieces of
+    // at most `CROSSBAR_PIECE`
+    let crossbar = |light: &mut dyn FnMut(Barrette), x: f64, inner: f64, outer: f64, spacing: f64| {
+        let count = ((outer - inner) / spacing + 1e-6).floor() as usize + 1;
+        let run: Vec<f64> = (0..count).map(|j| inner + spacing * j as f64).collect();
+        pieces(&run, &mut |first, last, n| {
+            for side in [-1.0, 1.0] {
+                light(Barrette { x, y: side * 0.5 * (first + last), n, spacing, colour: APPROACH_WHITE, detail: 0.0 });
+            }
+        });
+    };
+    // red side barrettes at the touchdown zone's lights' offset, faded where they would run into
+    // the centre barrette on the screen
+    let side_rows = |light: &mut dyn FnMut(Barrette), xs: &mut dyn Iterator<Item = f64>| {
+        let y = TDZ_INNER_M + TDZ_LIGHT_SPACING_M;
         for x in xs {
             for side in [-1.0, 1.0] {
-                barrette(light, x, side * (TDZ_INNER_M + TDZ_LIGHT_SPACING_M), 3, TDZ_LIGHT_SPACING_M, RED);
+                light(Barrette { x, y: side * y, n: 3, spacing: TDZ_LIGHT_SPACING_M, colour: RED, detail: y });
             }
         }
-    }
+    };
     let station = 100.0 * FT;
     match system {
         Approach::None => {}
         Approach::Simple => {
             for k in 1..=7 {
-                light(60.0 * f64::from(k), 0.0, APPROACH_WHITE);
+                barrette(light, 60.0 * f64::from(k), 0.0, 1, 1.0, APPROACH_WHITE);
             }
             crossbar(light, 300.0, 3.0, 9.0, 3.0);
         }
@@ -497,7 +647,7 @@ fn approach_lights_all(system: Approach, light: &mut dyn FnMut(f64, f64, [u8; 3]
                 crossbar(light, x, 3.0, half, 2.7);
             }
             if cat2 {
-                side_rows(light, (1..=9).map(|k| 30.0 * f64::from(k)));
+                side_rows(light, &mut (1..=9).map(|k| 30.0 * f64::from(k)));
             }
         }
         Approach::Malsr => {
@@ -512,7 +662,7 @@ fn approach_lights_all(system: Approach, light: &mut dyn FnMut(f64, f64, [u8; 3]
             }
             crossbar(light, 5.0 * station, 3.0, 7.5, 1.5);
             crossbar(light, 10.0 * station, 3.0, 15.0, 1.5);
-            side_rows(light, (1..=9).map(|k| station * f64::from(k)));
+            side_rows(light, &mut (1..=9).map(|k| station * f64::from(k)));
         }
     }
 }
@@ -540,16 +690,24 @@ fn approach_reach(system: Approach, at: &dyn Fn(f64) -> DVec2, others: &[Frame])
     length
 }
 
+/// Whether a runway is lit: not marked unlit, at least [`MIN_LIT_RUNWAY_M`] long and not a
+/// helipad (an `H` ident: OurAirports lists helipads as runways).
+fn lit(r: &Runway, q: &RunwayQuad) -> bool {
+    r.lighted != Some(false) && q.length_m >= MIN_LIT_RUNWAY_M && !r.ends.iter().any(|e| e.ident.trim_start().starts_with(['H', 'h']))
+}
+
 /// The lights of `runways` and of the taxi `lines` among them.
 pub fn build(runways: &[Runway], lines: &[TaxiLine]) -> Vec<Light> {
-    let frames: Vec<(Frame, &Runway)> =
-        runways.iter().filter(|r| r.lighted != Some(false)).filter_map(|r| RunwayQuad::of(r).map(|q| (Frame::new(q), r))).collect();
+    let frames: Vec<(Frame, &Runway)> = runways.iter().filter_map(|r| RunwayQuad::of(r).filter(|q| lit(r, q)).map(|q| (Frame::new(q), r))).collect();
     let mut out = Vec::new();
+    let mut cat2 = Vec::with_capacity(frames.len());
     for (i, (f, r)) in frames.iter().enumerate() {
         let l = f.quad.length_m;
         let displaced = [0, 1].map(|e| (r.ends[e].displaced_ft.max(0.0) * FT).min(0.4 * l));
-        let faa = faa_region(world_to_lng_lat(f.quad.ends[0].to_array()));
-        let mut plan = plan(l, f.quad.width_m, faa);
+        let place = world_to_lng_lat(f.quad.ends[0].to_array());
+        let faa = faa_region(place);
+        let mut plan = plan(l, f.quad.width_m, faa).one_precision_end(into_wind_end(east_north(f.dir), prevailing_wind_from(place)), faa);
+        cat2.push(plan.centreline);
         // an approach system that would run over another runway stops short, or is left out (with
         // strobes instead) when it would lose more than half of itself
         let others: Vec<Frame> = frames.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| o.0).collect();
@@ -564,10 +722,10 @@ pub fn build(runways: &[Runway], lines: &[TaxiLine]) -> Vec<Light> {
             }
             reach
         });
-        runway_lights(f, &plan, displaced, reach, &mut out);
+        runway_lights(f, &plan, displaced, reach, &others, &mut out);
     }
     let quads: Vec<Frame> = frames.iter().map(|(f, _)| *f).collect();
-    taxi_lights(&quads, lines, &mut out);
+    taxi_lights(&quads, &cat2, lines, &mut out);
     guard_lights(&frames, lines, &mut out);
     out
 }
@@ -707,8 +865,11 @@ pub fn taxiway_half_width(width_m: f64) -> f64 {
     }
 }
 
-/// The taxi lines' centreline and edge lights.
-fn taxi_lights(runways: &[Frame], lines: &[TaxiLine], out: &mut Vec<Light>) {
+/// The taxi lines' centreline and edge lights. A taxiway is lit by one or the other, as most are:
+/// near a runway with centreline lights (`cat2`, a Cat II/III runway: its airport has taxiway
+/// centreline lights) by green centrelines, with blue edges only round its bends; elsewhere by
+/// blue edges alone. Apron taxilanes get their dimmer centrelines only with the taxiways'.
+fn taxi_lights(runways: &[Frame], cat2: &[bool], lines: &[TaxiLine], out: &mut Vec<Light>) {
     let lines: Vec<&TaxiLine> = lines.iter().filter(|l| l.kind != TaxiKind::Runway && l.points.len() >= 2).collect();
     let Some(first) = lines.first().map(|l| DVec2::from(lng_lat_to_world(l.points[0]))) else { return };
     // a frame in metres round the first point (east, north)
@@ -735,17 +896,27 @@ fn taxi_lights(runways: &[Frame], lines: &[TaxiLine], out: &mut Vec<Light>) {
         })
     };
     let on_runway = |w: DVec2, margin: f64| runways.iter().any(|f| f.covers(w, margin));
+    // whether a Cat II/III runway is within an airport's reach of a place
+    let centrelined = |p: DVec2| {
+        runways.iter().zip(cat2).any(|(f, c)| *c && (to_m(world_to_lng_lat(f.world(0.5 * f.quad.length_m, 0.0).to_array())) - p).length() < AIRPORT_REACH_M)
+    };
     let mut centres = Near::new(20.0);
     let mut edges = Near::new(20.0);
     for (path, line) in &paths {
         if path.length() < 1.0 {
             continue;
         }
-        let near = nearest(path.points[path.points.len() / 2]);
+        let middle = path.points[path.points.len() / 2];
+        let near = nearest(middle);
         let half = near.map_or(9.0, |f| taxiway_half_width(f.quad.width_m));
-        // centreline: green, green and yellow by turns across a runway's strip, none on it
+        let with_centre = centrelined(middle);
         let apron = line.kind == TaxiKind::Taxilane;
-        for (i, s) in path.walk(TAXI_CENTRE_M).into_iter().enumerate() {
+        if apron && !with_centre {
+            continue;
+        }
+        // centreline: green, green and yellow by turns across a runway's strip, none on it
+        let centre_walk = if with_centre { path.walk(TAXI_CENTRE_M) } else { Vec::new() };
+        for (i, s) in centre_walk.into_iter().enumerate() {
             let (p, _) = path.point(s);
             let w = to_world(p);
             if on_runway(w, 1.0) || centres.any_within(p, 0.4 * TAXI_CENTRE_M[1]) {
@@ -758,13 +929,19 @@ fn taxi_lights(runways: &[Frame], lines: &[TaxiLine], out: &mut Vec<Light>) {
             });
             let colour = if in_strip && i % 2 == 1 { YELLOW } else { TAXI_GREEN };
             let kind = if apron { Kind::ApronCentre } else { Kind::TaxiCentre };
-            out.push(Light { kind, at: at(p), height_m: 0.2, colour, beam: Beam::AllRound, flash: None });
+            let spacing = if path.curved_near(s, TAXI_CENTRE_M[0]) { TAXI_CENTRE_M[1] } else { TAXI_CENTRE_M[0] };
+            out.push(Light::one(kind, at(p), 0.2, colour, Beam::AllRound, None).spaced(spacing));
         }
         if apron {
             continue;
         }
-        // edges: blue, either side, not on another taxiway's or a runway's pavement
+        // edges: blue, either side, not on another taxiway's or a runway's pavement (with
+        // centrelines, round bends only)
         for s in path.walk(TAXI_EDGE_M) {
+            let curved = path.curved_near(s, TAXI_EDGE_M[0]);
+            if with_centre && !path.curved_near(s, TAXI_EDGE_M[1]) {
+                continue;
+            }
             let (p, dir) = path.point(s);
             let normal = DVec2::new(dir.y, -dir.x);
             for side in [-1.0, 1.0] {
@@ -773,22 +950,46 @@ fn taxi_lights(runways: &[Frame], lines: &[TaxiLine], out: &mut Vec<Light>) {
                     continue;
                 }
                 edges.add(q);
-                out.push(Light { kind: Kind::TaxiEdge, at: at(q), height_m: 0.3, colour: BLUE, beam: Beam::AllRound, flash: None });
+                let spacing = if curved { TAXI_EDGE_M[1] } else { TAXI_EDGE_M[0] };
+                out.push(Light::one(Kind::TaxiEdge, at(q), 0.3, BLUE, Beam::AllRound, None).spaced(spacing));
             }
         }
     }
 }
 
 /// Runway guard lights: a pair of yellow lights flashing in turn either side of each taxiway where
-/// it holds short of a runway.
+/// it holds short of a runway, across the taxiway (along the normal of its line at the hold).
 fn guard_lights(frames: &[(Frame, &Runway)], lines: &[TaxiLine], out: &mut Vec<Light>) {
+    let world: Vec<Vec<DVec2>> =
+        lines.iter().filter(|l| l.kind != TaxiKind::Runway).map(|l| l.points.iter().map(|p| DVec2::from(lng_lat_to_world(*p))).collect()).collect();
+    // the unit direction (world) of the taxi line segment nearest `p`
+    let direction = |p: DVec2| {
+        let mut best = (f64::MAX, DVec2::X);
+        for pts in &world {
+            for w in pts.windows(2) {
+                let d = w[1] - w[0];
+                let len2 = d.length_squared();
+                if len2 <= 1e-24 {
+                    continue;
+                }
+                let t = ((p - w[0]).dot(d) / len2).clamp(0.0, 1.0);
+                let dist = (w[0] + d * t).distance_squared(p);
+                if dist < best.0 {
+                    best = (dist, d / len2.sqrt());
+                }
+            }
+        }
+        best.1
+    };
     for (f, _) in frames {
         let half = taxiway_half_width(f.quad.width_m) + TAXI_EDGE_OUTSIDE_M;
         for (p, _) in hold_points(&f.quad, lines) {
+            let d = direction(p);
+            let normal = DVec2::new(d.y, -d.x);
             for (side, phase) in [(-1.0, 0.0), (1.0, 0.5)] {
-                let w = p + f.quad.along * (side * half);
+                let w = p + normal * (side * half * f.k);
                 let flash = Flash { period_s: 1.2, phase, duty: 0.5 };
-                out.push(Light { kind: Kind::Guard, at: world_to_lng_lat(w.to_array()), height_m: 0.6, colour: YELLOW, beam: Beam::AllRound, flash: Some(flash) });
+                out.push(Light::one(Kind::Guard, world_to_lng_lat(w.to_array()), 0.6, YELLOW, Beam::AllRound, Some(flash)));
             }
         }
     }
@@ -838,10 +1039,24 @@ mod tests {
         }
     }
 
+    /// The represented lights of `lights` ([`Light::count`]).
+    fn lights_in(lights: &[Light]) -> u32 {
+        lights.iter().map(|l| l.count).sum()
+    }
+
+    /// The colour a split light shows seen from straight above.
+    fn from_above(light: &Light) -> [u8; 3] {
+        match light.beam {
+            Beam::Split { alt, boundary, .. } => if boundary < 0.0 { light.colour } else { alt },
+            _ => light.colour,
+        }
+    }
+
     /// A 3000 m by 45 m runway (ICAO, at 60° N): edge lights every 60 m both sides, yellow over
-    /// the last 600 m one way; the centreline every 15 m, red over the last 300 m and red and
-    /// white by turns before that; touchdown zone barrettes; threshold bars green one way and red
-    /// the other; Calvert Cat II approach lights; PAPI.
+    /// the last 600 m one way, white from above; the centreline every 15 m, red over the last
+    /// 300 m and red and white by turns before that; touchdown zone barrettes; threshold bars
+    /// green one way and red the other; Calvert Cat II approach lights from the east (into the
+    /// westerlies), the simple system from the west; PAPI.
     #[test]
     fn a_long_wide_runway_has_every_runway_light() {
         let origin = [18.0, 60.0];
@@ -861,12 +1076,18 @@ mod tests {
             let (west, east) = colours(e);
             assert_eq!(west, if x < 600.0 { YELLOW } else { WHITE }, "at {x}");
             assert_eq!(east, if x > 2400.0 { YELLOW } else { WHITE }, "at {x}");
+            // (the caution zone is yellow only seen along the runway from its far end)
+            assert_eq!(from_above(e), WHITE, "at {x}");
+            assert_eq!(e.spacing_m, 0.0, "edge lights always show");
         }
         // the centreline: 200 lights 15 m apart
         let centre = of(&lights, Kind::Centre);
         assert_eq!(centre.len(), 200);
         let xs: Vec<f64> = centre.iter().map(|l| m(l).x).collect();
         assert!((xs[0] - 7.5).abs() < 0.5 && (xs[199] - 2992.5).abs() < 0.5, "{} {}", xs[0], xs[199]);
+        assert!(centre.iter().all(|l| l.spacing_m == 15.0));
+        // from above, the red ends show red
+        assert!(centre.iter().zip(&xs).all(|(l, x)| (*x > 300.0 && *x < 2700.0) || from_above(l) == RED));
         for (l, x) in centre.iter().zip(&xs) {
             let (west, _) = colours(l);
             if *x < 300.0 {
@@ -878,22 +1099,30 @@ mod tests {
         let alternating: Vec<[u8; 3]> = centre.iter().zip(&xs).filter(|(_, x)| (300.0..900.0).contains(*x)).map(|(l, _)| l.colour).collect();
         assert_eq!(alternating.len(), 40);
         assert!(alternating.windows(2).all(|w| w[0] != w[1]), "red and white by turns");
-        // touchdown zone: 30 rows each end, 3 lights a side
-        assert_eq!(of(&lights, Kind::Touchdown).len(), 2 * 30 * 6);
-        // threshold bars: 16 lights across each end, green outwards, red inwards
+        // touchdown zone: 30 rows at the precision (east) end, a barrette of 3 lights a side,
+        // each one glow 12.5 m off the centreline
+        let tdz = of(&lights, Kind::Touchdown);
+        assert_eq!((tdz.len(), lights_in(&tdz)), (30 * 2, 30 * 6));
+        assert!(tdz.iter().all(|l| m(l).x > 2000.0 && (m(l).y.abs() - 12.5).abs() < 0.1 && l.count == 3 && l.spacing_m == 12.5));
+        // threshold bars: 16 lights across each end in 4 glows, green outwards, red inwards
         let bars = of(&lights, Kind::Threshold);
-        assert_eq!(bars.len(), 2 * 16);
+        assert_eq!((bars.len(), lights_in(&bars)), (2 * 4, 2 * 16));
+        assert!(bars.iter().all(|b| b.count == 4 && (b.spread_m - 4.5).abs() < 0.01), "{bars:?}");
         for b in &bars {
             let Beam::Split { alt, toward, .. } = b.beam else { panic!("split") };
             assert_eq!((b.colour, alt), (GREEN, RED));
             assert!((m(b).x < 1.0 && toward[0] < -0.99) || (m(b).x > 2999.0 && toward[0] > 0.99));
         }
-        // Calvert II: no flashers, 900 m out, red side barrettes
+        // Calvert II from the east: no flashers, 900 m out, red side barrettes (faded where they
+        // run into the centre); the simple system from the west, 420 m
         assert!(of(&lights, Kind::Strobe).is_empty());
         let approach = of(&lights, Kind::Approach);
         let west = approach.iter().map(|l| m(l).x).fold(0.0, f64::min);
-        assert!((west + 900.0).abs() < 1.0, "{west}");
-        assert_eq!(approach.iter().filter(|l| l.colour == RED).count(), 2 * 9 * 2 * 3);
+        let east = approach.iter().map(|l| m(l).x).fold(0.0, f64::max);
+        assert!((west + 420.0).abs() < 1.0 && (east - 3900.0).abs() < 1.0, "{west} {east}");
+        let red: Vec<Light> = approach.iter().filter(|l| l.colour == RED).copied().collect();
+        assert_eq!((red.len(), lights_in(&red)), (9 * 2, 9 * 2 * 3));
+        assert!(red.iter().all(|l| l.spacing_m == 12.5 && m(l).x > 3000.0));
         // PAPI: four boxes an end, left of the inbound pilot (south of the westbound... north of
         // the eastbound runway's first end), 15 m out from the edge and 9 m apart
         let papi = of(&lights, Kind::Papi);
@@ -934,35 +1163,127 @@ mod tests {
     fn faa_runways_have_alsf2_and_malsr_with_a_rabbit() {
         let origin = [-122.4, 37.6];
         let lights = build(&[runway(origin[0], origin[1], 3000.0, 60.0)], &[]);
-        let flashers = of(&lights, Kind::Strobe);
-        assert_eq!(flashers.len(), 2 * 15);
-        let mut west: Vec<(f64, Flash)> = flashers.iter().map(|l| (metres(origin, l.at).x, l.flash.expect("flashes"))).filter(|(x, _)| *x < 0.0).collect();
-        west.sort_by(|a, b| a.0.total_cmp(&b.0));
-        assert!((west[0].0 + 2400.0 * FT).abs() < 1.0 && (west[14].0 + 1000.0 * FT).abs() < 1.0, "{west:?}");
-        // the outermost lights first: each comes on at or after the one outside it
+        // ALSF-2 from the east (landing west, into the westerlies), strobes at the west end
+        let (rabbit, reil): (Vec<Light>, Vec<Light>) = of(&lights, Kind::Strobe).into_iter().partition(|l| l.flash.is_some_and(|f| f.period_s == RABBIT_PERIOD_S && f.duty < 0.08));
+        assert_eq!((rabbit.len(), reil.len()), (15, 2));
+        assert!(reil.iter().all(|l| metres(origin, l.at).x.abs() < 1.0));
+        let mut east: Vec<(f64, Flash)> = rabbit.iter().map(|l| (metres(origin, l.at).x - 3000.0, l.flash.expect("flashes"))).collect();
+        east.sort_by(|a, b| b.0.total_cmp(&a.0));
+        assert!((east[0].0 - 2400.0 * FT).abs() < 1.0 && (east[14].0 - 1000.0 * FT).abs() < 1.0, "{east:?}");
+        // the outermost lights first, one at a time: each comes on a step after the one outside it
         let on = |f: &Flash| ((1.0 - f.phase).rem_euclid(1.0) * f64::from(RABBIT_STEPS)).round();
-        for w in west.windows(2) {
-            assert!(on(&w[1].1) >= on(&w[0].1), "{w:?}");
+        for w in east.windows(2) {
+            assert_eq!(on(&w[1].1), on(&w[0].1) + 1.0, "{w:?}");
             assert_eq!(w[1].1.period_s, RABBIT_PERIOD_S);
             assert!((w[1].1.duty - 1.0 / f64::from(RABBIT_STEPS)).abs() < 1e-12);
         }
-        assert_eq!(on(&west[0].1), 0.0);
-        assert!(on(&west[14].1) >= 9.0, "{}", on(&west[14].1));
-        // a crossbar at 1000 ft, red side rows
+        assert_eq!(on(&east[0].1), 0.0);
+        assert!(on(&east[14].1) < f64::from(RABBIT_STEPS), "{}", on(&east[14].1));
+        // a crossbar at 1000 ft, red side rows; none west
         let approach = of(&lights, Kind::Approach);
-        assert!(approach.iter().any(|l| { let p = metres(origin, l.at); (p.x + 1000.0 * FT).abs() < 1.0 && p.y.abs() > 14.0 }));
-        assert_eq!(approach.iter().filter(|l| l.colour == RED).count(), 2 * 9 * 2 * 3);
-        // medium: MALSR, 5 flashers an end
+        assert!(approach.iter().all(|l| metres(origin, l.at).x > 3000.0));
+        assert!(approach.iter().any(|l| { let p = metres(origin, l.at); (p.x - 3000.0 - 1000.0 * FT).abs() < 1.0 && p.y.abs() > 9.0 }));
+        assert_eq!(lights_in(&approach.iter().filter(|l| l.colour == RED).copied().collect::<Vec<_>>()), 9 * 2 * 3);
+        // a barrette a glow: 24 centre barrettes of 5 (2.1 m either side), 2 + 4 crossbar pieces
+        // and 18 side barrettes stand for ALSF-2's 200 steady lights
+        assert_eq!((approach.len(), lights_in(&approach)), (48, 200));
+        assert_eq!(approach.iter().filter(|l| l.count == 5 && metres(origin, l.at).y.abs() < 0.1 && (l.spread_m - 2.1).abs() < 1e-9).count(), 24);
+        // medium: MALSR with 5 flashers from the east, strobes west
         let medium = build(&[runway(origin[0], origin[1], 2000.0, 45.0)], &[]);
-        assert_eq!(of(&medium, Kind::Strobe).len(), 2 * 5);
+        assert_eq!(of(&medium, Kind::Strobe).len(), 5 + 2);
         assert!(of(&medium, Kind::Touchdown).is_empty() && of(&medium, Kind::Centre).is_empty());
         // short: simple approach lights and strobes at the threshold, synchronised
         let short = build(&[runway(origin[0], origin[1], 1000.0, 30.0)], &[]);
         let strobes = of(&short, Kind::Strobe);
         assert_eq!(strobes.len(), 4);
         assert!(strobes.iter().all(|l| l.flash == Some(Flash { period_s: 0.5, phase: 0.0, duty: 0.08 })));
-        // ICAO style is chosen by the place
-        assert!(faa_region([-122.4, 37.6]) && faa_region([-79.6, 43.7]) && !faa_region([18.0, 60.0]) && !faa_region([-58.5, -34.8]));
+        // ICAO style is chosen by the place: FAA's in North America (Iqaluit, St John's, Thule,
+        // the Aleutians either side of 180°), not in Greenland, Chukotka or South America
+        for (place, faa) in [
+            ([-122.4, 37.6], true),
+            ([-79.6, 43.7], true),
+            ([-68.5, 63.75], true),
+            ([-52.75, 47.6], true),
+            ([-68.7, 76.5], true),
+            ([-176.6, 51.9], true),
+            ([174.1, 52.7], true),
+            ([18.0, 60.0], false),
+            ([-58.5, -34.8], false),
+            ([-51.7, 64.2], false),
+            ([-50.7, 67.0], false),
+            ([-169.8, 66.0], false),
+            ([177.7, 64.7], false),
+        ] {
+            assert_eq!(faa_region(place), faa, "{place:?}");
+        }
+    }
+
+    /// A runway's precision approach is the one into the prevailing wind: San Francisco's 28 not
+    /// 10 and 19 not 01, Arlanda's 26 and 19, a runway in the trade winds' 09 not 27.
+    #[test]
+    fn the_precision_end_faces_the_prevailing_wind() {
+        let heading = |deg: f64| [deg.to_radians().sin(), deg.to_radians().cos()];
+        let sfo = prevailing_wind_from([-122.38, 37.62]);
+        // (end 0 lands towards `dir`: a runway from 10's end lands heading 100°)
+        assert_eq!(into_wind_end(heading(104.0), sfo), 1, "28, not 10");
+        assert_eq!(into_wind_end(heading(28.0), sfo), 1, "19, not 01");
+        let arlanda = prevailing_wind_from([17.92, 59.65]);
+        assert_eq!(into_wind_end(heading(80.0), arlanda), 1, "26, not 08");
+        assert_eq!(into_wind_end(heading(190.0), arlanda), 0, "19");
+        assert_eq!(into_wind_end(heading(90.0), prevailing_wind_from([55.4, 25.25])), 0, "09 in the trades");
+        assert_eq!(prevailing_wind_from([0.0, -40.0]), 300.0);
+        assert_eq!(prevailing_wind_from([0.0, 70.0]), 60.0);
+        // one precision end: the other gets the simple system (ICAO) or strobes (FAA)
+        let p = plan(3000.0, 45.0, false).one_precision_end(1, false);
+        assert_eq!((p.approach, p.touchdown, p.reil), ([Approach::Simple, Approach::CalvertII], [false, true], [false, false]));
+        let p = plan(3000.0, 45.0, true).one_precision_end(0, true);
+        assert_eq!((p.approach, p.touchdown, p.reil), ([Approach::Alsf2, Approach::None], [true, false], [false, true]));
+        let short = plan(1000.0, 30.0, true);
+        assert_eq!(short.one_precision_end(0, true), short, "a simple system stays at both ends");
+    }
+
+    /// Helipads and runways under 300 m have no lights.
+    #[test]
+    fn helipads_have_no_runway_lights() {
+        let mut pad = runway(18.0, 60.0, 24.0, 24.0);
+        assert!(build(std::slice::from_ref(&pad), &[]).is_empty());
+        pad.ends[0].ident = "H1".into();
+        pad.ends[1].ident = String::new();
+        let long_pad = Runway { ends: [end("H1", 60.0, 18.0, 0.0), end("", 60.0, 18.01, 0.0)], ..runway(18.0, 60.0, 600.0, 30.0) };
+        assert!(build(&[pad, long_pad], &[]).is_empty());
+        assert!(build(&[runway(18.0, 60.0, 290.0, 20.0)], &[]).is_empty());
+        assert!(!build(&[runway(18.0, 60.0, 320.0, 20.0)], &[]).is_empty());
+    }
+
+    /// Two runways crossing: neither's edge, threshold or touchdown zone lights stand on the
+    /// other's pavement; the centreline runs on across it.
+    #[test]
+    fn crossing_runways_keep_their_lights_off_each_other() {
+        // (in the trades, so the west end, 400 m from the crossing, has the touchdown zone)
+        let (lon, lat) = (18.0, 20.0);
+        let origin = [lon, lat];
+        let main = runway(lon, lat, 3000.0, 45.0);
+        let dx = 400.0 / (M_PER_DEG * lat.to_radians().cos());
+        let cross = Runway { ends: [end("18", lat + 1500.0 / M_PER_DEG, lon + dx, 0.0), end("36", lat - 1500.0 / M_PER_DEG, lon + dx, 0.0)], ..runway(lon, lat, 3000.0, 45.0) };
+        let lights = build(&[main, cross], &[]);
+        let on_main = |p: DVec2| p.y.abs() <= 22.5 && (0.0..=3000.0).contains(&p.x);
+        let on_cross = |p: DVec2| (p.x - 400.0).abs() <= 22.5 && p.y.abs() <= 1500.0;
+        let m = |l: &Light| metres(origin, l.at);
+        for kind in [Kind::Edge, Kind::Threshold, Kind::Touchdown] {
+            let all = of(&lights, kind);
+            assert!(!all.is_empty(), "{kind:?}");
+            for l in &all {
+                let p = m(l);
+                // (edge lights stand outside every pavement; the others on their own only)
+                let wrong = if kind == Kind::Edge { on_main(p) || on_cross(p) } else { on_main(p) && on_cross(p) };
+                assert!(!wrong, "{kind:?} on the other runway at {p:?}");
+            }
+        }
+        assert_eq!(of(&lights, Kind::Touchdown).iter().filter(|l| (m(l).x - 400.0).abs() < 30.0 && m(l).y.abs() < 30.0).count(), 0);
+        assert!(of(&lights, Kind::Touchdown).iter().any(|l| (m(l).x - 450.0).abs() < 31.0 && m(l).y.abs() < 30.0), "the zone goes on past the crossing");
+        let centre = of(&lights, Kind::Centre);
+        assert!(centre.iter().any(|l| on_cross(m(l)) && m(l).y.abs() < 1.0), "the main centreline crosses");
+        assert!(centre.iter().any(|l| on_main(m(l)) && (m(l).x - 400.0).abs() < 1.0), "and the cross one");
     }
 
     /// Unlit and unpaved runways have none; a runway lit or not known to be unlit has them.
@@ -979,9 +1300,10 @@ mod tests {
     /// it, a red end bar at the runway's end seen from the runway only.
     #[test]
     fn a_displaced_threshold_has_wing_bars_and_red_edges_before_it() {
-        let mut r = runway(18.0, 60.0, 2500.0, 45.0);
+        // (in the trades: the first end, displaced, is the precision one with a touchdown zone)
+        let mut r = runway(18.0, 20.0, 2500.0, 45.0);
         r.ends[0].displaced_ft = 300.0 / FT;
-        let origin = [18.0, 60.0];
+        let origin = [18.0, 20.0];
         let lights = build(&[r], &[]);
         for e in of(&lights, Kind::Edge) {
             let x = metres(origin, e.at).x;
@@ -992,10 +1314,10 @@ mod tests {
         }
         let bars = of(&lights, Kind::Threshold);
         let wings: Vec<&Light> = bars.iter().filter(|l| (metres(origin, l.at).x - 300.0).abs() < 1.0).collect();
-        assert_eq!(wings.len(), 10);
+        assert_eq!((wings.len(), lights_in(&wings.iter().map(|l| **l).collect::<Vec<_>>())), (2, 10));
         assert!(wings.iter().all(|l| l.colour == GREEN && metres(origin, l.at).y.abs() > 22.5));
         let end: Vec<&Light> = bars.iter().filter(|l| metres(origin, l.at).x.abs() < 1.0).collect();
-        assert_eq!(end.len(), 16);
+        assert_eq!(lights_in(&end.iter().map(|l| **l).collect::<Vec<_>>()), 16);
         assert!(end.iter().all(|l| l.colour == RED && matches!(l.beam, Beam::Split { alt: BLACK, toward, .. } if toward[0] > 0.99)));
         // the touchdown zone starts at the displaced threshold
         let first_tdz = of(&lights, Kind::Touchdown).iter().map(|l| metres(origin, l.at).x).filter(|x| *x < 1250.0).fold(f64::MAX, f64::min);
@@ -1006,60 +1328,97 @@ mod tests {
     /// (strobes instead) when they would lose most of their length.
     #[test]
     fn approach_lights_stop_short_of_another_runway() {
-        let origin = [18.0, 60.0];
+        // (in the trades: the first end has the Calvert system)
+        let origin = [18.0, 20.0];
         let main = runway(origin[0], origin[1], 3000.0, 45.0);
         // a north-south runway 600 m west of the first end
-        let x = -600.0 / (M_PER_DEG * 60f64.to_radians().cos());
+        let x = -600.0 / (M_PER_DEG * 20f64.to_radians().cos());
         let cross = Runway {
-            ends: [end("18", 60.0 + 1500.0 / M_PER_DEG, 18.0 + x, 0.0), end("36", 60.0 - 1500.0 / M_PER_DEG, 18.0 + x, 0.0)],
+            ends: [end("18", 20.0 + 1500.0 / M_PER_DEG, 18.0 + x, 0.0), end("36", 20.0 - 1500.0 / M_PER_DEG, 18.0 + x, 0.0)],
             ..runway(origin[0], origin[1], 3000.0, 45.0)
         };
         let lights = build(&[main.clone(), cross], &[]);
         let west = of(&lights, Kind::Approach).iter().map(|l| metres(origin, l.at)).filter(|p| p.y.abs() < 30.0 && p.x < 0.0).map(|p| p.x).fold(0.0, f64::min);
         assert!(west > -600.0 + 22.5 + 30.0 - 1.0 && west < -500.0, "{west}");
         // the cross runway 200 m out: none, strobes instead
-        let x = -200.0 / (M_PER_DEG * 60f64.to_radians().cos());
-        let near = Runway { ends: [end("18", 60.0 + 1500.0 / M_PER_DEG, 18.0 + x, 0.0), end("36", 60.0 - 1500.0 / M_PER_DEG, 18.0 + x, 0.0)], ..main.clone() };
+        let x = -200.0 / (M_PER_DEG * 20f64.to_radians().cos());
+        let near = Runway { ends: [end("18", 20.0 + 1500.0 / M_PER_DEG, 18.0 + x, 0.0), end("36", 20.0 - 1500.0 / M_PER_DEG, 18.0 + x, 0.0)], ..main.clone() };
         let lights = build(&[main, near], &[]);
         assert!(!of(&lights, Kind::Approach).iter().any(|l| { let p = metres(origin, l.at); p.x < -10.0 && p.x > -150.0 && p.y.abs() < 5.0 }));
         assert!(of(&lights, Kind::Strobe).iter().any(|l| metres(origin, l.at).x.abs() < 1.0));
     }
 
-    /// A taxiway 1 km north of a runway: green centreline lights every 30 m, blue edge lights
-    /// every 60 m 13 m either side; one running into the runway: none on it, green and yellow by
-    /// turns in its strip; at a T junction no edge light stands in the mouth of the side taxiway.
+    /// A taxiway 1 km north of a runway, a link from it across the runway and a stub. By a Cat II
+    /// runway (3000 m by 45 m): green centreline lights every 30 m, none on the runway, green and
+    /// yellow by turns in its strip, and no edge lights along the straights. By a narrower one: blue
+    /// edge lights alone, every 60 m 13 m either side, none in the mouth of a side taxiway. Guard
+    /// lights where the link holds short either side, across it, by both.
     #[test]
-    fn taxiways_have_green_centrelines_and_blue_edges() {
+    fn taxiways_have_green_centrelines_or_blue_edges() {
         let origin = [18.0, 60.0];
-        let r = runway(origin[0], origin[1], 3000.0, 45.0);
         let at = |x: f64, y: f64| [origin[0] + x / (M_PER_DEG * 60f64.to_radians().cos()), origin[1] + y / M_PER_DEG];
         let line = |pts: &[(f64, f64)]| TaxiLine { kind: TaxiKind::Taxiway, r#ref: None, points: pts.iter().map(|&(x, y)| at(x, y)).collect() };
         // a parallel taxiway 1 km north, a link from it down across the runway, a stub north
         let lines = vec![line(&[(500.0, 1000.0), (1100.0, 1000.0)]), line(&[(800.0, 1000.0), (800.0, 0.0), (800.0, -200.0)]), line(&[(1000.0, 1000.0), (1000.0, 1300.0)])];
-        let lights = build(std::slice::from_ref(&r), &lines);
         let m = |l: &Light| metres(origin, l.at);
-        let centre: Vec<DVec2> = of(&lights, Kind::TaxiCentre).iter().map(m).collect();
+        let guards = |lights: &[Light]| {
+            let guards = of(lights, Kind::Guard);
+            assert_eq!(guards.len(), 4, "{guards:?}");
+            assert!(guards.iter().all(|g| g.colour == YELLOW && g.flash.is_some_and(|f| f.duty == 0.5)));
+            // either side of the link (x = 800), across it
+            assert!(guards.iter().all(|g| ((m(g).x - 800.0).abs() - 13.0).abs() < 0.5), "{guards:?}");
+        };
+
+        let cat2 = build(&[runway(origin[0], origin[1], 3000.0, 45.0)], &lines);
+        let centre: Vec<DVec2> = of(&cat2, Kind::TaxiCentre).iter().map(m).collect();
         let parallel: Vec<f64> = centre.iter().filter(|p| (p.y - 1000.0).abs() < 0.5).map(|p| p.x).collect();
         assert!((19..=21).contains(&parallel.len()), "{parallel:?}");
+        assert!(of(&cat2, Kind::TaxiCentre).iter().all(|l| l.spacing_m == 30.0 || l.spacing_m == 15.0));
         // none on the runway, which is 22.5 m either side of y = 0
         assert!(!centre.iter().any(|p| p.y.abs() < 23.5 && (0.0..3000.0).contains(&p.x)), "{centre:?}");
         // the link's lights within the strip (75 m) alternate green and yellow
-        let strip: Vec<Light> = of(&lights, Kind::TaxiCentre).into_iter().filter(|l| m(l).y.abs() < 75.0).collect();
+        let strip: Vec<Light> = of(&cat2, Kind::TaxiCentre).into_iter().filter(|l| m(l).y.abs() < 75.0).collect();
         assert!(strip.iter().any(|l| l.colour == YELLOW) && strip.iter().any(|l| l.colour == TAXI_GREEN), "{strip:?}");
-        // edges: either side of the parallel taxiway, 13 m off it, 60 m apart
-        let edges: Vec<DVec2> = of(&lights, Kind::TaxiEdge).iter().map(m).collect();
-        let north: Vec<f64> = edges.iter().filter(|p| (p.y - 1013.0).abs() < 0.5).map(|p| p.x).collect();
-        let south: Vec<f64> = edges.iter().filter(|p| (p.y - 987.0).abs() < 0.5).map(|p| p.x).collect();
+        // straight taxiways with centrelines have no edge lights
+        assert!(of(&cat2, Kind::TaxiEdge).is_empty(), "{:?}", of(&cat2, Kind::TaxiEdge));
+        guards(&cat2);
+
+        let plain = build(&[runway(origin[0], origin[1], 3000.0, 40.0)], &lines);
+        assert!(of(&plain, Kind::TaxiCentre).is_empty());
+        // edges: either side of the parallel taxiway, 10.5 m off it (a 40 m runway's 18 m
+        // taxiways), 60 m apart
+        let edges: Vec<DVec2> = of(&plain, Kind::TaxiEdge).iter().map(m).collect();
+        assert!(of(&plain, Kind::TaxiEdge).iter().all(|l| l.spacing_m == 60.0 || l.spacing_m == 20.0));
+        let north: Vec<f64> = edges.iter().filter(|p| (p.y - 1010.5).abs() < 0.5).map(|p| p.x).collect();
+        let south: Vec<f64> = edges.iter().filter(|p| (p.y - 989.5).abs() < 0.5).map(|p| p.x).collect();
         assert!(north.len() >= 7 && south.len() >= 7, "{north:?} {south:?}");
         // no edge light in the mouths: the link (x = 800) south, the stub (x = 1000) north
-        assert!(!south.iter().any(|x| (x - 800.0).abs() < 11.0), "{south:?}");
-        assert!(!north.iter().any(|x| (x - 1000.0).abs() < 11.0), "{north:?}");
+        assert!(!south.iter().any(|x| (x - 800.0).abs() < 9.0), "{south:?}");
+        assert!(!north.iter().any(|x| (x - 1000.0).abs() < 9.0), "{north:?}");
         // none on the runway's pavement or near it
-        assert!(!edges.iter().any(|p| p.y.abs() < 30.0 && (0.0..3000.0).contains(&p.x)));
-        // guard lights: a flashing pair where the link holds short, each side of the runway
-        let guards = of(&lights, Kind::Guard);
-        assert_eq!(guards.len(), 4, "{guards:?}");
-        assert!(guards.iter().all(|g| g.colour == YELLOW && g.flash.is_some_and(|f| f.duty == 0.5)));
+        assert!(!edges.iter().any(|p| p.y.abs() < 28.0 && (0.0..3000.0).contains(&p.x)));
+        let guards_plain: Vec<Light> = of(&plain, Kind::Guard).into_iter().map(|g| Light { at: g.at, ..g }).collect();
+        assert_eq!(guards_plain.len(), 4);
+        assert!(guards_plain.iter().all(|g| ((m(g).x - 800.0).abs() - 10.5).abs() < 0.5), "{guards_plain:?}");
+    }
+
+    /// A taxiway leaving a runway at 45°: its guard lights stand either side of it, across the
+    /// taxiway, not along the runway.
+    #[test]
+    fn guard_lights_stand_across_an_angled_exit() {
+        let origin = [18.0, 60.0];
+        let at = |x: f64, y: f64| [origin[0] + x / (M_PER_DEG * 60f64.to_radians().cos()), origin[1] + y / M_PER_DEG];
+        let exit = TaxiLine { kind: TaxiKind::Taxiway, r#ref: None, points: vec![at(1000.0, 0.0), at(1300.0, 300.0)] };
+        let lights = build(&[runway(origin[0], origin[1], 3000.0, 45.0)], &[exit]);
+        let guards: Vec<DVec2> = of(&lights, Kind::Guard).iter().map(|l| metres(origin, l.at)).collect();
+        assert_eq!(guards.len(), 2, "{guards:?}");
+        // the pair's offset is across the exit (perpendicular to (1, 1)), centred on it
+        let (a, b) = (guards[0], guards[1]);
+        let d = (b - a).normalize();
+        assert!(d.dot(DVec2::new(1.0, 1.0).normalize()).abs() < 0.01, "{a:?} {b:?}");
+        let mid = 0.5 * (a + b);
+        assert!((mid.x - 1000.0 - mid.y).abs() < 0.5, "on the exit: {mid:?}");
+        assert!(((b - a).length() - 2.0 * 13.0).abs() < 0.5);
     }
 
     /// Taxi lines close up their lights on curves: a quarter circle of 100 m radius gets them every

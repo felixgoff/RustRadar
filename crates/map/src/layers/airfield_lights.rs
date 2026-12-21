@@ -9,8 +9,13 @@
 //! there on, and the taxi lines it has). The lights come on as the sky darkens (through the blue
 //! hour, full at night); by day they are off, except faintly in low visibility (fog, rain:
 //! [`day_weight`]), as runway and taxiway lights are switched on then. The sequenced flashers,
-//! strobes and guard lights flash on their own clock and ask for frames while lit
-//! ([`Layer::next_frame_ms`]); by day in clear air nothing is drawn and the loop sleeps.
+//! strobes and guard lights flash on their own clock and ask for frames while lit and in view
+//! from [`FLASH_FRAMES_MIN_ZOOM`] ([`Flashes`], [`Layer::next_frame_ms`]); by day in clear air
+//! nothing is made or drawn and the loop sleeps.
+//!
+//! **Made** on the worker pool from each new input (the airports near the view change as it pans,
+//! their taxi lines come in), only while the lights are on: the lights drawn stay until the new
+//! ones are in.
 //!
 //! Drawn after the trees, so walls, trees and the ground in front of a light hide it (it tests the
 //! depth without writing it), under the aircraft and labels. On the 3D terrain each light stands
@@ -26,10 +31,18 @@ use rustradar_scene::airfield_lights::{Beam, Light, build};
 
 use super::{DrawCx, Drape, Init, Layer, PrepareCx};
 use crate::frame::FrameSlot;
-use crate::pipelines::glow::{Anchor, Glow, GlowStyle, Instance, Params, Sprites};
+use crate::jobs::{Job, JobPoll};
+use crate::pipelines::glow::{Anchor, Glow, GlowStyle, Instance, Params, Sprites, next_flash_ms};
 
 /// Drawn from this zoom on (an airport's runways a hundred pixels long or so).
 pub const MIN_ZOOM: f64 = 11.0;
+/// The flashing lights ask for frames from this zoom on (closer, one flasher of the rabbit a
+/// pixel or two from the next): further out they are drawn as the frames that come find them.
+pub const FLASH_FRAMES_MIN_ZOOM: f64 = 12.0;
+/// The flashing lights' groups ([`Flashes`]) are cells this many degrees square.
+pub const FLASH_CELL_DEG: f64 = 0.05;
+/// When the lights are made among the pool's jobs: after the tiles in view.
+const BUILD_PRIORITY: f64 = 10.0;
 
 /// How much of their night's light the lights show by day in the thickest weather (fog): runway
 /// and taxiway lights are on in low visibility.
@@ -54,9 +67,15 @@ pub fn style(weather: Option<&Conditions>) -> GlowStyle {
 }
 
 /// A light as a glow at `position` (an [`Anchor::local`] with the ground's height in it).
+///
+/// A light standing for a group (a barrette, a piece of a crossbar) glows over its spread and as
+/// bright as the square root of its lights; a light of a row fades where the row runs together
+/// ([`Instance::detail`]).
 pub fn instance(light: &Light, position: [f32; 3]) -> Instance {
     let (size, intensity, [min, max]) = light.kind.glow();
-    let mut i = Instance::new(position, light.colour, size, intensity).pixels(min, max);
+    let size = size.max(light.spread_m + 0.5 * size);
+    let intensity = intensity * f64::from(light.count.max(1)).sqrt();
+    let mut i = Instance::new(position, light.colour, size, intensity).pixels(min, max).detail(light.spacing_m);
     i = match light.beam {
         Beam::AllRound => i,
         Beam::Split { alt, toward, boundary } => i.split(alt, toward, boundary),
@@ -71,6 +90,57 @@ pub fn instance(light: &Light, position: [f32; 3]) -> Instance {
 /// The runways and lines the lights were made from.
 type Built = (Arc<Vec<Runway>>, Arc<Vec<TaxiLine>>);
 
+/// A cell's flashing lights ([`Flashes`]): their box (`[min lon, min lat, max lon, max lat]`),
+/// their flashes (as their instances have them) and whether they are seen.
+#[derive(Debug)]
+struct FlashGroup {
+    bounds: [f64; 4],
+    flashes: Vec<[f64; 4]>,
+    seen: bool,
+}
+
+/// The flashing lights by place, so only those in view ask for frames: a group each cell of
+/// [`FLASH_CELL_DEG`].
+#[derive(Debug, Default)]
+pub struct Flashes {
+    groups: Vec<FlashGroup>,
+}
+
+impl Flashes {
+    /// The flashing ones of `lights`, by cell.
+    pub fn new(lights: &[Light]) -> Self {
+        let mut cells: std::collections::BTreeMap<(i64, i64), FlashGroup> = Default::default();
+        for l in lights.iter().filter(|l| l.flash.is_some()) {
+            let [lon, lat] = l.at;
+            let key = ((lon / FLASH_CELL_DEG).floor() as i64, (lat / FLASH_CELL_DEG).floor() as i64);
+            let g = cells.entry(key).or_insert(FlashGroup { bounds: [f64::MAX, f64::MAX, f64::MIN, f64::MIN], flashes: Vec::new(), seen: false });
+            let b = g.bounds;
+            g.bounds = [b[0].min(lon), b[1].min(lat), b[2].max(lon), b[3].max(lat)];
+            g.flashes.push(instance(l, [0.0; 3]).flash.map(f64::from));
+        }
+        Flashes { groups: cells.into_values().collect() }
+    }
+
+    /// Marks the groups seen: within `bounds` (`[min lon, min lat, max lon, max lat]`, the view's)
+    /// grown by `margin` degrees, from [`FLASH_FRAMES_MIN_ZOOM`] at `zoom`.
+    pub fn see(&mut self, bounds: [f64; 4], margin: f64, zoom: f64) {
+        let close = zoom >= FLASH_FRAMES_MIN_ZOOM;
+        for g in &mut self.groups {
+            let b = g.bounds;
+            // (a box east of the antimeridian against a view's past 180°, or the other way)
+            let overlaps = |shift: f64| {
+                b[0] + shift <= bounds[2] + margin && b[2] + shift >= bounds[0] - margin && b[1] <= bounds[3] + margin && b[3] >= bounds[1] - margin
+            };
+            g.seen = close && [0.0, 360.0, -360.0].into_iter().any(overlaps);
+        }
+    }
+
+    /// When a seen light next flashes on or off after `now_ms` ([`next_flash_ms`]).
+    pub fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
+        self.groups.iter().filter(|g| g.seen).flat_map(|g| g.flashes.iter()).filter_map(|f| next_flash_ms(*f, now_ms)).reduce(f64::min)
+    }
+}
+
 /// The lights: the glow pipeline, the steady lights and the flashing ones (each set with its own
 /// clock and frames), the lights of the last input.
 pub struct AirfieldLights {
@@ -79,7 +149,11 @@ pub struct AirfieldLights {
     flashing: Sprites,
     anchor: Anchor,
     lights: Vec<Light>,
+    /// What `lights` were made from.
     built: Option<Built>,
+    /// The lights being made on the pool, and from what.
+    building: Option<(Built, Job<Vec<Light>>)>,
+    flashes: Flashes,
     /// The ground the instances stand on ([`super::terrain::ground::Ground::version`]).
     stood_on: Option<u64>,
     slot: Option<FrameSlot>,
@@ -96,6 +170,8 @@ impl AirfieldLights {
             anchor: Anchor::at([0.0, 0.0]),
             lights: Vec::new(),
             built: None,
+            building: None,
+            flashes: Flashes::default(),
             stood_on: None,
             slot: None,
         }
@@ -111,18 +187,42 @@ impl Layer for AirfieldLights {
         let scene = cx.scene;
         let input = &scene.airport_paint;
         let shown = scene.ground.shown && scene.basemap == Basemap::Realistic && scene.view.zoom >= MIN_ZOOM && !input.runways.is_empty();
-        if !shown {
+        let style = style(scene.sky.weather.as_ref());
+        // (off, or out by day: nothing made, uploaded or drawn, and nothing waited for: a build
+        // under way is dropped, so the map is not pending all day)
+        if !shown || style.gain(&cx.look) <= 0.0 {
             self.slot = None;
+            self.building = None;
             return;
         }
-        let fresh = self.built.as_ref().is_some_and(|(r, t)| Arc::ptr_eq(r, &input.runways) && Arc::ptr_eq(t, &input.taxi_lines));
-        if !fresh {
-            self.lights = build(&input.runways, &input.taxi_lines);
-            if let Some(first) = self.lights.first() {
-                self.anchor = Anchor::at(first.at);
+        let same = |(r, t): &Built| Arc::ptr_eq(r, &input.runways) && Arc::ptr_eq(t, &input.taxi_lines);
+        let fresh = self.built.as_ref().is_some_and(same);
+        if !fresh && !self.building.as_ref().is_some_and(|(from, _)| same(from)) {
+            let (runways, lines) = (input.runways.clone(), input.taxi_lines.clone());
+            let job = cx.tiles.pool.spawn(BUILD_PRIORITY, move |_| build(&runways, &lines));
+            self.building = Some(((input.runways.clone(), input.taxi_lines.clone()), job));
+        }
+        if let Some((from, job)) = &mut self.building {
+            let made = match job.poll() {
+                JobPoll::Pending => None,
+                JobPoll::Done(lights) => Some(lights),
+                // (a build that failed is not tried again for the same input)
+                JobPoll::Cancelled | JobPoll::Lost => Some(Vec::new()),
+            };
+            if let Some(lights) = made {
+                self.built = Some(from.clone());
+                self.building = None;
+                if let Some(first) = lights.first() {
+                    self.anchor = Anchor::at(first.at);
+                }
+                self.flashes = Flashes::new(&lights);
+                self.lights = lights;
+                self.stood_on = None;
             }
-            self.built = Some((input.runways.clone(), input.taxi_lines.clone()));
-            self.stood_on = None;
+        }
+        if self.built.is_none() {
+            self.slot = None;
+            return;
         }
         // (standing on the 3D terrain's ground, again when that changes)
         let ground = &scene.stands_on;
@@ -134,10 +234,15 @@ impl Layer for AirfieldLights {
             self.flashing.write(&cx.gpu.device, &cx.gpu.queue, &flashing);
             self.stood_on = Some(ground.version());
         }
-        let params = Params::new(&cx.look, cx.local_now_ms, &style(scene.sky.weather.as_ref()));
+        let params = Params::new(&cx.look, cx.local_now_ms, &style);
         self.steady.set_params(&cx.gpu.queue, &params);
         self.flashing.set_params(&cx.gpu.queue, &params);
+        self.flashes.see(cx.view.viewport.bounds(0.0), 0.01, scene.view.zoom);
         self.slot = Some(cx.frames.push(&self.anchor.frame(cx.view)));
+    }
+
+    fn pending(&self) -> bool {
+        self.building.is_some()
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -155,7 +260,9 @@ impl Layer for AirfieldLights {
 
     fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
         self.slot?;
-        self.flashing.next_frame_ms(now_ms)
+        // (none while the flashers are out: `Sprites::next_frame_ms`)
+        self.flashing.next_frame_ms(now_ms)?;
+        self.flashes.next_frame_ms(now_ms)
     }
 }
 
@@ -242,6 +349,45 @@ mod tests {
         Some((image, renderer.next_frame_ms(now)))
     }
 
+    /// Only the flashing lights in view ask for frames, from `FLASH_FRAMES_MIN_ZOOM`: Arlanda's
+    /// over Arlanda, none over Stockholm or from further out; a group just past the antimeridian
+    /// from a view across it.
+    #[test]
+    fn only_flashers_in_view_ask_for_frames() {
+        let lights = build(&essa(), &taxi_lines());
+        let mut flashes = Flashes::new(&lights);
+        let arlanda = [17.88, 59.62, 17.99, 59.68];
+        flashes.see(arlanda, 0.01, 14.0);
+        let next = flashes.next_frame_ms(NIGHT);
+        assert!(next.is_some_and(|t| t > NIGHT && t < NIGHT + 1300.0), "{next:?}");
+        flashes.see([18.0, 59.30, 18.12, 59.36], 0.01, 14.0);
+        assert_eq!(flashes.next_frame_ms(NIGHT), None, "Stockholm");
+        flashes.see(arlanda, 0.01, FLASH_FRAMES_MIN_ZOOM - 0.5);
+        assert_eq!(flashes.next_frame_ms(NIGHT), None, "far out");
+        let guard = rustradar_scene::airfield_lights::Light::one(Kind::Guard, [-179.99, 52.0], 0.6, [255, 190, 60], Beam::AllRound, lights.iter().find_map(|l| l.flash));
+        let mut past = Flashes::new(&[guard]);
+        past.see([179.9, 51.9, 180.1, 52.1], 0.01, 14.0);
+        assert!(past.next_frame_ms(NIGHT).is_some());
+        past.see([170.0, 51.9, 171.0, 52.1], 0.01, 14.0);
+        assert_eq!(past.next_frame_ms(NIGHT), None);
+    }
+
+    /// The lights are made on the pool; one being made when they go out (dawn) is dropped, so the
+    /// map does not wait for it all day.
+    #[test]
+    fn a_build_under_way_is_not_waited_for_by_day() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
+        let v4 = ViewState { latitude: 59.6519, longitude: 17.9186, zoom: 13.5, pitch: 45.0, bearing: 30.0, position: None };
+        renderer.update(scene(v4, NIGHT));
+        renderer.prepare(&gpu, NIGHT);
+        assert!(renderer.pending_layers().contains(&"airfield-lights"), "{:?}", renderer.pending_layers());
+        renderer.update(scene(v4, NOON));
+        renderer.prepare(&gpu, NOON);
+        assert!(!renderer.pending_layers().contains(&"airfield-lights"), "{:?}", renderer.pending_layers());
+    }
+
     /// In clear air the lights are off by day; in fog they show faintly.
     #[test]
     fn by_day_the_lights_are_on_only_in_low_visibility() {
@@ -302,7 +448,9 @@ mod tests {
         let v4 = ViewState { latitude: 59.6519, longitude: 17.9186, zoom: 13.5, pitch: 45.0, bearing: 30.0, position: None };
         let lights = build(&essa(), &taxi_lines());
         let flashing = lights.iter().filter(|l| l.flash.is_some()).count();
-        assert!(lights.len() > 1500 && flashing >= 4, "{} {flashing}", lights.len());
+        // (a barrette is one glow since b3's review: count the lights the glows stand for)
+        let represented: u32 = lights.iter().map(|l| l.count).sum();
+        assert!(represented > 1500 && lights.len() > 1000 && flashing >= 4, "{represented} in {} {flashing}", lights.len());
         let Some((night, next)) = shot(v4, NIGHT, true, "b3-airfield-lights-essa-v4-night.png") else { return };
         let (dark, _) = shot(v4, NIGHT, false, "b3-airfield-lights-essa-v4-night-before.png").expect("a GPU");
         eprintln!("{} lights, {flashing} flashing, next frame {next:?}", lights.len());
@@ -311,7 +459,10 @@ mod tests {
         let green = |img: &Image| img.rgba.chunks_exact(4).filter(|p| p[1] > 100 && i32::from(p[1]) > i32::from(p[0]) + 40 && i32::from(p[1]) > i32::from(p[2]) + 10).count();
         let (b, b0) = (bright(&night), bright(&dark));
         eprintln!("bright pixels {b0} -> {b}, green {} -> {}", green(&dark), green(&night));
-        assert!(b > b0 + 1000, "{b0} -> {b}");
+        // (b3's review: a barrette one glow, far centrelines faded, a runway white from above; the
+        // lights are fine dotted lines now, not blobs, so fewer pixels are bright than the 1000
+        // this asked for at first)
+        assert!(b > b0 + 500, "{b0} -> {b}");
         assert!(green(&night) > green(&dark) + 30);
         // by day
         let (day, next) = shot(v4, NOON, true, "b3-airfield-lights-essa-v4-day.png").expect("a GPU");

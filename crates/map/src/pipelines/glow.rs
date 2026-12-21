@@ -83,6 +83,9 @@ pub const PAPI_BLEND: f64 = 0.0012;
 /// ...and is out from behind, from where the cosine of the angle off its beam along the ground is
 /// the first, fully in from the second (seen from straight above, about two thirds in).
 pub const PAPI_SIDE: [f64; 2] = [-0.2, 0.15];
+/// A light in a row ([`Instance::detail`]) fades out where its row's lights stand closer than the
+/// first of these many CSS pixels apart on the screen, and shows whole from the second.
+pub const DETAIL_PX: [f64; 2] = [1.5, 4.0];
 
 /// How a light's colour depends on where it is seen from ([`Instance::beam`]).
 pub const BEAM_ALL_ROUND: f32 = 0.0;
@@ -117,7 +120,9 @@ pub struct Instance {
     pub flash: [f32; 4],
     /// The glow's radius on the screen at least and at most, CSS pixels.
     pub pixels: [f32; 2],
-    /// The colour seen from other ways ([`Instance::beam`]; sRGB bytes, the last not read).
+    /// The colour seen from other ways ([`Instance::beam`]; sRGB bytes), and last how far apart
+    /// the lights of its row stand, whole metres ([`Instance::detail`]; 0 for a light that always
+    /// shows).
     pub alt: [u8; 4],
     /// A direction along the ground (east, north: a unit vector), a number and how the colour
     /// depends on the way to the camera: [`BEAM_ALL_ROUND`], [`BEAM_SPLIT`] ([`Instance::split`])
@@ -157,7 +162,7 @@ impl Instance {
     /// other; seen from straight above, the cosine is 0).
     pub fn split(self, alt: [u8; 3], toward: [f64; 2], boundary: f64) -> Self {
         let [x, y] = unit(toward);
-        Instance { alt: [alt[0], alt[1], alt[2], 255], beam: [x, y, boundary as f32, BEAM_SPLIT], ..self }
+        Instance { alt: [alt[0], alt[1], alt[2], self.alt[3]], beam: [x, y, boundary as f32, BEAM_SPLIT], ..self }
     }
 
     /// A PAPI box aimed along `toward` (east, north: out along the approach): from in front, its
@@ -165,7 +170,16 @@ impl Instance {
     /// `alt` (red) where lower; from behind, nothing.
     pub fn papi(self, alt: [u8; 3], toward: [f64; 2], tan: f64) -> Self {
         let [x, y] = unit(toward);
-        Instance { alt: [alt[0], alt[1], alt[2], 255], beam: [x, y, tan as f32, BEAM_PAPI], ..self }
+        Instance { alt: [alt[0], alt[1], alt[2], self.alt[3]], beam: [x, y, tan as f32, BEAM_PAPI], ..self }
+    }
+
+    /// One of a row of lights `spacing_m` metres apart (rounded to whole metres, at most 255): it
+    /// fades out where they would run together on the screen ([`twin::detail`]), so a far
+    /// centreline does not read as a solid line; 0 (the default) for a light that always shows.
+    pub fn detail(self, spacing_m: f64) -> Self {
+        let mut alt = self.alt;
+        alt[3] = spacing_m.round().clamp(0.0, 255.0) as u8;
+        Instance { alt, ..self }
     }
 
     /// Flashing sharply every `period` seconds ([`flash_period`]), on for `duty` of it from
@@ -443,7 +457,7 @@ pub fn next_flash_ms([period, phase, duty, smooth]: [f64; 4], now_ms: f64) -> Op
 pub mod twin {
     use glam::DVec3;
 
-    use super::{BEAM_PAPI, BEAM_SPLIT, BEAM_SPLIT_BLEND, FAR_FADE_FLOOR, PAPI_BLEND, PAPI_SIDE, PULL_SIZES, SIGMA_MIN, SIGMA_SHARE, WEIGHTS, WHITEN};
+    use super::{BEAM_PAPI, BEAM_SPLIT, BEAM_SPLIT_BLEND, DETAIL_PX, FAR_FADE_FLOOR, PAPI_BLEND, PAPI_SIDE, PULL_SIZES, SIGMA_MIN, SIGMA_SHARE, WEIGHTS, WHITEN};
     use rustradar_scene::look::AERIAL_RAMP;
 
     /// The glow's radius on the screen, CSS pixels: `size` metres at `pixels_a_metre`, within
@@ -455,6 +469,16 @@ pub mod twin {
     /// A light held at its least size glows a little less: `natural` pixels against the `least`.
     pub fn far_fade(natural: f64, least: f64) -> f64 {
         (FAR_FADE_FLOOR + (1.0 - FAR_FADE_FLOOR) * natural / least.max(1e-3)).clamp(FAR_FADE_FLOOR, 1.0)
+    }
+
+    /// How much of a light in a row of lights `spacing_m` apart shows at `pixels_a_metre` (CSS
+    /// pixels): none where they stand under [`DETAIL_PX`]'s first apart on the screen, all from its
+    /// second; all for no row (`spacing_m` 0, under half a metre).
+    pub fn detail(spacing_m: f64, pixels_a_metre: f64) -> f64 {
+        if spacing_m <= 0.5 {
+            return 1.0;
+        }
+        smoothstep(DETAIL_PX[0], DETAIL_PX[1], spacing_m * pixels_a_metre)
     }
 
     /// How far (metres) the glow's lower corners are pulled towards the camera: its `radius` in
@@ -628,6 +652,7 @@ pub(crate) mod tests {
         assert_eq!(wgsl_const(SHADER, "BEAM_SPLIT_BLEND"), [BEAM_SPLIT_BLEND]);
         assert_eq!(wgsl_const(SHADER, "PAPI_BLEND"), [PAPI_BLEND]);
         assert_eq!(wgsl_const(SHADER, "PAPI_SIDE"), PAPI_SIDE);
+        assert_eq!(wgsl_const(SHADER, "DETAIL_PX"), DETAIL_PX);
         let offsets: Vec<u64> = Instance::LAYOUT.attributes.iter().map(|a| a.offset).collect();
         assert_eq!(offsets, [0, 12, 16, 20, 24, 40, 48, 52]);
         let (size, members) = wgsl_members(SHADER, "Params");
@@ -825,6 +850,41 @@ pub(crate) mod tests {
         assert!(centre[..3].iter().all(|&c| c >= 250), "{centre:?}");
         assert!(worst <= 6.0, "worst {worst}");
         assert!(lit as f64 > 2.0 * radius * radius, "{lit}");
+    }
+
+    /// A light of a row 15 m apart fades where the row would run together on the screen
+    /// (`twin::detail`): at zoom 11 over Arlanda (under a pixel apart) it is not drawn, at zoom 15
+    /// (12 px apart) whole, as bright as a light of no row; a light of
+    /// no row shows at both.
+    #[test]
+    fn a_row_s_light_fades_where_the_row_runs_together() {
+        assert_eq!(twin::detail(0.0, 0.01), 1.0);
+        assert_eq!(twin::detail(15.0, 0.05), 0.0);
+        assert_eq!(twin::detail(15.0, 0.3), 1.0);
+        assert!((twin::detail(15.0, 0.5 * (DETAIL_PX[0] + DETAIL_PX[1]) / 15.0) - 0.5).abs() < 1e-9);
+        let Some(gpu) = gpu() else { return };
+        let size = [120.0, 100.0];
+        let middle = |image: &Image| image.pixel(size[0] as u32 / 2, size[1] as u32 / 2);
+        let shot = |zoom: f64, spacing: f64| {
+            let scene = SceneInput::new(view(ARLANDA, zoom, 0.0, 0.0), size, 1.0, Basemap::Dark);
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            let light = Instance::new([0.0; 3], [255, 238, 208], 2.4, 0.6).pixels(1.8, 7.0).detail(spacing);
+            let init = renderer.init(&gpu);
+            renderer.add_layer(Box::new(Lights::new(&init, ARLANDA, vec![([ARLANDA[0], ARLANDA[1], 0.0], light)], Some(plain(0.0)))));
+            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            let pixels_a_metre = renderer.view().viewport.distance_scales.units_per_meter[2] * renderer.view().viewport.scale;
+            (image, pixels_a_metre)
+        };
+        let (far, far_px) = shot(11.0, 15.0);
+        let (far_plain, _) = shot(11.0, 0.0);
+        let (near, near_px) = shot(15.0, 15.0);
+        let (near_plain, _) = shot(15.0, 0.0);
+        eprintln!("15 m: {:.2} px at zoom 11, {:.2} px at 15", 15.0 * far_px, 15.0 * near_px);
+        assert!(15.0 * far_px < DETAIL_PX[0] && 15.0 * near_px > DETAIL_PX[1]);
+        assert_eq!(middle(&far), far.pixel(2, 2), "far: not drawn");
+        assert!(middle(&far_plain)[0] > far_plain.pixel(2, 2)[0] + 40, "a light of no row shows: {:?}", middle(&far_plain));
+        assert_eq!(near.rgba, near_plain.rgba, "near: whole");
+        assert!(middle(&near)[0] > near.pixel(2, 2)[0] + 40);
     }
 
     /// A flashing light: on when its share of the period is on at the local clock, gone a half
@@ -1235,9 +1295,12 @@ fn fs() -> @location(0) vec4<f32> {
         assert_eq!(twin::seen(white, red, papi, from(0.0, 1.0, 0.1)).1, 0.0);
         let (colour, shown) = twin::seen(white, red, papi, from(0.0, 0.0, 1.0));
         assert!(colour == white && shown > 0.5 && shown < 1.0, "{colour:?} {shown}");
-        // the instance's builders
+        // the instance's builders (the other colour's last byte is the row's spacing: none, and
+        // kept by a beam set after it)
         let i = Instance::new([0.0; 3], [255; 3], 3.0, 1.0).split([255, 0, 0], [0.0, -2.0], -0.3);
-        assert_eq!((i.alt, i.beam), ([255, 0, 0, 255], [0.0, -1.0, -0.3, BEAM_SPLIT]));
+        assert_eq!((i.alt, i.beam), ([255, 0, 0, 0], [0.0, -1.0, -0.3, BEAM_SPLIT]));
+        let i = Instance::new([0.0; 3], [255; 3], 3.0, 1.0).detail(14.6).split([255, 0, 0], [0.0, -2.0], -0.3);
+        assert_eq!(i.alt, [255, 0, 0, 15]);
         let p = Instance::new([0.0; 3], [255; 3], 3.0, 1.0).papi([255, 0, 0], [3.0, 4.0], 0.05);
         assert_eq!(p.beam, [0.6, 0.8, 0.05, BEAM_PAPI]);
     }

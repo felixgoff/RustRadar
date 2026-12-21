@@ -35,6 +35,10 @@
 //   lights white one way and yellow the other, a threshold green to the approach and red to the
 //   runway); 2 a PAPI box, seen from in front only, `colour` (white) where the camera is higher
 //   over it than the number (the tangent of its angle) and `alt` (red) below.
+// - Detail (`twin::detail`): a light of a row (`alt.a`: its lights' spacing in whole metres, 0
+//   none) fades out where the row's lights stand under `DETAIL_PX.x` CSS pixels apart on the
+//   screen and shows whole from `DETAIL_PX.y`, so far centrelines and taxiways do not run together
+//   into solid lines.
 
 // `pipelines::glow::Params`
 struct Params {
@@ -68,7 +72,8 @@ struct Light {
     @location(4) flash: vec4<f32>,
     // the glow's radius on the screen at least and at most, CSS pixels
     @location(5) pixels: vec2<f32>,
-    // the colour seen from other ways (sRGB bytes; `beam`)
+    // the colour seen from other ways (sRGB bytes; `beam`), and in `a` its row's spacing in metres
+    // over 255 (`Detail`)
     @location(6) alt: vec4<f32>,
     // a direction along the ground (east, north), a number and a mode (0 all round, 1 split, 2 a
     // PAPI box)
@@ -106,6 +111,9 @@ const PULL_SIZES: f32 = 2.0;
 const BEAM_SPLIT_BLEND: f32 = 0.12;
 const PAPI_BLEND: f32 = 0.0012;
 const PAPI_SIDE: vec2<f32> = vec2<f32>(-0.2, 0.15);
+// `glow::DETAIL_PX`: a row's lights this many CSS pixels apart fade out below the first, show whole
+// from the second
+const DETAIL_PX: vec2<f32> = vec2<f32>(1.5, 4.0);
 
 // How much of the light gets through `d` metres of air: `rl_clear`'s, its square root (a bright
 // point of light outlasts the haze that greys a wall).
@@ -174,13 +182,19 @@ fn vs(@builtin(vertex_index) index: u32, light: Light) -> Vary {
     let pixels_a_metre = globals.pixels_per_unit * units_per_metre * focal_w / w;
     let natural = light.size * pixels_a_metre;
     let radius = clamp(natural, light.pixels.x, light.pixels.y);
-    // the colour this way (east, north and up here in the render frame)
-    let basis = local_basis(light.position.xy);
-    let beam = normalize(basis[0] * light.beam.x + basis[1] * light.beam.y + vec3<f32>(1e-6, 0.0, 0.0));
-    let shown = seen(light, normalize(to_camera), beam, basis[2]);
-    let strength = light.intensity * params.gain * clear(d) * flash(light.flash) * far_fade(natural, light.pixels.x) * shown.w;
-    // nothing to draw: a quad of no size off the screen
-    if (strength <= 0.0 || p.clip.w <= 0.0) {
+    // the colour this way (east, north and up here in the render frame), for a light with a beam
+    var shown = vec4<f32>(light.colour.rgb, 1.0);
+    if (light.beam.w > 0.5) {
+        let basis = local_basis(light.position.xy);
+        let beam = normalize(basis[0] * light.beam.x + basis[1] * light.beam.y + vec3<f32>(1e-6, 0.0, 0.0));
+        shown = seen(light, normalize(to_camera), beam, basis[2]);
+    }
+    // a light of a row fades where the row's lights run together (`twin::detail`)
+    let spacing = light.alt.a * 255.0;
+    let detail = select(1.0, smoothstep(DETAIL_PX.x, DETAIL_PX.y, spacing * pixels_a_metre), spacing > 0.5);
+    let strength = light.intensity * params.gain * clear(d) * flash(light.flash) * far_fade(natural, light.pixels.x) * shown.w * detail;
+    // nothing to draw (no light, or black this way): a quad of no size off the screen
+    if (strength <= 0.0 || p.clip.w <= 0.0 || dot(shown.rgb, vec3<f32>(1.0)) <= 0.0) {
         out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
     }

@@ -388,8 +388,9 @@ pub struct Sprites {
     buffer: wgpu::Buffer,
     capacity: usize,
     count: u32,
-    /// The flashes of the lights that flash, each once.
+    /// The flashes of the lights that flash, each once (and their bits, kept for the next write).
     flashes: Vec<[f32; 4]>,
+    flash_bits: Vec<[u32; 4]>,
     params: wgpu::Buffer,
     group: wgpu::BindGroup,
     gain: f32,
@@ -407,6 +408,7 @@ impl Sprites {
             capacity: Self::INITIAL_CAPACITY,
             count: 0,
             flashes: Vec::new(),
+            flash_bits: Vec::new(),
             params,
             group,
             gain: 0.0,
@@ -433,10 +435,14 @@ impl Sprites {
             queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(instances));
         }
         self.count = instances.len() as u32;
+        // (by their bits, sorted as plain integers: thousands of an aircraft layer's flashes come
+        // down to a hundred or so, every time the lights move)
+        self.flash_bits.clear();
+        self.flash_bits.extend(instances.iter().filter(|i| i.flashes()).map(|i| i.flash.map(f32::to_bits)));
+        self.flash_bits.sort_unstable();
+        self.flash_bits.dedup();
         self.flashes.clear();
-        self.flashes.extend(instances.iter().filter(|i| i.flashes()).map(|i| i.flash));
-        self.flashes.sort_by(|a, b| a.map(f32::to_bits).cmp(&b.map(f32::to_bits)));
-        self.flashes.dedup();
+        self.flashes.extend(self.flash_bits.iter().map(|b| b.map(f32::from_bits)));
     }
 
     /// This frame's [`Params`] (each frame: the clock moves).

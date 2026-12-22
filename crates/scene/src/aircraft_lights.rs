@@ -21,8 +21,11 @@
 //!   cycle of its own ([`phase_of`]: one of [`PHASES`] offsets, so a sky of aircraft does not flash
 //!   in step, nor ask for a frame at every millisecond).
 
+use glam::DVec2;
 use rustradar_core::motion::aircraft::{Phase, Pose};
 use rustradar_core::num::clamp01;
+
+use crate::airport_paint::RunwayQuad;
 
 use crate::airfield_lights::Flash;
 use crate::aircraft_models::ModelKind;
@@ -35,20 +38,31 @@ pub const STROBES: [(f64, f64); 2] = [(0.0, 0.045), (0.14, 0.045)];
 pub const BEACONS: [(f64, f64); 2] = [(0.48, 0.11), (0.56, 0.11)];
 /// How many different offsets an aircraft's cycle may start at ([`phase_of`]).
 pub const PHASES: u32 = 16;
-/// The landing lights are on below this height (metres over the field near an airport): 10 000
-/// feet, as the airlines' rule.
+/// The landing lights are on below this height, metres: 10 000 feet, as the airlines' rule. (The
+/// motion model's height is over the field near an airport, so at a high field such as La Paz
+/// they stay on up to 10 000 feet over its ground rather than over the sea: near enough.)
 pub const LANDING_LIGHTS_BELOW_M: f64 = 3050.0;
-/// The landing lights' pool shows on the ground below this height, metres...
-pub const POOL_BELOW_M: f64 = 120.0;
-/// ...this far ahead of the aircraft's middle (its nose, and as far again: the lights aim down a
-/// little), as a share of its length, plus metres...
-pub const POOL_AHEAD: (f64, f64) = (0.5, 45.0);
-/// ...this long and wide (half each), metres...
-pub const POOL_HALF: [f64; 2] = [42.0, 16.0];
-/// ...and the taxi light's on the ground: nearer, shorter, narrower, dimmer.
+/// The landing lights' light shows on the ground below this height, metres (fading in as the
+/// aircraft comes down: [`pools`])...
+pub const POOL_BELOW_M: f64 = 55.0;
+/// ...as a fan from the nose out: overlapping pools, each `[where it starts past the nose, half
+/// its length, half its width, how bright]` (metres), small and bright at the nose, longer, wider
+/// and dimmer further out, nested so that their sum runs smoothly (no beads): brightest some 10 to
+/// 25 m ahead of the nose, then wider and fainter out to some 250 m...
+pub const BEAM_POOLS: [[f64; 4]; 5] = [[0.0, 9.0, 8.0, 0.58], [0.0, 19.0, 12.0, 0.55], [0.0, 40.0, 21.0, 0.38], [5.0, 70.0, 36.0, 0.25], [12.0, 130.0, 68.0, 0.12]];
+/// ...and the taxi light's alone on the ground (no landing lights): nearer, shorter, narrower,
+/// dimmer.
 pub const TAXI_POOL_AHEAD: (f64, f64) = (0.5, 16.0);
 pub const TAXI_POOL_HALF: [f64; 2] = [14.0, 7.0];
 pub const TAXI_POOL_STRENGTH: f64 = 0.45;
+/// An aircraft this low (metres) is on the ground: its pools are on land. Higher up its pools show
+/// only over a runway ([`over_runway`]): elsewhere the ground under an approach may be water, which
+/// shows no pool.
+pub const POOL_GROUNDED_M: f64 = 3.0;
+/// A pool shows over a runway's strip, this far either side of its edges (metres), and fades out
+/// over this many metres past the strip.
+pub const RUNWAY_SHOULDER_M: f64 = 30.0;
+pub const RUNWAY_FADE_M: f64 = 80.0;
 /// The lights stand off the skin by this much, metres (so the airframe does not hide a light on its
 /// own surface).
 pub const STAND_OFF_M: f64 = 0.25;
@@ -305,7 +319,8 @@ pub fn lights(spots: &Spots, airframe: Airframe, switches: Switches, id: u32, ou
             out.push(steady(spots.taxi, Kind::Landing));
         }
     }
-    if switches.taxi {
+    // (a helicopter's one landing light is where its taxi light would be: one light there)
+    if switches.taxi && !(switches.landing && airframe == Airframe::Rotorcraft) {
         out.push(steady(spots.taxi, Kind::Taxi));
     }
 }
@@ -321,26 +336,49 @@ pub struct Pool {
     pub strength: f64,
 }
 
-/// The pool of light ahead of an aircraft `length_m` long, `height_m` over the ground, with
-/// `switches`: the landing lights' while they are on and it is under [`POOL_BELOW_M`] (fading in
-/// as it comes down), else the taxi light's on the ground; `None` for none.
-pub fn pool(length_m: f64, height_m: f64, switches: Switches) -> Option<Pool> {
+/// The light ahead of an aircraft `length_m` long, `height_m` over the ground, with `switches`, as
+/// pools on the ground: the landing lights' fan ([`BEAM_POOLS`]) while they are on and it is under
+/// [`POOL_BELOW_M`] (fading in as the cube of how far down it has come, so a pool is faint until
+/// the wheels are near the ground), else the taxi light's on the ground; none for none.
+pub fn pools(length_m: f64, height_m: f64, switches: Switches) -> [Option<Pool>; BEAM_POOLS.len()] {
+    let nose = 0.5 * length_m;
     if switches.landing {
         let t = clamp01(1.0 - height_m.max(0.0) / POOL_BELOW_M);
         if t > 0.0 {
-            // (from higher up the pool lies further ahead and spreads)
+            // (from higher up the light lies further ahead and spreads)
             let spread = 1.0 + 0.6 * (1.0 - t);
-            return Some(Pool {
-                ahead_m: POOL_AHEAD.0 * length_m + POOL_AHEAD.1 * spread,
-                half: POOL_HALF.map(|h| h * spread),
-                strength: t * t,
+            return BEAM_POOLS.map(|[start, half_length, half_width, strength]| {
+                Some(Pool { ahead_m: nose + (start + half_length) * spread, half: [half_length * spread, half_width * spread], strength: strength * t * t * t })
             });
         }
     }
     if switches.taxi && height_m <= 1.0 {
-        return Some(Pool { ahead_m: TAXI_POOL_AHEAD.0 * length_m + TAXI_POOL_AHEAD.1, half: TAXI_POOL_HALF, strength: TAXI_POOL_STRENGTH });
+        let mut out = [None; BEAM_POOLS.len()];
+        out[0] = Some(Pool { ahead_m: TAXI_POOL_AHEAD.0 * length_m + TAXI_POOL_AHEAD.1, half: TAXI_POOL_HALF, strength: TAXI_POOL_STRENGTH });
+        return out;
     }
-    None
+    [None; BEAM_POOLS.len()]
+}
+
+/// How much of a pool at the world Mercator point `p` shows over the runways `quads` (0 to 1): all
+/// over a runway's strip ([`RUNWAY_SHOULDER_M`] past its edges), fading to none
+/// [`RUNWAY_FADE_M`] past it; the most of any runway.
+pub fn over_runway(quads: &[RunwayQuad], p: DVec2) -> f64 {
+    let mut best: f64 = 0.0;
+    for q in quads {
+        let m = q.runway_metres(p);
+        let along = (-m.x).max(m.x - q.length_m).max(0.0);
+        let across = (m.y.abs() - 0.5 * q.width_m - RUNWAY_SHOULDER_M).max(0.0);
+        let outside = along.hypot(across);
+        if outside < RUNWAY_FADE_M {
+            let k = outside / RUNWAY_FADE_M;
+            best = best.max(1.0 - k * k * (3.0 - 2.0 * k));
+            if best >= 1.0 {
+                break;
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]
@@ -560,16 +598,85 @@ mod tests {
     #[test]
     fn a_low_aircraft_lights_the_ground_ahead_of_it() {
         let on = Switches { nav: true, beacon: true, strobes: true, landing: true, taxi: true };
-        let rolling = pool(37.0, 0.0, on).unwrap();
-        assert_eq!(rolling.strength, 1.0);
-        assert!(rolling.ahead_m > 37.0 / 2.0 + 20.0, "ahead of the nose: {rolling:?}");
-        let low = pool(37.0, 60.0, on).unwrap();
-        assert!(low.strength < rolling.strength && low.strength > 0.0 && low.ahead_m > rolling.ahead_m);
-        assert_eq!(pool(37.0, POOL_BELOW_M + 1.0, Switches { taxi: false, ..on }), None);
+        let some = |p: [Option<Pool>; BEAM_POOLS.len()]| p.into_iter().flatten().collect::<Vec<Pool>>();
+        let rolling = some(pools(37.0, 0.0, on));
+        assert_eq!(rolling.len(), BEAM_POOLS.len());
+        // a fan from the nose out: the first starts at the nose, each further one longer, wider,
+        // reaching further and dimmer
+        let near = rolling[0];
+        assert!((near.ahead_m - near.half[0] - 37.0 / 2.0).abs() < 1e-9, "from the nose: {near:?}");
+        for w in rolling.windows(2) {
+            let [a, b] = [w[0], w[1]];
+            assert!(b.half[0] > a.half[0] && b.half[1] > a.half[1] && b.ahead_m + b.half[0] > a.ahead_m + a.half[0] && b.strength < a.strength, "{a:?} {b:?}");
+        }
+        let far = rolling[rolling.len() - 1];
+        assert!((150.0..=300.0).contains(&(far.ahead_m + far.half[0] - 37.0 / 2.0)), "reaches some 250 m: {far:?}");
+        // the sum of the fan along its axis: brightest in its first third, fading out
+        let falloff = |r2: f64| if r2 >= 1.0 { 0.0 } else { (1.0 - r2).powi(2) * (-0.6 * r2).exp() };
+        let sum = |x: f64| rolling.iter().map(|p| p.strength * falloff(((x - p.ahead_m) / p.half[0]).powi(2))).sum::<f64>();
+        let reach = far.ahead_m + far.half[0];
+        let peak = (0..100).map(|i| 18.5 + (reach - 18.5) * f64::from(i) / 100.0).max_by(|a, b| sum(*a).total_cmp(&sum(*b))).unwrap();
+        assert!(peak - 18.5 < (reach - 18.5) / 3.0, "brightest at {peak} m, of {reach}");
+        assert!(sum(reach - 20.0) < 0.2 * sum(peak) && sum(peak) <= 1.0, "{} {}", sum(reach - 20.0), sum(peak));
+        // and smooth: past its peak it never brightens again by more than a little (no beads)
+        let mut least = sum(peak);
+        for i in 0..200 {
+            let x = peak + (reach - peak) * f64::from(i) / 200.0;
+            assert!(sum(x) < least + 0.06, "a bead at {x} m: {} after {least}", sum(x));
+            least = least.min(sum(x));
+        }
+        // from higher up fainter (as the cube), further ahead and spread; none past POOL_BELOW_M
+        let low = some(pools(37.0, 30.0, on));
+        let t = 1.0 - 30.0 / POOL_BELOW_M;
+        assert!((low[0].strength - near.strength * t * t * t).abs() < 1e-9 && low[0].ahead_m > near.ahead_m && low[0].half[1] > near.half[1]);
+        assert!(some(pools(37.0, 50.0, on)).iter().all(|p| p.strength < 0.001));
+        assert!(some(pools(37.0, POOL_BELOW_M + 1.0, Switches { taxi: false, ..on })).is_empty());
         // high up the gear is down but no taxi pool reaches the ground
-        assert_eq!(pool(37.0, 500.0, on), None);
-        let taxiing = pool(37.0, 0.0, Switches { landing: false, strobes: false, ..on }).unwrap();
-        assert!(taxiing.strength < rolling.strength && taxiing.ahead_m < rolling.ahead_m);
-        assert_eq!(pool(37.0, 0.0, Switches::OFF), None);
+        assert!(some(pools(37.0, 500.0, on)).is_empty());
+        let taxiing = some(pools(37.0, 0.0, Switches { landing: false, strobes: false, ..on }));
+        assert_eq!(taxiing.len(), 1);
+        assert!(taxiing[0].strength < near.strength + 0.3 && taxiing[0].ahead_m + taxiing[0].half[0] < near.ahead_m + near.half[0] + 20.0);
+        assert!(some(pools(37.0, 0.0, Switches::OFF)).is_empty());
+    }
+
+    #[test]
+    fn a_pool_aloft_shows_over_a_runway_only() {
+        use rustradar_core::model::{Runway, RunwayEnd};
+        let end = |ident: &str, lat: f64, lon: f64| RunwayEnd { ident: ident.into(), lat, lon, ..Default::default() };
+        // a runway 3 km long, 45 m wide, running north from (0, 0)
+        let runway = Runway { length_ft: None, width_ft: Some(150.0), surface: "ASP".into(), ends: [end("18", 0.0, 0.0), end("36", 0.027, 0.0)], lighted: None };
+        let quad = RunwayQuad::of(&runway).unwrap();
+        let at = |east_m: f64, north_m: f64| {
+            let k = crate::camera::mercator_units_per_meter(0.0);
+            DVec2::from(crate::camera::lng_lat_to_world([0.0, 0.0])) + DVec2::new(east_m * k, north_m * k)
+        };
+        assert_eq!(over_runway(&[quad], at(0.0, 1500.0)), 1.0);
+        assert_eq!(over_runway(&[quad], at(22.5 + RUNWAY_SHOULDER_M - 1.0, 10.0)), 1.0);
+        let past = over_runway(&[quad], at(0.0, -0.5 * RUNWAY_FADE_M));
+        assert!(past > 0.2 && past < 0.8, "{past}");
+        // the water short of it, and beside it, none
+        assert_eq!(over_runway(&[quad], at(0.0, -RUNWAY_FADE_M - 1.0)), 0.0);
+        assert_eq!(over_runway(&[quad], at(400.0, 1500.0)), 0.0);
+        assert_eq!(over_runway(&[], at(0.0, 1500.0)), 0.0);
+    }
+
+    #[test]
+    fn a_helicopter_has_one_light_ahead_not_two_on_one_spot() {
+        let heli = spots(&model(ModelKind::Heli).combined.positions, None, Airframe::Rotorcraft).unwrap();
+        let mut out = Vec::new();
+        let on = Switches { nav: true, beacon: true, strobes: true, landing: true, taxi: true };
+        lights(&heli, Airframe::Rotorcraft, on, 1, &mut out);
+        let ahead: Vec<&Light> = out.iter().filter(|l| matches!(l.kind, Kind::Landing | Kind::Taxi)).collect();
+        assert_eq!(ahead.len(), 1, "{ahead:?}");
+        assert_eq!(ahead[0].kind, Kind::Landing);
+        // taxiing (no landing light): its taxi light
+        out.clear();
+        lights(&heli, Airframe::Rotorcraft, Switches { landing: false, ..on }, 1, &mut out);
+        assert_eq!(out.iter().filter(|l| matches!(l.kind, Kind::Landing | Kind::Taxi)).map(|l| l.kind).collect::<Vec<_>>(), [Kind::Taxi]);
+        // an airliner keeps both its landing lights and its taxi light
+        let narrow = spots(&model(ModelKind::Narrow).combined.positions, None, Airframe::Winged).unwrap();
+        out.clear();
+        lights(&narrow, Airframe::Winged, on, 1, &mut out);
+        assert_eq!(out.iter().filter(|l| matches!(l.kind, Kind::Landing | Kind::Taxi)).count(), 3);
     }
 }

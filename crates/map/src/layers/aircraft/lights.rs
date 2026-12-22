@@ -1,30 +1,44 @@
 //! The aircraft's own lights on the realistic map: red, green and white navigation lights, white
 //! wingtip strobes, red beacons, landing and taxi lights, drawn as glows (`pipelines::glow`) on
-//! each aircraft drawn as a mesh, and the pool of light a low aircraft's landing lights throw on
-//! the ground ahead of it (`shaders/lamp_pool.wgsl`, as the street lamps' pools).
+//! each aircraft drawn as a mesh or a silhouette, and the light a low aircraft's landing lights
+//! throw on the ground ahead of it, as a fan of pools (`shaders/lamp_pool.wgsl`, as the street
+//! lamps' pools).
 //!
 //! What lights an aircraft carries, where on its airframe and when they are on and flash is
-//! `scene::aircraft_lights` ([`Group::lights`]: worked out once per airframe from its mesh;
-//! [`Switches::of`] the motion model's phase): parked aircraft are dark. This part places them on
-//! each aircraft as the meshes are placed (its orientation and scale, so a far aircraft drawn
-//! bigger than life carries its lights at its wingtips), in a local Mercator frame anchored near
-//! the view ([`Anchor`]), and draws them after the airframes, so an airframe in front of a light
-//! hides it (the glows test the depth without writing it).
+//! `scene::aircraft_lights` ([`Group::lights`], [`Icon::lights`]: worked out once per airframe from
+//! its mesh; [`Switches::of`] the motion model's phase): parked aircraft are dark. This part
+//! places them on each aircraft as the meshes are placed (its orientation and scale, so a far
+//! aircraft drawn bigger than life carries its lights at its wingtips), in a local Mercator frame
+//! anchored near the view ([`Anchor`]), and draws them after the airframes, so an airframe in
+//! front of a light hides it (the glows test the depth without writing it).
 //!
-//! **When**: on the realistic basemap only, for meshes at full depth (zoom 9 on: flattened
-//! silhouettes further out carry none). The lights are on by day too, faint against it
-//! ([`STYLE`]); the pools only as the sky darkens. The strobes and beacons flash on their own
-//! clock and ask for frames while it is dark ([`Lights::next_frame_ms`]), no more often than
-//! [`FLASH_FRAME_MS`].
+//! - **Which way**: the navigation lights show over their sectors ([`glow_of`]: red from the nose
+//!   round the left side, green round the right, white about the tail), the landing lights glare
+//!   at whoever they are aimed at, a wide dim glow round a narrow bright one ([`LANDING_GLARE`]).
+//! - **Silhouettes**: a flat view's silhouettes ([`AircraftScene::icons`]) carry them too, at their
+//!   drawn size and seen from above: those that show over a silhouette, all round ([`icon_glows`]),
+//!   drawn over the silhouettes.
+//! - **Pools**: on the ground, or aloft only over a runway's strip ([`aircraft_lights::over_runway`]:
+//!   the ground under an approach may be water, which shows no pool).
+//! - **When**: on the realistic basemap only, coming in as the meshes take their full depth (from
+//!   about zoom 8, fully by zoom 9: [`fade`]). The lights are on by day too, faint against it
+//!   ([`STYLE`]); the pools only as the sky darkens. The strobes and beacons flash on their own
+//!   clock and ask for frames while it is dark and one flashes in the view
+//!   ([`Lights::next_frame_ms`]), no more often than [`FLASH_FRAME_MS`].
 //!
 //! Instances are rebuilt in each `prepare` from the scene refresh's aircraft and written to the
 //! GPU only when they change (so between refreshes nothing is uploaded), into buffers kept and
 //! grown by doubling.
 
-use glam::DVec3;
+use std::sync::Arc;
+
+use glam::{DVec2, DVec3};
 use rustradar_core::geo::Basemap;
-use rustradar_scene::aircraft::{AircraftScene, Group, MeshInstance, instance_rotation};
+use rustradar_core::model::Runway;
+use rustradar_core::num::clamp01;
+use rustradar_scene::aircraft::{AircraftScene, Frame, Group, ICON_FILL, Icon, MeshInstance, instance_rotation};
 use rustradar_scene::aircraft_lights::{self, Airframe, Kind, Light, Switches};
+use rustradar_scene::airport_paint::RunwayQuad;
 use rustradar_scene::camera::{lng_lat_to_world, mercator_units_per_meter};
 
 use crate::frame::FrameSlot;
@@ -38,19 +52,26 @@ use crate::shaders;
 pub const STYLE: GlowStyle = GlowStyle { day: 0.3, night: 1.0 };
 /// The pools of light on the ground: at night only (and some of the blue hour).
 pub const POOL_STYLE: GlowStyle = GlowStyle::NIGHT;
-/// The lights ask for frames for their flashes no more often than every this many ms.
-pub const FLASH_FRAME_MS: f64 = 33.0;
+/// The lights ask for frames for their flashes no more often than every this many ms (the scene's
+/// own pace close in: a strobe's 54 ms flash still lands on a frame).
+pub const FLASH_FRAME_MS: f64 = 50.0;
 /// They ask for none while the sky is lighter than this ([`GlowStyle::lit`]): by day the frames
 /// that come for other reasons show their faint flashes.
 pub const FLASH_FRAMES_FROM_LIT: f64 = 0.3;
+/// ...nor for aircraft further than this outside the view, degrees.
+pub const FLASH_VIEW_MARGIN: f64 = 0.01;
 /// The anchor moves to the view's centre once it is this far from it, world units (about 20 km at
 /// the equator).
 pub const ANCHOR_REACH: f64 = 0.25;
+/// The lights come in over this much of the meshes' depth (`scene::aircraft::depth_at`, here
+/// unrounded): none on the flattened silhouettes far out, all from full depth ([`fade`]).
+pub const FADE_DEPTH: [f64; 2] = [0.7, 1.0];
 
 /// How a kind of light glows: its colour, radius (metres, at life size), intensity, least and most
 /// radius on the screen (CSS pixels), and whom it shows to: `None` all round, or the way along
 /// the airframe (`[across, along]`: right and forward) towards which it shows and the cosine under
-/// which it is out ([`Instance::split`], black away from it).
+/// which it is out ([`Instance::split`], black away from it; the cosine is of the angle between
+/// that way and the way to the camera, so 0 from straight above).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glowing {
     pub colour: [u8; 3],
@@ -60,26 +81,58 @@ pub struct Glowing {
     pub aimed: Option<([f64; 2], f64)>,
 }
 
+/// The green navigation light's aim (`[across, along]`): 65° right of the nose (the red's
+/// mirrored)...
+pub const NAV_AIM: [f64; 2] = [0.906_308, 0.422_618];
+/// ...out where the cosine to its aim is under this: its sector the real one's, from the nose to
+/// 110° round its own side, give or take some 20° (a cosine about its aim cannot hold the real
+/// sector's shape: this one reaches a little past the nose and short of 110° at the horizon), and
+/// most of it from straight above (the cosine 0); none from behind nor from the other side.
+pub const NAV_SIDE_COS: f64 = -0.05;
+/// The white tail light: out where the cosine to straight behind is under this (about 75° either
+/// side of the tail; none from abeam).
+pub const NAV_TAIL_COS: f64 = 0.15;
+
 /// Each kind of light as a glow.
 pub fn glow_of(kind: Kind) -> Glowing {
     let glowing = |colour, size_m, intensity, pixels, aimed| Glowing { colour, size_m, intensity, pixels, aimed };
+    let [across, along] = NAV_AIM;
     match kind {
-        Kind::NavRed => glowing([255, 38, 26], 1.8, 1.5, [2.8, 12.0], Some(([-1.0, 0.0], -0.75))),
-        Kind::NavGreen => glowing([40, 255, 125], 1.8, 1.4, [2.8, 12.0], Some(([1.0, 0.0], -0.75))),
-        Kind::NavWhite => glowing([255, 248, 236], 1.5, 1.1, [2.4, 10.0], Some(([0.0, -1.0], -0.6))),
+        Kind::NavRed => glowing([255, 38, 26], 1.8, 1.5, [2.8, 12.0], Some(([-across, along], NAV_SIDE_COS))),
+        Kind::NavGreen => glowing([40, 255, 125], 1.8, 1.4, [2.8, 12.0], Some(([across, along], NAV_SIDE_COS))),
+        Kind::NavWhite => glowing([255, 248, 236], 1.5, 1.1, [2.4, 10.0], Some(([0.0, -1.0], NAV_TAIL_COS))),
         Kind::Strobe => glowing([238, 246, 255], 4.5, 3.0, [5.0, 32.0], None),
         Kind::Beacon => glowing([255, 40, 20], 2.4, 2.2, [3.4, 18.0], None),
-        Kind::Landing => glowing([255, 244, 214], 7.0, 3.0, [5.5, 40.0], Some(([0.0, 1.0], 0.15))),
+        // (the wide glow; head-on the glare adds to it)
+        Kind::Landing => glowing([255, 244, 214], 6.0, 1.3, [4.5, 24.0], Some(([0.0, 1.0], 0.15))),
         Kind::Taxi => glowing([255, 238, 206], 4.0, 1.8, [3.0, 22.0], Some(([0.0, 1.0], 0.2))),
     }
 }
 
+/// A landing light's glare, over its wide glow: big and bright, seen within some 35° of its beam,
+/// so an aircraft on final glares at a camera ahead of it and only glows from aside.
+pub const LANDING_GLARE: Glowing = Glowing { colour: [255, 246, 228], size_m: 9.0, intensity: 2.4, pixels: [6.0, 44.0], aimed: Some(([0.0, 1.0], 0.8)) };
+
 /// The lamp itself of a light aimed ahead (seen from any way, small and dim): its radius
 /// (metres), intensity and least and most pixels.
 pub const LAMP_CORE: (f64, f64, [f64; 2]) = (1.0, 0.9, [1.8, 6.0]);
+/// A silhouette's lights are at least this many times their kind's least pixels (a flat view's
+/// silhouettes are some 20 pixels long: a light of a pixel or two would be lost on them).
+pub const ICON_LEAST_PX: f64 = 1.5;
+/// A silhouette's lights stand this many of its drawn metres over it (it writes its depth: the
+/// lights in its plane would be hidden by it), under a pixel's shift on the screen.
+pub const ICON_LIFT_M: f64 = 3.0;
 /// The pools' colour and strength at full night (the scene's pool strength times this).
 pub const POOL_COLOUR: [u8; 3] = [255, 236, 204];
 pub const POOL_STRENGTH: f64 = 0.55;
+
+/// How much of the lights shows at `zoom`: none below [`FADE_DEPTH`]'s first of the meshes'
+/// depth, all from its second.
+pub fn fade(zoom: f64) -> f64 {
+    let depth = clamp01((zoom - 6.0) / 3.0);
+    let t = clamp01((depth - FADE_DEPTH[0]) / (FADE_DEPTH[1] - FADE_DEPTH[0]));
+    t * t * (3.0 - 2.0 * t)
+}
 
 /// An aircraft's frame along the ground: east, north metres of its right and its nose.
 fn ground_axes(rotation: &glam::DMat3) -> [[f64; 2]; 2] {
@@ -102,16 +155,24 @@ fn enlarged(group: &Group, m: &MeshInstance) -> f64 {
 fn glows(light: &Light, rotation: &glam::DMat3, axes: [[f64; 2]; 2], centre: [f64; 3], k: f64, grow: f64, out: &mut Vec<Instance>) {
     let o = *rotation * DVec3::from_array(light.at);
     let position = [(centre[0] + o.x * k) as f32, (centre[1] - o.y * k) as f32, (centre[2] + o.z) as f32];
-    let Glowing { colour, size_m, intensity, pixels: [min, max], aimed } = glow_of(light.kind);
-    let mut glow = Instance::new(position, colour, size_m * grow, intensity).pixels(min, max);
-    if let Some(([across, along], boundary)) = aimed {
-        let [right, nose] = axes;
-        let toward = [right[0] * across + nose[0] * along, right[1] * across + nose[1] * along];
-        glow = glow.split([0, 0, 0], toward, boundary);
-        if matches!(light.kind, Kind::Landing | Kind::Taxi) {
-            let (size, intensity, [min, max]) = LAMP_CORE;
-            out.push(Instance::new(position, colour, size * grow, intensity).pixels(min, max));
+    let aimed = |glowing: Glowing| {
+        let Glowing { colour, size_m, intensity, pixels: [min, max], aimed } = glowing;
+        let glow = Instance::new(position, colour, size_m * grow, intensity).pixels(min, max);
+        match aimed {
+            Some(([across, along], boundary)) => {
+                let [right, nose] = axes;
+                glow.split([0, 0, 0], [right[0] * across + nose[0] * along, right[1] * across + nose[1] * along], boundary)
+            }
+            None => glow,
         }
+    };
+    let mut glow = aimed(glow_of(light.kind));
+    if matches!(light.kind, Kind::Landing | Kind::Taxi) {
+        let (size, intensity, [min, max]) = LAMP_CORE;
+        out.push(Instance::new(position, glow_of(light.kind).colour, size * grow, intensity).pixels(min, max));
+    }
+    if light.kind == Kind::Landing {
+        out.push(aimed(LANDING_GLARE));
     }
     if let Some(f) = light.flash {
         glow = glow.flashing(f.period_s, f.phase, f.duty);
@@ -119,45 +180,117 @@ fn glows(light: &Light, rotation: &glam::DMat3, axes: [[f64; 2]; 2], centre: [f6
     out.push(glow);
 }
 
-/// The glows and pools of every lit aircraft of `scene` in the frame of `anchor`, into `glows`
-/// and `pools` (cleared first); `ground` is the height of the ground under a point; `scratch` is
-/// reused for each aircraft's lights.
-pub fn build(scene: &AircraftScene, anchor: &Anchor, ground: impl Fn([f64; 2]) -> f64, glows_out: &mut Vec<Instance>, pools: &mut Vec<Pool>, scratch: &mut Vec<Light>) {
-    glows_out.clear();
-    pools.clear();
-    for group in &scene.groups {
-        let Some(spots) = &group.lights else { continue };
-        let airframe = Airframe::of(group.kind);
-        for m in &group.instances {
-            let switches = Switches::of(&m.pose);
-            if !switches.any() {
-                continue;
-            }
-            scratch.clear();
-            aircraft_lights::lights(spots, airframe, switches, m.id, scratch);
-            let [lon, lat, h] = m.position;
-            let centre = anchor.local([lon, lat], h).map(f64::from);
-            let k = mercator_units_per_meter(lat) / Anchor::SCALE;
-            let rotation = instance_rotation(m.orientation, m.scale);
-            let axes = ground_axes(&rotation);
-            let grow = enlarged(group, m);
-            for light in scratch.iter() {
-                glows(light, &rotation, axes, centre, k, grow, glows_out);
-            }
-            let height_m = m.pose.alt_ft.max(0.0) * 0.3048;
-            if let Some(pool) = aircraft_lights::pool(spots.length * m.scale[1], height_m, switches) {
+/// The glows of a silhouette's lights, seen from above: each all round at its drawn place (the
+/// silhouette `grow` times life size, turned to its heading), only those that show over it from
+/// above: the navigation lights, the strobes and the top beacon (the landing and taxi lights and
+/// the belly's beacon would be under it); into `out`. Whether any flashes.
+pub fn icon_glows(icon: &Icon, frame: &Frame, anchor: &Anchor, scratch: &mut Vec<Light>, out: &mut Vec<Instance>) -> bool {
+    let Some((airframe, spots)) = &icon.lights else { return false };
+    let switches = Switches::of(&icon.pose);
+    if !(switches.nav || switches.strobes || switches.beacon) {
+        return false;
+    }
+    scratch.clear();
+    aircraft_lights::lights(spots, *airframe, switches, icon.id, scratch);
+    let [lon, lat, h] = icon.position;
+    let centre = anchor.local([lon, lat], h).map(f64::from);
+    let k = mercator_units_per_meter(lat) / Anchor::SCALE;
+    let grow = if icon.size_m > 0.0 { (icon.size_px / ICON_FILL * frame.mpp / icon.size_m).max(1.0) } else { 1.0 };
+    let (sin, cos) = icon.pose.heading.to_radians().sin_cos();
+    let (right, nose) = ([cos, -sin], [sin, cos]);
+    let mut flashes = false;
+    for light in scratch.iter() {
+        if matches!(light.kind, Kind::Taxi | Kind::Landing) || light.at == spots.beacon_belly {
+            continue;
+        }
+        let [x, y, z] = light.at.map(|v| v * grow);
+        let z = z.max(0.0) + ICON_LIFT_M * grow;
+        let position = [(centre[0] + (x * right[0] + y * nose[0]) * k) as f32, (centre[1] - (x * right[1] + y * nose[1]) * k) as f32, (centre[2] + z) as f32];
+        let Glowing { colour, size_m, intensity, pixels: [min, max], .. } = glow_of(light.kind);
+        let least = min * ICON_LEAST_PX;
+        let mut glow = Instance::new(position, colour, size_m * grow, intensity).pixels(least, max.max(least));
+        if let Some(f) = light.flash {
+            glow = glow.flashing(f.period_s, f.phase, f.duty);
+            flashes = true;
+        }
+        out.push(glow);
+    }
+    flashes
+}
+
+/// This refresh's lights, as instances, and what they were built with.
+#[derive(Debug, Default)]
+pub struct Built {
+    /// The glows on the meshes, and on the silhouettes.
+    pub glows: Vec<Instance>,
+    pub icon_glows: Vec<Instance>,
+    pub pools: Vec<Pool>,
+    /// Where the aircraft whose lights flash are, `[lon, lat]`.
+    pub flashers: Vec<[f64; 2]>,
+    scratch: Vec<Light>,
+}
+
+impl Built {
+    /// The glows and pools of every lit aircraft of `scene` in the frame of `anchor` (all cleared
+    /// first); `ground` is the height of the ground under a point; `runways` the runways a pool
+    /// aloft shows over.
+    pub fn build(&mut self, scene: &AircraftScene, anchor: &Anchor, ground: impl Fn([f64; 2]) -> f64, runways: &[RunwayQuad]) {
+        self.glows.clear();
+        self.icon_glows.clear();
+        self.pools.clear();
+        self.flashers.clear();
+        for group in &scene.groups {
+            let Some(spots) = &group.lights else { continue };
+            let airframe = Airframe::of(group.kind);
+            for m in &group.instances {
+                let switches = Switches::of(&m.pose);
+                if !switches.any() {
+                    continue;
+                }
+                self.scratch.clear();
+                aircraft_lights::lights(spots, airframe, switches, m.id, &mut self.scratch);
+                let [lon, lat, h] = m.position;
+                if self.scratch.iter().any(|l| l.flash.is_some()) {
+                    self.flashers.push([lon, lat]);
+                }
+                let centre = anchor.local([lon, lat], h).map(f64::from);
+                let k = mercator_units_per_meter(lat) / Anchor::SCALE;
+                let rotation = instance_rotation(m.orientation, m.scale);
+                let axes = ground_axes(&rotation);
+                let grow = enlarged(group, m);
+                for light in self.scratch.iter() {
+                    glows(light, &rotation, axes, centre, k, grow, &mut self.glows);
+                }
+                let height_m = m.pose.alt_ft.max(0.0) * 0.3048;
+                let aloft = height_m > aircraft_lights::POOL_GROUNDED_M;
                 let nose = axes[1];
-                let under = ground([lon, lat]);
-                let at = [centre[0] + nose[0] * pool.ahead_m * k, centre[1] - nose[1] * pool.ahead_m * k];
-                let [r, g, b] = POOL_COLOUR;
-                pools.push(Pool {
-                    position: [at[0] as f32, at[1] as f32, under as f32],
-                    radius: (pool.half[1] * k) as f32,
-                    along: [(nose[0] * pool.half[0] * k) as f32, (-nose[1] * pool.half[0] * k) as f32],
-                    colour: [r, g, b, 255],
-                    strength: (POOL_STRENGTH * pool.strength) as f32,
-                    radius_m: pool.half[1] as f32,
-                });
+                let world = DVec2::from(lng_lat_to_world([lon, lat]));
+                let world_k = mercator_units_per_meter(lat);
+                let mut under = None;
+                for pool in aircraft_lights::pools(spots.length * m.scale[1], height_m, switches).into_iter().flatten() {
+                    // (aloft, over a runway only: world y runs north)
+                    let over = if aloft { aircraft_lights::over_runway(runways, world + DVec2::new(nose[0], nose[1]) * pool.ahead_m * world_k) } else { 1.0 };
+                    let strength = POOL_STRENGTH * pool.strength * over;
+                    if strength < 1e-3 {
+                        continue;
+                    }
+                    let at = [centre[0] + nose[0] * pool.ahead_m * k, centre[1] - nose[1] * pool.ahead_m * k];
+                    let under = *under.get_or_insert_with(|| ground([lon, lat]));
+                    let [r, g, b] = POOL_COLOUR;
+                    self.pools.push(Pool {
+                        position: [at[0] as f32, at[1] as f32, under as f32],
+                        radius: (pool.half[1] * k) as f32,
+                        along: [(nose[0] * pool.half[0] * k) as f32, (-nose[1] * pool.half[0] * k) as f32],
+                        colour: [r, g, b, 255],
+                        strength: strength as f32,
+                        radius_m: pool.half[1] as f32,
+                    });
+                }
+            }
+        }
+        for icon in &scene.icons {
+            if icon_glows(icon, &scene.frame, anchor, &mut self.scratch, &mut self.icon_glows) {
+                self.flashers.push([icon.position[0], icon.position[1]]);
             }
         }
     }
@@ -196,6 +329,7 @@ impl PoolBuffer {
 pub struct Lights {
     glow: Glow,
     sprites: Sprites,
+    icon_sprites: Sprites,
     pool_params: Sprites,
     pool_pipeline: wgpu::RenderPipeline,
     pools: PoolBuffer,
@@ -203,12 +337,15 @@ pub struct Lights {
     slot: Option<FrameSlot>,
     /// How dark it is for them this frame ([`GlowStyle::lit`]).
     lit: f64,
+    /// Whether an aircraft whose lights flash is in the view this frame.
+    flashing_seen: bool,
     /// This frame's instances, and those on the GPU.
-    glows: Vec<Instance>,
+    built: Built,
     written: Vec<Instance>,
-    pool_list: Vec<Pool>,
+    icons_written: Vec<Instance>,
     pools_written: Vec<Pool>,
-    scratch: Vec<Light>,
+    /// The runways the pools aloft show over, and what they were made from.
+    runways: (Option<Arc<Vec<Runway>>>, Vec<RunwayQuad>),
 }
 
 impl Lights {
@@ -232,6 +369,7 @@ impl Lights {
         );
         Lights {
             sprites: Sprites::new(device, &glow, "aircraft lights"),
+            icon_sprites: Sprites::new(device, &glow, "aircraft silhouettes' lights"),
             pool_params: Sprites::new(device, &glow, "aircraft lights' pools"),
             glow,
             pool_pipeline,
@@ -239,18 +377,22 @@ impl Lights {
             anchor: None,
             slot: None,
             lit: 0.0,
-            glows: Vec::new(),
+            flashing_seen: false,
+            built: Built::default(),
             written: Vec::new(),
-            pool_list: Vec::new(),
+            icons_written: Vec::new(),
             pools_written: Vec::new(),
-            scratch: Vec::new(),
+            runways: (None, Vec::new()),
         }
     }
 
     /// Once a frame: the lights of `scene`'s aircraft.
     pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, scene: &AircraftScene) {
         self.slot = None;
-        let on = cx.scene.basemap == Basemap::Realistic && scene.frame.depth >= 1.0 && scene.groups.iter().any(|g| g.lights.is_some());
+        let fade = fade(scene.frame.zoom);
+        let on = cx.scene.basemap == Basemap::Realistic
+            && fade > 0.0
+            && (scene.groups.iter().any(|g| g.lights.is_some()) || scene.icons.iter().any(|i| i.lights.is_some()));
         if !on {
             return;
         }
@@ -261,27 +403,48 @@ impl Lights {
         if far {
             self.anchor = Some(Anchor::at([cx.view.view.longitude, cx.view.view.latitude]));
             self.written.clear();
+            self.icons_written.clear();
             self.pools_written.clear();
         }
         let Some(anchor) = self.anchor else { return };
+        let runways = &cx.scene.airport_paint.runways;
+        if self.runways.0.as_ref().is_none_or(|r| !Arc::ptr_eq(r, runways)) {
+            self.runways = (Some(runways.clone()), runways.iter().filter_map(RunwayQuad::of).collect());
+        }
         let ground = &cx.scene.stands_on;
-        build(scene, &anchor, |p| ground.at(p), &mut self.glows, &mut self.pool_list, &mut self.scratch);
+        self.built.build(scene, &anchor, |p| ground.at(p), &self.runways.1);
         let (device, queue) = (&cx.gpu.device, &cx.gpu.queue);
-        if self.glows != self.written {
-            self.sprites.write(device, queue, &self.glows);
-            std::mem::swap(&mut self.glows, &mut self.written);
+        if self.built.glows != self.written {
+            self.sprites.write(device, queue, &self.built.glows);
+            std::mem::swap(&mut self.built.glows, &mut self.written);
         }
-        if self.pool_list != self.pools_written {
-            self.pools.write(device, queue, &self.pool_list);
-            std::mem::swap(&mut self.pool_list, &mut self.pools_written);
+        if self.built.icon_glows != self.icons_written {
+            self.icon_sprites.write(device, queue, &self.built.icon_glows);
+            std::mem::swap(&mut self.built.icon_glows, &mut self.icons_written);
         }
+        if self.built.pools != self.pools_written {
+            self.pools.write(device, queue, &self.built.pools);
+            std::mem::swap(&mut self.built.pools, &mut self.pools_written);
+        }
+        let [west, south, east, north] = cx.view.viewport.bounds(0.0);
+        let m = FLASH_VIEW_MARGIN;
+        self.flashing_seen = self.built.flashers.iter().any(|&[lon, lat]| {
+            (lat >= south - m && lat <= north + m) && [0.0, 360.0, -360.0].iter().any(|s| lon + s >= west - m && lon + s <= east + m)
+        });
         self.lit = GlowStyle::lit(&cx.look);
-        self.sprites.set_params(queue, &Params::new(&cx.look, cx.local_now_ms, &STYLE));
-        self.pool_params.set_params(queue, &Params::new(&cx.look, cx.local_now_ms, &POOL_STYLE));
+        let faded = |style: &GlowStyle| {
+            let mut params = Params::new(&cx.look, cx.local_now_ms, style);
+            params.gain *= fade as f32;
+            params
+        };
+        let lights = faded(&STYLE);
+        self.sprites.set_params(queue, &lights);
+        self.icon_sprites.set_params(queue, &lights);
+        self.pool_params.set_params(queue, &faded(&POOL_STYLE));
         self.slot = Some(cx.frames.push(&anchor.frame(cx.view)));
     }
 
-    /// The pools, then the lights (map pass only), after the airframes.
+    /// The pools, then the lights on the meshes (map pass only), after the airframes.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
         let Some(slot) = self.slot else { return };
         if cx.pass != Pass::Map {
@@ -297,27 +460,46 @@ impl Lights {
         self.sprites.draw(pass, &self.glow, cx, slot);
     }
 
-    /// When a strobe or beacon next flashes on or off after `now_ms`, while it is dark (none by
-    /// day), at most every [`FLASH_FRAME_MS`].
-    pub fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
-        self.slot?;
-        if self.lit < FLASH_FRAMES_FROM_LIT {
-            return None;
+    /// The silhouettes' lights, over them (map pass only).
+    pub fn draw_over_icons(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
+        let Some(slot) = self.slot else { return };
+        if cx.pass == Pass::Map {
+            self.icon_sprites.draw(pass, &self.glow, cx, slot);
         }
-        self.sprites.next_frame_ms(now_ms).map(|t| t.max(now_ms + FLASH_FRAME_MS))
     }
 
-    /// How many glows and pools are drawn.
+    /// When a strobe or beacon next flashes on or off after `now_ms`, while it is dark (none by
+    /// day) and one of the aircraft whose lights flash is in the view, at most every
+    /// [`FLASH_FRAME_MS`].
+    pub fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
+        self.slot?;
+        if self.lit < FLASH_FRAMES_FROM_LIT || !self.flashing_seen {
+            return None;
+        }
+        [&self.sprites, &self.icon_sprites].iter().filter_map(|s| s.next_frame_ms(now_ms)).reduce(f64::min).map(|t| t.max(now_ms + FLASH_FRAME_MS))
+    }
+
+    /// How many glows (on the meshes and the silhouettes) and pools are drawn.
     pub fn counts(&self) -> (u32, u32) {
         if self.slot.is_none() {
             return (0, 0);
         }
-        (self.sprites.count(), self.pools.count)
+        (self.sprites.count() + self.icon_sprites.count(), self.pools.count)
     }
 
-    /// This frame's glows (as written).
-    pub fn glows(&self) -> &[Instance] {
-        if self.slot.is_none() { &[] } else { &self.written }
+    /// How bright the glows and the pools are this frame ([`Params::gain`]; 0 while none are
+    /// drawn).
+    pub fn gains(&self) -> (f32, f32) {
+        if self.slot.is_none() {
+            return (0.0, 0.0);
+        }
+        (self.sprites.gain(), self.pool_params.gain())
+    }
+
+    /// This frame's glows (as written): on the meshes, then on the silhouettes.
+    pub fn glows(&self) -> impl Iterator<Item = &Instance> {
+        let shown = self.slot.is_some();
+        self.written.iter().chain(&self.icons_written).filter(move |_| shown)
     }
 }
 
@@ -365,13 +547,14 @@ mod tests {
         scene
     }
 
-    /// The glows and pools of `scene`, anchored at its first aircraft, on flat ground.
+    /// The glows and pools of `scene`, anchored at its first aircraft, on flat ground with no
+    /// runway.
     fn built(scene: &AircraftScene) -> (Anchor, Vec<Instance>, Vec<Pool>) {
         let [lon, lat, _] = scene.groups[0].instances[0].position;
         let anchor = Anchor::at([lon, lat]);
-        let (mut glows, mut pools) = (Vec::new(), Vec::new());
-        build(scene, &anchor, |_| 0.0, &mut glows, &mut pools, &mut Vec::new());
-        (anchor, glows, pools)
+        let mut built = Built::default();
+        built.build(scene, &anchor, |_| 0.0, &[]);
+        (anchor, built.glows, built.pools)
     }
 
     /// East and north metres of `p` (a local position) from the anchor.
@@ -431,7 +614,13 @@ mod tests {
         let h = scene.groups[0].instances[0].position[2];
         assert!((f64::from(red[0].position[2]) - h - spots.wingtip[2]).abs() < 0.1);
         // red seen from its left (north), green from its right (south), white from behind
-        assert!(red[0].beam[1] > 0.99 && green[0].beam[1] < -0.99 && white[0].beam[0] < -0.99, "{:?} {:?} {:?}", red[0].beam, green[0].beam, white[0].beam);
+        // (each wingtip's light aimed out its side and forward, to the middle of its sector from
+        // the nose round: no longer straight out to the side as this first pinned)
+        let [across, along] = NAV_AIM.map(|v| v as f32);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        assert!(near(red[0].beam[1], across) && near(red[0].beam[0], along), "{:?}", red[0].beam);
+        assert!(near(green[0].beam[1], -across) && near(green[0].beam[0], along), "{:?}", green[0].beam);
+        assert!(white[0].beam[0] < -0.99, "{:?}", white[0].beam);
         // two strobe flashes at each wingtip, two beacons, two landing lights aimed east (each
         // with its lamp) and the taxi light
         let flashing = glows.iter().filter(|g| g.flashes()).count();
@@ -448,23 +637,94 @@ mod tests {
         let parked = scene(&VIEW, [240.0, 160.0], 0.0, 0.0, Phase::Parked);
         let (_, glows, pools) = built(&parked);
         assert!(glows.is_empty() && pools.is_empty());
-        // rolling north: a pool ahead (north) of it, longer than wide, on the ground
+        // rolling north: a fan of pools ahead (north) of it from its nose out, each longer than
+        // wide, on the ground (this pinned one pool detached ahead of the nose before the fan)
         let rolling = scene(&VIEW, [240.0, 160.0], 0.0, 0.0, Phase::LandingRoll);
         let (anchor, glows, pools) = built(&rolling);
         assert!(glows.len() > 10);
-        assert_eq!(pools.len(), 1);
-        let p = pools[0];
-        let [e, n] = metres(&anchor, p.position);
-        assert!(n > 37.0 / 2.0 + 20.0 && e.abs() < 0.5, "ahead: {e} {n}");
-        assert_eq!(p.position[2], 0.0);
-        let along = metres(&anchor, [p.along[0], p.along[1], 0.0]);
-        assert!(along[1] > 30.0 && along[0].abs() < 0.5 && f64::from(p.radius_m) < along[1], "{along:?}");
+        assert_eq!(pools.len(), aircraft_lights::BEAM_POOLS.len());
+        let half_length = 0.5 * rolling.groups[0].lights.unwrap().length;
+        for (i, p) in pools.iter().enumerate() {
+            let [e, n] = metres(&anchor, p.position);
+            let along = metres(&anchor, [p.along[0], p.along[1], 0.0]);
+            assert!(e.abs() < 0.5 && n > half_length && along[0].abs() < 0.5 && f64::from(p.radius_m) < along[1], "{e} {n} {along:?}");
+            assert_eq!(p.position[2], 0.0);
+            if i == 0 {
+                assert!((n - along[1] - half_length).abs() < 0.5, "the first from the nose: {n} {along:?}");
+            }
+        }
+        // aloft (20 m up, on final): over the water short of a runway none; the same aircraft on
+        // the ground lights it
+        let low = scene(&VIEW, [240.0, 160.0], 20.0, 0.0, Phase::Approach);
+        let (_, _, pools) = built(&low);
+        assert!(pools.is_empty(), "{pools:?}");
     }
 
-    /// The aircraft layer, noting how many glows and pools its lights drew.
+    #[test]
+    fn the_navigation_lights_show_over_their_sectors_and_the_landing_lights_glare_ahead() {
+        // flying north: from behind, red and green are out and white shows; from ahead right
+        // (60°) red is out and green shows; from abeam the tail light is out; from above, red and
+        // green show
+        let flying = scene(&VIEW, [240.0, 160.0], 200.0, 0.0, Phase::Approach);
+        let (_, glows, _) = built(&flying);
+        let one = |kind: Kind| *of(&glows, glow_of(kind).colour).into_iter().find(|g| g.beam[3] == glow::BEAM_SPLIT).expect("an aimed glow");
+        let shows = |g: &Instance, to_camera: DVec3| {
+            let colour = g.colour.map(|c| f64::from(c) / 255.0);
+            let (seen, shown) = twin::seen([colour[0], colour[1], colour[2]], [0.0; 3], g.beam.map(f64::from), to_camera.normalize());
+            shown * seen.iter().copied().fold(0.0, f64::max) / colour[..3].iter().copied().fold(0.0, f64::max)
+        };
+        let from = |bearing: f64, elevation: f64| {
+            let (b, e) = (bearing.to_radians(), elevation.to_radians());
+            DVec3::new(b.sin() * e.cos(), b.cos() * e.cos(), e.sin())
+        };
+        let (red, green, white) = (one(Kind::NavRed), one(Kind::NavGreen), one(Kind::NavWhite));
+        for elevation in [0.0, 15.0, 30.0, 45.0] {
+            let behind = from(180.0, elevation);
+            assert!(shows(&red, behind) < 0.1 && shows(&green, behind) < 0.1, "from behind at {elevation}°");
+            assert_eq!(shows(&white, behind), 1.0);
+            let ahead_right = from(60.0, elevation);
+            assert_eq!((shows(&red, ahead_right), shows(&green, ahead_right)), (0.0, 1.0), "ahead right at {elevation}°");
+            let ahead_left = from(-60.0, elevation);
+            assert_eq!((shows(&red, ahead_left), shows(&green, ahead_left)), (1.0, 0.0), "ahead left at {elevation}°");
+            for side in [90.0, -90.0] {
+                assert_eq!(shows(&white, from(side, elevation)), 0.0, "abeam at {elevation}°");
+            }
+            // dead ahead both wingtips show, the tail light not
+            let ahead = from(0.0, elevation);
+            assert!(shows(&red, ahead) == 1.0 && shows(&green, ahead) == 1.0 && shows(&white, ahead) == 0.0);
+        }
+        let above = DVec3::Z;
+        assert!(shows(&red, above) > 0.7 && shows(&green, above) > 0.7, "{} {}", shows(&red, above), shows(&green, above));
+        // the landing lights: head-on the glare over the wide glow; 60° off only the wide glow;
+        // from behind neither
+        let landing: Vec<&Instance> = glows.iter().filter(|g| g.beam[3] == glow::BEAM_SPLIT && g.beam[1] > 0.99 && [glow_of(Kind::Landing).colour, LANDING_GLARE.colour].iter().any(|c| g.colour[..3] == *c)).collect();
+        assert_eq!(landing.len(), 4, "a wide glow and a glare at each");
+        let brightness = |to: DVec3| landing.iter().map(|g| f64::from(g.intensity) * shows(g, to)).sum::<f64>();
+        let (head_on, aside, behind) = (brightness(from(0.0, 5.0)), brightness(from(60.0, 5.0)), brightness(from(180.0, 5.0)));
+        assert!(head_on > 2.5 * aside && aside > 0.0 && behind == 0.0, "{head_on} {aside} {behind}");
+    }
+
+    #[test]
+    fn the_lights_come_in_with_the_meshes_depth() {
+        assert_eq!(fade(8.0), 0.0);
+        assert_eq!(fade(9.0), 1.0);
+        assert_eq!(fade(16.0), 1.0);
+        let mid = fade(8.55);
+        assert!(mid > 0.2 && mid < 0.8, "{mid}");
+        assert!((0..100).all(|i| fade(8.0 + f64::from(i) * 0.011) <= fade(8.0 + f64::from(i + 1) * 0.011)));
+    }
+
+    /// What the lights drew in a frame: how many glows and pools, and how bright each.
+    #[derive(Debug, Clone, Copy, Default)]
+    struct Seen {
+        counts: (u32, u32),
+        gains: (f32, f32),
+    }
+
+    /// The aircraft layer, noting what its lights drew.
     struct Only {
         aircraft: Aircraft,
-        counts: Rc<Cell<(u32, u32)>>,
+        seen: Rc<Cell<Seen>>,
     }
 
     impl Layer for Only {
@@ -474,7 +734,8 @@ mod tests {
 
         fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
             self.aircraft.prepare(cx);
-            self.counts.set(self.aircraft.lights().counts());
+            let lights = self.aircraft.lights();
+            self.seen.set(Seen { counts: lights.counts(), gains: lights.gains() });
         }
 
         fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -493,17 +754,24 @@ mod tests {
     /// The aircraft layer alone over nothing, for `scene` on `basemap` at `now`: the image, the
     /// counts of glows and pools, and when the map asks for its next frame.
     fn shoot_next(gpu: &Gpu, scene: AircraftScene, basemap: Basemap, now: f64) -> (Image, (u32, u32), Option<f64>) {
+        let (image, seen, next) = shoot_seen(gpu, &VIEW, scene, basemap, now);
+        (image, seen.counts, next)
+    }
+
+    /// The aircraft layer alone over nothing, seen from `view`: the image, what its lights drew
+    /// and when the map asks for its next frame.
+    fn shoot_seen(gpu: &Gpu, view: &ViewState, scene: AircraftScene, basemap: Basemap, now: f64) -> (Image, Seen, Option<f64>) {
         let mut renderer = MapRenderer::new(gpu, FORMAT);
         let init = renderer.init(gpu);
-        let counts = Rc::new(Cell::new((0, 0)));
-        renderer.add_layer(Box::new(Only { aircraft: Aircraft::new(&init), counts: counts.clone() }));
-        let mut input = SceneInput::new(VIEW, SIZE, SCALE, basemap);
+        let seen = Rc::new(Cell::new(Seen::default()));
+        renderer.add_layer(Box::new(Only { aircraft: Aircraft::new(&init), seen: seen.clone() }));
+        let mut input = SceneInput::new(*view, SIZE, SCALE, basemap);
         input.feed_now_ms = now;
         input.local_now_ms = now;
         input.aircraft.scene = scene;
         input.sky = crate::layers::sky::Input { shown: false, weather: Some(PRESETS.sunny), daylight: true };
         let image = render_with(gpu, &mut renderer, &input, SCALE).expect("rendered");
-        (image, counts.get(), renderer.next_frame_ms(now))
+        (image, seen.get(), renderer.next_frame_ms(now))
     }
 
     fn shoot(gpu: &Gpu, scene: AircraftScene, basemap: Basemap, now: f64) -> (Image, (u32, u32)) {
@@ -581,5 +849,97 @@ mod tests {
         // the other maps draw none
         let (_, dark) = shoot(&gpu, approaching(), Basemap::Dark, NIGHT);
         assert_eq!(dark, (0, 0));
+    }
+
+    /// 2026-12-20 14:20 UTC: 15:20 in Stockholm, about the end of the blue hour.
+    const DUSK: f64 = 1_797_776_400_000.0;
+
+    /// The light (the sum of the channels, 0 to 765 a pixel) in the rectangle `[x0, y0, x1, y1]`.
+    fn light_in(image: &Image, [x0, y0, x1, y1]: [usize; 4]) -> u64 {
+        let w = image.width as usize;
+        (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y * w + x) * 4)).map(|i| image.rgba[i..i + 3].iter().map(|&c| u64::from(c)).sum::<u64>()).sum()
+    }
+
+    #[test]
+    fn the_pools_light_the_ground_at_night_less_at_dusk_and_not_by_day() {
+        let Some(gpu) = gpu() else { return };
+        // rolling north (away from the camera, south of it): the light on the ground ahead, up the
+        // screen from its nose
+        let rolling = || scene(&VIEW, [240.0, 200.0], 0.0, 0.0, Phase::TakeoffRoll);
+        // (the light ahead of its nose, less the background's over as much of the screen beside it)
+        let (ahead, beside) = ([215, 40, 265, 150], [20, 40, 70, 150]);
+        // the blue hour: the first time that afternoon the pools are on but not full
+        let sky = crate::layers::sky::Input { shown: false, weather: Some(PRESETS.sunny), daylight: true };
+        let pool_gain = |now: f64| POOL_STYLE.gain(&crate::look::frame_look(&sky, &VIEW, SIZE, now));
+        let dusk = (0..120).map(|i| DUSK - 3_600_000.0 + f64::from(i) * 60_000.0).find(|&t| (0.3..0.7).contains(&pool_gain(t))).expect("a blue hour");
+        let mut seen_at = Vec::new();
+        for (name, now) in [("night", NIGHT), ("dusk", dusk), ("day", NOON)] {
+            let (image, seen, _) = shoot_seen(&gpu, &VIEW, rolling(), Basemap::Realistic, now);
+            save(&image, &format!("b7-aircraft-pools-{name}.png"));
+            let light = light_in(&image, ahead).saturating_sub(light_in(&image, beside));
+            eprintln!("{name}: {seen:?}, light ahead {light}");
+            assert_eq!(seen.counts.1 as usize, aircraft_lights::BEAM_POOLS.len());
+            seen_at.push((seen.gains.1, light));
+        }
+        let [(night, night_light), (dusk, dusk_light), (day, day_light)] = seen_at[..] else { unreachable!() };
+        assert_eq!((night, day), (1.0, 0.0), "the pools at full strength at night, none by day");
+        assert!(dusk > 0.2 && dusk < 0.8 && dusk_light > day_light && dusk_light < night_light, "dusk {dusk}: {dusk_light}");
+        assert!(night_light > 100_000 && day_light < night_light / 20, "night {night_light}, day {day_light}");
+    }
+
+    #[test]
+    fn a_flat_view_s_silhouettes_carry_their_lights_and_far_out_none_show() {
+        let Some(gpu) = gpu() else { return };
+        // straight down at zoom 10 the aircraft are silhouettes: an A320 on approach heading east
+        let flat = ViewState { zoom: 10.0, pitch: 0.0, ..VIEW };
+        let silhouette = |view: &ViewState| {
+            let viewport = viewport_for(view, SIZE);
+            let [lon, lat] = viewport.unproject([240.0, 160.0], 0.0);
+            let flight = LiveFlight { id: 7, lat: lat as f32, lon: lon as f32, alt: 2000, track: 90, typecode: "A320".into(), icon: "A320".into(), ..Default::default() };
+            let inputs = Inputs { view: *view, size: SIZE, exaggeration: 1.0, show_aircraft: true, labelling: false, selected: None, follow: false, hovered: None };
+            let pose = |f: &LiveFlight| Pose { lon: f32_as_js(f.lon), lat: f32_as_js(f.lat), alt_ft: 2000.0, heading: 90.0, track: 90.0, pitch: 0.0, bank: 0.0, gear: 1.0, phase: Phase::Approach };
+            let scene = AircraftBuilder::new().build(&inputs, published(), &[flight], pose, |_| DEFAULT_LIVERY);
+            assert_eq!((scene.mesh_count(), scene.icons.len()), (0, 1));
+            assert!(scene.icons[0].lights.is_some());
+            scene
+        };
+        let (image, seen, next) = shoot_seen(&gpu, &flat, silhouette(&flat), Basemap::Realistic, NIGHT);
+        save(&image, "b7-aircraft-lights-silhouette.png");
+        eprintln!("silhouette: {seen:?}");
+        assert!(seen.counts.0 >= 8, "{seen:?}");
+        assert!(next.is_some(), "its flashes in the view ask for frames");
+        // heading east: red on its left (north, up the screen), green on its right (south)
+        let (w, h) = (image.width as usize, image.height as usize);
+        let (mut red_y, mut green_y, mut red_n, mut green_n) = (0.0, 0.0, 0.0, 0.0);
+        for y in 0..h {
+            for x in 0..w {
+                let p = &image.rgba[(y * w + x) * 4..(y * w + x) * 4 + 3];
+                let [r, g, b] = [p[0], p[1], p[2]].map(i32::from);
+                if r > g + 50 && r > b + 50 {
+                    red_y += y as f64;
+                    red_n += 1.0;
+                }
+                if g > r + 50 && g > b + 30 {
+                    green_y += y as f64;
+                    green_n += 1.0;
+                }
+            }
+        }
+        assert!(red_n >= 3.0 && green_n >= 3.0, "red {red_n}, green {green_n}");
+        assert!(red_y / red_n < green_y / green_n, "red above green: {} {}", red_y / red_n, green_y / green_n);
+        // far out (zoom 7.5) the silhouettes carry none
+        let far = ViewState { zoom: 7.5, ..flat };
+        let (_, seen, next) = shoot_seen(&gpu, &far, silhouette(&far), Basemap::Realistic, NIGHT);
+        assert_eq!((seen.counts, next), ((0, 0), None));
+    }
+
+    #[test]
+    fn only_aircraft_in_the_view_ask_for_their_flashes_frames() {
+        let Some(gpu) = gpu() else { return };
+        // some 2 km east of the view: built, drawn off the screen, but waking nothing
+        let away = scene(&VIEW, [2200.0, 160.0], 200.0, 90.0, Phase::Approach);
+        let (_, seen, next) = shoot_seen(&gpu, &VIEW, away, Basemap::Realistic, NIGHT);
+        assert!(seen.counts.0 > 0, "{seen:?}");
+        assert_eq!(next, None);
     }
 }

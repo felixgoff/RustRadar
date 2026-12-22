@@ -487,6 +487,9 @@ pub struct Icon {
     pub angle: f64,
     /// Selection blue for the selected flight, else white.
     pub color: [u8; 4],
+    /// What lights its airframe carries and where, as a mesh's ([`Group::lights`]; `None` for
+    /// none): the realistic map lights the silhouette at night too.
+    pub lights: Option<(aircraft_lights::Airframe, aircraft_lights::Spots)>,
 }
 
 /// An aircraft that gets a label (doc 03 §7.2): where it is drawn and how big it is.
@@ -584,6 +587,14 @@ enum Airframe {
     BuiltIn(ModelKind),
 }
 
+/// Which airframe's lights a group or an icon carries: a published model (by the models' address
+/// and the model's, so that looking one up allocates nothing) or a built-in one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LightsOf {
+    Published(usize, usize),
+    BuiltIn(ModelKind),
+}
+
 /// The aircraft's scene builder: keeps the meshes' lowest points between refreshes (`lowestZ`'s
 /// cache), and the airframes' bounds.
 #[derive(Debug, Default)]
@@ -591,7 +602,7 @@ pub struct AircraftBuilder {
     lowest: HashMap<StandsOn, f64>,
     bounds: HashMap<Airframe, [[f64; 3]; 2]>,
     /// The airframes' lights ([`Group::lights`]).
-    lights: HashMap<Airframe, Option<aircraft_lights::Spots>>,
+    lights: HashMap<LightsOf, Option<aircraft_lights::Spots>>,
     /// Each flight's reported `[lon, lat]` as JavaScript reads it (`f32_as_js`), by flight id with
     /// the report's bits, kept from the last refresh while the report is the same (P1: the
     /// shortest-decimal round trip formats and parses text, for every flight every frame).
@@ -643,12 +654,12 @@ impl AircraftBuilder {
             return None;
         }
         let at = models.map_or(0, |m| m as *const AircraftModels as usize);
-        let (key, mesh): (Airframe, Option<TriangleMesh<'_>>) = match real {
-            Some(real) => {
-                let lod = real.lods.len().saturating_sub(1);
-                (Airframe::Lod(at, real.name.clone(), lod), real.lods.get(lod).map(|l| (l.mesh.positions.as_slice(), Some(l.mesh.indices.as_slice()))))
-            }
-            None => (Airframe::BuiltIn(kind), Some((aircraft_models::model(kind).combined.positions.as_slice(), None))),
+        let (key, mesh): (LightsOf, Option<TriangleMesh<'_>>) = match real {
+            Some(real) => (
+                LightsOf::Published(at, real as *const AircraftModel as usize),
+                real.lods.last().map(|l| (l.mesh.positions.as_slice(), Some(l.mesh.indices.as_slice()))),
+            ),
+            None => (LightsOf::BuiltIn(kind), Some((aircraft_models::model(kind).combined.positions.as_slice(), None))),
         };
         *self.lights.entry(key).or_insert_with(|| mesh.and_then(|(p, i)| aircraft_lights::spots(p, i, rig)))
     }
@@ -718,6 +729,8 @@ impl AircraftBuilder {
                     }
                     let screen = frame.screen_px(real.size);
                     let outline_scale = models.map_or(1.0, |m| m.outline_scale);
+                    let (kind, _) = model_for(&f.icon);
+                    let lights = self.lights(models, Some(real), kind).map(|spots| (aircraft_lights::Airframe::of(kind), spots));
                     scene.icons.push(Icon {
                         id: f.id,
                         row,
@@ -730,6 +743,7 @@ impl AircraftBuilder {
                         // set below, once every icon is in
                         angle: 0.0,
                         color,
+                        lights,
                     });
                     continue;
                 }

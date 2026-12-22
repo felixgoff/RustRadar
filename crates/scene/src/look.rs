@@ -358,14 +358,22 @@ pub fn sky_gradient(l: &Look, top: f64, horizon: f64, sun_at: Option<[f64; 2]>, 
 pub struct NightSky {
     pub stars: f64,
     pub glow: f64,
+    /// The blue hour's afterglow over the horizon towards the sun, 0 to 1 ([`Look::twilight`]),
+    /// and the sun's azimuth (radians from north, east of it), where it is.
+    pub afterglow: f64,
+    pub sun_azimuth: f64,
 }
 
 /// The night sky for the light `l`, `space` as [`sky_gradient`] has it: stars on a clear night,
-/// the towns' glow whatever the cloud (it lights the haze and the clouds' undersides), none from
-/// far out (where the globe hangs in space) and none by day.
+/// the towns' glow whatever the cloud (it lights the haze and the clouds' undersides), in the blue
+/// hour the afterglow over the horizon the sun has set behind (less under cloud), none from far out
+/// (where the globe hangs in space) and none by day.
 pub fn night_sky(l: &Look, space: f64) -> NightSky {
     let near = (1.0 - l.globe) * (1.0 - space);
-    NightSky { stars: l.night_sky * near, glow: l.night * l.night * near }
+    let afterglow = l.twilight * near;
+    // (none, and no azimuth, when there is no afterglow: by day the night sky is the default)
+    let sun_azimuth = if afterglow > 0.0 { l.sun_dir[0].atan2(l.sun_dir[1]) } else { 0.0 };
+    NightSky { stars: l.night_sky * near, glow: l.night * l.night * near, afterglow, sun_azimuth }
 }
 
 /// What the sky is drawn for (`Globe.svelte`'s `updateLook`, doc 04 §3.6): [`sky_gradient`]'s

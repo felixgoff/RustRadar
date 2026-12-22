@@ -52,7 +52,7 @@ pub struct Input {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SkyUniform {
-    /// The top's colour (0–1); `[3]` unused.
+    /// The top's colour (0–1); `[3]`: the blue hour's afterglow, 0 to 1.
     pub top: [f32; 4],
     /// The horizon's colour (0–1); `[3]`: where the horizon is, 0 (top) to 1 (bottom).
     pub horizon: [f32; 4],
@@ -60,7 +60,8 @@ pub struct SkyUniform {
     pub glow_at: [f32; 4],
     /// The glow's colour at 40 and 320 px (0–1); `[3]`: 1 when there is a glow.
     pub glow: [f32; 4],
-    /// The camera's bearing and pitch (radians), its focal length (CSS pixels); `[3]` unused.
+    /// The camera's bearing and pitch (radians), its focal length (CSS pixels); `[3]`: the sun's
+    /// azimuth (radians from north, east of it).
     pub camera: [f32; 4],
     /// The night sky: the stars' brightness, the towns' glow; the camera's longitude and latitude
     /// (degrees), where the towns' lights are looked up.
@@ -86,6 +87,14 @@ pub const CITY_GLOW_GAIN: f64 = 2.5;
 pub const CITY_GLOW_LEVEL: [f64; 3] = [0.0, 1.0, 2.0];
 /// `sky.wgsl`'s `CITY_GLOW_SKIP_DEG`: no glow is worked out further than this from the horizon.
 pub const CITY_GLOW_SKIP_DEG: f64 = 30.0;
+/// `sky.wgsl`'s `AFTERGLOW*`: the blue hour's afterglow over the horizon the sun has set behind
+/// (sRGB 0–1, a warm rose), the share of it mixed in at the horizon towards the sun at full
+/// twilight, the degrees an e-fold over which it fades up the sky, and how sharply it falls off
+/// round the horizon away from the sun (the power of the cosine's half-turn `(1 + cos)/2`).
+pub const AFTERGLOW: [f64; 3] = [1.0, 0.64, 0.48];
+pub const AFTERGLOW_MIX: f64 = 0.5;
+pub const AFTERGLOW_DEG: f64 = 7.0;
+pub const AFTERGLOW_POWER: f64 = 2.0;
 /// `sky.wgsl`'s stars: a lattice of cells [`STAR_CELL_DEG`] a side in azimuth and elevation
 /// ([`STAR_CELLS`] round the sky), [`STAR_SHARE`] of them with a star, a Gaussian of
 /// [`STAR_SIGMA_PX`] device pixels whose light over each pixel's square times [`STAR_GAIN`] is
@@ -108,8 +117,12 @@ impl SkyUniform {
     /// The uniform for the gradient `g`, the night sky `night`, and the camera `view` on a canvas
     /// `height` CSS pixels high.
     pub fn new(g: &SkyGradient, night: &NightSky, view: &ViewState, height: f64) -> Self {
-        let night = [night.stars as f32, night.glow as f32, view.longitude as f32, view.latitude as f32];
-        SkyUniform { camera: camera(view, height), night, ..SkyUniform::from(g) }
+        let stars = [night.stars as f32, night.glow as f32, view.longitude as f32, view.latitude as f32];
+        let plain = SkyUniform::from(g);
+        let mut camera = camera(view, height);
+        camera[3] = night.sun_azimuth as f32;
+        let top = [plain.top[0], plain.top[1], plain.top[2], night.afterglow as f32];
+        SkyUniform { camera, night: stars, top, ..plain }
     }
 }
 
@@ -234,11 +247,17 @@ pub fn lights_strength(lights: [f64; 3]) -> f64 {
 /// the horizon's way as strong as `lights` (0 to 1, [`lights_strength`]: 0 while the Black Marble
 /// has not loaded).
 pub fn night_twin(night: &NightSky, lights: f64, view: &ViewState, size: [f64; 2], xy: [f64; 2], rgb: [f64; 3]) -> [f64; 3] {
-    if night.stars <= 0.0 && night.glow <= 0.0 {
+    if night.stars <= 0.0 && night.glow <= 0.0 && night.afterglow <= 0.0 {
         return rgb;
     }
     let elevation = elevation(view, size, xy);
     let mut rgb = rgb;
+    if night.afterglow > 0.0 {
+        let d = direction(view, size, xy);
+        let toward = 0.5 + 0.5 * (d[0].atan2(d[1]) - night.sun_azimuth).cos();
+        let k = night.afterglow * AFTERGLOW_MIX * toward.powf(AFTERGLOW_POWER) * (-elevation.max(0.0) / AFTERGLOW_DEG).exp();
+        rgb = std::array::from_fn(|i| rgb[i] + (AFTERGLOW[i] - rgb[i]) * k);
+    }
     if night.glow > 0.0 && elevation.abs() < CITY_GLOW_SKIP_DEG {
         let strength = night.glow * (CITY_GLOW_FLOOR + (1.0 - CITY_GLOW_FLOOR) * lights);
         let glow = strength * CITY_GLOW_MIX * (-elevation.abs() / CITY_GLOW_DEG).exp();
@@ -411,6 +430,8 @@ mod tests {
     const MIDWINTER_NIGHT: f64 = 1_797_890_400_000.0;
     /// 2026-06-21 18:30 UTC: the sun 8° up in the north-west over Stockholm (20:30 local).
     const MIDSUMMER_EVENING: f64 = 1_782_066_600_000.0;
+    /// 2026-12-20 14:20 UTC: the blue hour in Stockholm, the sun about 5° down in the south-west.
+    const MIDWINTER_DUSK: f64 = 1_797_776_400_000.0;
     const SIZE: [f64; 2] = [1100.0, 720.0];
 
     /// Keeps a shot in `target/shots/` for review.
@@ -439,6 +460,8 @@ mod tests {
         let stars = [STAR_CELL_DEG, f64::from(STAR_CELLS), STAR_SHARE, STAR_SIGMA_PX, STAR_GAIN, STAR_FROM_DEG, STAR_FULL_DEG];
         let names = ["STAR_CELL_DEG", "STAR_CELLS", "STAR_SHARE", "STAR_SIGMA_PX", "STAR_GAIN", "STAR_FROM_DEG", "STAR_FULL_DEG"];
         assert_eq!(names.map(one), stars);
+        assert_eq!(wgsl_const(SHADER, "AFTERGLOW"), AFTERGLOW);
+        assert_eq!(["AFTERGLOW_MIX", "AFTERGLOW_DEG", "AFTERGLOW_POWER"].map(one), [AFTERGLOW_MIX, AFTERGLOW_DEG, AFTERGLOW_POWER]);
         // the lattice goes round the sky whole (no star cut at the azimuth's ±180°)
         assert!((f64::from(STAR_CELLS) * STAR_CELL_DEG - 360.0).abs() < 1e-9);
     }
@@ -475,7 +498,7 @@ mod tests {
         assert_eq!(lights_strength([0.3; 3]), 1.0);
         assert!(lights_strength([0.02, 0.0, 0.0]) < 0.15);
         let view = stockholm(85.0, 20.0);
-        let night = NightSky { stars: 0.0, glow: 1.0 };
+        let night = NightSky { stars: 0.0, glow: 1.0, afterglow: 0.0, sun_azimuth: 0.0 };
         let dark = [0.05, 0.1, 0.2];
         let at = |lights: f64, up: f64| {
             // the pixel `up` degrees over the horizon, in the middle of the screen
@@ -639,6 +662,37 @@ mod tests {
         };
         assert_eq!(night, NightSky::default());
         assert_eq!(image.pixel(0, 0)[..3], [12, 18, 34]);
+    }
+
+    /// In the blue hour the sky over the horizon the sun has set behind keeps a warm afterglow (the
+    /// rest of the sky the blue hour's blue): looking towards the sun the horizon is warmer than
+    /// looking away from it, a little way up the sky less so, the shader the twin's.
+    #[test]
+    fn the_blue_hour_glows_where_the_sun_has_set() {
+        let input = Input { shown: true, weather: None, daylight: true };
+        let look = look::frame_look(&input, &stockholm(85.0, 0.0), SIZE, MIDWINTER_DUSK);
+        assert!(look.twilight > 0.9 && look.sun_dir[2] < 0.0, "{look:?}");
+        let sun_bearing = look.sun_dir[0].atan2(look.sun_dir[1]).to_degrees();
+        let mut warmth = Vec::new();
+        for bearing in [sun_bearing, sun_bearing + 180.0] {
+            let view = stockholm(85.0, bearing);
+            let Some((image, sky, night)) = sky_shot(view, MIDWINTER_DUSK, input, Basemap::Realistic) else {
+                return;
+            };
+            save(&image, format!("b10-afterglow-{}.png", bearing.round()));
+            assert!(night.afterglow > 0.9 && night.stars < 0.5, "{night:?}");
+            assert_twin(&image, &sky, &night, &view, 1.0);
+            // just over the horizon and 8° up it
+            let horizon = sky.horizon_percent / 100.0 * SIZE[1];
+            let red_over_blue = |y: f64| {
+                let p = image.pixel(550, y as u32);
+                f64::from(p[0]) - f64::from(p[2])
+            };
+            warmth.push([red_over_blue(horizon - 4.0), red_over_blue(horizon - 4.0 - 8.0 * 1.5 * SIZE[1] / 57.3)]);
+        }
+        let [toward, away] = [warmth[0], warmth[1]];
+        assert!(toward[0] > away[0] + 25.0, "towards the sun {toward:?}, away {away:?}");
+        assert!(toward[0] > toward[1] + 10.0, "the afterglow hugs the horizon: {toward:?}");
     }
 
     /// On a clear night, tilted up as far as following a vehicle lets it (85°, 13° of sky over the

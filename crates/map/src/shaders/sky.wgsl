@@ -13,7 +13,7 @@
 
 // `layers::sky::SkyUniform`
 struct Sky {
-    // the colour at the top of the screen (0–1 sRGB); a unused
+    // the colour at the top of the screen (0–1 sRGB); a: the blue hour's afterglow, 0 to 1
     top: vec4<f32>,
     // the colour at the horizon and below it; a: where the horizon is, 0 (top) to 1 (bottom)
     horizon: vec4<f32>,
@@ -22,7 +22,7 @@ struct Sky {
     // the glow's colour at 40 and 320 px; a: 1 when there is a glow
     glow: vec4<f32>,
     // the camera, for what is fixed to the sky: its bearing and pitch (radians), its focal length
-    // (CSS pixels); w unused
+    // (CSS pixels); w: the sun's azimuth (radians from north, east of it)
     camera: vec4<f32>,
     // the night sky (`scene::look::NightSky`): x the stars' brightness, y the towns' glow, 0 to 1;
     // z, w the camera's longitude and latitude (degrees), where the towns' lights are looked up
@@ -46,6 +46,14 @@ const CITY_GLOW_WEIGHT: vec3<f32> = vec3<f32>(0.25, 0.35, 0.4);
 const CITY_GLOW_LEVEL: vec3<f32> = vec3<f32>(0.0, 1.0, 2.0);
 const CITY_GLOW_GAIN: f32 = 2.5;
 const CITY_GLOW_SKIP_DEG: f32 = 30.0;
+// `layers::sky::AFTERGLOW*`: the blue hour's afterglow over the horizon the sun has set behind (a
+// warm rose), mixed in at the horizon towards the sun at `AFTERGLOW_MIX` of full twilight, fading
+// an e-fold every `AFTERGLOW_DEG` degrees up the sky and round the horizon as the power
+// `AFTERGLOW_POWER` of `(1 + cos)/2` of the azimuth from the sun's
+const AFTERGLOW: vec3<f32> = vec3<f32>(1.0, 0.64, 0.48);
+const AFTERGLOW_MIX: f32 = 0.5;
+const AFTERGLOW_DEG: f32 = 7.0;
+const AFTERGLOW_POWER: f32 = 2.0;
 // `layers::sky::STAR_*`: the stars' lattice (degrees a cell: `STAR_CELLS` round the sky), the share
 // of cells with a star, their spread (a Gaussian's sigma, device pixels, integrated over each
 // pixel) and gain, and where they come out over the horizon (degrees)
@@ -176,6 +184,16 @@ fn night_sky(rgb_in: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
     return rgb;
 }
 
+// The blue hour's afterglow over `rgb` at the CSS pixel `css` (`layers::sky::night_twin`'s first
+// step).
+fn afterglow(rgb: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
+    let d = normalize(direction(css));
+    let elevation = degrees(asin(clamp(d.z, -1.0, 1.0)));
+    let toward = 0.5 + 0.5 * cos(atan2(d.x, d.y) - sky.camera.w);
+    let k = sky.top.a * AFTERGLOW_MIX * pow(toward, AFTERGLOW_POWER) * exp(-max(elevation, 0.0) / AFTERGLOW_DEG);
+    return mix(rgb, AFTERGLOW, k);
+}
+
 // Between two of the glow's stops (rgb, alpha) at `t`, premultiplied: (rgb · alpha, alpha).
 fn stop_mix(a: vec4<f32>, b: vec4<f32>, t: f32) -> vec4<f32> {
     return mix(vec4<f32>(a.rgb * a.a, a.a), vec4<f32>(b.rgb * b.a, b.a), t);
@@ -211,6 +229,9 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             g = stop_mix(s2, s3, (r - 40.0) / 280.0);
         }
         rgb = g.rgb + rgb * (1.0 - g.a);
+    }
+    if (sky.top.a > 0.0) {
+        rgb = afterglow(rgb, css);
     }
     if (sky.night.x > 0.0 || sky.night.y > 0.0) {
         rgb = night_sky(rgb, css);

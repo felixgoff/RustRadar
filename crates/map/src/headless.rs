@@ -257,7 +257,9 @@ mod tests {
 
     /// (b8's review: the apron floodlights' light maps are a layer of their own, `apron-light-maps`,
     /// drawn after the ground and its paint and before the clouds and the buildings, so it lights
-    /// the ground's colour and nothing drawn over it; their heads stay `apron-lights`.)
+    /// the ground's colour and nothing drawn over it; their heads stay `apron-lights`. The airport
+    /// models come just before the realistic buildings, which leave out the tile buildings the
+    /// models stand in for in the same frame; their lights are glows with the others.)
     #[test]
     fn the_layers_come_in_the_order_of_doc_03_section_3() {
         let Some(gpu) = gpu() else { return };
@@ -268,7 +270,7 @@ mod tests {
             [
                 "sky", "earth", "terrain", "imagery", "ground-land", "ground-land-cover", "ground", "airport-paint", "ground-rails", "land", "hillshade", "apron-light-maps", "clouds", "vector-map", "rail", "radar",
                 "night",
-                "buildings", "buildings-realistic", "trees", "traffic", "airfield-lights", "apron-lights", "street-lights", "ships", "blocks", "trains", "labels", "route", "markers", "aircraft", "selection-ring"
+                "buildings", "airport-models", "buildings-realistic", "trees", "traffic", "airfield-lights", "apron-lights", "street-lights", "airport-model-lights", "ships", "blocks", "trains", "labels", "route", "markers", "aircraft", "selection-ring"
             ]
         );
         assert!(!renderer.pending());

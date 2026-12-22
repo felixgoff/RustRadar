@@ -30,12 +30,14 @@
 //! | [`radar::Radar`] | 5a, 5b radar tiles, lifted radar, measured volumes | W1–W4 |
 //! | [`night::Night`] | 6 `night` | B5 |
 //! | [`buildings::Buildings`] | 7 city buildings (dark, satellite) | B7 |
+//! | [`airport_models::AirportModels`] | the realistic airports' terminals, hangars, car parks, towers, masts and jet bridges (standing in for their tile buildings) | — |
 //! | [`buildings_realistic::BuildingsRealistic`] | 7 city buildings (realistic) | R4–R6 |
 //! | [`trees::Trees`] | 8 trees | R7 |
 //! | [`traffic::Traffic`] | the realistic map's road traffic: vehicles and their lamps | — |
 //! | [`airfield_lights::AirfieldLights`] | the realistic airports' runway, approach and taxiway lights | — |
 //! | [`apron_lights::ApronLights`] | the realistic airports' apron floodlights' lamp heads | — |
 //! | [`street_lights::StreetLights`] | the realistic map's street lamps and their light on the ground | — |
+//! | [`airport_models::AirportModelLights`] | the airport models' obstruction lights and car park lamps | — |
 //! | [`ships::Ships`] | 9–11 ship halo, ships, ship ring | H2–H4 |
 //! | [`blocks::Blocks`] | 12 signal blocks | T5 |
 //! | [`trains::Trains`] | 13–17 train route, halo, trains, sightings, ring | T2, T3, T6, T9 |
@@ -73,6 +75,7 @@
 pub mod aircraft;
 pub mod airfield_lights;
 pub mod airport_paint;
+pub mod airport_models;
 pub mod apron_lights;
 pub mod blocks;
 pub mod building_shadows;
@@ -396,6 +399,10 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
     let glow = crate::pipelines::glow::Glow::new(init, "glows");
     // (the apron floodlights' maps hand what they make to their heads and the aircraft)
     let floodlit = apron_lights::Floodlit::default();
+    // (the airport models hand the buildings the masks of the tile buildings they stand in for,
+    // and their lights to their glows)
+    let replaced = buildings_realistic::Replaced::default();
+    let models_shown = airport_models::ModelsShown::default();
     vec![
         Box::new(sky::Sky::new(init)),
         Box::new(earth::Earth::new(init)),
@@ -415,12 +422,14 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(radar::Radar::new(init)),
         Box::new(night::Night::new(init)),
         Box::new(buildings::Buildings::new(init)),
-        Box::new(buildings_realistic::BuildingsRealistic::new(init)),
+        Box::new(airport_models::AirportModels::new(init, replaced.clone(), models_shown.clone(), floodlit.clone())),
+        Box::new(buildings_realistic::BuildingsRealistic::with_replaced(init, replaced)),
         Box::new(trees::Trees::new(init)),
         Box::new(traffic::Traffic::with_glow(init, &glow)),
         Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
         Box::new(apron_lights::ApronLights::with_glow(init, glow.clone(), floodlit.clone())),
         Box::new(street_lights::StreetLights::with_glow(init, glow.clone())),
+        Box::new(airport_models::AirportModelLights::with_glow(init, glow.clone(), models_shown)),
 
         Box::new(ships::Ships::new(init)),
         Box::new(blocks::Blocks::new(init)),

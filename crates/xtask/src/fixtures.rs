@@ -305,7 +305,7 @@ pub const CLOSE_UP_VIEWS: [View; 2] = [
 /// Arlanda's apron and terminal 5 close in, San Francisco's terminals and its field close in,
 /// San Francisco tilted to the realistic map's limit, its sky over the bay, and Stockholm's city
 /// (V5's place, whose committed tiles are for its reference size, not the shot's).
-pub const NIGHT_VIEWS: [View; 11] = [
+pub const NIGHT_VIEWS: [View; 14] = [
     View::at("Arlanda apron", 59.6505, 17.9290, 16.0, 65.0, 330.0),
     View::at("SFO terminals", 37.6150, -122.3870, 16.0, 65.0, 60.0),
     View::at("SFO field", 37.6213, -122.3790, 16.0, 65.0, 300.0),
@@ -322,6 +322,10 @@ pub const NIGHT_VIEWS: [View; 11] = [
     View::at("SFO final", 37.6125, -122.3600, 15.3, 72.0, 112.0),
     View::at("SFO threshold", 37.6117, -122.3583, 16.5, 60.0, 112.0),
     View::at("Arlanda final", 59.6330, 17.9110, 14.8, 70.0, 195.0),
+    // close in at SFO's gate C6 and its tower, and at Arlanda's pier F (the airport models)
+    View::at("SFO C6", 37.6150, -122.3830, 17.2, 65.0, 10.0),
+    View::at("SFO tower", 37.6158, -122.3838, 16.8, 62.0, 300.0),
+    View::at("Arlanda pier F", 59.6540, 17.9372, 17.0, 62.0, 255.0),
 ];
 
 /// The Alps from above (R12's hillshade on the three basemaps): the Pennine Alps round the

@@ -46,13 +46,35 @@
 // Mercator offsets from the view centre: a.x, a.y, b.x, b.y), how many, and how far from one a
 // building stands at its aerodrome (`scene::night_windows::AIRSIDE_M`, in world Mercator units)
 const MAX_RUNWAYS: u32 = 16u;
+// ...and the airport models' replace masks (`layers::airport_models`, `scene::airport_models::
+// ReplaceMask`): how many, and each one's north-west corner and size (world Mercator offsets from
+// the view centre: x east, y north, the size's y negative), its texels (binding 6, a layer each)
+// set where a tile building is left out because a model stands in for it
+const MAX_MASKS: u32 = 4u;
 struct Airfields {
     runways: array<vec4<f32>, 16>,
     count: u32,
     reach: f32,
-    pad: vec2<f32>,
+    masks: u32,
+    pad: f32,
+    mask_boxes: array<vec4<f32>, 4>,
 }
 @group(3) @binding(5) var<uniform> airfields: Airfields;
+@group(3) @binding(6) var replaced: texture_2d_array<f32>;
+
+// Whether the world Mercator offset `d` lies where an airport model stands in for the tile
+// buildings.
+fn replaced_at(d: vec2<f32>) -> bool {
+    let n = min(airfields.masks, MAX_MASKS);
+    for (var i = 0u; i < n; i++) {
+        let b = airfields.mask_boxes[i];
+        let uv = (d - b.xy) / b.zw;
+        if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && textureSampleLevel(replaced, building_sampler, uv, i32(i), 0.0).r > 0.5) {
+            return true;
+        }
+    }
+    return false;
+}
 
 // Whether the world Mercator offset `d` lies within `airfields.reach` of a runway's centreline.
 fn airside(d: vec2<f32>) -> bool {
@@ -351,7 +373,7 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
         let glow = textureSampleGrad(building_glow, building_sampler, at, index, gx, gy).r;
         lit += night_light(b, uv, du, dv, glow, facade > 3.5) * (NIGHT_WINDOW * rlight.night * smoothstep(0.0, 0.15, facing));
     }
-    if ((clipped && outside_tile(b.tile)) || lod_dissolved(b.clip.xy)) {
+    if ((clipped && outside_tile(b.tile)) || lod_dissolved(b.clip.xy) || replaced_at(local_offset(b.tile.xy))) {
         discard;
     }
     return vec4<f32>(rl_display(rl_aerial(rl, lit)), 1.0);

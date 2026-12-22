@@ -9,6 +9,7 @@ pub mod aircraft_labels;
 pub mod aircraft_lights;
 pub mod aircraft_models;
 pub mod airfield_lights;
+pub mod airport_models;
 pub mod apron_lights;
 pub mod airport_paint;
 pub mod atlas;

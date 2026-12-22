@@ -189,25 +189,25 @@ impl ApronLights {
 /// Metres east and north of a reference point, and back (equirectangular: an airport's few
 /// kilometres).
 #[derive(Debug, Clone, Copy)]
-struct Local {
+pub(crate) struct Local {
     origin: [f64; 2],
     /// Metres a degree east, north.
     k: [f64; 2],
 }
 
 impl Local {
-    fn new(origin: [f64; 2]) -> Self {
+    pub(crate) fn new(origin: [f64; 2]) -> Self {
         let m = 111_320.0;
         Local { origin, k: [m * origin[1].to_radians().cos().max(0.01), m] }
     }
 
-    fn to(&self, [lon, lat]: [f64; 2]) -> DVec2 {
+    pub(crate) fn to(&self, [lon, lat]: [f64; 2]) -> DVec2 {
         let mut dlon = lon - self.origin[0];
         dlon = (dlon + 180.0).rem_euclid(360.0) - 180.0;
         DVec2::new(dlon * self.k[0], (lat - self.origin[1]) * self.k[1])
     }
 
-    fn from(&self, p: DVec2) -> [f64; 2] {
+    pub(crate) fn from(&self, p: DVec2) -> [f64; 2] {
         let lon = self.origin[0] + p.x / self.k[0];
         [(lon + 180.0).rem_euclid(360.0) - 180.0, self.origin[1] + p.y / self.k[1]]
     }
@@ -215,33 +215,33 @@ impl Local {
 
 /// An area in local metres: its outer ring, its holes, its box.
 #[derive(Debug, Clone)]
-struct Ring {
-    points: Vec<DVec2>,
-    holes: Vec<Vec<DVec2>>,
-    min: DVec2,
-    max: DVec2,
+pub(crate) struct Ring {
+    pub(crate) points: Vec<DVec2>,
+    pub(crate) holes: Vec<Vec<DVec2>>,
+    pub(crate) min: DVec2,
+    pub(crate) max: DVec2,
 }
 
 impl Ring {
-    fn new(points: Vec<DVec2>, holes: Vec<Vec<DVec2>>) -> Self {
+    pub(crate) fn new(points: Vec<DVec2>, holes: Vec<Vec<DVec2>>) -> Self {
         let min = points.iter().copied().reduce(DVec2::min).unwrap_or_default();
         let max = points.iter().copied().reduce(DVec2::max).unwrap_or_default();
         Ring { points, holes, min, max }
     }
 
     /// Every ring's edges: the outer one's, then the holes'.
-    fn edges(&self) -> impl Iterator<Item = (DVec2, DVec2)> + '_ {
+    pub(crate) fn edges(&self) -> impl Iterator<Item = (DVec2, DVec2)> + '_ {
         std::iter::once(&self.points).chain(&self.holes).flat_map(|p| (0..p.len()).map(move |i| (p[i], p[(i + 1) % p.len()])))
     }
 
     /// Twice-signed area of the outer ring: positive counter-clockwise (east, north).
-    fn signed_area(&self) -> f64 {
+    pub(crate) fn signed_area(&self) -> f64 {
         let p = &self.points;
         (0..p.len()).map(|i| p[i].perp_dot(p[(i + 1) % p.len()])).sum::<f64>() * 0.5
     }
 
     /// Whether `q` is inside it (even-odd: not in a hole).
-    fn contains(&self, q: DVec2) -> bool {
+    pub(crate) fn contains(&self, q: DVec2) -> bool {
         if q.x < self.min.x || q.y < self.min.y || q.x > self.max.x || q.y > self.max.y {
             return false;
         }
@@ -255,26 +255,26 @@ impl Ring {
     }
 
     /// Metres from `q` to the area (0 inside it).
-    fn distance(&self, q: DVec2) -> f64 {
+    pub(crate) fn distance(&self, q: DVec2) -> f64 {
         if self.contains(q) {
             return 0.0;
         }
         self.edges().map(|(a, b)| segment_distance(q, a, b)).fold(f64::INFINITY, f64::min)
     }
 
-    fn near(&self, q: DVec2, d: f64) -> bool {
+    pub(crate) fn near(&self, q: DVec2, d: f64) -> bool {
         q.x >= self.min.x - d && q.y >= self.min.y - d && q.x <= self.max.x + d && q.y <= self.max.y + d && self.distance(q) <= d
     }
 }
 
-fn segment_distance(q: DVec2, a: DVec2, b: DVec2) -> f64 {
+pub(crate) fn segment_distance(q: DVec2, a: DVec2, b: DVec2) -> f64 {
     let ab = b - a;
     let t = if ab.length_squared() > 0.0 { ((q - a).dot(ab) / ab.length_squared()).clamp(0.0, 1.0) } else { 0.0 };
     q.distance(a + ab * t)
 }
 
 /// A ring's points without the closing repeat, at least three.
-fn open(local: &Local, points: &[[f64; 2]]) -> Option<Vec<DVec2>> {
+pub(crate) fn open(local: &Local, points: &[[f64; 2]]) -> Option<Vec<DVec2>> {
     let mut pts: Vec<DVec2> = points.iter().map(|&p| local.to(p)).collect();
     if pts.len() >= 2 && pts.first() == pts.last() {
         pts.pop();
@@ -283,7 +283,7 @@ fn open(local: &Local, points: &[[f64; 2]]) -> Option<Vec<DVec2>> {
 }
 
 /// An area feature's rings in local metres.
-fn area_of(local: &Local, f: &AirportFeature) -> Option<Ring> {
+pub(crate) fn area_of(local: &Local, f: &AirportFeature) -> Option<Ring> {
     Some(Ring::new(open(local, &f.points)?, f.holes.iter().filter_map(|h| open(local, h)).collect()))
 }
 
@@ -296,14 +296,14 @@ pub struct Stand {
 }
 
 /// The nearest of `points` to `q` and how far, if any is within `reach`.
-fn nearest(points: &[DVec2], q: DVec2, reach: f64) -> Option<(DVec2, f64)> {
+pub(crate) fn nearest(points: &[DVec2], q: DVec2, reach: f64) -> Option<(DVec2, f64)> {
     points.iter().map(|&p| (p, p.distance(q))).filter(|&(_, d)| d <= reach).min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
 /// A stand from its feature (local metres), its stop point the end nearer `buildings`' points; a
 /// stand mapped as a point stops there, one mapped as an area (a closed way) at its middle, its
 /// nose towards the nearest building.
-fn stand_of(points: &[DVec2], buildings: &[DVec2]) -> Option<Stand> {
+pub(crate) fn stand_of(points: &[DVec2], buildings: &[DVec2]) -> Option<Stand> {
     let (&first, &last) = (points.first()?, points.last()?);
     if points.len() == 1 || first.distance(last) < 1.0 {
         let ring = &points[..points.len() - usize::from(points.len() > 1)];
@@ -318,7 +318,7 @@ fn stand_of(points: &[DVec2], buildings: &[DVec2]) -> Option<Stand> {
 }
 
 /// Hashes two whole numbers to 0..1.
-fn hash01(x: i64, y: i64) -> f64 {
+pub(crate) fn hash01(x: i64, y: i64) -> f64 {
     let x = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     let x = (x ^ (x >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     ((x ^ (x >> 29)) >> 11) as f64 / (1u64 << 53) as f64
@@ -349,17 +349,24 @@ impl Placed {
 
 /// The reference point of `features`' local metres: the south-west corner of their box (the same
 /// whatever order they come in).
-fn origin(features: &[AirportFeature]) -> Option<[f64; 2]> {
+pub(crate) fn origin(features: &[AirportFeature]) -> Option<[f64; 2]> {
     let first = features.iter().find_map(|f| f.points.first().copied())?;
     let local = Local::new(first);
     let min = features.iter().flat_map(|f| f.points.iter()).map(|&p| local.to(p)).reduce(DVec2::min)?;
     Some(local.from(min))
 }
 
-/// An airport's floodlights from its OSM `features`.
-pub fn build(features: &[AirportFeature]) -> ApronLights {
-    let Some(origin) = origin(features) else { return ApronLights::default() };
-    let local = Local::new(origin);
+/// Where an airport's floodlight masts stand, from its OSM `features`: the mapped ones that light an
+/// apron or a stand, then those generated (the module's header), and what they were placed by.
+struct Placing {
+    local: Local,
+    aprons: Vec<Ring>,
+    stands: Vec<Stand>,
+    placed: Placed,
+}
+
+fn place(features: &[AirportFeature]) -> Option<Placing> {
+    let local = Local::new(origin(features)?);
     let of = |k: Kind| features.iter().filter(move |f| f.kind == k);
     let aprons: Vec<Ring> = of(Kind::Apron).filter(|f| f.area).filter_map(|f| area_of(&local, f)).collect();
     let terminals: Vec<Ring> = of(Kind::Terminal).chain(of(Kind::Hangar)).filter(|f| f.area).filter_map(|f| area_of(&local, f)).collect();
@@ -452,6 +459,20 @@ pub fn build(features: &[AirportFeature]) -> ApronLights {
         }
     }
 
+    Some(Placing { local, aprons, stands, placed })
+}
+
+/// The floodlight masts of an airport from its OSM `features` (as [`build`] places them), without
+/// their light: the map's airport models stand a pole under each, by day too.
+pub fn masts(features: &[AirportFeature]) -> Vec<Mast> {
+    let Some(Placing { local, placed, .. }) = place(features) else { return Vec::new() };
+    placed.masts.iter().map(|&(at, height_m, aim, mapped)| Mast { at: local.from(at), height_m, aim: aim.to_array(), colour: colour_at(local.from(at)), mapped }).collect()
+}
+
+/// An airport's floodlights from its OSM `features`.
+pub fn build(features: &[AirportFeature]) -> ApronLights {
+    let Some(Placing { local, aprons, stands, placed }) = place(features) else { return ApronLights::default() };
+    let of = |k: Kind| features.iter().filter(move |f| f.kind == k);
     // the pools: each mast's, and each lit stand's over its aircraft
     let colours: Vec<[u8; 3]> = placed.masts.iter().map(|m| colour_at(local.from(m.0))).collect();
     let mut pools: Vec<(DVec2, f64, [u8; 3], f64)> = Vec::with_capacity(placed.masts.len() + stands.len());

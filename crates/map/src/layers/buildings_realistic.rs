@@ -160,10 +160,13 @@ pub fn upload(device: &wgpu::Device, decoded: RealisticTile) -> TileMeshes {
 /// airports' first.
 pub const MAX_RUNWAYS: usize = 16;
 
+/// At most this many replace masks (`building.wgsl`'s `MAX_MASKS`).
+pub const MAX_MASKS: usize = rustradar_scene::airport_models::MAX_MASKS;
+
 /// `building.wgsl`'s `Airfields` (group 3, binding 5): the runways in view as world Mercator
 /// offsets from the view centre, for its walls to tell whether they stand at an aerodrome
 /// (`night_windows::WindowKind::at`: a big block of no mapped kind is a terminal's hall there, a
-/// tower a hotel). 272 bytes.
+/// tower a hotel); and the airport models' replace masks' boxes ([`Replaced`]). 336 bytes.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct Airfields {
@@ -172,7 +175,45 @@ pub struct Airfields {
     pub count: u32,
     /// [`AIRSIDE_M`] in world Mercator units at the view's latitude.
     pub reach: f32,
-    pub pad: [f32; 2],
+    /// How many of `mask_boxes` hold a mask.
+    pub masks: u32,
+    pub pad: f32,
+    /// Each mask's north-west corner `(x, y)` and its size (east, and north: negative), world
+    /// Mercator from the view centre.
+    pub mask_boxes: [[f32; 4]; MAX_MASKS],
+}
+
+/// The airport models' replace masks (`scene::airport_models::ReplaceMask`), as their layer last
+/// uploaded them: a texture array (a layer a mask) and each mask's corners. The buildings' shader
+/// leaves the tile buildings out where they are set (a model stands in for them).
+#[derive(Debug, Clone, Default)]
+pub struct ReplacedMasks {
+    /// Made anew with each new set of masks (0: none yet).
+    pub version: u64,
+    pub view: Option<wgpu::TextureView>,
+    /// `[north-west, south-east]` corners, `[lon, lat]`, a layer each.
+    pub corners: Vec<[[f64; 2]; 2]>,
+}
+
+/// [`ReplacedMasks`] shared between the airport models (which write it) and the buildings' shader.
+#[derive(Debug, Clone, Default)]
+pub struct Replaced(std::sync::Arc<std::sync::Mutex<ReplacedMasks>>);
+
+impl Replaced {
+    pub fn get(&self) -> ReplacedMasks {
+        self.0.lock().map(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// The version held (without cloning the rest).
+    pub fn version(&self) -> u64 {
+        self.0.lock().map(|m| m.version).unwrap_or(0)
+    }
+
+    pub fn set(&self, masks: ReplacedMasks) {
+        if let Ok(mut m) = self.0.lock() {
+            *m = masks;
+        }
+    }
 }
 
 impl Airfields {
@@ -193,6 +234,23 @@ impl Airfields {
         out.reach = (AIRSIDE_M * mercator_units_per_meter(latitude)) as f32;
         out
     }
+
+    /// With the replace masks of `corners` (`[north-west, south-east]`, `[lon, lat]`) from the
+    /// view centre `reference`.
+    pub fn with_masks(mut self, corners: &[[[f64; 2]; 2]], reference: DVec2) -> Airfields {
+        let offset = |lon_lat: [f64; 2]| {
+            let mut d = DVec2::from_array(lng_lat_to_world(lon_lat)) - reference;
+            d.x -= 512.0 * (d.x / 512.0).round();
+            d
+        };
+        self.masks = 0;
+        for (slot, [nw, se]) in self.mask_boxes.iter_mut().zip(corners) {
+            let (a, b) = (offset(*nw), offset(*se));
+            *slot = [a.x as f32, a.y as f32, (b.x - a.x) as f32, (b.y - a.y) as f32];
+            self.masks += 1;
+        }
+        self
+    }
 }
 
 /// What every draw of the building shader shares: the module, the light (group 2) and the
@@ -206,13 +264,24 @@ pub struct BuildingShader {
     sampler: wgpu::Sampler,
     /// [`Airfields`], written each frame.
     airfields: wgpu::Buffer,
-    /// Group 3, made from the textures as they were (`bound`: ready or not).
+    /// The airport models' replace masks, and an empty one while there are none.
+    replaced: Replaced,
+    no_masks: wgpu::TextureView,
+    /// Group 3, made from the textures as they were (`bound`: ready or not, and the masks'
+    /// version).
     group: Option<wgpu::BindGroup>,
-    bound: Option<bool>,
+    bound: Option<(bool, u64)>,
+    /// The masks bound.
+    corners: Vec<[[f64; 2]; 2]>,
 }
 
 impl BuildingShader {
     pub fn new(init: &Init<'_>, label: &str) -> Self {
+        Self::with_replaced(init, label, Replaced::default())
+    }
+
+    /// Leaving out the tile buildings where `replaced`'s masks are set.
+    pub fn with_replaced(init: &Init<'_>, label: &str, replaced: Replaced) -> Self {
         let device = &init.gpu.device;
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -239,7 +308,7 @@ impl BuildingShader {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -247,8 +316,21 @@ impl BuildingShader {
                     },
                     count: None,
                 },
+                texture(6),
             ],
         });
+        let no_masks = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("buildings: no replace masks"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let airfields = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("buildings: airfields"),
             size: size_of::<Airfields>() as u64,
@@ -261,8 +343,11 @@ impl BuildingShader {
             layout,
             sampler: Sampling::Repeat.sampler(device),
             airfields,
+            replaced,
+            no_masks,
             group: None,
             bound: None,
+            corners: Vec::new(),
         }
     }
 
@@ -288,7 +373,11 @@ impl BuildingShader {
     /// swapped since.
     pub fn prepare(&mut self, cx: &PrepareCx<'_>) -> Look {
         let ready = cx.textures.ready;
-        if self.bound != Some(ready) {
+        let version = self.replaced.version();
+        if self.bound != Some((ready, version)) {
+            let masks = self.replaced.get();
+            self.corners = if masks.view.is_some() { masks.corners.clone() } else { Vec::new() };
+            let mask_view = masks.view.as_ref().unwrap_or(&self.no_masks);
             let t = &cx.textures.buildings;
             self.group = Some(cx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("buildings"),
@@ -300,11 +389,12 @@ impl BuildingShader {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&t.glow.view) },
                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                     wgpu::BindGroupEntry { binding: 5, resource: self.airfields.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(mask_view) },
                 ],
             }));
-            self.bound = Some(ready);
+            self.bound = Some((ready, masks.version));
         }
-        let airfields = Airfields::new(&cx.scene.airport_paint.runways, cx.view.reference(), cx.view.view.latitude);
+        let airfields = Airfields::new(&cx.scene.airport_paint.runways, cx.view.reference(), cx.view.view.latitude).with_masks(&self.corners, cx.view.reference());
         cx.gpu.queue.write_buffer(&self.airfields, 0, bytemuck::bytes_of(&airfields));
         self.light.prepare(cx)
     }
@@ -344,6 +434,11 @@ pub struct BuildingsRealistic {
 
 impl BuildingsRealistic {
     pub fn new(init: &Init<'_>) -> Self {
+        Self::with_replaced(init, Replaced::default())
+    }
+
+    /// Leaving out the tile buildings the airport models stand in for (`replaced`).
+    pub fn with_replaced(init: &Init<'_>, replaced: Replaced) -> Self {
         // (Streets GL's tiles with Overture's heights where they have none: R6)
         let overture = Overture::new(init.tiles);
         let tiles = init.tile_set(
@@ -357,7 +452,7 @@ impl BuildingsRealistic {
             },
             move |tile, bytes, cancel| roofs::decode(tile, &bytes, cancel, Some(&overture)),
         );
-        let shader = BuildingShader::new(init, "realistic buildings");
+        let shader = BuildingShader::with_replaced(init, "realistic buildings", replaced);
         let walls = shader.pipeline(init, "realistic buildings", "vs_building", "fs_building", DrawState::NO_CULL);
         let shadows = BuildingShadows::new(init);
         let roofs = Roofs::new(init, &shader);
@@ -580,7 +675,7 @@ mod tests {
         assert_eq!(Airfields::new(&[], frame.reference(), 0.0).count, 0);
         let (size, members) = wgsl_members(SHADER, "Airfields");
         assert_eq!(size as usize, size_of::<Airfields>());
-        assert_eq!(members.iter().map(|(n, o)| (n.as_str(), *o)).collect::<Vec<_>>(), [("runways", 0), ("count", 256), ("reach", 260), ("pad", 264)]);
+        assert_eq!(members.iter().map(|(n, o)| (n.as_str(), *o)).collect::<Vec<_>>(), [("runways", 0), ("count", 256), ("reach", 260), ("masks", 264), ("pad", 268), ("mask_boxes", 272)]);
     }
 
     #[test]

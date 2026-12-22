@@ -11,7 +11,7 @@ const NM: f64 = 1852.0;
 const FT: f64 = 0.3048;
 
 fn runway_end(ident: &str, lat: f64, lon: f64, elevation_ft: f64, displaced_ft: f64) -> RunwayEnd {
-    RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: Some(elevation_ft), displaced_ft }
+    RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: Some(elevation_ft), displaced_ft, lights: None }
 }
 
 fn runway(length_ft: f64, surface: &str, ends: [RunwayEnd; 2]) -> Runway {

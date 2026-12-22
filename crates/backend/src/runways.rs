@@ -75,7 +75,7 @@ async fn fetch(http: &reqwest::Client) -> Result<RunwayData, String> {
 
 /// One CSV record's fields; OurAirports quotes text fields and may put commas
 /// inside the quotes.
-fn fields(line: &str) -> Vec<String> {
+pub(crate) fn fields(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut field = String::new();
     let mut quoted = false;
@@ -134,6 +134,7 @@ pub fn parse(csv: &str) -> Result<HashMap<String, Vec<Runway>>, String> {
             lon: number(row, lon).filter(|v| v.abs() <= 180.0)?,
             elevation_ft: number(row, elevation),
             displaced_ft: number(row, displaced).unwrap_or(0.0).max(0.0),
+            lights: None,
         })
     };
 

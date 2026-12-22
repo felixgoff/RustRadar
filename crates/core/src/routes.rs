@@ -315,7 +315,7 @@ mod tests {
     }
 
     fn end(ident: &str, lat: f64, lon: f64, elevation_ft: f64) -> RunwayEnd {
-        RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: Some(elevation_ft), displaced_ft: 0.0 }
+        RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: Some(elevation_ft), displaced_ft: 0.0, lights: None }
     }
 
     /// Arlanda's 01L/19R and 08/26.

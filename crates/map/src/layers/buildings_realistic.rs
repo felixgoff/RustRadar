@@ -709,7 +709,7 @@ mod tests {
     fn the_runways_in_view_go_to_the_shader_from_the_view_centre() {
         use crate::pipelines::fill::tests::wgsl_members;
         use rustradar_core::model::RunwayEnd;
-        let end = |lat: f64, lon: f64| RunwayEnd { ident: String::new(), lat, lon, elevation_ft: None, displaced_ft: 0.0 };
+        let end = |lat: f64, lon: f64| RunwayEnd { ident: String::new(), lat, lon, elevation_ft: None, displaced_ft: 0.0, lights: None };
         // SFO's 10L/28R, about 3.6 km long
         let runway = Runway { ends: [end(37.6286, -122.3934), end(37.6136, -122.3577)], ..Default::default() };
         let view = ViewState { latitude: 37.6150, longitude: -122.3870, zoom: 16.0, pitch: 0.0, bearing: 0.0, position: None };

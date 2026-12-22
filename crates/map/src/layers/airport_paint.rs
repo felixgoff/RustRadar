@@ -188,7 +188,7 @@ mod tests {
     }
 
     fn end(ident: &str, lat: f64, lon: f64, displaced_ft: f64) -> RunwayEnd {
-        RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft }
+        RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft, lights: None }
     }
 
     /// Arlanda's three runways as OurAirports has them, 01R's threshold displaced 300 m for the

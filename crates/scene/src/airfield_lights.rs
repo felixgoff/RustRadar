@@ -46,12 +46,16 @@
 //!
 //! Which systems a runway has is not in the data the app has worldwide, so [`plan`] chooses them by
 //! its length and width, and [`build`] its precision end by the wind; runways OurAirports marks
-//! unlit get none, nor do helipads and runways under [`MIN_LIT_RUNWAY_M`].
+//! unlit get none, nor do helipads and runways under [`MIN_LIT_RUNWAY_M`]. Where a survey tells
+//! (the FAA's NASR for runways in the US: [`RunwayEnd::lights`]), a runway has what it says
+//! instead ([`Plan::surveyed`]): each end's approach system ([`surveyed_approach`]: ALSF-1 and -2,
+//! MALSR, MALSF, MALS, ODALS and their simplified kin), PAPI or VASI of two or four boxes on its
+//! side ([`surveyed_glide`]), touchdown zone, end strobes and centreline.
 
 use std::collections::HashMap;
 
 use glam::DVec2;
-use rustradar_core::model::{Runway, TaxiKind, TaxiLine};
+use rustradar_core::model::{EndLights, Runway, TaxiKind, TaxiLine};
 
 use crate::airport_paint::{RunwayQuad, hold_distance, hold_points};
 use crate::camera::{lng_lat_to_world, world_to_lng_lat};
@@ -85,6 +89,8 @@ pub const CROSSBAR_PIECE: usize = 5;
 pub const PAPI_EDGE_M: f64 = 15.0;
 pub const PAPI_SPACING_M: f64 = 9.0;
 pub const PAPI_ANGLES_DEG: [f64; 4] = [3.5, 3.0 + 10.0 / 60.0, 3.0 - 10.0 / 60.0, 2.5];
+/// A two-box PAPI's (or a two-bar VASI's, drawn as one) angles, degrees, from the inner box out.
+pub const PAPI2_ANGLES_DEG: [f64; 2] = [3.25, 2.75];
 /// Taxiway centreline lights this far apart on straights and on curves, metres.
 pub const TAXI_CENTRE_M: [f64; 2] = [30.0, 15.0];
 /// Taxiway edge lights this far apart on straights and on curves, metres, and this far outside
@@ -235,6 +241,16 @@ pub enum Approach {
     /// FAA ALSF-2: barrettes to 2400 ft, crossbars at 500 and 1000 ft, red side rows to 900 ft,
     /// sequenced flashers from 1000 ft out.
     Alsf2,
+    /// FAA ALSF-1: ALSF-2's barrettes, crossbar at 1000 ft and flashers, with red terminating
+    /// bars at 200 ft instead of the side rows and the 500 ft crossbar (surveyed only).
+    Alsf1,
+    /// FAA MALS: MALSR's barrettes and crossbar, no flashers (surveyed only)...
+    Mals,
+    /// ...and MALSF: with flashers at its outer three barrettes.
+    Malsf,
+    /// FAA ODALS: five sequenced omnidirectional flashers on the centreline from 300 to 1500 ft
+    /// out, and strobes either side of the threshold (surveyed only).
+    Odals,
 }
 
 impl Approach {
@@ -244,7 +260,9 @@ impl Approach {
             Approach::None => 0.0,
             Approach::Simple => 420.0,
             Approach::CalvertI | Approach::CalvertII => 900.0,
-            Approach::Malsr | Approach::Alsf2 => 2400.0 * FT,
+            Approach::Malsr | Approach::Alsf2 | Approach::Alsf1 => 2400.0 * FT,
+            Approach::Mals | Approach::Malsf => 1400.0 * FT,
+            Approach::Odals => 1500.0 * FT,
         }
     }
 
@@ -265,6 +283,9 @@ pub struct Plan {
     pub approach: [Approach; 2],
     pub touchdown: [bool; 2],
     pub papi: [bool; 2],
+    /// Each end's PAPI: how many boxes (2 or 4), and whether right of the runway (else left).
+    pub papi_boxes: [usize; 2],
+    pub papi_right: [bool; 2],
     pub reil: [bool; 2],
 }
 
@@ -309,6 +330,8 @@ pub fn plan(length_m: f64, width_m: f64, faa: bool) -> Plan {
         approach: [approach; 2],
         touchdown: [approach.precision_cat2(); 2],
         papi: [length_m >= 800.0; 2],
+        papi_boxes: [4; 2],
+        papi_right: [false; 2],
         reil: [matches!(approach, Approach::None | Approach::Simple) && length_m >= 600.0; 2],
     }
 }
@@ -324,6 +347,69 @@ impl Plan {
             self.approach[other] = if faa { Approach::None } else { Approach::Simple };
             self.touchdown[other] = false;
             self.reil[other] = faa;
+        }
+        self
+    }
+}
+
+/// The approach system a survey's code names (the FAA NASR's `APCH_LGT_SYSTEM_CODE`): `Some` of
+/// it (`Approach::None` for none), or `None` for one not drawn as such (a lead-in system, one not
+/// standard), whose runway keeps the system [`plan`] chose. The simplified short systems are drawn
+/// as the MALS they resemble.
+pub fn surveyed_approach(code: &str) -> Option<Approach> {
+    Some(match code.trim().to_ascii_uppercase().as_str() {
+        "" => Approach::None,
+        "ALSF2" | "ALSAF" => Approach::Alsf2,
+        "ALSF1" => Approach::Alsf1,
+        "MALSR" | "SSALR" => Approach::Malsr,
+        "MALSF" | "SSALF" | "SALSF" => Approach::Malsf,
+        "MALS" | "SSALS" | "SALS" => Approach::Mals,
+        "ODALS" => Approach::Odals,
+        _ => return None,
+    })
+}
+
+/// A survey's glide slope indicator (the NASR's `VGSI_CODE`: `P4L` a four-box PAPI left of the
+/// runway, `V2R` a two-bar VASI right of it, ...): how many boxes it is drawn with and whether on
+/// the right; `None` for none (or one, as a tri-colour or pulsating one, drawn as none).
+pub fn surveyed_glide(code: &str) -> Option<(usize, bool)> {
+    let code = code.trim().to_ascii_uppercase();
+    let mut chars = code.chars();
+    let (kind, boxes, side) = (chars.next()?, chars.next()?, chars.next()?);
+    if !matches!(kind, 'P' | 'V') || chars.next().is_some() {
+        return None;
+    }
+    let boxes = match boxes {
+        '2' => 2,
+        '4' | '6' => 4,
+        _ => return None,
+    };
+    match side {
+        'L' => Some((boxes, false)),
+        'R' => Some((boxes, true)),
+        _ => None,
+    }
+}
+
+impl Plan {
+    /// The lights a survey gives its two ends ([`surveyed_approach`], [`surveyed_glide`]):
+    /// touchdown zone, strobes (and an ODALS's) as it says, centreline lights (every 15 m) where
+    /// it says either end has them; an approach system it names but this does not draw stays as
+    /// planned.
+    pub fn surveyed(mut self, lights: [&EndLights; 2]) -> Self {
+        for (e, l) in lights.iter().enumerate() {
+            if let Some(system) = surveyed_approach(&l.approach) {
+                self.approach[e] = system;
+            }
+            self.touchdown[e] = l.touchdown;
+            self.reil[e] = l.reil || self.approach[e] == Approach::Odals;
+            let glide = surveyed_glide(&l.glide);
+            self.papi[e] = glide.is_some();
+            (self.papi_boxes[e], self.papi_right[e]) = glide.unwrap_or((4, false));
+        }
+        self.centreline = lights.iter().any(|l| l.centreline);
+        if self.centreline {
+            self.centre_spacing_m = 15.0;
         }
         self
     }
@@ -535,9 +621,11 @@ fn runway_lights(f: &Frame, plan: &Plan, displaced: [f64; 2], reach: [f64; 2], o
             } else {
                 (landing / 4.0).min(250.0)
             };
-            // left of the inbound pilot: y negative
-            for (i, angle) in PAPI_ANGLES_DEG.iter().enumerate() {
-                let y = -(half + PAPI_EDGE_M + PAPI_SPACING_M * i as f64);
+            // left of the inbound pilot (y negative), or right where the survey says
+            let angles: &[f64] = if plan.papi_boxes[e] == 2 { &PAPI2_ANGLES_DEG } else { &PAPI_ANGLES_DEG };
+            let side = if plan.papi_right[e] { -1.0 } else { 1.0 };
+            for (i, angle) in angles.iter().enumerate() {
+                let y = -side * (half + PAPI_EDGE_M + PAPI_SPACING_M * i as f64);
                 let beam = Beam::Papi { red: RED, toward: east_north(outward), tan: angle.to_radians().tan() };
                 out.push(Light::one(Kind::Papi, inside(aim, y), 0.8, WHITE, beam, None));
             }
@@ -590,7 +678,9 @@ pub fn flasher_stations(system: Approach) -> Vec<f64> {
     let station = 100.0 * FT;
     match system {
         Approach::Malsr => (8..=12).map(|k| 2.0 * station * f64::from(k)).collect(),
-        Approach::Alsf2 => (10..=24).map(|k| station * f64::from(k)).collect(),
+        Approach::Alsf2 | Approach::Alsf1 => (10..=24).map(|k| station * f64::from(k)).collect(),
+        Approach::Malsf => (5..=7).map(|k| 2.0 * station * f64::from(k)).collect(),
+        Approach::Odals => (1..=5).map(|k| 3.0 * station * f64::from(k)).collect(),
         _ => Vec::new(),
     }
 }
@@ -650,7 +740,8 @@ pub fn approach_barrettes(system: Approach, light: &mut dyn FnMut(Barrette)) {
                 side_rows(light, &mut (1..=9).map(|k| 30.0 * f64::from(k)));
             }
         }
-        Approach::Malsr => {
+        Approach::Odals => {}
+        Approach::Malsr | Approach::Mals | Approach::Malsf => {
             for k in 1..=7 {
                 barrette(light, 2.0 * station * f64::from(k), 0.0, 5, 1.05, APPROACH_WHITE);
             }
@@ -663,6 +754,16 @@ pub fn approach_barrettes(system: Approach, light: &mut dyn FnMut(Barrette)) {
             crossbar(light, 5.0 * station, 3.0, 7.5, 1.5);
             crossbar(light, 10.0 * station, 3.0, 15.0, 1.5);
             side_rows(light, &mut (1..=9).map(|k| station * f64::from(k)));
+        }
+        Approach::Alsf1 => {
+            for k in 1..=24 {
+                barrette(light, station * f64::from(k), 0.0, 5, 1.05, APPROACH_WHITE);
+            }
+            crossbar(light, 10.0 * station, 3.0, 15.0, 1.5);
+            // red terminating bars of three either side at 200 ft
+            for side in [-1.0, 1.0] {
+                light(Barrette { x: 2.0 * station, y: side * 4.6, n: 3, spacing: 1.05, colour: RED, detail: 0.0 });
+            }
         }
     }
 }
@@ -706,7 +807,12 @@ pub fn build(runways: &[Runway], lines: &[TaxiLine]) -> Vec<Light> {
         let displaced = [0, 1].map(|e| (r.ends[e].displaced_ft.max(0.0) * FT).min(0.4 * l));
         let place = world_to_lng_lat(f.quad.ends[0].to_array());
         let faa = faa_region(place);
-        let mut plan = plan(l, f.quad.width_m, faa).one_precision_end(into_wind_end(east_north(f.dir), prevailing_wind_from(place)), faa);
+        // what a survey says of both ends, else a guess with the precision end into the wind
+        let planned = plan(l, f.quad.width_m, faa);
+        let mut plan = match (&r.ends[0].lights, &r.ends[1].lights) {
+            (Some(a), Some(b)) => planned.surveyed([a, b]),
+            _ => planned.one_precision_end(into_wind_end(east_north(f.dir), prevailing_wind_from(place)), faa),
+        };
         cat2.push(plan.centreline);
         // an approach system that would run over another runway stops short, or is left out (with
         // strobes instead) when it would lose more than half of itself
@@ -1004,7 +1110,7 @@ mod tests {
     const M_PER_DEG: f64 = rustradar_core::geo::EARTH_CIRCUMFERENCE_M / 360.0;
 
     fn end(ident: &str, lat: f64, lon: f64, displaced_ft: f64) -> RunwayEnd {
-        RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft }
+        RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft, lights: None }
     }
 
     /// A runway `length` metres long east from `[lon, lat]`, `width` metres wide.
@@ -1216,6 +1322,67 @@ mod tests {
         ] {
             assert_eq!(faa_region(place), faa, "{place:?}");
         }
+    }
+
+    /// Where a survey tells (the FAA's NASR), a runway has its lights: San Francisco's 28R ALSF-2
+    /// with its touchdown zone and centreline, 10L no approach lights but PAPI, and strobes at the
+    /// ends it says; 28L-like MALSR, 19L-like MALSF with three flashers, ALSF-1's red terminating
+    /// bars, ODALS's five flashers and two strobes; a PAPI on the right of two boxes where it says;
+    /// a code not drawn (non-standard) keeps the guess; the guessed ends' rules are not applied.
+    #[test]
+    fn surveyed_runways_have_the_lights_the_survey_says() {
+        let origin = [-122.4, 37.6];
+        let lights = |approach: &str, glide: &str, centreline: bool, touchdown: bool, reil: bool| EndLights { approach: approach.into(), glide: glide.into(), centreline, touchdown, reil };
+        let with = |a: EndLights, b: EndLights, length: f64| {
+            let mut r = runway(origin[0], origin[1], length, 60.0);
+            r.ends[0].lights = Some(a);
+            r.ends[1].lights = Some(b);
+            build(&[r], &[])
+        };
+        // 10L/28R: the approach lights from the east (28R) alone, a strobe pair at 10L
+        let sfo = with(lights("", "P4L", true, false, true), lights("ALSF2", "P4L", true, true, false), 3600.0);
+        let approach = of(&sfo, Kind::Approach);
+        assert!(!approach.is_empty() && approach.iter().all(|l| metres(origin, l.at).x > 3600.0));
+        let (rabbit, reil): (Vec<Light>, Vec<Light>) = of(&sfo, Kind::Strobe).into_iter().partition(|l| l.flash.is_some_and(|f| f.period_s == RABBIT_PERIOD_S && f.duty < 0.08));
+        assert_eq!((rabbit.len(), reil.len()), (15, 2));
+        assert!(reil.iter().all(|l| metres(origin, l.at).x.abs() < 1.0));
+        let tdz = of(&sfo, Kind::Touchdown);
+        assert!(!tdz.is_empty() && tdz.iter().all(|l| metres(origin, l.at).x > 1800.0), "the touchdown zone at 28R alone");
+        assert_eq!(of(&sfo, Kind::Papi).len(), 8);
+        assert!(!of(&sfo, Kind::Centre).is_empty());
+        // MALSR one end, MALSF the other: 5 + 3 flashers
+        let m = with(lights("MALSR", "", false, false, false), lights("MALSF", "", false, false, false), 2500.0);
+        assert_eq!(of(&m, Kind::Strobe).len(), 8);
+        assert!(of(&m, Kind::Papi).is_empty() && of(&m, Kind::Touchdown).is_empty() && of(&m, Kind::Centre).is_empty(), "no PAPI, touchdown zone or centreline said");
+        assert_eq!(flasher_stations(Approach::Malsf).len(), 3);
+        // ALSF-1's red bars at 200 ft; ODALS's five flashers and its two strobes; MALS none
+        let a1 = with(lights("ALSF1", "", false, false, false), lights("ODALS", "", false, false, false), 3000.0);
+        let red: Vec<Light> = of(&a1, Kind::Approach).into_iter().filter(|l| l.colour == RED).collect();
+        assert_eq!(red.len(), 2);
+        assert!(red.iter().all(|l| (metres(origin, l.at).x + 200.0 * FT).abs() < 1.0), "at 10's end, out west");
+        let west: Vec<Light> = of(&a1, Kind::Strobe).into_iter().filter(|l| metres(origin, l.at).x < 0.0).collect();
+        let east: Vec<Light> = of(&a1, Kind::Strobe).into_iter().filter(|l| metres(origin, l.at).x > 2999.0).collect();
+        assert_eq!((west.len(), east.len()), (15, 5 + 2));
+        assert!(flasher_stations(Approach::Mals).is_empty());
+        // a two-box PAPI on the right of the inbound pilot (landing east at 09: south of it)
+        let p2 = with(lights("", "P2R", false, false, false), lights("", "", false, false, false), 2000.0);
+        let boxes = of(&p2, Kind::Papi);
+        assert_eq!(boxes.len(), 2);
+        assert!(boxes.iter().all(|l| metres(origin, l.at).y < -30.0), "{:?}", boxes.iter().map(|l| metres(origin, l.at)).collect::<Vec<_>>());
+        // the codes
+        assert_eq!(surveyed_approach("SSALR"), Some(Approach::Malsr));
+        assert_eq!(surveyed_approach(""), Some(Approach::None));
+        assert_eq!(surveyed_approach("NSTD"), None);
+        assert_eq!(surveyed_glide("V4L"), Some((4, false)));
+        assert_eq!(surveyed_glide("PSIL"), None);
+        assert_eq!(surveyed_glide(""), None);
+        // a non-standard system keeps the guess (MALSR for a medium runway in the Americas)
+        let nstd = with(lights("NSTD", "", false, false, false), lights("", "", false, false, false), 2000.0);
+        assert_eq!(of(&nstd, Kind::Strobe).len(), 5);
+        // only one end surveyed: the guess for both
+        let mut half = runway(origin[0], origin[1], 3000.0, 60.0);
+        half.ends[0].lights = Some(lights("", "", false, false, false));
+        assert_eq!(build(std::slice::from_ref(&half), &[]), build(&[runway(origin[0], origin[1], 3000.0, 60.0)], &[]));
     }
 
     /// A runway's precision approach is the one into the prevailing wind: San Francisco's 28 not

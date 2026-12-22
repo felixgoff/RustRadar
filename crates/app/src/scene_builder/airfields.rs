@@ -212,7 +212,7 @@ mod fixture_tests {
         let essa = Airport { id: 1, name: "Arlanda".into(), iata: "ARN".into(), icao: "ESSA".into(), lat: 59.6519, lon: 17.9186, ..Airport::default() };
         let reference = ReferenceData { fetched_at: 1, airlines: Vec::new(), airports: vec![essa] };
         std::fs::write(dir.join(crate::state::aircraft::FIXTURE_REFERENCE), serde_json::to_vec(&reference).unwrap()).unwrap();
-        let end = |ident: &str, lat: f64, lon: f64| RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft: 0.0 };
+        let end = |ident: &str, lat: f64, lon: f64| RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft: 0.0, lights: None };
         let runway = Runway { length_ft: Some(10830.0), width_ft: Some(148.0), surface: "ASP".into(), ends: [end("01L", 59.6373, 17.9132), end("19R", 59.6664, 17.9238)], lighted: None };
         let runways = std::collections::HashMap::from([("ESSA".to_string(), vec![runway.clone()])]);
         std::fs::write(dir.join(crate::state::flight::FIXTURE_RUNWAYS), serde_json::to_vec(&runways).unwrap()).unwrap();

@@ -33,6 +33,7 @@ pub mod radar;
 pub mod rail;
 pub mod rail_motion;
 pub mod rainviewer;
+pub mod nasr;
 pub mod reference;
 pub mod roads;
 pub mod runways;
@@ -307,6 +308,9 @@ struct Inner {
     reference: tokio::sync::Mutex<Option<Arc<reference::ReferenceData>>>,
     /// Runways by airport, loaded once.
     runways: tokio::sync::Mutex<Option<Arc<runways::RunwayData>>>,
+    /// The FAA's runway end lights (US runways), loaded once when a US airport's runways are
+    /// asked for; `Err` for a load that failed (not tried again this session).
+    nasr: tokio::sync::Mutex<Option<Result<Arc<nasr::NasrData>, String>>>,
     /// Logo-derived livery colours per IATA code, loaded from disk on first use.
     colors: tokio::sync::Mutex<Option<liveries::ColorCache>>,
     /// The newest volume from each 3D radar source, keyed by its name.
@@ -500,6 +504,7 @@ impl Backend {
                 follow: Mutex::new(None),
                 reference: tokio::sync::Mutex::new(None),
                 runways: tokio::sync::Mutex::new(None),
+                nasr: tokio::sync::Mutex::new(None),
                 colors: tokio::sync::Mutex::new(None),
                 radar: tokio::sync::Mutex::new(HashMap::new()),
                 radar_fetching: Mutex::new(HashSet::new()),
@@ -710,7 +715,7 @@ impl Backend {
                 }
             }
         };
-        Ok(airports
+        let mut found: HashMap<String, Vec<runways::Runway>> = airports
             .into_iter()
             .take(16)
             .filter_map(|code| {
@@ -718,7 +723,38 @@ impl Backend {
                 let list = data.airports.get(&code)?.clone();
                 Some((code, list))
             })
-            .collect())
+            .collect();
+        // US runways' ends take the FAA's lights (approach lights, PAPI, centreline...): the
+        // realistic map's airfield lights; anything else, or a failed load, leaves them as they are
+        let american = |r: &runways::Runway| r.ends.iter().any(|e| (15.0..=72.0).contains(&e.lat) && (-180.0..=-64.0).contains(&e.lon));
+        if found.values().flatten().any(american)
+            && let Some(nasr) = self.nasr().await
+        {
+            let ends = nasr::Ends::new(&nasr.ends);
+            for list in found.values_mut() {
+                nasr::attach(list, &ends);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The FAA's runway end lights, loaded once (from a disk cache refreshed each cycle); `None`
+    /// when they could not be (logged once).
+    async fn nasr(&self) -> Option<Arc<nasr::NasrData>> {
+        let mut slot = self.inner.nasr.lock().await;
+        if slot.is_none() {
+            let path = self.inner.dirs.cache_file("nasr_runway_ends.json");
+            let http = self.client().http().clone();
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default();
+            let loaded = tokio::time::timeout(std::time::Duration::from_secs(60), nasr::load(&http, &path, now_ms))
+                .await
+                .unwrap_or_else(|_| Err("the FAA's runway lights took too long".into()));
+            if let Err(e) = &loaded {
+                log::warn!("{e}");
+            }
+            *slot = Some(loaded.map(Arc::new));
+        }
+        slot.as_ref().and_then(|r| r.as_ref().ok()).cloned()
     }
 
     /// Arrivals or departures at an airport (IATA code), one page at a time.

@@ -304,7 +304,7 @@ mod tests {
     }
 
     fn end(ident: &str, lat: f64, lon: f64) -> RunwayEnd {
-        RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft: 0.0 }
+        RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft: 0.0, lights: None }
     }
 
     /// Arlanda's three runways as OurAirports has them.

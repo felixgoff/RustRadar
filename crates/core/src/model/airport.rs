@@ -106,6 +106,30 @@ pub struct RunwayEnd {
     /// Feet from the physical end to the landing threshold.
     #[serde(default)]
     pub displaced_ft: f64,
+    /// Its lights, where a survey tells (the FAA's NASR for runways in the US); `None` elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lights: Option<EndLights>,
+}
+
+/// What lights a runway end has, as a survey tells (the FAA's NASR, `APT_RWY_END.csv`): its
+/// approach lighting system and visual glide slope indicator by NASR's codes, and whether it has
+/// centreline, touchdown zone and runway end identifier lights.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndLights {
+    /// e.g. `ALSF2`, `MALSR`, `MALSF`, `SSALR`, `ODALS`; empty for none.
+    #[serde(default)]
+    pub approach: String,
+    /// e.g. `P4L`, `P2R`, `V4L`; empty for none.
+    #[serde(default)]
+    pub glide: String,
+    #[serde(default)]
+    pub centreline: bool,
+    #[serde(default)]
+    pub touchdown: bool,
+    /// Runway end identifier lights (strobes).
+    #[serde(default)]
+    pub reil: bool,
 }
 
 /// A runway (`api.ts:335`).

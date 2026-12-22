@@ -11,7 +11,9 @@
 //!   heads, about one for two stands, and along the apron's edge):
 //!   1. a stand whose stop point no mast is within [`COVER_M`] of gets one [`STAND_SETBACK_M`]
 //!      behind where the nose stops (between the aircraft and the building, nearer where the
-//!      building is nearer), facing out over the stand;
+//!      building is nearer), at the head between it and the next stand on its right
+//!      ([`STAND_SIDE_M`]: clear of the nose and of the jet bridge at the forward left door),
+//!      facing out over the stand;
 //!   2. along an apron's edge every [`EDGE_SPACING_M`], [`EDGE_INSET_M`] inside it, where no mast
 //!      is within [`COVER_M`], facing in; then over the inside of a deep apron on a grid of
 //!      [`INSIDE_SPACING_M`], facing all round.
@@ -55,8 +57,12 @@ pub const MAST_HEIGHT_RANGE_M: [f64; 2] = [12.0, 45.0];
 pub const MAPPED_REACH_M: f64 = 90.0;
 /// A stand or a place on an apron edge this close to a mast is lit by it, metres.
 pub const COVER_M: f64 = 70.0;
-/// A generated mast stands this far behind a stand's stop point, metres.
+/// A generated mast stands this far behind a stand's stop point, metres...
 pub const STAND_SETBACK_M: f64 = 12.0;
+/// ...to its right, half way to the next stand on that side (within this, metres), else this far:
+/// at the head between two stands, clear of the aircraft's nose and its jet bridge.
+pub const STAND_SIDE_M: [f64; 2] = [10.0, 30.0];
+pub const STAND_SIDE_LONE_M: f64 = 20.0;
 /// Along an apron's edge a mast at most this often, metres...
 pub const EDGE_SPACING_M: f64 = 110.0;
 /// ...this far inside it.
@@ -406,13 +412,26 @@ fn place(features: &[AirportFeature]) -> Option<Placing> {
         placed.add(at, height, aim, true);
     }
 
-    // a mast behind the stop point of each stand not yet lit
-    for s in &stands {
+    // a mast behind the stop point of each stand not yet lit, between it and its neighbour on its
+    // right (its jet bridge is at the forward left door); the stands taken west to east, south to
+    // north (the same masts whatever order the bundle comes in)
+    let mut by_place: Vec<&Stand> = stands.iter().collect();
+    by_place.sort_by(|a, b| a.stop.x.total_cmp(&b.stop.x).then(a.stop.y.total_cmp(&b.stop.y)));
+    for s in by_place {
         if placed.within(s.stop, COVER_M) {
             continue;
         }
+        let right = -s.nose.perp();
+        let next = stands
+            .iter()
+            .map(|o| o.stop - s.stop)
+            .filter(|d| d.dot(right) > 5.0 && d.dot(s.nose).abs() < STAND_SIDE_M[1] && d.length() < 3.0 * STAND_SIDE_M[1])
+            .map(|d| 0.5 * d.dot(right))
+            .fold(f64::INFINITY, f64::min);
+        let side = if next.is_finite() { next.clamp(STAND_SIDE_M[0], STAND_SIDE_M[1]) } else { STAND_SIDE_LONE_M };
+        let head = s.stop + right * side;
         // (closer to the stop where the building comes nearer: never in it)
-        let at = [1.0, 0.66, 0.33, 0.0].into_iter().map(|k| s.stop + s.nose * (k * STAND_SETBACK_M)).find(|&at| !terminals.iter().any(|t| t.contains(at))).unwrap_or(s.stop);
+        let at = [1.0, 0.66, 0.33, 0.0].into_iter().map(|k| head + s.nose * (k * STAND_SETBACK_M)).find(|&at| !terminals.iter().any(|t| t.contains(at))).unwrap_or(head);
         placed.add(at, MAST_HEIGHT_M, -s.nose, false);
     }
 
@@ -847,11 +866,14 @@ mod tests {
     #[test]
     fn a_pier_gets_masts_at_its_stand_heads() {
         let lights = build(&pier());
-        let stand_masts: Vec<&Mast> = lights.masts.iter().filter(|m| local(m).y > -20.0).collect();
+        // (b9's review: the stand heads' masts between two stands, clear of the noses and the
+        // jet bridges, so along the terminal's front; an apron's corner may get an edge mast)
+        let stand_masts: Vec<&Mast> = lights.masts.iter().filter(|m| local(m).y > -20.0 && local(m).x > 0.0 && local(m).x < 400.0).collect();
         assert!((3..=5).contains(&stand_masts.len()), "{}", stand_masts.len());
         for m in &stand_masts {
             let p = local(m);
             assert!(p.y < 0.0 && p.y > -5.0, "{p}: behind the nose, out of the building");
+            assert!((0..8).all(|i| (p.x - (25.0 + 50.0 * f64::from(i))).abs() >= STAND_SIDE_M[0]), "{p}: between the stands");
             assert!((DVec2::from(m.aim) + DVec2::Y).length() < 1e-9, "facing out: {:?}", m.aim);
             assert!(!m.mapped);
             assert_eq!(m.height_m, MAST_HEIGHT_M);

@@ -5,7 +5,7 @@ use glam::{DVec2, DVec3};
 
 use super::mesh::{Mesh, outward};
 use super::{
-    ARCH_RISE, CAB_GLASS, CAR, CLADDING, CONCRETE, DARK, DECK, CABIN, DECK_STOREY_M, DECK_TOP, DOOR, FLOODLIT, GLASS, HANGAR_ROOF, HANGAR_WALL, Material,
+    ARCH_RISE, CAB_GLASS, CAR, CLADDING, CONCRETE, DARK, DECK, CABIN, DECK_LIT, DECK_STOREY_M, DECK_TOP, DOOR, FLOODLIT, GLASS, HANGAR_ROOF, HANGAR_WALL, Material,
     ModelLight, PARAPET_M, ROOF, STEEL, area, hash,
 };
 use crate::apron_lights::{Local, Ring, segment_distance};
@@ -30,7 +30,8 @@ pub const DOOR_LOOK_M: f64 = 30.0;
 pub const DOOR_STAND_M: f64 = 60.0;
 
 /// Cars parked on a car park's roof: bays this wide and deep, an aisle between each two rows, this
-/// share of bays taken, kept this far in from the edge; at most this many on all the roofs.
+/// share of bays taken, kept this far in from the edge; at most this many on all the roofs (an
+/// airport's: shared by its car parks).
 pub const BAY_M: [f64; 2] = [2.6, 5.0];
 pub const AISLE_M: f64 = 6.5;
 pub const BAYS_TAKEN: f64 = 0.55;
@@ -242,7 +243,8 @@ pub(crate) fn hangar(mesh: &mut Mesh, ring: &Ring, h: f64, aprons: &[Ring], stan
             let len = (s1 - s0).hypot(z1 - z0);
             let p = |a: f64, s: f64, z: f64| (centre + axis * (a * half[0]) + side * s).extend(z);
             let (u0, u1) = (-half[0], half[0]);
-            mesh.quad([p(-1.0, s0, z0), p(-1.0, s1, z1), p(1.0, s1, z1), p(1.0, s0, z0)], n, [[arc, u0], [arc + len, u0], [arc + len, u1], [arc, u1]], [h, span], roof);
+            // (counter-clockwise seen from outside, above: its front face, as `n`)
+            mesh.quad([p(-1.0, s0, z0), p(1.0, s0, z0), p(1.0, s1, z1), p(-1.0, s1, z1)], n, [[arc, u0], [arc, u1], [arc + len, u1], [arc + len, u0]], [h, span], roof);
             arc += len;
         }
         // the gable ends over the eaves
@@ -253,7 +255,9 @@ pub(crate) fn hangar(mesh: &mut Mesh, ring: &Ring, h: f64, aprons: &[Ring], stan
                 let ((s0, z0), (s1, z1)) = (profile[t], profile[t + 1]);
                 let p = |s: f64, z: f64| (centre + axis * (end * half[0]) + side * s).extend(z);
                 let (a, b) = (p(s0, z0), p(s1, z1));
-                let i = [base, a, b].map(|q| mesh.vertex(q, n, [q.truncate().dot(side), q.z], [eave, 0.0], wall));
+                // (counter-clockwise seen from outside: the far end's the other way round)
+                let corners = if end > 0.0 { [base, b, a] } else { [base, a, b] };
+                let i = corners.map(|q| mesh.vertex(q, n, [q.truncate().dot(side), q.z], [eave, 0.0], wall));
                 mesh.indices.extend_from_slice(&i);
             }
         }
@@ -279,7 +283,8 @@ pub(crate) fn hangar(mesh: &mut Mesh, ring: &Ring, h: f64, aprons: &[Ring], stan
 
 /// A multi-storey car park over `ring`, `levels` decks: its façade of slab edges and openings,
 /// a parapet, cars on its roof deck and lamp posts lighting it.
-pub(crate) fn deck(mesh: &mut Mesh, lights: &mut Vec<ModelLight>, local: &Local, ring: &Ring, levels: f64, seed: u64) {
+/// `cars` is how many more cars may be parked (on all the airport's roofs), counted down.
+pub(crate) fn deck(mesh: &mut Mesh, lights: &mut Vec<ModelLight>, local: &Local, ring: &Ring, levels: f64, seed: u64, cars: &mut usize) {
     let top = levels * DECK_STOREY_M;
     let facade = Material::new(DECK, byte(seed, 5));
     let extent = [top + PARAPET_M, DECK_STOREY_M];
@@ -301,7 +306,6 @@ pub(crate) fn deck(mesh: &mut Mesh, lights: &mut Vec<ModelLight>, local: &Local,
     mesh.polygon_on(&ring.points, &ring.holes, top, true, [top, 0.0], Material::new(DECK_TOP, byte(seed, 6)), (bays, axis));
     // two rows of bays a side of each aisle, across the axis
     let module = 2.0 * BAY_M[1] + AISLE_M;
-    let mut cars = 0;
     let mut row = 0u64;
     let mut y = lo.y + BAY_EDGE_M;
     while y + BAY_M[1] <= hi.y - BAY_EDGE_M {
@@ -312,9 +316,10 @@ pub(crate) fn deck(mesh: &mut Mesh, lights: &mut Vec<ModelLight>, local: &Local,
             while x <= hi.x - BAY_EDGE_M {
                 let c = axis * x + side * across;
                 let cell = seed ^ (row << 24) ^ ((k as u64) << 22) ^ bay;
-                if hash(cell, 21) < BAYS_TAKEN && ring.contains(c) && edge_distance(ring, c) > 0.5 * BAY_M[1] + BAY_EDGE_M && cars < MAX_CARS {
-                    parked_car(mesh, c, side, top, cell);
-                    cars += 1;
+                if hash(cell, 21) < BAYS_TAKEN && ring.contains(c) && edge_distance(ring, c) > 0.5 * BAY_M[1] + BAY_EDGE_M && *cars > 0 {
+                    let q = c - bays;
+                    parked_car(mesh, c, side, top, cell, [q.dot(axis), q.dot(axis.perp())]);
+                    *cars -= 1;
                 }
                 x += BAY_M[0];
                 bay += 1;
@@ -338,19 +343,50 @@ pub(crate) fn deck(mesh: &mut Mesh, lights: &mut Vec<ModelLight>, local: &Local,
     }
 }
 
-/// A parked car at `c` on a deck at `z`, its length along `along`: a body and a cabin.
-fn parked_car(mesh: &mut Mesh, c: DVec2, along: DVec2, z: f64, cell: u64) {
-    let colour = crate::traffic::colour_of(hash(cell, 22));
-    let m = Material::new(CAR, byte(cell, 23)).tinted(colour);
+/// Parked cars' colours (sRGB) and how common each is: a car park seen from above is mostly white,
+/// black, grey and silver, a few in colour.
+pub const PARKED_PALETTE: [([u8; 3], f64); 8] = [
+    ([226, 227, 224], 0.27),
+    ([20, 21, 24], 0.22),
+    ([160, 163, 167], 0.17),
+    ([102, 105, 109], 0.13),
+    ([52, 54, 58], 0.09),
+    ([26, 40, 78], 0.05),
+    ([142, 20, 22], 0.04),
+    ([150, 132, 104], 0.03),
+];
+
+/// A parked car's colour for `u` from 0 to 1.
+pub fn parked_colour(u: f64) -> [u8; 3] {
+    let total: f64 = PARKED_PALETTE.iter().map(|p| p.1).sum();
+    let mut acc = 0.0;
+    for &(c, w) in &PARKED_PALETTE {
+        acc += w / total;
+        if u < acc {
+            return c;
+        }
+    }
+    PARKED_PALETTE[0].0
+}
+
+/// A parked car at `c` on a deck at `z`, its length along `along`: a body and a cabin, lit by the
+/// deck's lamps (`on_deck`: its place in the deck's frame, as its roof's coordinates run).
+fn parked_car(mesh: &mut Mesh, c: DVec2, along: DVec2, z: f64, cell: u64, on_deck: [f64; 2]) {
+    let colour = parked_colour(hash(cell, 22));
+    let m = Material::new(CAR, byte(cell, 23)).tinted(colour).with(DECK_LIT);
+    let first = mesh.vertices.len();
     let length = 4.2 + 0.6 * hash(cell, 24);
     let flip = if hash(cell, 25) < 0.5 { 1.0 } else { -1.0 };
     mesh.cuboid(c, along, [0.5 * length, 0.88], z, z + 0.78, false, m);
     mesh.cuboid(c - along * (flip * 0.15 * length), along, [0.27 * length, 0.78], z + 0.78, z + 1.42, false, m.with(CABIN));
+    for v in &mut mesh.vertices[first..] {
+        v.extent = on_deck.map(|x| x as f32);
+    }
 }
 
 /// A control tower at `c` (its footprint `r` round), `h` high to its roof: shaft, equipment
-/// level, cab and roof, antenna, and its obstruction lights.
-pub(crate) fn tower(mesh: &mut Mesh, lights: &mut Vec<ModelLight>, local: &Local, c: DVec2, r: f64, h: f64, seed: u64) {
+/// level, cab and roof, antenna, and its obstruction lights. Returns its shaft's radius.
+pub(crate) fn tower(mesh: &mut Mesh, lights: &mut Vec<ModelLight>, local: &Local, c: DVec2, r: f64, h: f64, seed: u64) -> f64 {
     let s = byte(seed, 7);
     let rs = (0.5 * r).clamp(2.2, 6.0);
     let rc = (1.05 * r).clamp(4.5, 13.0);
@@ -375,6 +411,7 @@ pub(crate) fn tower(mesh: &mut Mesh, lights: &mut Vec<ModelLight>, local: &Local
         let d = DVec2::from_angle(std::f64::consts::FRAC_PI_2 * f64::from(k) + 0.4);
         lights.push(red(c + d * (1.2 * rc), h + 0.2, [0.0; 2], 1.4));
     }
+    rs
 }
 
 /// A floodlight mast's pole at `at`, `height` to its lamps, its lamp frame facing `aim` (east,

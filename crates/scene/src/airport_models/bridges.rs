@@ -1,6 +1,11 @@
 //! Jet bridges (passenger boarding bridges): mapped ones from their OpenStreetMap lines
-//! (`aeroway=jet_bridge`, the end nearer a terminal the rotunda's, the other the cab's), else made
+//! (`aeroway=jet_bridge`, the end nearer a terminal the wall's, the other the cab's), else made
 //! at each contact stand where no bridge is mapped near it.
+//!
+//! A mapped bridge drawn with bends (most are: a fixed link out of the building, a bend, then the
+//! tunnel) has its rotunda at its last bend sharper than [`BEND_DEG`], the stretches before it its
+//! fixed link on columns, and its tunnel straight from the rotunda to the line's end, the cab
+//! facing along it; drawn straight, its rotunda [`ROTUNDA_OUT_M`] out from the wall.
 //!
 //! A made bridge (a stand whose stop point lies within [`CONTACT_M`] of a terminal, its nose
 //! pointing at it, a gate within [`GATE_NEAR_M`] or the terminal within [`CLOSE_CONTACT_M`]):
@@ -8,6 +13,9 @@
 //!   beside a narrow-body's fuselage, [`FUSELAGE_HALF_M`] off its centreline), facing it;
 //! - its rotunda [`ROTUNDA_OUT_M`] out from the terminal's wall nearest the cab, on a fixed link;
 //! - between them the tunnel, between [`LENGTH_M`] long (else none is made).
+//!
+//! Where bridges would cross or touch (a stand mapped for two aircraft sizes, each with its own
+//! bridge), only one is made ([`APART_M`]).
 //!
 //! Every bridge: a fixed link from the wall, the rotunda on its column, the tunnel in three
 //! telescoping sections each a little bigger than the last ([`STEP_M`]), sloping from the
@@ -19,7 +27,7 @@ use rustradar_core::model::{AirportFeature, AirportFeatureKind as Kind};
 
 use super::mesh::Mesh;
 use super::{BRIDGE, CONCRETE, DARK, Material, STEEL, hash};
-use crate::apron_lights::{Local, Ring, stand_of};
+use crate::apron_lights::{Local, Ring, segment_distance, stand_of};
 
 /// A stand is a contact stand where its stop point is within this far of a terminal...
 pub const CONTACT_M: f64 = 60.0;
@@ -48,14 +56,31 @@ pub const ROTUNDA_R_M: f64 = 2.3;
 /// The cab: deep, wide and high.
 pub const CAB_M: [f64; 3] = [3.0, 3.6, 3.0];
 
-/// Bridges' paint (sRGB): greys from a pale one to a silver.
-const TINTS: [[u8; 3]; 3] = [[176, 180, 184], [196, 198, 200], [158, 163, 168]];
+/// Bridges' paint (sRGB): mid greys to a silver (b9's review: paler ones glowed white under the
+/// floodlights).
+const TINTS: [[u8; 3]; 3] = [[160, 164, 168], [178, 180, 183], [146, 151, 156]];
 
-/// How many bridges were mapped and made.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// A mapped bridge drawn with bends: its rotunda at the last bend sharper than this (degrees),
+/// the stretches before it its fixed link, a straight telescoping tunnel from it to the cab at
+/// least [`MIN_TUNNEL_M`] long.
+pub const BEND_DEG: f64 = 30.0;
+pub const MIN_TUNNEL_M: f64 = 6.0;
+/// Two bridges whose tunnels (or a tunnel and another's fixed link) come nearer than this are one
+/// too many (a stand mapped for two aircraft sizes, each with its bridge): the first kept (mapped
+/// before made, then the shorter), metres.
+pub const APART_M: f64 = 3.2;
+/// A fixed link stands on a column this often, metres.
+pub const LINK_COLUMN_M: f64 = 14.0;
+
+/// How many bridges were mapped and made, and where they run.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Made {
     pub mapped: usize,
     pub made: usize,
+    /// Each stretch of every bridge (its fixed link's and its tunnel), local metres.
+    pub paths: Vec<[DVec2; 2]>,
+    /// The outline of each stretch (for its shadow), local metres.
+    pub tunnels: Vec<Vec<DVec2>>,
 }
 
 /// The nearest point to `q` on `ring`'s outline (its holes' too), and how far.
@@ -78,9 +103,76 @@ fn nearest_terminal(terminals: &[Ring], q: DVec2) -> Option<(usize, DVec2, f64)>
     terminals.iter().enumerate().map(|(i, t)| (i, nearest_on(t, q))).map(|(i, (p, d))| (i, p, d)).min_by(|a, b| a.2.total_cmp(&b.2))
 }
 
+/// How far apart two segments come (0 where they cross).
+pub fn segments_apart([a, b]: [DVec2; 2], [c, d]: [DVec2; 2]) -> f64 {
+    let side = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
+    let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
+    if ((d1 > 0.0) != (d2 > 0.0)) && ((d3 > 0.0) != (d4 > 0.0)) && d1 != 0.0 && d2 != 0.0 && d3 != 0.0 && d4 != 0.0 {
+        return 0.0;
+    }
+    segment_distance(a, c, d).min(segment_distance(b, c, d)).min(segment_distance(c, a, b)).min(segment_distance(d, a, b))
+}
+
+/// A bridge to be made: its fixed link from the wall to its rotunda (the link's last point), its
+/// cab and the way the cab faces.
+#[derive(Debug, Clone)]
+struct Plan {
+    link: Vec<DVec2>,
+    cab: DVec2,
+    facing: DVec2,
+    seed: u64,
+    mapped: bool,
+}
+
+impl Plan {
+    fn rotunda(&self) -> DVec2 {
+        self.link[self.link.len() - 1]
+    }
+
+    fn tunnel(&self) -> [DVec2; 2] {
+        [self.rotunda(), self.cab]
+    }
+
+    fn links(&self) -> impl Iterator<Item = [DVec2; 2]> + '_ {
+        self.link.windows(2).map(|w| [w[0], w[1]])
+    }
+
+    /// Whether it comes too near `other`: their tunnels, or its tunnel and the other's link.
+    fn clashes(&self, other: &Plan) -> bool {
+        let (a, b) = (self.tunnel(), other.tunnel());
+        segments_apart(a, b) < APART_M || other.links().any(|l| segments_apart(a, l) < APART_M) || self.links().any(|l| segments_apart(b, l) < APART_M)
+    }
+}
+
+/// A mapped bridge's plan from its line (local metres, from the end at the terminal).
+fn mapped_plan(line: &[DVec2], terminals: &[Ring]) -> Plan {
+    let n = line.len();
+    let seed = ((line[0].x * 10.0).round() as i64 as u64) ^ ((line[0].y * 10.0).round() as i64 as u64).rotate_left(29);
+    let wall = nearest_terminal(terminals, line[0]).filter(|t| t.2 <= 15.0).map_or(line[0], |t| t.1);
+    let cab = line[n - 1];
+    // the rotunda at the last sharp bend that leaves the tunnel long enough
+    let bend = (1..n - 1).rev().find(|&i| {
+        let (d0, d1) = ((line[i] - line[i - 1]).normalize_or_zero(), (line[i + 1] - line[i]).normalize_or_zero());
+        d0.dot(d1) < BEND_DEG.to_radians().cos() && line[i].distance(cab) >= MIN_TUNNEL_M
+    });
+    let mut link = vec![wall];
+    match bend {
+        Some(r) => link.extend_from_slice(&line[..=r]),
+        None => {
+            // (no bend: the rotunda a little out from the wall along the line)
+            let out = (line[0] - wall).length();
+            let first = (line[1] - line[0]).normalize_or_zero();
+            let rotunda = if out < 2.0 && line[0].distance(line[1]) > 2.0 * ROTUNDA_OUT_M { line[0] + first * (ROTUNDA_OUT_M - out).max(0.0) } else { line[0] };
+            link.push(rotunda);
+        }
+    }
+    link.dedup_by(|a, b| a.distance(*b) < 0.2);
+    let facing = (cab - link[link.len() - 1]).normalize_or_zero();
+    Plan { link, cab, facing, seed, mapped: true }
+}
+
 /// The bridges of `features` (mapped, else made at the contact stands), into `mesh`.
 pub(crate) fn build(mesh: &mut Mesh, local: &Local, features: &[AirportFeature], terminals: &[Ring]) -> Made {
-    let mut made = Made::default();
     let lines: Vec<Vec<DVec2>> = features
         .iter()
         .filter(|f| f.kind == Kind::JetBridge && !f.area && f.points.len() >= 2)
@@ -91,25 +183,14 @@ pub(crate) fn build(mesh: &mut Mesh, local: &Local, features: &[AirportFeature],
         })
         .filter(|p| p.len() >= 2)
         .collect();
+    let mut plans: Vec<Plan> = Vec::new();
     for line in &lines {
         let dist = |p: DVec2| nearest_terminal(terminals, p).map_or(f64::INFINITY, |t| t.2);
         let mut line = line.clone();
         if dist(line[line.len() - 1]) < dist(line[0]) {
             line.reverse();
         }
-        let seed = ((line[0].x * 10.0).round() as i64 as u64) ^ ((line[0].y * 10.0).round() as i64 as u64).rotate_left(29);
-        // (the cab faces on along its last stretch; the rotunda a little out from the wall)
-        let n = line.len();
-        let along = (line[n - 1] - line[n - 2]).normalize_or_zero();
-        let first = (line[1] - line[0]).normalize_or_zero();
-        let wall = nearest_terminal(terminals, line[0]).filter(|t| t.2 <= 15.0).map_or(line[0], |t| t.1);
-        let out = (line[0] - wall).length();
-        let mut path = line.clone();
-        if out < 2.0 && line[0].distance(line[1]) > 2.0 * ROTUNDA_OUT_M {
-            path[0] = line[0] + first * (ROTUNDA_OUT_M - out).max(0.0);
-        }
-        bridge(mesh, wall, &path, along, seed);
-        made.mapped += 1;
+        plans.push(mapped_plan(&line, terminals));
     }
     // made at the contact stands
     let gates: Vec<DVec2> = features.iter().filter(|f| f.kind == Kind::Gate).filter_map(|f| f.points.first()).map(|&p| local.to(p)).collect();
@@ -150,72 +231,91 @@ pub(crate) fn build(mesh: &mut Mesh, local: &Local, features: &[AirportFeature],
             continue;
         }
         let seed = ((stand.stop.x * 10.0).round() as i64 as u64) ^ ((stand.stop.y * 10.0).round() as i64 as u64).rotate_left(29);
-        bridge(mesh, wall, &[rotunda, cab], -left, seed);
+        plans.push(Plan { link: vec![wall, rotunda], cab, facing: -left, seed, mapped: false });
         cabs.push(cab);
-        made.made += 1;
+    }
+    // one bridge where several would cross (the same in whatever order the bundle comes)
+    let key = |p: &Plan| (!p.mapped, (p.rotunda().distance(p.cab) * 10.0).round() as i64, (p.cab.x * 10.0).round() as i64, (p.cab.y * 10.0).round() as i64);
+    plans.sort_by_key(key);
+    let mut kept: Vec<Plan> = Vec::new();
+    for p in plans {
+        if !kept.iter().any(|k| k.clashes(&p)) {
+            kept.push(p);
+        }
+    }
+    let mut made = Made::default();
+    for p in &kept {
+        bridge(mesh, &p.link, p.cab, p.facing, p.seed);
+        if p.mapped {
+            made.mapped += 1;
+        } else {
+            made.made += 1;
+        }
+        for [a, b] in p.links().chain(std::iter::once(p.tunnel())) {
+            made.paths.push([a, b]);
+            let along = (b - a).normalize_or_zero();
+            if along == DVec2::ZERO {
+                continue;
+            }
+            let side = along.perp() * (0.5 * TUNNEL_M[0] + 0.3);
+            made.tunnels.push(vec![a - side, b - side, b + side, a + side]);
+        }
     }
     made
 }
 
-/// One bridge: from `wall` (where its fixed link leaves the terminal) to its rotunda at `path[0]`,
-/// its tunnel along `path` to its cab at the last point, the cab facing `facing` (east, north).
-pub fn bridge(mesh: &mut Mesh, wall: DVec2, path: &[DVec2], facing: DVec2, seed: u64) {
+/// One bridge: its fixed link along `link` from the wall (its first point) to its rotunda (its
+/// last), on columns; its tunnel straight from the rotunda to its cab at `cab`, the cab facing
+/// `facing` (east, north).
+pub fn bridge(mesh: &mut Mesh, link: &[DVec2], cab_at: DVec2, facing: DVec2, seed: u64) {
     let tint = TINTS[(hash(seed, 31) * TINTS.len() as f64) as usize % TINTS.len()];
     let paint = Material::new(BRIDGE, (hash(seed, 32) * 255.0) as u8).tinted(tint);
     let dark = Material::new(DARK, 0);
     let steel = Material::new(STEEL, 0);
-    let rotunda = path[0];
+    let concrete = Material::new(CONCRETE, 0);
+    let rotunda = link[link.len() - 1];
     let top = ROOT_Z_M + TUNNEL_M[1] + 0.5;
-    // the fixed link and the rotunda on its column
-    if wall.distance(rotunda) > 1.0 {
-        mesh.tube(wall.extend(ROOT_Z_M), rotunda.extend(ROOT_Z_M), TUNNEL_M[0] + 0.3, TUNNEL_M[1] + 0.2, 0.0, [false, false], paint);
+    // the fixed link, on a column at each bend and every so often
+    let mut u = 0.0;
+    for (k, w) in link.windows(2).enumerate() {
+        let (a, b) = (w[0], w[1]);
+        let len = a.distance(b);
+        if len <= 1.0 {
+            continue;
+        }
+        mesh.tube(a.extend(ROOT_Z_M), b.extend(ROOT_Z_M), TUNNEL_M[0] + 0.3, TUNNEL_M[1] + 0.2, u, [false, false], paint);
+        let columns = (len / LINK_COLUMN_M).floor() as usize;
+        for c in 1..=columns {
+            let t = c as f64 / (columns + 1) as f64;
+            mesh.prism(a.lerp(b, t), 0.4, 0.32, 0.0, ROOT_Z_M, 6, false, [ROOT_Z_M, 0.0], concrete);
+        }
+        if k > 0 {
+            mesh.prism(a, 0.45, 0.38, 0.0, ROOT_Z_M, 6, false, [ROOT_Z_M, 0.0], concrete);
+        }
+        u += len;
     }
-    mesh.prism(rotunda, 0.55, 0.45, 0.0, ROOT_Z_M - 0.4, 8, false, [ROOT_Z_M, 0.0], Material::new(CONCRETE, 0));
+    mesh.prism(rotunda, 0.55, 0.45, 0.0, ROOT_Z_M - 0.4, 8, false, [ROOT_Z_M, 0.0], concrete);
     mesh.prism(rotunda, ROTUNDA_R_M, ROTUNDA_R_M, ROOT_Z_M - 0.4, top, 10, true, [top - ROOT_Z_M + 0.4, 0.0], paint);
     // the tunnel: from the rotunda's edge to the cab's back, in three sections growing outwards
-    let total: f64 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let total = rotunda.distance(cab_at);
     if total <= ROTUNDA_R_M + 0.5 * CAB_M[0] {
-        cab(mesh, path[path.len() - 1], facing, paint, dark);
+        cab(mesh, cab_at, facing, paint, dark);
         return;
     }
+    let along = (cab_at - rotunda) / total;
     let (start, end) = (ROTUNDA_R_M * 0.8, total - 0.3 * CAB_M[0]);
-    let at = |s: f64| {
-        let mut left = s;
-        let n = path.len();
-        for i in 0..n - 1 {
-            let len = path[i].distance(path[i + 1]);
-            if left <= len || i == n - 2 {
-                return path[i] + (path[i + 1] - path[i]) * (left / len.max(1e-9)).clamp(0.0, 1.0);
-            }
-            left -= len;
-        }
-        path[n - 1]
-    };
+    let at = |s: f64| rotunda + along * s;
     let floor = |s: f64| ROOT_Z_M + (CAB_Z_M - ROOT_Z_M) * (s / total).clamp(0.0, 1.0);
     let sections = 3;
     let piece = (end - start) / sections as f64;
     for k in 0..sections {
         let (s0, s1) = (start + piece * k as f64 - if k > 0 { 0.6 } else { 0.0 }, start + piece * (k + 1) as f64);
         let grow = STEP_M * k as f64;
-        // (each stretch of a mapped bend its own straight piece)
-        let mut cuts = vec![s0];
-        let mut walked = 0.0;
-        for w in path.windows(2) {
-            walked += w[0].distance(w[1]);
-            if walked > s0 && walked < s1 {
-                cuts.push(walked);
-            }
-        }
-        cuts.push(s1);
-        for c in cuts.windows(2) {
-            let (a, b) = (at(c[0]), at(c[1]));
-            mesh.tube(a.extend(floor(c[0]) - 0.5 * grow), b.extend(floor(c[1]) - 0.5 * grow), TUNNEL_M[0] + grow, TUNNEL_M[1] + grow, c[0], [k == 0, true], paint);
-        }
+        mesh.tube(at(s0).extend(floor(s0) - 0.5 * grow), at(s1).extend(floor(s1) - 0.5 * grow), TUNNEL_M[0] + grow, TUNNEL_M[1] + grow, s0, [k == 0, true], paint);
     }
     // the drive bogie under the outer section
     let s = start + piece * 2.3;
-    let (p, q) = (at(s - 0.5), at(s + 0.5));
-    let along = (q - p).normalize_or_zero();
+    let p = at(s - 0.5);
     let side = along.perp();
     let z = floor(s) - STEP_M;
     let w = 0.5 * (TUNNEL_M[0] + 2.0 * STEP_M);
@@ -224,7 +324,7 @@ pub fn bridge(mesh: &mut Mesh, wall: DVec2, path: &[DVec2], facing: DVec2, seed:
     }
     mesh.cuboid(p, along, [0.25, w], 0.6, 1.0, false, steel);
     mesh.cuboid(p, along, [0.6, w + 0.25], 0.0, 0.8, false, dark);
-    cab(mesh, path[path.len() - 1], facing, paint, dark);
+    cab(mesh, cab_at, facing, paint, dark);
 }
 
 /// A bridge's cab at `c`, facing `facing`, and its bellows.

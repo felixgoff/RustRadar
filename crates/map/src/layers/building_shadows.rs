@@ -73,7 +73,13 @@ use rustradar_core::num::js_round;
 use rustradar_scene::geom::path::{LocalMercator, Paint, PathBuilder, PathSegment, PathType};
 use rustradar_scene::tess::buildings::{self as tess, Footprints, RealisticTile, ShadowSun};
 
-use super::buildings_realistic::TileMeshes;
+use std::sync::Arc;
+
+use rustradar_scene::airport_models::{ReplaceMask, replaced};
+use rustradar_scene::tiles::osm_tile_to_lng_lat;
+
+use super::airport_models::ModelCasters;
+use super::buildings_realistic::{Replaced, ReplacedMasks, TileMeshes};
 use super::{DrawCx, Init, PrepareCx, TileIndex, TileSet};
 use crate::frame::FrameSlot;
 use crate::look::{LightUniform, Look, from_local, scene_sun};
@@ -219,10 +225,43 @@ struct Shade {
     /// Of the footprints it was made from: their polygons and vertices (a tile loaded again gets
     /// the same; one that differs is made anew).
     key: (usize, usize),
+    /// The airport models' masks' version it was made with, and which of its buildings they left
+    /// out (none: empty), and its footprints less those (`None`: all of them).
+    masks: u64,
+    dropped: Vec<bool>,
+    kept: Option<Footprints>,
     /// The foot shade's segments (an instance buffer; `None` with none).
     foot: Option<wgpu::Buffer>,
     foot_count: u32,
     cast: Option<Cast>,
+}
+
+impl Shade {
+    /// Of `footprints` (less those `dropped` leaves out) in `tile`, with the masks of `masks`.
+    fn new(device: &wgpu::Device, tile: TileIndex, footprints: &Footprints, masks: u64, dropped: Vec<bool>) -> Shade {
+        let kept = dropped.iter().any(|&d| d).then(|| footprints.without(&dropped));
+        let segments = foot_shade(tile, kept.as_ref().unwrap_or(footprints));
+        let foot = (!segments.is_empty()).then(|| {
+            wgpu::util::DeviceExt::create_buffer_init(
+                device,
+                &wgpu::util::BufferInitDescriptor { label: Some("foot shade"), contents: bytemuck::cast_slice(&segments), usage: wgpu::BufferUsages::VERTEX },
+            )
+        });
+        Shade { key: key_of(footprints), masks, dropped, kept, foot, foot_count: segments.len() as u32, cast: None }
+    }
+}
+
+/// Which of a tile's buildings (by their anchors, `tess::Anchors::at`) the airport models'
+/// `masks` leave out (none: empty).
+pub fn dropped(tile: TileIndex, anchors: &[[f32; 2]], masks: &[ReplaceMask]) -> Vec<bool> {
+    if masks.is_empty() {
+        return Vec::new();
+    }
+    let out: Vec<bool> = anchors
+        .iter()
+        .map(|a| a.iter().all(|x| x.is_finite()) && replaced(masks, osm_tile_to_lng_lat(f64::from(tile.x) + f64::from(a[0]), f64::from(tile.y) + f64::from(a[1]), tile.z)))
+        .collect();
+    if out.iter().any(|&d| d) { out } else { Vec::new() }
 }
 
 fn key_of(footprints: &Footprints) -> (usize, usize) {
@@ -241,6 +280,10 @@ pub struct BuildingShadows {
     corner_indices: wgpu::Buffer,
     sun: RealisticShadowSun,
     tiles: HashMap<TileIndex, Shade>,
+    /// The airport models' masks as last read, and their version.
+    masks: ReplacedMasks,
+    /// The airport models' own foot shade and shadows (their footprints in their tile's frame).
+    models: Option<(Arc<ModelCasters>, Shade)>,
     /// This frame's [`shadow_strength`].
     strength: f64,
     /// Tiles on screen left with shadows of an older sun this frame.
@@ -273,6 +316,8 @@ impl BuildingShadows {
             corner_indices: buffer(bytemuck::cast_slice(&CORNER_INDICES), wgpu::BufferUsages::INDEX),
             sun: RealisticShadowSun::default(),
             tiles: HashMap::new(),
+            masks: ReplacedMasks::default(),
+            models: None,
             strength: 0.0,
             stale: 0,
         }
@@ -282,50 +327,79 @@ impl BuildingShadows {
     /// that has none yet, and the shadows of those whose sun is not this one's (a new tile at once,
     /// the others within the frame's recasting budget); the colours of the shadows. What is kept
     /// of tiles gone from `tiles` goes with them.
-    pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, tiles: &TileSet<RealisticTile, TileMeshes>) {
+    ///
+    /// The tile buildings the airport models stand in for (`replaced`'s masks at their anchors)
+    /// cast no shadow and have no foot shade; the models' own footprints cast theirs.
+    pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, tiles: &TileSet<RealisticTile, TileMeshes>, replaced: &Replaced) {
         let look = self.light.prepare(cx);
         self.strength = shadow_strength(&look);
         let centre = &cx.view.view;
         let sun = self.sun.at(cx.scene.sky.daylight, cx.scene.feed_now_ms, centre.latitude, centre.longitude);
+        if replaced.version() != self.masks.version {
+            self.masks = replaced.get();
+        }
+        let version = self.masks.version;
         // (deck's are keyed by content: gone with it)
         self.tiles.retain(|&tile, shade| tiles.get(tile).is_some_and(|m| m.extruded && key_of(&m.footprints) == shade.key));
         let device = &cx.gpu.device;
         let until = Instant::now() + Duration::from_secs_f64(tess::RECAST_BUDGET_MS / 1000.0);
         let mut recast_any = false;
         self.stale = 0;
+        let recast = |shade: &mut Shade, tile: TileIndex, footprints: &Footprints, strength: f64, layout: &wgpu::BindGroupLayout| {
+            let shadows = tess::tile_shadows(tile, shade.kept.as_ref().unwrap_or(footprints), sun).map(|s| {
+                let color = shadow_color(s.alpha, strength);
+                let (buffer, group) = uniform_group(device, "building shadow colour", layout, &ShadowUniform::new(color));
+                let mesh = fill::Mesh::new(device, "building shadows", bytemuck::cast_slice::<f32, [f32; 2]>(&s.positions), &s.indices);
+                Shadows { mesh, alpha: s.alpha, color, buffer, group }
+            });
+            shade.cast = Some(Cast { sun, shadows });
+        };
         for (tile, meshes) in tiles.visible() {
             // (none far out, or high above the clouds: `tess::shadow_presence`, the draw's frame)
             if !meshes.extruded || tess::shadow_presence(&cx.view.viewport, tile) <= 0.0 {
                 continue;
             }
-            let shade = self.tiles.entry(tile).or_insert_with(|| {
-                let segments = foot_shade(tile, &meshes.footprints);
-                let foot = (!segments.is_empty()).then(|| {
-                    wgpu::util::DeviceExt::create_buffer_init(
-                        device,
-                        &wgpu::util::BufferInitDescriptor { label: Some("foot shade"), contents: bytemuck::cast_slice(&segments), usage: wgpu::BufferUsages::VERTEX },
-                    )
-                });
-                Shade { key: key_of(&meshes.footprints), foot, foot_count: segments.len() as u32, cast: None }
-            });
+            // (made again where the models' masks have changed which buildings they leave out)
+            if let Some(shade) = self.tiles.get_mut(&tile)
+                && shade.masks != version
+            {
+                let now = dropped(tile, &meshes.anchor_at, &self.masks.masks);
+                if now == shade.dropped {
+                    shade.masks = version;
+                } else {
+                    self.tiles.remove(&tile);
+                }
+            }
+            let masks = &self.masks.masks;
+            let shade = self.tiles.entry(tile).or_insert_with(|| Shade::new(device, tile, &meshes.footprints, version, dropped(tile, &meshes.anchor_at, masks)));
             // a new tile always gets its shadows; one under an older sun keeps them if the frame is spent
             match &shade.cast {
                 Some(cast) if cast.sun == sun => {}
                 Some(_) if recast_any && Instant::now() > until => self.stale += 1,
                 _ => {
                     recast_any = true;
-                    let shadows = tess::tile_shadows(tile, &meshes.footprints, sun).map(|s| {
-                        let color = shadow_color(s.alpha, self.strength);
-                        let (buffer, group) = uniform_group(device, "building shadow colour", &self.shadow_layout, &ShadowUniform::new(color));
-                        let mesh = fill::Mesh::new(device, "building shadows", bytemuck::cast_slice::<f32, [f32; 2]>(&s.positions), &s.indices);
-                        Shadows { mesh, alpha: s.alpha, color, buffer, group }
-                    });
-                    shade.cast = Some(Cast { sun, shadows });
+                    recast(shade, tile, &meshes.footprints, self.strength, &self.shadow_layout);
                     // (draped over the 3D terrain, stage 9: the covers under it are drawn again)
                     crate::layers::note_drawn_changes([tile]);
                 }
             }
-            // the weather's say, this frame
+        }
+        // the airport models' own
+        match &self.masks.casters {
+            Some(casters) => {
+                if !self.models.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, casters)) {
+                    self.models = Some((casters.clone(), Shade::new(device, casters.tile, &casters.foot, version, Vec::new())));
+                }
+                if let Some((casters, shade)) = &mut self.models
+                    && !shade.cast.as_ref().is_some_and(|c| c.sun == sun)
+                {
+                    recast(shade, casters.tile, &casters.cast, self.strength, &self.shadow_layout);
+                }
+            }
+            None => self.models = None,
+        }
+        // the weather's say, this frame
+        for shade in self.tiles.values_mut().chain(self.models.as_mut().map(|(_, s)| s)) {
             if let Some(Cast { shadows: Some(shadows), .. }) = &mut shade.cast {
                 let color = shadow_color(shadows.alpha, self.strength);
                 if color != shadows.color {
@@ -336,10 +410,26 @@ impl BuildingShadows {
         }
     }
 
+    /// The tile frame the airport models' shadows are drawn in, if any.
+    pub fn models_tile(&self) -> Option<TileIndex> {
+        self.models.as_ref().map(|(c, _)| c.tile)
+    }
+
     /// Draws `tile`'s foot shade, then its shadows (while the strength is above 0), in its frame
     /// `slot`; nothing for a tile it holds nothing of (a far one).
     pub fn draw_tile(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, slot: FrameSlot, tile: TileIndex) {
         let Some(shade) = self.tiles.get(&tile) else { return };
+        self.draw_shade(pass, cx, slot, shade);
+    }
+
+    /// Draws the airport models' foot shade and shadows in their tile's frame `slot`.
+    pub fn draw_models(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, slot: FrameSlot) {
+        if let Some((_, shade)) = &self.models {
+            self.draw_shade(pass, cx, slot, shade);
+        }
+    }
+
+    fn draw_shade(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, slot: FrameSlot, shade: &Shade) {
         if let Some(foot) = &shade.foot {
             pass.set_pipeline(&self.foot);
             self.light.bind(pass);
@@ -364,6 +454,7 @@ impl BuildingShadows {
     /// Drops every tile's (the layer stopped drawing).
     pub fn clear(&mut self) {
         self.tiles.clear();
+        self.models = None;
         self.stale = 0;
     }
 

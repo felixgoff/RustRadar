@@ -8,16 +8,24 @@
 //   glass mirrors the sky (and the apron below it) by Fresnel, and through it the hall shows: a
 //   ray into the building hits its storey's floor, ceiling or back wall `HALL_DEPTH_M` in, lit at
 //   night by rows of ceiling lights `LIGHT_ROW_M` apart (their pools on the floor, the strips on
-//   the ceiling, the fixtures just behind the glass under each slab), each `SECTION_M` of a
-//   storey lit or not as the hour has it (`rlight.rooms`, a hall's), in warm or cool white.
+//   the ceiling, the fixtures just behind the glass under each slab). At night whole floors are
+//   lit or dark as the hour has it (`rlight.rooms`, a hall's), each in runs of `SECTION_M`
+//   sections (`RUN_SECTIONS`) lit together, a few dark in a lit floor and a few lit in a dark
+//   one, mostly in a neutral white, some runs warm; the mullions dark, the slab edges and
+//   spandrels catching the light of a lit floor (`SLAB_GLOW`). The apron floodlights light only
+//   the frame (glass mirrors, it is not lit), so an unlit façade stays darker than the apron.
 // - Hangars: ribbed cladding over a plinth, a band of clerestory panels lit at night in most;
 //   their doors in tall leaves, some left ajar at night with the lit hall showing; barrel roofs
 //   with standing seams and rooflight strips.
 // - A tower's shaft floodlit at night (`FLAG_FLOODLIT`), its cab's leaning glass between mullions
 //   at each facet.
-// - Jet bridges painted, a band of windows along their sides lit at night.
+// - Jet bridges painted, a band of windows along their sides dimly lit at night.
 // - Car parks: slab edges over openings with the cars inside and the decks' lights at night; the
-//   roof deck's asphalt with its painted bays; parked cars' bodies and windows.
+//   roof deck's asphalt with its painted bays and, at night, the pools of its lamp posts (on
+//   `DECK_LAMP_M`'s grid in the deck's own frame) on it and on the cars parked there
+//   (`FLAG_DECK_LIT`: a car's `extent` is its place in that frame).
+// - The apron floodlights' light (`ModelParams::flood`, the light on the ground under a vertex)
+//   on walls and sides, none on roofs (it is the ground's light under them, not theirs).
 //
 // Fine lines are filtered over the pixel (`fwidth`, taken where the control flow is uniform),
 // fading to their mean light where they crowd, so far off a wall is its mean colour.
@@ -40,10 +48,18 @@ const MAT_DECK_TOP: u32 = 14u;
 const MAT_CAR: u32 = 15u;
 const FLAG_FLOODLIT: u32 = 1u;
 const FLAG_CABIN: u32 = 2u;
+const FLAG_DECK_LIT: u32 = 4u;
 // `scene::airport_models::PARAPET_M`, and the car park's bays (`buildings::BAY_M`, `AISLE_M`)
 const PARAPET_M: f32 = 1.1;
 const BAY_M: vec2<f32> = vec2<f32>(2.6, 5.0);
 const AISLE_M: f32 = 6.5;
+// a car park's roof lamps (`buildings::DECK_LAMP_SPACING_M`, from the deck's frame's origin
+// `BAY_EDGE_M` in: the first lamp `DECK_LAMP_FIRST_M` along each way), their pool's radius and
+// light (linear), its colour (`DECK_LAMP`)
+const DECK_LAMP_SPACING_M: f32 = 30.0;
+const DECK_LAMP_FIRST_M: f32 = 12.5;
+const DECK_POOL_M: f32 = 9.0;
+const DECK_POOL: vec3<f32> = vec3<f32>(1.0, 0.67, 0.35);
 
 // the curtain wall
 const MULLION_M: f32 = 1.5;
@@ -52,14 +68,24 @@ const SPANDREL_M: f32 = 0.9;
 const HALL_DEPTH_M: f32 = 14.0;
 const LIGHT_ROW_M: f32 = 3.0;
 const SECTION_M: f32 = 7.5;
+// runs of sections lit together along a storey: at least and at most this many; a run against
+// its floor's state (dark in a lit floor, lit in a dark one) this often
+const RUN_SECTIONS: vec2<f32> = vec2<f32>(3.0, 7.0);
+const RUN_AGAINST: f32 = 0.22;
 // the hall's light at night (linear, before the exposure): the strips', the floor's under them,
 // the back wall's; and a dark section's share of a lit one's
 const STRIP_LIGHT: f32 = 1.6;
 const FLOOR_LIGHT: f32 = 0.42;
 const BACK_LIGHT: f32 = 0.3;
-const DARK_SECTION: f32 = 0.22;
+const DARK_SECTION: f32 = 0.12;
+// the light of a lit run: mostly a neutral white, some warm (`WARM_RUNS` of them)
 const HALL_WARM: vec3<f32> = vec3<f32>(1.0, 0.8, 0.56);
-const HALL_COOL: vec3<f32> = vec3<f32>(0.82, 0.9, 1.0);
+const HALL_NEUTRAL: vec3<f32> = vec3<f32>(0.9, 0.87, 0.78);
+const WARM_RUNS: f32 = 0.3;
+const HALL_GLOW: f32 = 0.08;
+// a lit floor's slab edge and spandrel: their light (linear, light grey), and the frame's colour
+const SLAB_GLOW: f32 = 0.14;
+const MULLION: vec3<f32> = vec3<f32>(0.1, 0.105, 0.11);
 // how much of the hall's light reaches the glass of the apron level (its ground storey)
 const GROUND_STOREY: f32 = 0.6;
 // the glass's tint and how much more than plain glass it mirrors (a coated curtain wall)
@@ -68,7 +94,9 @@ const GLASS_MIRROR: f32 = 0.55;
 // other lights at night: a hangar's, a bridge's windows, a car park's decks, a tower's cab, the
 // floodlights on a tower's shaft
 const HANGAR_LIGHT: vec3<f32> = vec3<f32>(0.6, 0.66, 0.72);
-const BRIDGE_LIGHT: vec3<f32> = vec3<f32>(0.62, 0.56, 0.44);
+const BRIDGE_LIGHT: vec3<f32> = vec3<f32>(0.31, 0.28, 0.22);
+// how much of the floodlights' light a bridge's side takes (its paint pale, the masts over it)
+const BRIDGE_FLOOD: f32 = 0.45;
 const DECK_LIGHT: vec3<f32> = vec3<f32>(0.42, 0.5, 0.44);
 const CAB_LIGHT: vec3<f32> = vec3<f32>(0.16, 0.12, 0.08);
 const FLOODLIGHT: vec3<f32> = vec3<f32>(0.3, 0.33, 0.44);
@@ -199,7 +227,8 @@ fn glass(rl: RlVary, n: vec3<f32>, v: vec3<f32>, tint: vec3<f32>, inside: vec3<f
     let n_dot_v = max(dot(n, v), 0.0);
     let fresnel = 0.06 + 0.94 * pow(1.0 - n_dot_v, 5.0);
     var r = reflect(-v, n);
-    // (a building's glass seen from above mirrors the apron, and the sky near the horizon over it)
+    // (always the sky low over the horizon: a façade seen from above would mirror the apron and
+    // the buildings across it, which are not drawn into it; the horizon's sky stands in)
     r = normalize(vec3<f32>(r.xy, abs(r.z) * 0.25 + 0.03));
     let mirrored = rl_sky(rl, r) * (0.85 * fresnel + GLASS_MIRROR * (1.0 - fresnel) * 0.1);
     let base = rl_shade(rl, tint, n, v, 0.05, 0.0, 1.0, rl_sun_visible(rl), 1.0);
@@ -236,12 +265,10 @@ fn hall(rl: RlVary, n: vec3<f32>, v: vec3<f32>, u: f32, h: f32, storey: f32, k: 
     }
     let hu = u + du * t;
     let depth = din * t;
-    // the section of this storey behind this pane: lit or not, in its light
-    let section = cell(u / SECTION_M);
     let storey_id = cell(k);
-    let share = clamp(rlight.rooms.w * (1.15 + 0.4 * m_hash(seed, storey_id, 1u)), 0.0, 0.97);
-    let on = select(DARK_SECTION, 1.0, m_hash(seed, storey_id, section) < share);
-    let light = select(HALL_COOL, HALL_WARM, m_hash(seed, storey_id, section ^ 0x5bd1e995u) < 0.7) * select(1.0, GROUND_STOREY, k < 0.5);
+    let lights = hall_lights(u, k, seed);
+    let on = lights.w;
+    let light = lights.rgb * select(1.0, GROUND_STOREY, k < 0.5);
     // (rows of ceiling lights parallel to the wall)
     let row = 0.5 + 0.5 * cos(6.2831853 * depth / LIGHT_ROW_M);
     var albedo: vec3<f32>;
@@ -259,7 +286,34 @@ fn hall(rl: RlVary, n: vec3<f32>, v: vec3<f32>, u: f32, h: f32, storey: f32, k: 
         night = BACK_LIGHT * (0.5 + m_hash(seed, cell(hu / 4.0), storey_id));
     }
     let day = albedo * rl_irradiance(rl, UP) * 0.35 * exp(-depth / 25.0);
-    return day + albedo * light * (night * on * lit());
+    // (and the lit hall's glow behind the glass, whatever the ray meets: its light off every
+    // surface inside, seen from above as from the apron)
+    return day + albedo * light * (night * on * lit()) + light * (HALL_GLOW * on * lit());
+}
+
+// The lights of the hall behind a curtain wall at `u` along it on storey `k`: their colour, and
+// how much of them is on (1 lit, `DARK_SECTION` dark). A storey is lit or dark as a whole by the
+// hour's share of a hall's rooms (`rlight.rooms.w`), in runs of sections each lit together, a few
+// runs against their floor.
+fn hall_lights(u: f32, k: f32, seed: u32) -> vec4<f32> {
+    let storey_id = cell(k);
+    // the run of sections this pane is in: runs of a length of their own along the storey
+    let run_m = SECTION_M * mix(RUN_SECTIONS.x, RUN_SECTIONS.y, m_hash(seed, storey_id, 3u));
+    let run = cell(u / run_m);
+    let share = clamp(rlight.rooms.w * 1.1, 0.0, 0.97);
+    let floor_on = m_hash(seed, storey_id, 1u) < share;
+    let against = m_hash(seed, storey_id, run) < RUN_AGAINST;
+    let on = select(DARK_SECTION, 1.0, floor_on != against);
+    let colour = select(HALL_NEUTRAL, HALL_WARM, m_hash(seed, storey_id, run ^ 0x5bd1e995u) < WARM_RUNS);
+    return vec4<f32>(colour, on);
+}
+
+// The light of a car park's roof lamps at `p` in its deck's frame (linear, a white surface's): the
+// pool of the nearest lamp on their grid.
+fn deck_pools(p: vec2<f32>) -> vec3<f32> {
+    let d = (fract((p - DECK_LAMP_FIRST_M) / DECK_LAMP_SPACING_M + 0.5) - 0.5) * DECK_LAMP_SPACING_M;
+    let q = dot(d, d) / (DECK_POOL_M * DECK_POOL_M);
+    return DECK_POOL * (1.1 * exp(-q) + 0.08);
 }
 
 // A terminal's curtain wall.
@@ -281,20 +335,31 @@ fn curtain_wall(rl: RlVary, o: ModelOut, n: vec3<f32>, v: vec3<f32>, fw: vec2<f3
     let k = min(floor(h / storey), floor(max(top - PARAPET_M - 0.3, 0.0) / storey));
     let y = h - k * storey;
     // the frame: mullions, posts, the transom; the spandrel at the floor
-    let mullion = max(grid_line(u, MULLION_M, 0.08, fw.x), grid_line(u, POST_M, 0.22, fw.x));
+    // (at night a little wider: dark against the lit glass, the grid still shows from afar)
+    let wide = 1.0 + lit();
+    let mullion = max(grid_line(u, MULLION_M, 0.08 * wide, fw.x), grid_line(u, POST_M, 0.22 * wide, fw.x));
     let transom = one_line(y, SPANDREL_M + 0.62 * (storey - SPANDREL_M), 0.07, fw.y);
     let spandrel = select(0.0, band(y, -1.0, SPANDREL_M, fw.y), k >= 1.0);
     let frame = max(max(mullion, transom), one_line(y, SPANDREL_M, 0.1, fw.y) * select(0.0, 1.0, k >= 1.0));
     // the fixtures just behind the glass under each slab, where the section is lit
     let inside = hall(rl, n, v, u, h, storey, k, seed);
     var pane = glass(rl, n, v, GLASS_TINT, inside);
+    let lights = hall_lights(u, k, seed);
     let fixture = one_line(y, storey - 0.95, 0.22, fw.y) * smoothstep(0.0, 0.5, dot(inside, vec3<f32>(0.3)));
-    pane += HALL_WARM * fixture * (0.5 * lit());
-    let frame_c = rl_shade(rl, vec3<f32>(0.55, 0.57, 0.6), n, v, 0.35, 0.5, 1.0, sun, 1.0);
-    let spandrel_c = rl_shade(rl, vec3<f32>(0.42, 0.44, 0.46), n, v, 0.35, 0.4, 1.0, sun, 1.0);
+    pane += lights.rgb * fixture * (0.5 * lit());
+    // the frame by day a light aluminium, at night dark against the lit glass (the floodlights'
+    // light on it); a lit floor's slab edge and spandrel catching its light, light grey
+    let floodlit = o.flood * (1.0 - smoothstep(0.5, 0.9, n.z));
+    let frame_albedo = mix(vec3<f32>(0.55, 0.57, 0.6), MULLION, lit());
+    let frame_c = rl_shade(rl, frame_albedo, n, v, 0.35, 0.5, 1.0, sun, 1.0) + frame_albedo * floodlit;
+    let slab_albedo = vec3<f32>(0.42, 0.44, 0.46);
+    // (the slab under a storey shows the light of the storey over it, the one whose floor it is)
+    let slab_lit = hall_lights(u, k, seed).w;
+    let slab_glow = vec3<f32>(SLAB_GLOW) * (lit() * smoothstep(0.5, 1.0, slab_lit));
+    let spandrel_c = rl_shade(rl, slab_albedo, n, v, 0.35, 0.4, 1.0, sun, 1.0) + slab_albedo * floodlit + slab_glow;
     var c = mix(pane, frame_c, frame);
     c = mix(c, spandrel_c, spandrel);
-    return mix(c, panel, parapet);
+    return mix(c, panel + cladding * floodlit, parapet);
 }
 
 @fragment
@@ -319,10 +384,13 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
     var s = surface(vec3<f32>(0.5), 0.6, 0.0);
     var c = vec3<f32>(0.0);
     var done = false;
+    // (the share of the floodlights' light `s.albedo` takes, after: a bridge's less)
+    var flood_share = 1.0;
     switch kind {
         case MAT_GLASS: {
+            // (the floodlights' light on its frame only: worked out in it)
             c = curtain_wall(rl, o, n, v, fw, front);
-            s.albedo = vec3<f32>(0.22);
+            s.albedo = vec3<f32>(0.0);
             done = true;
         }
         case MAT_CLADDING: {
@@ -392,10 +460,12 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
             let lines = grid_line(h, 1.5, 0.03, fw.y);
             s = surface(vec3<f32>(0.56, 0.55, 0.52) * (1.0 - 0.08 * lines), 0.9, 0.0);
             if ((flags & FLAG_FLOODLIT) != 0u && o.extent.x > 0.0) {
-                // floodlit from its foot, the light fading up the shaft and round it
+                // floodlit from its foot: the light falling off up the shaft, in beams round it
+                // with darker faces between
                 let up = clamp(h / o.extent.x, 0.0, 1.0);
-                let beams = 0.75 + 0.25 * cos(6.2831853 * u / 7.0);
-                s.emit = FLOODLIGHT * (night * (1.0 - 0.55 * up) * beams);
+                let beam = 0.5 + 0.5 * cos(6.2831853 * u / 7.0);
+                let beams = 0.15 + 0.85 * beam * beam * beam;
+                s.emit = FLOODLIGHT * (night * exp(-2.6 * up) * beams);
             }
         }
         case MAT_CAB_GLASS: {
@@ -414,12 +484,14 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
                 let hb = max(o.extent.x, 2.0);
                 let w = band(h, 0.42 * hb, 0.78 * hb, fw.y) * (1.0 - grid_line(u, 1.3, 0.12, fw.x));
                 if (w > 0.0) {
-                    let pane = glass(rl, n, v, vec3<f32>(0.04, 0.05, 0.055), BRIDGE_LIGHT * night * 0.7);
-                    let paint = rl_shade(rl, albedo, n, v, 0.45, 0.25, 1.0, sun, 1.0);
+                    let pane = glass(rl, n, v, vec3<f32>(0.03, 0.035, 0.04), BRIDGE_LIGHT * night);
+                    let paint = rl_shade(rl, albedo, n, v, 0.45, 0.25, 1.0, sun, 1.0) + albedo * o.flood * BRIDGE_FLOOD;
                     c = mix(paint, pane, w);
+                    s.albedo = vec3<f32>(0.0);
                     done = true;
                 }
             }
+            flood_share = BRIDGE_FLOOD;
         }
         case MAT_DARK: {
             s = surface(vec3<f32>(0.035, 0.035, 0.04), 0.6, 0.0);
@@ -451,14 +523,18 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
             let in_bays = band(row, 0.0, 2.0 * BAY_M.y, fw.y);
             let lines = max(grid_line(u, BAY_M.x, 0.12, fw.x) * in_bays, max(one_line(row, 0.0, 0.12, fw.y), max(one_line(row, BAY_M.y, 0.12, fw.y), one_line(row, 2.0 * BAY_M.y, 0.12, fw.y))));
             s = surface(mix(vec3<f32>(0.13, 0.13, 0.135), vec3<f32>(0.62), lines), 0.85, 0.0);
+            s.emit = s.albedo * deck_pools(o.uv) * night;
         }
         case MAT_CAR: {
+            // (on a car park's roof: its lamps' pools; `extent` its place in the deck's frame)
+            let pools = select(vec3<f32>(0.0), deck_pools(o.extent), (flags & FLAG_DECK_LIT) != 0u) * night;
             if ((flags & FLAG_CABIN) != 0u && side) {
-                c = glass(rl, n, v, vec3<f32>(0.02), vec3<f32>(0.0));
+                c = glass(rl, n, v, vec3<f32>(0.02), vec3<f32>(0.0)) + vec3<f32>(0.03) * pools;
                 s.albedo = vec3<f32>(0.1);
                 done = true;
             } else {
                 s = surface(tint, 0.3, 0.4);
+                s.emit = tint * pools;
             }
         }
         default: {}
@@ -466,8 +542,8 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
     if (!done) {
         c = rl_shade(rl, s.albedo, n, v, s.rough, s.metal, 1.0, sun, 1.0) + s.emit;
     }
-    // the floodlights' light on it: the walls and sides facing the apron, a roof (above or by the
-    // lamps) much less
-    c += s.albedo * o.flood * mix(1.0, 0.3, max(n.z, 0.0));
+    // the floodlights' light on it: the walls and sides facing the apron, none on a roof (the light
+    // under it, baked at its corners and spread over its triangles, is not on it)
+    c += s.albedo * o.flood * (flood_share * (1.0 - smoothstep(0.5, 0.9, n.z)));
     return vec4<f32>(rl_display(rl_aerial(rl, c)), 1.0);
 }

@@ -64,10 +64,13 @@ use rustradar_core::model::Runway;
 use rustradar_scene::camera::{lng_lat_to_world, mercator_units_per_meter};
 use rustradar_scene::night_windows::AIRSIDE_M;
 use rustradar_scene::streets_gl::SGL_ZOOM;
+use rustradar_scene::airport_models::ReplaceMask;
 use rustradar_scene::tess::buildings::{self as tess, Footprints, RealisticTile, RealisticVertex};
 
+use std::sync::Arc;
 use std::time::Instant;
 
+use super::airport_models::ModelCasters;
 use super::building_shadows::BuildingShadows;
 use super::buildings::{BuildingSelect, LodFade, faded_frame, shadow_frame};
 use super::roofs::{self, Overture, Roofs};
@@ -105,6 +108,14 @@ pub const GROUND_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferL
     attributes: &wgpu::vertex_attr_array![5 => Float32],
 };
 
+/// Vertex buffer 2: each vertex's building's anchor (`tess::Anchors::per_vertex`), location 6:
+/// where the airport models' replace masks are read for the building.
+pub const ANCHOR_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+    array_stride: 4,
+    step_mode: wgpu::VertexStepMode::Vertex,
+    attributes: &wgpu::vertex_attr_array![6 => Unorm16x2],
+};
+
 /// The realistic buildings' sources by zoom (`cityBuildingSources` with `realistic`): OpenFreeMap
 /// at 13 and 14, Streets GL at its zoom.
 pub fn sources() -> Vec<Source> {
@@ -138,6 +149,20 @@ pub struct TileMeshes {
     /// far tile's stays at the sea: it is draped).
     pub standing: Standing,
     pub roofs_standing: Standing,
+    /// Each vertex's building's anchor (its buildings', its roofs'), and each footprint's
+    /// (`tess::Anchors::at`: the shadows of a building an airport model stands in for are left out
+    /// with it).
+    pub anchors: wgpu::Buffer,
+    pub roof_anchors: wgpu::Buffer,
+    pub anchor_at: Vec<[f32; 2]>,
+}
+
+/// A buffer of `anchors`' per-vertex anchors for a mesh of `vertices` vertices.
+fn anchor_buffer(device: &wgpu::Device, anchors: &tess::Anchors, vertices: usize) -> wgpu::Buffer {
+    let mut contents: Vec<u8> = bytemuck::cast_slice(&anchors.per_vertex(vertices)).to_vec();
+    // (wgpu refuses an empty vertex buffer)
+    contents.resize(contents.len().max(16), 0);
+    wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some("building anchors"), contents: &contents, usage: wgpu::BufferUsages::VERTEX })
 }
 
 /// The upload step, on the main thread.
@@ -152,6 +177,9 @@ pub fn upload(device: &wgpu::Device, decoded: RealisticTile) -> TileMeshes {
         roofs: roofs::upload(device, &decoded.roofs),
         standing: stands(&decoded.vertices),
         roofs_standing: stands(&decoded.roofs),
+        anchors: anchor_buffer(device, &decoded.anchors, decoded.vertices.len()),
+        roof_anchors: anchor_buffer(device, &decoded.roof_anchors, decoded.roofs.len()),
+        anchor_at: decoded.anchors.at,
         footprints: decoded.footprints,
     }
 }
@@ -193,11 +221,15 @@ pub struct ReplacedMasks {
     pub view: Option<wgpu::TextureView>,
     /// `[north-west, south-east]` corners, `[lon, lat]`, a layer each.
     pub corners: Vec<[[f64; 2]; 2]>,
+    /// The masks themselves (the shadows read them at each tile building's anchor).
+    pub masks: Arc<Vec<ReplaceMask>>,
+    /// The models' own shadows' footprints.
+    pub casters: Option<Arc<ModelCasters>>,
 }
 
 /// [`ReplacedMasks`] shared between the airport models (which write it) and the buildings' shader.
 #[derive(Debug, Clone, Default)]
-pub struct Replaced(std::sync::Arc<std::sync::Mutex<ReplacedMasks>>);
+pub struct Replaced(Arc<std::sync::Mutex<ReplacedMasks>>);
 
 impl Replaced {
     pub fn get(&self) -> ReplacedMasks {
@@ -316,13 +348,15 @@ impl BuildingShader {
                     },
                     count: None,
                 },
-                texture(6),
+                // (the replace masks: read at a building's anchor in the vertex stage too)
+                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..texture(6) },
             ],
         });
+        // (GL makes a one-layer texture a plain 2D one, which a 2D-array view cannot show: two)
         let no_masks = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("buildings: no replace masks"),
-                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: super::airport_models::MIN_MASK_LAYERS as u32 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -361,7 +395,7 @@ impl BuildingShader {
                 module: &self.module,
                 vertex_entry,
                 fragment_entry,
-                buffers: &[Some(VERTEX_LAYOUT), Some(GROUND_LAYOUT)],
+                buffers: &[Some(VERTEX_LAYOUT), Some(GROUND_LAYOUT), Some(ANCHOR_LAYOUT)],
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 state,
                 groups: &[self.light.layout(), &self.layout],
@@ -399,6 +433,11 @@ impl BuildingShader {
         self.light.prepare(cx)
     }
 
+    /// The airport models' masks it leaves the tile buildings out by.
+    pub fn replaced(&self) -> &Replaced {
+        &self.replaced
+    }
+
     /// Sets `pipeline` and binds groups 2 and 3. After [`Self::prepare`].
     pub fn begin(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
         pass.set_pipeline(pipeline);
@@ -422,6 +461,8 @@ pub struct BuildingsRealistic {
     look: Option<Look>,
     /// This frame's tiles in draw order, each with its frame and its shadows' frame.
     drawn: Vec<(FrameSlot, FrameSlot, TileIndex)>,
+    /// The airport models' shadows' frame this frame (none: none drawn).
+    models_shadow: Option<FrameSlot>,
     /// The near tiles' foot shade and shadows (R5).
     shadows: BuildingShadows,
     /// Streets GL's tiles' pitched roofs (R6).
@@ -464,6 +505,7 @@ impl BuildingsRealistic {
             textures_loading: false,
             look: None,
             drawn: Vec::new(),
+            models_shadow: None,
             shadows,
             roofs,
             unstood: 0,
@@ -494,6 +536,7 @@ impl Layer for BuildingsRealistic {
 
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
         self.drawn.clear();
+        self.models_shadow = None;
         self.shown = cx.scene.buildings.shown && cx.scene.basemap == Basemap::Realistic;
         if !self.shown {
             // deck drops a layer that leaves the list, its tiles with it
@@ -510,7 +553,13 @@ impl Layer for BuildingsRealistic {
         load_textures(cx);
         self.textures_loading = cx.textures.pending();
         self.look = Some(self.shader.prepare(cx));
-        self.shadows.prepare(cx, &self.tiles);
+        self.shadows.prepare(cx, &self.tiles, self.shader.replaced());
+        self.models_shadow = self.shadows.models_tile().map(|tile| {
+            // (an airport's models are drawn from zoom 13 only: their shadows in full)
+            let mut frame = cx.view.tile(tile, 0.0);
+            frame.pad = [0.0, 1.0];
+            cx.frames.push(&frame)
+        });
         // standing on the 3D terrain where it is drawn (Z3)
         let mut budget = StandBudget::default();
         let visible: Vec<TileIndex> = self.tiles.visible().map(|(t, _)| t).collect();
@@ -538,6 +587,9 @@ impl Layer for BuildingsRealistic {
         }
         // stage 9: the foot shade and the shadows draped over the 3D terrain, the buildings standing
         let (draped, standing) = (cx.draws_draped(), cx.pass == Pass::Map);
+        if draped && let Some(slot) = self.models_shadow {
+            self.shadows.draw_models(pass, cx, slot);
+        }
         for &(slot, shadow_slot, tile) in &self.drawn {
             let Some(meshes) = self.tiles.get(tile) else { continue };
             if meshes.mesh.index_count() == 0 {
@@ -554,12 +606,13 @@ impl Layer for BuildingsRealistic {
             self.shader.begin(pass, &self.walls);
             cx.bind_frame(pass, slot);
             meshes.standing.bind(pass, 1);
+            pass.set_vertex_buffer(2, meshes.anchors.slice(..));
             meshes.mesh.draw(pass);
             // a Streets GL tile's pitched roofs over its buildings (R6)
             if let Some(roofs) = &meshes.roofs
                 && standing
             {
-                self.roofs.draw(pass, cx, &self.shader, slot, roofs, &meshes.roofs_standing);
+                self.roofs.draw(pass, cx, &self.shader, slot, roofs, &meshes.roofs_standing, &meshes.roof_anchors);
             }
         }
     }

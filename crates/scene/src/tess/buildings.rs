@@ -273,6 +273,29 @@ impl Footprints {
         building_shadow::Footprints { positions: &self.positions, size: 2, polygon_starts: &self.polygon_starts, ring_starts: &self.ring_starts }
     }
 
+    /// Its polygons less those `drop` says (one a polygon).
+    pub fn without(&self, drop: &[bool]) -> Footprints {
+        let mut out = Footprints::default();
+        let polygons = self.polygon_starts.len().saturating_sub(1);
+        for p in 0..polygons {
+            if drop.get(p).copied().unwrap_or(false) {
+                continue;
+            }
+            let (from, to) = (self.polygon_starts[p], self.polygon_starts[p + 1]);
+            out.polygon_starts.push((out.positions.len() / 2) as u32);
+            for w in self.ring_starts.windows(2).filter(|w| w[0] >= from && w[0] < to) {
+                out.ring_starts.push((out.positions.len() / 2) as u32);
+                out.positions.extend_from_slice(&self.positions[2 * w[0] as usize..2 * w[1] as usize]);
+            }
+            out.heights.push(self.heights[p]);
+        }
+        if polygons > 0 {
+            out.polygon_starts.push((out.positions.len() / 2) as u32);
+            out.ring_starts.push((out.positions.len() / 2) as u32);
+        }
+        out
+    }
+
     /// The bytes it holds.
     pub fn byte_size(&self) -> usize {
         size_of_val(self.positions.as_slice())
@@ -1089,6 +1112,66 @@ pub struct RealisticTile {
     /// `layers::roofs`): triangles, three vertices each, drawn after the buildings through
     /// `vs_roof`.
     pub roofs: Vec<RealisticVertex>,
+    /// Each building's first vertex of [`Self::vertices`] and its anchor (extruded tiles only, a
+    /// building each of [`Self::footprints`]' polygons), and each pitched roof's of [`Self::roofs`]:
+    /// where the realistic map's airport models' replace masks are read for it, so a tile building
+    /// a model stands in for is left out whole (`rustradar_scene::airport_models::ReplaceMask`).
+    pub anchors: Anchors,
+    pub roof_anchors: Anchors,
+}
+
+/// Where each building's vertices start in a mesh (in order) and its anchor: the middle of its
+/// outline's box, tile units.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Anchors {
+    pub starts: Vec<u32>,
+    pub at: Vec<[f32; 2]>,
+}
+
+/// An anchor in [`Anchors::per_vertex`]: none (a far tile's, or a vertex before any building's).
+pub const NO_ANCHOR: [u16; 2] = [0, 0];
+/// [`Anchors::per_vertex`]'s span: tile units from `ANCHOR_SPAN[0]` to `ANCHOR_SPAN[1]` (a
+/// building's box reaches a little over its tile's edge) over 1 to 65 535.
+pub const ANCHOR_SPAN: [f32; 2] = [-0.5, 1.5];
+
+impl Anchors {
+    /// A building whose vertices start at `start`, its outline `ring` (tile units; none: no
+    /// anchor, NaN).
+    pub fn push(&mut self, start: u32, ring: &[[f32; 2]]) {
+        let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+        for p in ring {
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        self.starts.push(start);
+        self.at.push(if lo[0] <= hi[0] { [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])] } else { [f32::NAN; 2] });
+    }
+
+    /// An anchor as the shader reads it (`Unorm16x2` over [`ANCHOR_SPAN`]; [`NO_ANCHOR`] for
+    /// none).
+    pub fn encode(at: [f32; 2]) -> [u16; 2] {
+        if at.iter().any(|x| !x.is_finite()) {
+            return NO_ANCHOR;
+        }
+        at.map(|x| ((x - ANCHOR_SPAN[0]) / (ANCHOR_SPAN[1] - ANCHOR_SPAN[0]) * 65535.0).round().clamp(1.0, 65535.0) as u16)
+    }
+
+    /// Each of a mesh's `vertices` vertices' anchor ([`Self::encode`]d; [`NO_ANCHOR`] before the
+    /// first building's).
+    pub fn per_vertex(&self, vertices: usize) -> Vec<[u16; 2]> {
+        let mut out = vec![NO_ANCHOR; vertices];
+        for (k, (&start, &at)) in self.starts.iter().zip(&self.at).enumerate() {
+            let end = self.starts.get(k + 1).map_or(vertices, |&e| e as usize).min(vertices);
+            out[(start as usize).min(end)..end].fill(Self::encode(at));
+        }
+        out
+    }
+
+    pub fn byte_size(&self) -> usize {
+        size_of_val(self.starts.as_slice()) + size_of_val(self.at.as_slice())
+    }
 }
 
 impl RealisticTile {
@@ -1099,7 +1182,12 @@ impl RealisticTile {
 
     /// The bytes it holds (for the tile cache's budget).
     pub fn byte_size(&self) -> usize {
-        size_of_val(self.vertices.as_slice()) + size_of_val(self.indices.as_slice()) + self.footprints.byte_size() + size_of_val(self.roofs.as_slice())
+        size_of_val(self.vertices.as_slice())
+            + size_of_val(self.indices.as_slice())
+            + self.footprints.byte_size()
+            + size_of_val(self.roofs.as_slice())
+            + self.anchors.byte_size()
+            + self.roof_anchors.byte_size()
     }
 }
 
@@ -1147,6 +1235,7 @@ impl RealisticBuilder {
         let out = &mut self.out;
         let height = b.height;
         if out.extruded {
+            out.anchors.push(out.vertices.len() as u32, b.rings.first().map_or(&[], Vec::as_slice));
             let f = &mut out.footprints;
             f.polygon_starts.push((f.positions.len() / 2) as u32);
             for ring in b.rings {
@@ -1975,6 +2064,37 @@ mod tests {
         let seeds: std::collections::HashSet<u8> = (0..200).map(|s| wall_windows(WindowKind::Residential, s) >> night_windows::SEED_SHIFT).collect();
         assert!(seeds.len() > 25, "{}", seeds.len());
         assert_eq!(footprint_area(&[[0.0, 0.0], [2.0, 0.0], [2.0, 3.0], [0.0, 3.0], [0.0, 0.0]]), 6.0);
+    }
+
+    /// Each building of an extruded tile has its anchor (the middle of its outline's box) on all
+    /// its vertices, one a footprint; a footprint dropped leaves the others as they were.
+    #[test]
+    fn each_building_has_its_anchor_and_its_footprint() {
+        let sliver: &[(i64, i64)] = &[(3000, 3000), (3005, 3000), (3005, 3400), (3000, 3400)];
+        let square: &[&[(i64, i64)]] = &[&SQUARE];
+        let thin: &[&[(i64, i64)]] = &[sliver];
+        let tile = mvt_tile("building", &[(&[("render_height", Value::Num(20.0))], square), (&[("render_height", Value::Num(2.0))], thin)]);
+        let out = tessellate_realistic(Z14, &tile, CITY_CLOSE_ZOOM, &|| false).expect("not cancelled");
+        assert_eq!(out.anchors.starts.len(), 2);
+        assert_eq!(out.anchors.at.len(), out.footprints.len());
+        let per = out.anchors.per_vertex(out.vertices.len());
+        let decode = |a: [u16; 2]| a.map(|x| ANCHOR_SPAN[0] + f32::from(x) / 65535.0 * (ANCHOR_SPAN[1] - ANCHOR_SPAN[0]));
+        let start = out.anchors.starts[1] as usize;
+        assert!(per[..start].iter().all(|&a| a == per[0]));
+        assert!(per[start..].iter().all(|&a| a == per[start]) && per[0] != per[start]);
+        // (the square's middle at 0.375, 0.375; the sliver's at 3002.5, 3200 of 4096)
+        for (a, want) in [(decode(per[0]), [0.375, 0.375]), (decode(per[start]), [3002.5 / 4096.0, 3200.0 / 4096.0])] {
+            assert!((a[0] - want[0]).abs() < 1e-4 && (a[1] - want[1]).abs() < 1e-4, "{a:?} {want:?}");
+        }
+        assert_eq!(Anchors::encode([f32::NAN; 2]), NO_ANCHOR);
+        assert_ne!(Anchors::encode([-3.0, 7.0]), NO_ANCHOR);
+        // the square's footprint dropped: the sliver's left as it was
+        let kept = out.footprints.without(&[true, false]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept.heights, [out.footprints.heights[1]]);
+        let second = out.footprints.polygon_starts[1] as usize..out.footprints.polygon_starts[2] as usize;
+        assert_eq!(kept.positions, out.footprints.positions[2 * second.start..2 * second.end]);
+        assert_eq!(out.footprints.without(&[false, false]), out.footprints);
     }
 
     #[test]

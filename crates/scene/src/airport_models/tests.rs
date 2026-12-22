@@ -93,12 +93,11 @@ fn a_pier_is_glazed_roofed_and_bridged_at_its_contact_stands() {
         q.x > 2.0 && q.x < 398.0 && q.y > 2.0 && q.y < 38.0 && v.position[2] >= (PIER_HEIGHT_M - PARAPET_M) as f32
     }));
     // each stand's bridge: its cab at the forward left door, the rotunda out from the wall
-    let cabs: Vec<DVec2> = (0..6).map(|i| DVec2::new(40.0 + 60.0 * f64::from(i), -15.0 - DOOR_BACK_M) + DVec2::new(-1.0, 0.0) * 0.0).collect();
+    let doors: Vec<DVec2> = (0..6).map(|i| DVec2::new(40.0 + 60.0 * f64::from(i), -15.0 - DOOR_BACK_M)).collect();
     let bridge = of_kind(&m, BRIDGE);
-    for (k, stop) in cabs.iter().enumerate() {
+    for (k, door) in doors.iter().enumerate() {
         // (the nose points north: its left is west)
-        let door = *stop;
-        let cab = door + DVec2::new(-(FUSELAGE_HALF_M + 1.5), 0.0);
+        let cab = *door + DVec2::new(-(FUSELAGE_HALF_M + 1.5), 0.0);
         let near: Vec<&(usize, &ModelVertex)> = bridge.iter().filter(|(i, _)| p[*i].distance(cab) < 2.5).collect();
         assert!(!near.is_empty(), "a cab by stand {k}'s door");
         assert!(near.iter().all(|(_, v)| v.position[2] >= (CAB_Z_M - 0.4) as f32), "on its sill");
@@ -109,9 +108,172 @@ fn a_pier_is_glazed_roofed_and_bridged_at_its_contact_stands() {
     let floor_at = |y: f64| bridge.iter().filter(|(i, v)| (p[*i].y - y).abs() < 1.0 && v.normal[2] < -0.5).map(|(_, v)| v.position[2]).fold(f32::NAN, f32::max);
     assert!(floor_at(-6.0) > floor_at(-14.0), "{} {}", floor_at(-6.0), floor_at(-14.0));
     assert!(floor_at(-6.0) <= ROOT_Z_M as f32 + 0.1);
-    // masts' poles where the floodlights stand
-    assert_eq!(m.counts.masts, crate::apron_lights::masts(&pier()).len());
-    assert!(m.counts.masts > 0);
+    // masts' poles where the floodlights stand (b9's review: not every floodlight's: none in a
+    // deep apron's middle, none in a bridge's or a stand's way)
+    let masts = crate::apron_lights::masts(&pier());
+    assert!(m.counts.masts > 0 && m.counts.masts <= masts.len(), "{} of {}", m.counts.masts, masts.len());
+}
+
+/// Every triangle winds counter-clockwise seen from the way its normal faces (its front face, as
+/// the shader takes it: a face seen from behind has its normal turned round), so no face is lit as
+/// if it faced the other way (b9's review: the hangars' barrel roofs and a gable end did).
+#[test]
+fn every_face_winds_as_its_normal_faces() {
+    let mut hangar = vec![rect(Kind::Hangar, 0.0, 0.0, 100.0, 60.0), rect(Kind::Apron, -100.0, -200.0, 200.0, 0.0)];
+    hangar.push(feature(Kind::Hangar, &[(300.0, 0.0), (380.0, 0.0), (380.0, 40.0), (340.0, 40.0), (340.0, 80.0), (300.0, 80.0), (300.0, 0.0)], true));
+    let mut deck = rect(Kind::ParkingDeck, 500.0, 0.0, 620.0, 60.0);
+    deck.levels = Some(4.0);
+    hangar.push(deck);
+    hangar.push(feature(Kind::Tower, &[(700.0, 0.0)], false));
+    let mut bent = pier();
+    bent.push(feature(Kind::JetBridge, &[(30.0, 0.0), (30.0, -12.0), (15.0, -30.0)], false));
+    for (name, features) in [("pier", pier()), ("bent", bent), ("buildings", hangar), ("KSFO", bundle("KSFO")), ("ESSA", bundle("ESSA"))] {
+        let m = build(&features);
+        let p = |i: u32| glam::DVec3::from(m.vertices[i as usize].position.map(f64::from));
+        let mut wrong = Vec::new();
+        for t in m.indices.chunks_exact(3) {
+            let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+            let cross = (b - a).cross(c - a);
+            // (slivers under a few square centimetres: f32 places a kilometre out round them
+            // either way)
+            if cross.length() < 0.05 {
+                continue;
+            }
+            let n: glam::DVec3 = t.iter().map(|&i| glam::DVec3::from(m.vertices[i as usize].normal.map(f64::from))).sum();
+            if cross.normalize().dot(n.normalize()) <= 0.0 {
+                wrong.push((m.vertices[t[0] as usize].material[0], a));
+            }
+        }
+        assert!(wrong.is_empty(), "{name}: {} of {} triangles wound against their normal, e.g. {:?}", wrong.len(), m.indices.len() / 3, &wrong[..wrong.len().min(5)]);
+    }
+}
+
+/// A mapped bridge drawn with a bend (a fixed link out of the building, then the tunnel) has its
+/// rotunda at the bend and a straight tunnel from there to the cab; one drawn straight its rotunda
+/// out from the wall (b9's review: the tunnel was bent round the corner, the rotunda at the wall).
+#[test]
+fn a_bent_bridge_has_its_rotunda_at_the_bend() {
+    let f = vec![rect(Kind::Terminal, 0.0, 0.0, 400.0, 40.0), feature(Kind::JetBridge, &[(100.0, 0.0), (100.0, -13.0), (80.0, -28.0)], false)];
+    let m = build(&f);
+    assert_eq!(m.counts.bridges_mapped, 1);
+    let p = places(&m);
+    // the rotunda's column (the biggest concrete prism, under ROOT_Z_M) at the bend; the fixed
+    // link's columns between the wall and it
+    let concrete: Vec<DVec2> = of_kind(&m, CONCRETE).iter().map(|(i, _)| p[*i]).collect();
+    assert!(concrete.iter().any(|q| q.distance(DVec2::new(100.0, -13.0)) < 0.7), "{concrete:?}");
+    assert!(concrete.iter().all(|q| q.distance(DVec2::new(100.0, -13.0)) < 0.7 || (q.x - 100.0).abs() < 0.6 && q.y < 0.0), "{concrete:?}");
+    // the tunnel (the bridge's paint past the rotunda) lies along the straight line to the cab
+    let (rotunda, cab) = (DVec2::new(100.0, -13.0), DVec2::new(80.0, -28.0));
+    let tunnel: Vec<DVec2> = of_kind(&m, BRIDGE).iter().map(|(i, _)| p[*i]).filter(|q| q.y < -16.0).collect();
+    assert!(!tunnel.is_empty());
+    for q in &tunnel {
+        assert!(crate::apron_lights::segment_distance(*q, rotunda, cab + (cab - rotunda).normalize() * 3.0) < 2.6, "{q} off the tunnel's line");
+    }
+}
+
+/// Bridges that would cross (a stand mapped for two aircraft sizes, each with its own bridge, or
+/// one mapped twice): only one is made, the same one whatever order the bundle comes in.
+#[test]
+fn crossing_bridges_are_made_once() {
+    let mut f = vec![rect(Kind::Terminal, 0.0, 0.0, 400.0, 40.0)];
+    f.push(feature(Kind::JetBridge, &[(100.0, 0.0), (100.0, -12.0), (85.0, -30.0)], false));
+    f.push(feature(Kind::JetBridge, &[(100.0, 0.0), (100.0, -12.0), (115.0, -32.0)], false));
+    f.push(feature(Kind::JetBridge, &[(92.0, 0.0), (110.0, -25.0)], false));
+    // and one well clear of them
+    f.push(feature(Kind::JetBridge, &[(200.0, 0.0), (200.0, -25.0)], false));
+    let m = build(&f);
+    assert_eq!(m.counts.bridges_mapped, 2, "{:?}", m.counts);
+    f.reverse();
+    let r = build(&f);
+    assert_eq!((r.counts, r.vertices.len()), (m.counts, m.vertices.len()));
+    assert_eq!(super::bridges::segments_apart([DVec2::ZERO, DVec2::new(10.0, 0.0)], [DVec2::new(5.0, -5.0), DVec2::new(5.0, 5.0)]), 0.0);
+    assert!((super::bridges::segments_apart([DVec2::ZERO, DVec2::new(10.0, 0.0)], [DVec2::new(0.0, 3.0), DVec2::new(10.0, 4.0)]) - 3.0).abs() < 1e-9);
+}
+
+/// The floodlight masts' poles (b9's review): a mapped mast's pole stands where it is mapped; a
+/// made one's only at an apron's edge or a stand's head, clear of the bridges and the stands'
+/// lines; the floodlights of a deep apron's middle have none.
+#[test]
+fn poles_stand_clear_of_the_bridges_and_stands() {
+    for features in [pier(), bundle("KSFO"), bundle("ESSA")] {
+        let m = build(&features);
+        let local = Local::new(m.origin);
+        let masts = crate::apron_lights::masts(&features);
+        let mapped = masts.iter().filter(|k| k.mapped).count();
+        assert!(m.counts.masts >= mapped && m.counts.masts <= masts.len(), "{} poles, {} masts, {mapped} mapped", m.counts.masts, masts.len());
+        if masts.len() > 50 {
+            assert!(m.counts.masts < masts.len(), "a big airport's apron middles have no poles");
+        }
+        // the poles' feet: the steel prisms on the ground, 0.42 m round
+        let feet: Vec<DVec2> = m
+            .vertices
+            .iter()
+            .filter(|v| v.material[0] == STEEL && v.position[2] == 0.0)
+            .map(|v| DVec2::new(f64::from(v.position[0]), f64::from(v.position[1])))
+            .collect();
+        for k in masts.iter().filter(|k| !k.mapped && k.aim == [0.0, 0.0]) {
+            let at = local.to(k.at);
+            assert!(!feet.iter().any(|f| f.distance(at) < 1.0), "a pole in a deep apron's middle at {at}");
+        }
+        for k in masts.iter().filter(|k| !k.mapped) {
+            let at = local.to(k.at);
+            if !feet.iter().any(|f| f.distance(at) < 1.0) {
+                continue;
+            }
+            for line in stand_lines(&local, &features) {
+                assert!(crate::apron_lights::segment_distance(at, line[0], line[1]) >= POLE_CLEAR_M - 1e-6, "a pole at {at} on a stand's line");
+            }
+        }
+    }
+}
+
+/// The masks: inside a model's footprint the tile buildings are cut; round it (its grown edge, a
+/// tower's clearance) only a building anchored there is left out (b9's review: a tower's ring bit
+/// pieces out of its neighbours).
+#[test]
+fn a_tower_s_clearance_leaves_out_buildings_anchored_in_it_and_cuts_none() {
+    let ring: Vec<(f64, f64)> = (0..=12).map(|k| (8.0 * (f64::from(k) * std::f64::consts::FRAC_PI_6).cos(), 8.0 * (f64::from(k) * std::f64::consts::FRAC_PI_6).sin())).collect();
+    let m = build(&[feature(Kind::Tower, &ring, true)]);
+    let mask = &m.masks[0];
+    assert!(mask.cuts(at(0.0, 0.0)) && mask.covers(at(0.0, 0.0)));
+    assert!(mask.covers(at(15.0, 0.0)) && !mask.cuts(at(15.0, 0.0)), "the clearance: anchors only");
+    assert!(!mask.covers(at(30.0, 0.0)));
+    assert!(replaced(&m.masks, at(15.0, 0.0)) && !replaced(&m.masks, at(30.0, 0.0)));
+}
+
+/// The cars on the car parks' roofs are at most [`MAX_CARS`] in all, however many car parks.
+#[test]
+fn the_cars_on_all_the_roofs_are_counted_together() {
+    let f: Vec<AirportFeature> = (0..10).map(|k| rect(Kind::ParkingDeck, 250.0 * f64::from(k), 0.0, 250.0 * f64::from(k) + 200.0, 150.0)).collect();
+    let m = build(&f);
+    assert_eq!(m.counts.decks, 10);
+    // (two cuboids a car, 20 vertices each)
+    let cars = of_kind(&m, CAR).len() / 40;
+    assert!(cars <= MAX_CARS && cars > MAX_CARS / 2, "{cars}");
+    // their colours mostly white, black, grey and silver
+    let plain = of_kind(&m, CAR).iter().filter(|(_, v)| {
+        let [r, g, b, _] = v.tint;
+        r.abs_diff(g) < 12 && g.abs_diff(b) < 12
+    }).count();
+    assert!(plain as f64 > 0.8 * of_kind(&m, CAR).len() as f64);
+}
+
+/// What the models cast their shadows from: each building's outline to its height, with the foot
+/// shade; the bridges and poles without it.
+#[test]
+fn the_models_cast_shadows() {
+    let m = build(&pier());
+    let local = Local::new([18.0, 59.65]);
+    let terminal = m.casters.iter().find(|c| c.foot).expect("the terminal's");
+    assert_eq!(terminal.height_m, PIER_HEIGHT_M);
+    assert!(terminal.rings[0].iter().all(|&p| {
+        let q = local.to(p);
+        q.x.abs() < 0.01 || (q.x - 400.0).abs() < 0.01
+    } || {
+        let q = local.to(p);
+        q.y.abs() < 0.01 || (q.y - 40.0).abs() < 0.01
+    }));
+    assert!(m.casters.iter().filter(|c| !c.foot).count() >= 6, "the bridges' and poles'");
 }
 
 #[test]
@@ -253,9 +415,10 @@ fn san_francisco_and_arlanda_are_modelled() {
     let sfo = build(&bundle("KSFO"));
     let c = sfo.counts;
     eprintln!("KSFO {c:?} {} vertices {} triangles", sfo.vertices.len(), sfo.indices.len() / 3);
-    // (every terminal, hangar, car park and the tower mapped; the 133 mapped bridges, a few made)
+    // (every terminal, hangar, car park and the tower mapped; the 133 mapped bridges but the few
+    // that cross another (b9's review), a few made)
     assert_eq!((c.terminals, c.hangars, c.decks, c.towers), (10, 4, 10, 1), "{c:?}");
-    assert_eq!(c.bridges_mapped, 133);
+    assert!((120..=133).contains(&c.bridges_mapped), "{c:?}");
     assert!(c.bridges_made <= 20, "{c:?}");
     assert!(c.masts >= 70);
     let essa = build(&bundle("ESSA"));

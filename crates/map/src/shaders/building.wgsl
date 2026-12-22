@@ -48,9 +48,16 @@
 const MAX_RUNWAYS: u32 = 16u;
 // ...and the airport models' replace masks (`layers::airport_models`, `scene::airport_models::
 // ReplaceMask`): how many, and each one's north-west corner and size (world Mercator offsets from
-// the view centre: x east, y north, the size's y negative), its texels (binding 6, a layer each)
-// set where a tile building is left out because a model stands in for it
+// the view centre: x east, y north, the size's y negative), its texels (binding 6, a layer each):
+// `CUT` inside a model's footprint, `AROUND` round it. A tile building anchored on either (the
+// middle of its outline's box, `RealisticVertex`'s own buffer) is left out whole, every vertex
+// of it put out of view; one anchored elsewhere is cut only where it reaches into a footprint.
 const MAX_MASKS: u32 = 4u;
+const MASK_TEXELS: i32 = 1024;
+const ANCHORED: f32 = 0.25;
+const CUT: f32 = 0.75;
+// `tess::buildings::ANCHOR_SPAN`: what an anchor's 0 to 1 spans (tile units); 0, 0 is none
+const ANCHOR_SPAN: vec2<f32> = vec2<f32>(-0.5, 1.5);
 struct Airfields {
     runways: array<vec4<f32>, 16>,
     count: u32,
@@ -62,15 +69,36 @@ struct Airfields {
 @group(3) @binding(5) var<uniform> airfields: Airfields;
 @group(3) @binding(6) var replaced: texture_2d_array<f32>;
 
-// Whether the world Mercator offset `d` lies where an airport model stands in for the tile
-// buildings.
-fn replaced_at(d: vec2<f32>) -> bool {
+// Whether the world Mercator offset `d` lies inside an airport model's footprint (a fragment of
+// a tile building there is cut: hidden in the model anyway).
+fn cut_at(d: vec2<f32>) -> bool {
     let n = min(airfields.masks, MAX_MASKS);
     for (var i = 0u; i < n; i++) {
         let b = airfields.mask_boxes[i];
         let uv = (d - b.xy) / b.zw;
-        if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && textureSampleLevel(replaced, building_sampler, uv, i32(i), 0.0).r > 0.5) {
+        if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) && textureSampleLevel(replaced, building_sampler, uv, i32(i), 0.0).r > CUT) {
             return true;
+        }
+    }
+    return false;
+}
+
+// Whether a tile building anchored at `anchor` (as its vertex buffer holds it) is left out: on a
+// mask's texel set at all (read in the vertex stage, its nearest texel).
+fn anchored_out(anchor: vec2<f32>) -> bool {
+    if (all(anchor == vec2<f32>(0.0))) {
+        return false;
+    }
+    let d = local_offset(ANCHOR_SPAN.x + anchor * (ANCHOR_SPAN.y - ANCHOR_SPAN.x));
+    let n = min(airfields.masks, MAX_MASKS);
+    for (var i = 0u; i < n; i++) {
+        let b = airfields.mask_boxes[i];
+        let uv = (d - b.xy) / b.zw;
+        if (all(uv >= vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0))) {
+            let texel = clamp(vec2<i32>(floor(uv * f32(MASK_TEXELS))), vec2<i32>(0), vec2<i32>(MASK_TEXELS - 1));
+            if (textureLoad(replaced, texel, i32(i), 0).r > ANCHORED) {
+                return true;
+            }
         }
     }
     return false;
@@ -179,6 +207,8 @@ struct BuildingIn {
     // from a buffer of its own: the 3D terrain's height under the vertex, metres (Z3: deck's
     // offset mode, each vertex of an extruded layer raised by the ground under it)
     @location(5) ground: f32,
+    // and another: its building's anchor (`tess::buildings::Anchors`, over `ANCHOR_SPAN`)
+    @location(6) anchor: vec2<f32>,
 }
 
 struct BuildingOut {
@@ -215,6 +245,10 @@ fn building_out(v: BuildingIn, tangent: vec3<f32>, z: f32) -> BuildingOut {
     out.tile = vec3<f32>(v.position.xy, z);
     out.tint = v.tint;
     out.style = v.style;
+    if (anchored_out(v.anchor)) {
+        // (a building an airport model stands in for: out of view, every vertex of it)
+        out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+    }
     return out;
 }
 
@@ -373,7 +407,7 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
         let glow = textureSampleGrad(building_glow, building_sampler, at, index, gx, gy).r;
         lit += night_light(b, uv, du, dv, glow, facade > 3.5) * (NIGHT_WINDOW * rlight.night * smoothstep(0.0, 0.15, facing));
     }
-    if ((clipped && outside_tile(b.tile)) || lod_dissolved(b.clip.xy) || replaced_at(local_offset(b.tile.xy))) {
+    if ((clipped && outside_tile(b.tile)) || lod_dissolved(b.clip.xy) || cut_at(local_offset(b.tile.xy))) {
         discard;
     }
     return vec4<f32>(rl_display(rl_aerial(rl, lit)), 1.0);

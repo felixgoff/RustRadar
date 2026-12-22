@@ -96,9 +96,11 @@ impl Mesh {
             self.vertex(p.extend(z), n, [q.dot(axis), q.dot(axis.perp())], extent, m);
         }
         for t in earcut(&flat, &starts, 2).chunks_exact(3) {
-            // (earcut's triangles wind as the outer ring does: counter-clockwise for ours)
+            // (earcut's triangles wind as the outer ring does, counter-clockwise for ours; but not
+            // every one of a ring that touches itself: each is put the right way round)
             let [a, b, c] = [t[0], t[1], t[2]].map(|k| base + k as u32);
-            if up {
+            let ccw = (points[t[1]] - points[t[0]]).perp_dot(points[t[2]] - points[t[0]]) >= 0.0;
+            if up == ccw {
                 self.indices.extend_from_slice(&[a, b, c]);
             } else {
                 self.indices.extend_from_slice(&[a, c, b]);

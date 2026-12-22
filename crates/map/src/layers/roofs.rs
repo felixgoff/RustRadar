@@ -540,6 +540,9 @@ pub struct TileRoofs {
     /// `rr_info`: the building's code (`255 − alpha` of its look), 0, a roof face's kind (0 for a
     /// gable, [`ROOF_FACE`], [`ROOF_OWN_COLOUR`]), 1 for a gable.
     pub info: Vec<[u8; 4]>,
+    /// Each roof's first vertex and its building's anchor (`tess::Anchors`: the airport models
+    /// leave out a roof with its building).
+    pub anchors: tess::Anchors,
 }
 
 impl TileRoofs {
@@ -625,6 +628,7 @@ pub fn tile_roofs(tile: TileIndex, bytes: &[u8], adjust: &dyn Fn(usize, &mut Pro
                 }
                 let style = tess::building_style(tess::style_seed(tile, rings), tess::realistic_height(&p, &b), b.colour.as_deref(), tess::sgl_look(&b));
                 let code = 255 - style[3];
+                out.anchors.push(out.info.len() as u32, &rings[0]);
                 for (k, &wall) in parts.walls.iter().enumerate() {
                     out.positions.push([parts.positions[k * 3], parts.positions[k * 3 + 1], parts.positions[k * 3 + 2]]);
                     out.normals.push([parts.normals[k * 3], parts.normals[k * 3 + 1], parts.normals[k * 3 + 2]]);
@@ -677,7 +681,9 @@ pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel, overture: Option<&
     };
     // (only Streets GL's tiles say how their roofs are shaped; far tiles have none)
     if decoded.sgl && decoded.extruded {
-        decoded.roofs = roof_vertices(tile, bytes, &adjust, &cancelled).map_err(|Cancelled| "cancelled".to_owned())?;
+        let roofs = tile_roofs(tile, bytes, &adjust, &cancelled).map_err(|Cancelled| "cancelled".to_owned())?;
+        decoded.roofs = roofs.vertices(tile);
+        decoded.roof_anchors = roofs.anchors;
     }
     Ok((!decoded.is_empty()).then_some(decoded))
 }
@@ -754,7 +760,9 @@ impl Roofs {
     }
 
     /// Draws `mesh` in the tile frame `slot`, with `shader`'s light and textures (prepared this
-    /// frame by the buildings), standing on the ground `standing` says is under its vertices (Z3).
+    /// frame by the buildings), standing on the ground `standing` says is under its vertices (Z3),
+    /// each with its building's anchor in `anchors`.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -763,10 +771,12 @@ impl Roofs {
         slot: FrameSlot,
         mesh: &fill::Mesh<RealisticVertex>,
         standing: &crate::layers::terrain::ground::Standing,
+        anchors: &wgpu::Buffer,
     ) {
         shader.begin(pass, &self.pipeline);
         cx.bind_frame(pass, slot);
         standing.bind(pass, 1);
+        pass.set_vertex_buffer(2, anchors.slice(..));
         mesh.draw(pass);
     }
 }

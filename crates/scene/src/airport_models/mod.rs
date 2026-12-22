@@ -24,19 +24,26 @@
 //!   leaning glass with its roof and an antenna, a flashing red obstruction light on top and
 //!   steady ones at the roof's edge; the shaft floodlit at night. Height: `height`, else by its
 //!   footprint (within [`TOWER_HEIGHT_M`]).
-//! - **Floodlight masts** (`apron_lights::masts`: mapped and generated, as the apron floodlights
-//!   place them): a tapering pole and a lamp frame facing the way the lamps aim.
-//! - **Jet bridges** ([`bridges`]): mapped ones from their line (the end nearer a terminal is the
-//!   rotunda's), else made at each contact stand (a stand whose stop point is within
+//! - **Floodlight masts** (`apron_lights::masts`): a tapering pole and a lamp frame facing the way
+//!   the lamps aim, under each mapped mast and each generated one at the pavement's edge or a
+//!   stand's head clear of the bridges and the stands' lines ([`POLE_CLEAR_M`],
+//!   [`POLE_BEHIND_M`]); the lamps of an apron's middle are lights only (a pole there would stand
+//!   on a taxilane).
+//! - **Jet bridges** ([`bridges`]): mapped ones from their line (a fixed link from the terminal,
+//!   the rotunda at its last sharp bend, a straight tunnel to the cab), else made at each contact
+//!   stand (a stand whose stop point is within
 //!   [`bridges::CONTACT_M`] of a terminal, nose in): a rotunda on its column, a telescoping tunnel
 //!   in three sections on a drive bogie sloping down to a cab with its dark bellows at the
 //!   aircraft's forward left door.
 //!
 //! **Standing in for the tile buildings**: the map's tiles hold the same buildings (OpenStreetMap
-//! as Streets GL and OpenFreeMap serve it), so the buildings the models stand in for are left out
-//! where they stand: [`ReplaceMask`] is a raster of their footprints, grown by [`MASK_GROW_M`] so a
-//! tile building's walls on the same outline fall in it, which the buildings' shader samples and
-//! discards in.
+//! as Streets GL and OpenFreeMap serve it), so the buildings the models stand in for are left out:
+//! [`ReplaceMask`] is a raster of the models' footprints ([`CUT`]), with round them ([`AROUND`])
+//! their outlines grown by [`MASK_GROW_M`] and a tower's clearance ([`TOWER_CLEAR_M`]). A tile
+//! building whose anchor (the middle of its outline's box) lies on either is left out whole, its
+//! walls, roofs, foot shade and shadow (the buildings' shader and their shadows read the mask
+//! there); one anchored elsewhere is only cut where it reaches into a footprint. The models cast
+//! their own shadows ([`Caster`]).
 
 pub mod bridges;
 mod buildings;
@@ -47,6 +54,7 @@ use glam::DVec2;
 use rustradar_core::model::{AirportFeature, AirportFeatureKind as Kind};
 
 use crate::apron_lights::{self, Local, Ring, area_of, origin};
+pub use buildings::{BAY_EDGE_M, DECK_LAMP_SPACING_M, MAX_CARS};
 pub use buildings::{oriented_box, principal_axis};
 use mesh::Mesh;
 
@@ -101,6 +109,9 @@ pub const CAR: u8 = 15;
 pub const FLOODLIT: u8 = 1;
 /// ...a car's cabin (its windows).
 pub const CABIN: u8 = 2;
+/// ...a car on a car park's roof, lit by its lamps at night (its `extent` is its place in the
+/// roof deck's own frame, where the lamps stand on their grid).
+pub const DECK_LIT: u8 = 4;
 
 /// A face's material: its kind, a seed of its own (0 to 255) and its flags, and a tint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,9 +153,12 @@ pub struct ModelLight {
     pub always: bool,
 }
 
-/// A raster of the footprints the models stand in for over a square: each texel 255 where a
-/// tile building is left out, 0 elsewhere; rows from the north, texels from the west, linear in
-/// Web Mercator between its corners.
+/// A raster of the footprints the models stand in for over a square: each texel [`CUT`] inside a
+/// model's footprint, [`AROUND`] round it (within [`MASK_GROW_M`] of its outline, and a tower's
+/// clearance), 0 elsewhere; rows from the north, texels from the west, linear in Web Mercator
+/// between its corners. A tile building whose anchor (the middle of its outline's box) lies on
+/// either is left out whole, its walls, roofs, foot shade and shadow; one whose anchor lies off
+/// them is cut only where it reaches into a footprint ([`CUT`]: hidden in the model anyway).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplaceMask {
     /// `[lon, lat]` of its north-west and south-east corners.
@@ -155,17 +169,46 @@ pub struct ReplaceMask {
 }
 
 impl ReplaceMask {
-    /// Whether the texel under `[lon, lat]` is left out (outside the square: no).
-    pub fn covers(&self, [lon, lat]: [f64; 2]) -> bool {
+    /// The texel under `[lon, lat]` (outside the square: 0).
+    pub fn texel(&self, [lon, lat]: [f64; 2]) -> u8 {
         let [w, n] = self.north_west;
         let [e, s] = self.south_east;
         let (u, v) = ((lon - w) / (e - w), (n - lat) / (n - s));
         if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
-            return false;
+            return 0;
         }
         let side = MASK_TEXELS as f64;
-        self.texels[(v * side) as usize * MASK_TEXELS as usize + (u * side) as usize] > 127
+        self.texels[(v * side) as usize * MASK_TEXELS as usize + (u * side) as usize]
     }
+
+    /// Whether a tile building anchored at `[lon, lat]` is left out (outside the square: no).
+    pub fn covers(&self, at: [f64; 2]) -> bool {
+        self.texel(at) >= AROUND / 2
+    }
+
+    /// Whether the tile buildings' fragments at `[lon, lat]` are cut (inside a model's footprint).
+    pub fn cuts(&self, at: [f64; 2]) -> bool {
+        self.texel(at) > ((u16::from(AROUND) + 255) / 2) as u8
+    }
+}
+
+/// [`ReplaceMask`]'s texels: inside a model's footprint, and round it.
+pub const CUT: u8 = 255;
+pub const AROUND: u8 = 128;
+
+/// Whether a tile building anchored at `[lon, lat]` is left out by any of `masks`.
+pub fn replaced(masks: &[ReplaceMask], at: [f64; 2]) -> bool {
+    masks.iter().any(|m| m.covers(at))
+}
+
+/// What a model casts its shadow from (the buildings' shadows' footprints): its outline and holes
+/// (`[lon, lat]`, the outline first) swept up to `height_m`; with the foot shade along its walls
+/// where `foot` (a building standing on the ground, not a pole or a bridge on its legs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Caster {
+    pub rings: Vec<Vec<[f64; 2]>>,
+    pub height_m: f64,
+    pub foot: bool,
 }
 
 /// The airports' models.
@@ -178,6 +221,8 @@ pub struct AirportModels {
     pub lights: Vec<ModelLight>,
     /// At most [`MAX_MASKS`].
     pub masks: Vec<ReplaceMask>,
+    /// Their shadows' footprints.
+    pub casters: Vec<Caster>,
     /// How many of each were made (logs, tests): terminals, hangars, car parks, towers, masts,
     /// jet bridges mapped and made.
     pub counts: Counts,
@@ -315,13 +360,18 @@ pub fn build(features: &[AirportFeature]) -> AirportModels {
     let mut mesh = Mesh::default();
     let mut lights: Vec<ModelLight> = Vec::new();
     let mut counts = Counts::default();
-    // footprints the models stand in for (for the mask)
-    let mut replaced: Vec<Ring> = Vec::new();
+    // footprints the models stand in for (for the mask: inside, or only round), and what casts
+    let mut replaced: Vec<(Ring, u8)> = Vec::new();
+    let mut casters: Vec<Caster> = Vec::new();
+    let mut cast = |rings: Vec<&[DVec2]>, height_m: f64, foot: bool| {
+        casters.push(Caster { rings: rings.iter().map(|r| r.iter().map(|&p| local.from(p)).collect()).collect(), height_m, foot });
+    };
     let areas = |k: Kind| {
         features.iter().filter(move |f| f.kind == k && f.area).filter_map(|f| Some((f, wound(area_of(&local, f)?)))).filter(|(_, r)| (1.0..MAX_BUILDING_M2).contains(&area(r)))
     };
     let aprons: Vec<Ring> = features.iter().filter(|f| f.kind == Kind::Apron && f.area).filter_map(|f| area_of(&local, f)).collect();
     let stands: Vec<DVec2> = features.iter().filter(|f| f.kind == Kind::Stand).filter_map(|f| f.points.last().map(|&p| local.to(p))).collect();
+    let rings_of = |ring: &Ring| -> Vec<Vec<DVec2>> { std::iter::once(ring.points.clone()).chain(ring.holes.iter().cloned()).collect() };
 
     let terminals: Vec<Ring> = areas(Kind::Terminal).map(|(_, r)| r).collect();
     for (f, ring) in areas(Kind::Terminal) {
@@ -329,29 +379,40 @@ pub fn build(features: &[AirportFeature]) -> AirportModels {
         let (h, storey) = terminal_height(f.height_m, f.levels, a, perimeter(&ring.points));
         buildings::terminal(&mut mesh, &ring, h, storey, seed_of(f));
         counts.terminals += 1;
-        replaced.push(ring);
+        let rings = rings_of(&ring);
+        cast(rings.iter().map(Vec::as_slice).collect(), h, true);
+        replaced.push((ring, CUT));
     }
     for (f, ring) in areas(Kind::Hangar) {
         let h = hangar_height(f.height_m, area(&ring));
         buildings::hangar(&mut mesh, &ring, h, &aprons, &stands, seed_of(f));
         counts.hangars += 1;
-        replaced.push(ring);
+        let rings = rings_of(&ring);
+        cast(rings.iter().map(Vec::as_slice).collect(), h, true);
+        replaced.push((ring, CUT));
     }
+    let mut cars = MAX_CARS;
     for (f, ring) in areas(Kind::ParkingDeck) {
         let levels = deck_levels(f.height_m, f.levels);
-        buildings::deck(&mut mesh, &mut lights, &local, &ring, levels, seed_of(f));
+        buildings::deck(&mut mesh, &mut lights, &local, &ring, levels, seed_of(f), &mut cars);
         counts.decks += 1;
-        replaced.push(ring);
+        let rings = rings_of(&ring);
+        cast(rings.iter().map(Vec::as_slice).collect(), levels * DECK_STOREY_M + PARAPET_M, true);
+        replaced.push((ring, CUT));
     }
     // towers: mapped areas, then points not by one
     let tower_areas: Vec<(&AirportFeature, Ring)> = areas(Kind::Tower).collect();
+    let mut tower = |mesh: &mut Mesh, lights: &mut Vec<ModelLight>, at: DVec2, r: f64, h: f64, seed: u64| {
+        let shaft = buildings::tower(mesh, lights, &local, at, r, h, seed);
+        cast(vec![disc(at, shaft).points.as_slice()], h, true);
+    };
     for (f, ring) in &tower_areas {
         let centre = ring.points.iter().copied().sum::<DVec2>() / ring.points.len() as f64;
         let r = (area(ring) / std::f64::consts::PI).sqrt();
-        buildings::tower(&mut mesh, &mut lights, &local, centre, r, tower_height(f.height_m, Some(r)), seed_of(f));
+        tower(&mut mesh, &mut lights, centre, r, tower_height(f.height_m, Some(r)), seed_of(f));
         counts.towers += 1;
-        replaced.push(ring.clone());
-        replaced.push(disc(centre, r + TOWER_CLEAR_M));
+        replaced.push((ring.clone(), CUT));
+        replaced.push((disc(centre, r + TOWER_CLEAR_M), AROUND));
     }
     for f in features.iter().filter(|f| f.kind == Kind::Tower && !f.area) {
         let Some(&p) = f.points.first() else { continue };
@@ -361,21 +422,63 @@ pub fn build(features: &[AirportFeature]) -> AirportModels {
         }
         // a point tower is a slim one (half the radius a mapped area would usually give)
         let r = 4.5;
-        buildings::tower(&mut mesh, &mut lights, &local, at, r, tower_height(f.height_m, None), seed_of(f));
+        tower(&mut mesh, &mut lights, at, r, tower_height(f.height_m, None), seed_of(f));
         counts.towers += 1;
-        replaced.push(disc(at, TOWER_POINT_RADIUS_M));
-    }
-    // floodlight masts' poles
-    for m in apron_lights::masts(features) {
-        buildings::mast(&mut mesh, local.to(m.at), m.height_m, DVec2::from_array(m.aim));
-        counts.masts += 1;
+        replaced.push((disc(at, r), CUT));
+        replaced.push((disc(at, TOWER_POINT_RADIUS_M), AROUND));
     }
     // jet bridges
     let made = bridges::build(&mut mesh, &local, features, &terminals);
     counts.bridges_mapped = made.mapped;
     counts.bridges_made = made.made;
+    for b in &made.tunnels {
+        cast(vec![b.as_slice()], bridges::ROOT_Z_M + bridges::TUNNEL_M[1], false);
+    }
+    // floodlight masts' poles: those mapped, and those made at the pavement's edge (behind them,
+    // against the way their lamps face, no apron, or a building near) and at the stand heads,
+    // clear of the bridges and the stands' lines (the lamps of a deep apron's middle, or of an
+    // edge between two aprons mapped apart, have no pole: one there would stand on a taxilane)
+    let lines: Vec<[DVec2; 2]> = made.paths.iter().chain(&stand_lines(&local, features)).copied().collect();
+    let hangars: Vec<Ring> = areas(Kind::Hangar).map(|(_, r)| r).collect();
+    for m in apron_lights::masts(features) {
+        let at = local.to(m.at);
+        let clear = lines.iter().all(|&[a, b]| apron_lights::segment_distance(at, a, b) >= POLE_CLEAR_M);
+        let behind = at - DVec2::from_array(m.aim) * POLE_BEHIND_M;
+        let edge = !aprons.iter().any(|a| a.contains(behind)) || terminals.iter().chain(&hangars).any(|t| t.near(at, POLE_BEHIND_M));
+        if !m.mapped && (m.aim == [0.0, 0.0] || !clear || !edge) {
+            continue;
+        }
+        buildings::mast(&mut mesh, at, m.height_m, DVec2::from_array(m.aim));
+        counts.masts += 1;
+        let foot = disc(at, 0.3);
+        cast(vec![foot.points.as_slice()], m.height_m, false);
+    }
 
-    AirportModels { origin, vertices: mesh.vertices, indices: mesh.indices, lights, masks: masks(&local, &replaced), counts }
+    AirportModels { origin, vertices: mesh.vertices, indices: mesh.indices, lights, masks: masks(&local, &replaced), casters, counts }
+}
+
+/// A made mast's pole stands at least this far from a jet bridge and a stand's line (its lead-in,
+/// and on past the stop point to the building), metres.
+pub const POLE_CLEAR_M: f64 = 6.0;
+/// A made mast's pole stands at the pavement's edge: this far behind it (against the way its
+/// lamps face) is off every apron, or a building is this near, metres.
+pub const POLE_BEHIND_M: f64 = 25.0;
+/// A stand's line is taken on past its stop point this far (the nose, the bridge's cab).
+pub const STAND_ON_M: f64 = 30.0;
+
+/// The stands' lines (local metres): each from its lead-in on past its stop point.
+fn stand_lines(local: &Local, features: &[AirportFeature]) -> Vec<[DVec2; 2]> {
+    let buildings: Vec<DVec2> =
+        features.iter().filter(|f| matches!(f.kind, Kind::Terminal | Kind::Hangar | Kind::JetBridge | Kind::Gate)).flat_map(|f| f.points.iter().map(|&p| local.to(p))).collect();
+    let mut out = Vec::new();
+    for f in features.iter().filter(|f| f.kind == Kind::Stand) {
+        let pts: Vec<DVec2> = f.points.iter().map(|&p| local.to(p)).collect();
+        let Some(stand) = apron_lights::stand_of(&pts, &buildings) else { continue };
+        let ahead = stand.stop + stand.nose * STAND_ON_M;
+        let back = if pts.len() >= 2 && pts[0].distance(pts[pts.len() - 1]) >= 1.0 { pts.iter().copied().max_by(|a, b| a.distance(stand.stop).total_cmp(&b.distance(stand.stop))).unwrap_or(stand.stop) } else { stand.stop - stand.nose * STAND_ON_M };
+        out.push([back, ahead]);
+    }
+    out
 }
 
 /// A 16-gon of radius `r` round `at` (local metres).
@@ -383,11 +486,12 @@ fn disc(at: DVec2, r: f64) -> Ring {
     Ring::new((0..16).map(|k| at + DVec2::from_angle(std::f64::consts::TAU * f64::from(k) / 16.0) * r).collect(), Vec::new())
 }
 
-/// The replace masks of `footprints` (local metres): grouped by place (each group's box more than
-/// [`MASK_GAP_M`] from the others'), at most [`MAX_MASKS`] (the nearest merged).
-pub(crate) fn masks(local: &Local, footprints: &[Ring]) -> Vec<ReplaceMask> {
+/// The replace masks of `footprints` (local metres, each with what its inside is set to:
+/// [`CUT`] or [`AROUND`]): grouped by place (each group's box more than [`MASK_GAP_M`] from the
+/// others'), at most [`MAX_MASKS`] (the nearest merged).
+pub(crate) fn masks(local: &Local, footprints: &[(Ring, u8)]) -> Vec<ReplaceMask> {
     // groups of boxes
-    let mut groups: Vec<(DVec2, DVec2, Vec<usize>)> = footprints.iter().enumerate().map(|(i, r)| (r.min, r.max, vec![i])).collect();
+    let mut groups: Vec<(DVec2, DVec2, Vec<usize>)> = footprints.iter().enumerate().map(|(i, (r, _))| (r.min, r.max, vec![i])).collect();
     let gap = |a: &(DVec2, DVec2, Vec<usize>), b: &(DVec2, DVec2, Vec<usize>)| {
         let d = (a.0 - b.1).max(b.0 - a.1).max(DVec2::ZERO);
         d.length()
@@ -410,11 +514,11 @@ pub(crate) fn masks(local: &Local, footprints: &[Ring]) -> Vec<ReplaceMask> {
         a.2.extend(b.2);
     }
     groups.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)));
-    groups.iter().map(|(min, max, members)| mask(local, *min, *max, &members.iter().map(|&i| &footprints[i]).collect::<Vec<_>>())).collect()
+    groups.iter().map(|(min, max, members)| mask(local, *min, *max, &members.iter().map(|&i| (&footprints[i].0, footprints[i].1)).collect::<Vec<_>>())).collect()
 }
 
-/// One mask over the box `min`..`max` (local metres) of `rings`.
-fn mask(local: &Local, min: DVec2, max: DVec2, rings: &[&Ring]) -> ReplaceMask {
+/// One mask over the box `min`..`max` (local metres) of `rings`, each inside set to its value.
+fn mask(local: &Local, min: DVec2, max: DVec2, rings: &[(&Ring, u8)]) -> ReplaceMask {
     let n = MASK_TEXELS as usize;
     let span = (max - min).max_element() + 2.0 * (MASK_GROW_M + 4.0);
     let texel = (span / n as f64).max(MASK_TEXEL_M);
@@ -424,7 +528,7 @@ fn mask(local: &Local, min: DVec2, max: DVec2, rings: &[&Ring]) -> ReplaceMask {
     let west_south = centre - DVec2::splat(0.5 * side);
     let mut texels = vec![0u8; n * n];
     let at = |i: usize, j: usize| west_south + DVec2::new((i as f64 + 0.5) * texel, side - (j as f64 + 0.5) * texel);
-    for ring in rings {
+    for &(ring, value) in rings {
         // inside (even-odd, its holes out), row by row
         let edges: Vec<(DVec2, DVec2)> = ring.edges().collect();
         let j0 = (((west_south.y + side - ring.max.y) / texel).floor().max(0.0)) as usize;
@@ -442,12 +546,12 @@ fn mask(local: &Local, min: DVec2, max: DVec2, rings: &[&Ring]) -> ReplaceMask {
             for pair in xs.chunks_exact(2) {
                 let i0 = ((pair[0] - west_south.x) / texel - 0.5).ceil().max(0.0) as usize;
                 let i1 = (((pair[1] - west_south.x) / texel - 0.5).floor() + 1.0).clamp(0.0, n as f64) as usize;
-                for i in i0..i1.min(n) {
-                    texels[j * n + i] = 255;
+                for t in &mut texels[j * n + i0.min(n)..j * n + i1.min(n).max(i0.min(n))] {
+                    *t = (*t).max(value);
                 }
             }
         }
-        // and within `grow` of its edges
+        // and round it within `grow` of its edges (a tile building's wall on the same outline)
         for &(a, b) in &edges {
             let (lo, hi) = (a.min(b) - DVec2::splat(grow), a.max(b) + DVec2::splat(grow));
             let i0 = ((lo.x - west_south.x) / texel).floor().max(0.0) as usize;
@@ -457,7 +561,8 @@ fn mask(local: &Local, min: DVec2, max: DVec2, rings: &[&Ring]) -> ReplaceMask {
             for j in j0..j1 {
                 for i in i0..i1 {
                     if apron_lights::segment_distance(at(i, j), a, b) <= grow {
-                        texels[j * n + i] = 255;
+                        let t = &mut texels[j * n + i];
+                        *t = (*t).max(AROUND);
                     }
                 }
             }

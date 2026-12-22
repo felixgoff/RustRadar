@@ -58,6 +58,7 @@ use rustradar_core::motion::aircraft::{Phase, Pose};
 use rustradar_core::num::{clamp_u8, clamp01, js_round};
 
 use crate::aircraft_assets::{AircraftModel, AircraftModels};
+use crate::aircraft_lights;
 use crate::aircraft_models::{self, ModelKind, model_for, model_size, size_of};
 use crate::camera::{FLAT_ABOVE_ZOOM, GlobeViewport, ViewState, Viewport};
 use crate::pick::{DepthTest, OrientedBox, PickList};
@@ -439,6 +440,10 @@ pub struct Group {
     /// The airframe's bounds in model metres, `[min, max]` (of the level of detail drawn, or the
     /// built-in model): what a pick tests ([`AircraftScene::picks`]).
     pub bounds: [[f64; 3]; 2],
+    /// Where its airframe's lights are (of the model's finest level of detail, or the built-in model:
+    /// [`aircraft_lights::spots`], worked out once per airframe); `None` for one that carries none
+    /// ([`aircraft_lights::Airframe::Dark`]).
+    pub lights: Option<aircraft_lights::Spots>,
 }
 
 impl Group {
@@ -568,6 +573,9 @@ struct Filling<'m> {
     group: Group,
 }
 
+/// A mesh's vertices and, when indexed, its triangles' indices.
+type TriangleMesh<'a> = (&'a [f32], Option<&'a [u16]>);
+
 /// Which airframe a group draws (the cache key of its bounds).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Airframe {
@@ -582,6 +590,8 @@ enum Airframe {
 pub struct AircraftBuilder {
     lowest: HashMap<StandsOn, f64>,
     bounds: HashMap<Airframe, [[f64; 3]; 2]>,
+    /// The airframes' lights ([`Group::lights`]).
+    lights: HashMap<Airframe, Option<aircraft_lights::Spots>>,
     /// Each flight's reported `[lon, lat]` as JavaScript reads it (`f32_as_js`), by flight id with
     /// the report's bits, kept from the last refresh while the report is the same (P1: the
     /// shortest-decimal round trip formats and parses text, for every flight every frame).
@@ -623,6 +633,24 @@ impl AircraftBuilder {
             None => (Airframe::BuiltIn(kind), Some(aircraft_models::model(kind).combined.positions.as_slice())),
         };
         *self.bounds.entry(key).or_insert_with(|| positions.map_or([[0.0; 3]; 2], bounds_of))
+    }
+
+    /// Where the lights of the airframe a group draws are, for a group of `kind`: from its finest
+    /// level of detail (the same model metres at every level), or the built-in model.
+    fn lights(&mut self, models: Option<&AircraftModels>, real: Option<&AircraftModel>, kind: ModelKind) -> Option<aircraft_lights::Spots> {
+        let rig = aircraft_lights::Airframe::of(kind);
+        if rig == aircraft_lights::Airframe::Dark {
+            return None;
+        }
+        let at = models.map_or(0, |m| m as *const AircraftModels as usize);
+        let (key, mesh): (Airframe, Option<TriangleMesh<'_>>) = match real {
+            Some(real) => {
+                let lod = real.lods.len().saturating_sub(1);
+                (Airframe::Lod(at, real.name.clone(), lod), real.lods.get(lod).map(|l| (l.mesh.positions.as_slice(), Some(l.mesh.indices.as_slice()))))
+            }
+            None => (Airframe::BuiltIn(kind), Some((aircraft_models::model(kind).combined.positions.as_slice(), None))),
+        };
+        *self.lights.entry(key).or_insert_with(|| mesh.and_then(|(p, i)| aircraft_lights::spots(p, i, rig)))
     }
 
     /// The aircraft of one scene refresh (G:2520-2636 and the CPU parts of G:2870-3025).
@@ -732,6 +760,7 @@ impl AircraftBuilder {
                         gear: Vec::new(),
                         // set below, once per group
                         bounds: [[0.0; 3]; 2],
+                        lights: None,
                     },
                 });
                 let group = &mut filling.group;
@@ -768,6 +797,7 @@ impl AircraftBuilder {
         // the origin at the size it is drawn, so one on the ground stands on them.
         for filling in groups.values_mut() {
             filling.group.bounds = self.airframe(models, filling.real, filling.group.kind, frame.detail);
+            filling.group.lights = self.lights(models, filling.real, filling.group.kind);
             let wheels = self.wheels(models, filling.real, filling.group.kind, frame.detail);
             let flat = frame.flatten();
             for instance in &mut filling.group.instances {

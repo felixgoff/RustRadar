@@ -388,8 +388,8 @@ pub trait Layer {
 
 /// Every layer, in draw order (the table above).
 pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
-    // (the airfield's lights and the street lamps are drawn with one glow pipeline, the vehicles'
-    // lamps with its params)
+    // (the airfield's lights, the street lamps and the aircraft's lights are drawn with one glow
+    // pipeline, the vehicles' lamps with its params)
     let glow = crate::pipelines::glow::Glow::new(init, "glows");
     vec![
         Box::new(sky::Sky::new(init)),
@@ -413,7 +413,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(trees::Trees::new(init)),
         Box::new(traffic::Traffic::with_glow(init, &glow)),
         Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
-        Box::new(street_lights::StreetLights::with_glow(init, glow)),
+        Box::new(street_lights::StreetLights::with_glow(init, glow.clone())),
 
         Box::new(ships::Ships::new(init)),
         Box::new(blocks::Blocks::new(init)),
@@ -421,7 +421,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(labels::Labels::new(init)),
         Box::new(route::Route::new(init)),
         Box::new(markers::Markers::new(init)),
-        Box::new(aircraft::Aircraft::new(init)),
+        Box::new(aircraft::Aircraft::with_glow(init, glow)),
         Box::new(markers::SelectionRing::new(init)),
     ]
 }

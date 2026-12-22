@@ -100,6 +100,7 @@ pub const CLIP_MARK: DrawState = DrawState {
         depth_fail_op: wgpu::StencilOperation::Keep,
         pass_op: wgpu::StencilOperation::IncrementClamp,
     }),
+    stencil_masks: DrawState::DEFAULT.stencil_masks,
 };
 
 /// The flat map's clip, step 2: `SURFACE_NO_CULL`, drawn only inside the tile's square (stencil

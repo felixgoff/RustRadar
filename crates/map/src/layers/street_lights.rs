@@ -393,6 +393,15 @@ impl Layer for StreetLights {
         if cx.pass != super::Pass::Map {
             return;
         }
+        // their reflections on the water at night, then the lamps
+        if self.lights.reflects() {
+            self.lights.bind_reflect(pass, &self.glow);
+            for &(slot, tile) in &self.drawn {
+                let Some(t) = self.tiles.get(tile) else { continue };
+                let Some(glows) = &t.glows else { continue };
+                Sprites::draw_bound(pass, cx, slot, glows, t.lamps.len() as u32);
+            }
+        }
         self.lights.bind(pass, &self.glow);
         for &(slot, tile) in &self.drawn {
             let Some(t) = self.tiles.get(tile) else { continue };

@@ -1078,7 +1078,7 @@ mod tests {
         assert_eq!((d.radius_units, d.line_width_units), (Units::Meters, Units::Meters));
         assert!(d.filled && !d.stroked && !d.billboard && d.antialiasing);
         assert_eq!((d.radius_scale, d.radius_min_pixels, d.radius_max_pixels), (1.0, 0.0, MAX_SAFE_INTEGER));
-        assert_eq!(MARKER, DrawState { cull: None, depth_write: true, depth_compare: wgpu::CompareFunction::Always, stencil: None });
+        assert_eq!(MARKER, DrawState { cull: None, depth_write: true, depth_compare: wgpu::CompareFunction::Always, stencil: None, stencil_masks: DrawState::DEFAULT.stencil_masks });
         let u = CircleStyle::PIXELS.uniform();
         assert_eq!((u.radius_units, u.line_width_units, u.filled, u.stroked, u.antialiasing, u.billboard), (2, 2, 1.0, 0.0, 1, 0));
     }

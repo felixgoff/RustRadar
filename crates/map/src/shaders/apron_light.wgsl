@@ -20,7 +20,8 @@ struct Params {
     haze_start: f32,
     haze_density: f32,
     haze_aerial: f32,
-    pad0: f32,
+    // (the glows' reflections on the water: unused here)
+    reflect: f32,
     pad1: f32,
     pad2: f32,
 }

@@ -37,7 +37,7 @@ use crate::frame::{Frame, FrameSlot, ViewFrame};
 use crate::layers::{DrawCx, Init};
 use crate::look::Look;
 use crate::shaders;
-use crate::state::DrawState;
+use crate::state::{DrawState, WATER_STENCIL};
 
 /// `shaders/glow.wgsl`.
 pub const SHADER: &str = include_str!("../shaders/glow.wgsl");
@@ -97,6 +97,44 @@ pub const DETAIL_PX: [f64; 2] = [1.5, 4.0];
 pub const CARPET_PX: f64 = 5.0;
 /// The least sine of the angle a carpet is seen at that crowds it ([`twin::carpet`]).
 pub const CARPET_GRAZING: f64 = 0.08;
+
+/// Reflections on the water (`glow.wgsl`'s `vs_reflect`, [`twin::mirror`]): a light is seen
+/// mirrored over this many radians either side of its mirror point (the ripples' glitter path)...
+pub const REFLECT_ANGLE: f64 = 0.045;
+/// ...or down to `1 − REFLECT_SPREAD` of that by a hash of the light (a row's columns are not a
+/// comb)...
+pub const REFLECT_SPREAD: f64 = 0.4;
+/// ...brightest at it, falling off as a Gaussian of this share of that reach...
+pub const REFLECT_SIGMA: f64 = 0.45;
+/// ...this share of its glow's radius wide either side...
+pub const REFLECT_WIDTH: f64 = 0.6;
+/// ...lying on the water, its corners pulled towards the camera by this share of the distance (and
+/// a metre) so the water under it does not hide it...
+pub const REFLECT_PULL: f64 = 0.002;
+/// ...as bright as the water reflects at the angle it is seen at (Schlick's, at least this: rough
+/// water glints from above too), times this...
+pub const REFLECT_FLOOR: f64 = 0.1;
+pub const REFLECT_GAIN: f64 = 1.2;
+/// ...broken into ripples this many CSS pixels tall, each shifted sideways by up to this many half
+/// widths...
+pub const REFLECT_BAND_PX: f64 = 2.5;
+pub const REFLECT_JITTER: f64 = 1.0;
+/// ...and not drawn under this much light in a channel.
+pub const REFLECT_MIN: f64 = 0.01;
+
+/// The reflections' draw state: seen through the depth (bridges, ships and walls in front hide
+/// them) where the ground marked water in the stencil ([`WATER_STENCIL`], read alone), writing
+/// neither.
+pub const REFLECT_STATE: DrawState = DrawState {
+    stencil: Some(wgpu::StencilFaceState {
+        compare: wgpu::CompareFunction::Equal,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Keep,
+        pass_op: wgpu::StencilOperation::Keep,
+    }),
+    stencil_masks: [WATER_STENCIL, 0],
+    ..DrawState::SURFACE_NO_CULL
+};
 
 /// How a light's colour depends on where it is seen from ([`Instance::beam`]).
 pub const BEAM_ALL_ROUND: f32 = 0.0;
@@ -316,7 +354,10 @@ pub struct Params {
     pub haze_start: f32,
     pub haze_density: f32,
     pub haze_aerial: f32,
-    pub pad: [f32; 3],
+    /// How much the lights are mirrored on the water ([`GlowStyle::lit`]: 0 by day, when no
+    /// reflection is drawn).
+    pub reflect: f32,
+    pub pad: [f32; 2],
 }
 
 impl Params {
@@ -328,7 +369,8 @@ impl Params {
             haze_start: look.haze_start as f32,
             haze_density: look.haze_density as f32,
             haze_aerial: look.haze_aerial as f32,
-            pad: [0.0; 3],
+            reflect: GlowStyle::lit(look) as f32,
+            pad: [0.0; 2],
         }
     }
 }
@@ -342,6 +384,8 @@ pub fn seconds(now_ms: f64) -> f64 {
 #[derive(Clone)]
 pub struct Glow {
     pipeline: wgpu::RenderPipeline,
+    /// The lights' reflections on the water (`vs_reflect`, `fs_reflect`; [`REFLECT_STATE`]).
+    reflect: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
 }
 
@@ -364,7 +408,21 @@ impl Glow {
             },
             color_target(init.color_format),
         );
-        Glow { pipeline, layout }
+        let reflect = build_blended(
+            init,
+            &Desc {
+                label,
+                module: &module,
+                vertex_entry: "vs_reflect",
+                fragment_entry: "fs_reflect",
+                buffers: &[Some(Instance::LAYOUT)],
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                state: REFLECT_STATE,
+                groups: &[&layout],
+            },
+            color_target(init.color_format),
+        );
+        Glow { pipeline, reflect, layout }
     }
 
     /// The [`Params`]' bind group layout (group 2), for another pipeline drawn with a set's params
@@ -394,6 +452,8 @@ pub struct Sprites {
     params: wgpu::Buffer,
     group: wgpu::BindGroup,
     gain: f32,
+    /// [`Params::reflect`]: whether the reflections are drawn.
+    reflect: f32,
     label: String,
 }
 
@@ -412,6 +472,7 @@ impl Sprites {
             params,
             group,
             gain: 0.0,
+            reflect: 0.0,
             label: label.to_string(),
         }
     }
@@ -448,6 +509,7 @@ impl Sprites {
     /// This frame's [`Params`] (each frame: the clock moves).
     pub fn set_params(&mut self, queue: &wgpu::Queue, params: &Params) {
         self.gain = params.gain;
+        self.reflect = params.reflect;
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(params));
     }
 
@@ -472,6 +534,10 @@ impl Sprites {
         if count == 0 || self.gain <= 0.0 {
             return;
         }
+        if self.reflects() {
+            self.bind_reflect(pass, glow);
+            Self::draw_bound(pass, cx, slot, buffer, count);
+        }
         self.bind(pass, glow);
         Self::draw_bound(pass, cx, slot, buffer, count);
     }
@@ -480,6 +546,18 @@ impl Sprites {
     /// after it.
     pub fn bind(&self, pass: &mut wgpu::RenderPass<'_>, glow: &Glow) {
         pass.set_pipeline(&glow.pipeline);
+        pass.set_bind_group(PARAMS_GROUP, &self.group, &[]);
+    }
+
+    /// Whether the lights' reflections on the water are drawn this frame (at night, while lit).
+    pub fn reflects(&self) -> bool {
+        self.reflect > 0.0 && self.gain > 0.0
+    }
+
+    /// [`Sprites::bind`] for the reflections' pipeline (when [`Sprites::reflects`]): the same
+    /// [`Sprites::draw_bound`]s after it draw the lights' reflections on the water.
+    pub fn bind_reflect(&self, pass: &mut wgpu::RenderPass<'_>, glow: &Glow) {
+        pass.set_pipeline(&glow.reflect);
         pass.set_bind_group(PARAMS_GROUP, &self.group, &[]);
     }
 
@@ -503,15 +581,20 @@ impl Sprites {
         self.flashes.iter().filter_map(|f| next_flash_ms(f.map(f64::from), now_ms)).reduce(f64::min)
     }
 
-    /// Draws the lights in the frame `slot` (pushed from their [`Anchor::frame`]).
+    /// Draws the lights in the frame `slot` (pushed from their [`Anchor::frame`]), and at night
+    /// their reflections on the water first.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, glow: &Glow, cx: &DrawCx<'_>, slot: FrameSlot) {
         if self.count == 0 || self.gain <= 0.0 {
             return;
         }
-        pass.set_pipeline(&glow.pipeline);
         cx.bind_frame(pass, slot);
         pass.set_bind_group(PARAMS_GROUP, &self.group, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..u64::from(self.count) * size_of::<Instance>() as u64));
+        if self.reflects() {
+            pass.set_pipeline(&glow.reflect);
+            pass.draw(0..QUAD_VERTICES, 0..self.count);
+        }
+        pass.set_pipeline(&glow.pipeline);
         pass.draw(0..QUAD_VERTICES, 0..self.count);
     }
 }
@@ -643,6 +726,46 @@ pub mod twin {
         (g(r, 0), (sum(r) - sum(radius)).max(0.0))
     }
 
+    /// A light's reflection on the water ([`mirror`]): along the ground from below the eye (the
+    /// units of the heights), the mirror point, the angle the eye looks down at it (radians), and
+    /// the column's ends towards the camera and away from it.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Mirror {
+        pub at: f64,
+        pub dip: f64,
+        pub near: f64,
+        pub far: f64,
+    }
+
+    /// `glow.wgsl`'s `reflect_quad`: the reflection of a light `light_h` over the water, `far` along
+    /// the ground from below an eye `height` over it, its column reaching `reach` radians either
+    /// side of the mirror point (no further out than below the light). `None` for an eye on or
+    /// under the water, or right over the light.
+    pub fn mirror(height: f64, light_h: f64, far: f64, reach: f64) -> Option<Mirror> {
+        if height <= 0.0 || far <= 1e-6 {
+            return None;
+        }
+        let at = far * height / (height + light_h);
+        let dip = height.atan2(at);
+        let near = height / (dip + reach).min(1.55).tan();
+        let far = (height / (dip - reach).max(0.002).tan()).min(far);
+        Some(Mirror { at, dip, near, far })
+    }
+
+    /// How much of a light the water reflects seen `dip` radians down onto it: Schlick's
+    /// approximation of Fresnel's (water's 0.02 head on), at least [`super::REFLECT_FLOOR`].
+    pub fn reflectance(dip: f64) -> f64 {
+        super::REFLECT_FLOOR + (1.0 - super::REFLECT_FLOOR) * (1.0 - dip.sin()).powi(5)
+    }
+
+    /// The column's shape (its ripples aside): `off` radians from the mirror point along it (of a
+    /// `reach`), `across` half widths from its middle.
+    pub fn column(off: f64, reach: f64, across: f64) -> f64 {
+        let s = off / (super::REFLECT_SIGMA * reach);
+        let side = (1.0 - across * across).clamp(0.0, 1.0);
+        (-0.5 * s * s).exp() * side * side
+    }
+
     /// The light a pixel `r` pixels from the middle gets, 0–1 a channel before clamping: `light` is
     /// the colour (0–1) times everything but the falloff.
     pub fn pixel(light: [f64; 3], r: f64, radius: f64) -> [f64; 3] {
@@ -696,13 +819,15 @@ pub(crate) mod tests {
         params: Option<Params>,
         style: GlowStyle,
         slot: Option<FrameSlot>,
+        /// Whether the lights are mirrored on the water as the frame's look says (else never).
+        reflect: bool,
     }
 
     impl Lights {
         pub(crate) fn new(init: &Init<'_>, at: [f64; 2], lights: Vec<([f64; 3], Instance)>, params: Option<Params>) -> Self {
             let glow = Glow::new(init, "test glow");
             let sprites = Sprites::new(&init.gpu.device, &glow, "test lights");
-            Lights { glow, sprites, anchor: Anchor::at(at), lights, params, style: GlowStyle::NIGHT, slot: None }
+            Lights { glow, sprites, anchor: Anchor::at(at), lights, params, style: GlowStyle::NIGHT, slot: None, reflect: true }
         }
     }
 
@@ -715,7 +840,10 @@ pub(crate) mod tests {
             let list: Vec<Instance> =
                 self.lights.iter().map(|&([lon, lat, h], i)| Instance { position: self.anchor.local([lon, lat], h), ..i }).collect();
             self.sprites.write(&cx.gpu.device, &cx.gpu.queue, &list);
-            let params = self.params.unwrap_or_else(|| Params::new(&cx.look, cx.local_now_ms, &self.style));
+            let mut params = self.params.unwrap_or_else(|| Params::new(&cx.look, cx.local_now_ms, &self.style));
+            if !self.reflect {
+                params.reflect = 0.0;
+            }
             self.sprites.set_params(&cx.gpu.queue, &params);
             self.slot = Some(cx.frames.push(&self.anchor.frame(cx.view)));
         }
@@ -733,7 +861,7 @@ pub(crate) mod tests {
 
     /// Params with no haze and a gain of 1, at the clock's `seconds`.
     pub(crate) fn plain(seconds: f64) -> Params {
-        Params { seconds: seconds as f32, gain: 1.0, haze_start: 0.0, haze_density: 0.0, haze_aerial: 0.0, pad: [0.0; 3] }
+        Params { seconds: seconds as f32, gain: 1.0, haze_start: 0.0, haze_density: 0.0, haze_aerial: 0.0, reflect: 0.0, pad: [0.0; 2] }
     }
 
     #[test]
@@ -757,9 +885,57 @@ pub(crate) mod tests {
         let (size, members) = wgsl_members(SHADER, "Params");
         assert_eq!(size as usize, size_of::<Params>());
         let names: Vec<&str> = members.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["seconds", "gain", "haze_start", "haze_density", "haze_aerial", "pad0", "pad1", "pad2"]);
+        assert_eq!(names, ["seconds", "gain", "haze_start", "haze_density", "haze_aerial", "reflect", "pad1", "pad2"]);
+        for (name, value) in [
+            ("REFLECT_ANGLE", REFLECT_ANGLE),
+            ("REFLECT_SPREAD", REFLECT_SPREAD),
+            ("REFLECT_SIGMA", REFLECT_SIGMA),
+            ("REFLECT_WIDTH", REFLECT_WIDTH),
+            ("REFLECT_PULL", REFLECT_PULL),
+            ("REFLECT_FLOOR", REFLECT_FLOOR),
+            ("REFLECT_GAIN", REFLECT_GAIN),
+            ("REFLECT_BAND_PX", REFLECT_BAND_PX),
+            ("REFLECT_JITTER", REFLECT_JITTER),
+            ("REFLECT_MIN", REFLECT_MIN),
+        ] {
+            assert_eq!(wgsl_const(SHADER, name), [value], "{name}");
+        }
         let offsets: Vec<u32> = members.iter().map(|m| m.1).collect();
         assert_eq!(offsets, [0, 4, 8, 12, 16, 20, 24, 28]);
+    }
+
+    /// A light's reflection: the mirror point is where the light's mirror image under the water
+    /// is seen (the angles down to it from the eye and up from it to the light are equal); its
+    /// column reaches nearer the camera and, for a light high up, further out too, but never past
+    /// the point below the light; the water reflects more the lower it is seen, at least its floor;
+    /// the column is brightest at the mirror point and in its middle, and dies out at its sides.
+    #[test]
+    fn a_light_is_mirrored_in_the_water_before_it() {
+        let (height, far) = (400.0, 3000.0);
+        for light_h in [8.0, 60.0, 450.0] {
+            let m = twin::mirror(height, light_h, far, REFLECT_ANGLE).expect("a reflection");
+            let down = (height / m.at).atan();
+            let up = (light_h / (far - m.at)).atan();
+            assert!((down - up).abs() < 1e-12 && (down - m.dip).abs() < 1e-12, "{light_h}: {down} {up}");
+            assert!(m.near < m.at && m.at <= m.far && m.far <= far, "{light_h}: {m:?}");
+            // the column's ends at the reach either side of the mirror point's angle
+            assert!(((height / m.near).atan() - (m.dip + REFLECT_ANGLE)).abs() < 1e-9);
+        }
+        // a lamp by the water: the column runs from below it towards the camera alone
+        let lamp = twin::mirror(height, 8.0, far, REFLECT_ANGLE).expect("a reflection");
+        assert!((lamp.far - far).abs() < 1e-9 && far - lamp.at < 80.0, "{lamp:?}");
+        // high up (an aircraft), it reaches further out too
+        let high = twin::mirror(height, 450.0, far, REFLECT_ANGLE).expect("a reflection");
+        assert!(high.far < far && high.at < 1500.0, "{high:?}");
+        assert!(twin::mirror(0.0, 8.0, far, REFLECT_ANGLE).is_none() && twin::mirror(height, 8.0, 0.0, REFLECT_ANGLE).is_none());
+        // the water's reflectance: high at a glancing angle, its floor looking straight down
+        assert!(twin::reflectance(0.02) > 0.85);
+        assert!((twin::reflectance(std::f64::consts::FRAC_PI_2) - REFLECT_FLOOR).abs() < 1e-12);
+        assert!(twin::reflectance(0.1) > twin::reflectance(0.3) && twin::reflectance(0.3) > twin::reflectance(0.8));
+        // the column
+        assert_eq!(twin::column(0.0, REFLECT_ANGLE, 0.0), 1.0);
+        assert!(twin::column(REFLECT_ANGLE, REFLECT_ANGLE, 0.0) < 0.1);
+        assert!(twin::column(0.0, REFLECT_ANGLE, 0.5) < 0.6 && twin::column(0.0, REFLECT_ANGLE, 1.0) == 0.0);
     }
 
     /// The local frame keeps a light's place to well under a centimetre 30 km out.
@@ -1405,6 +1581,66 @@ fn fs() -> @location(0) vec4<f32> {
         let bright = image.rgba.chunks_exact(4).filter(|p| p[0].max(p[1]).max(p[2]) > 200).count();
         eprintln!("{count} lights, {bright} bright pixels");
         assert!(bright > count, "{bright}");
+    }
+
+    /// Stockholm at night (V5, with its water): a grid of lamps 8 m up over the view, mirrored on
+    /// the water as columns of light (some hundreds of pixels brighter), on the water alone (what
+    /// they brighten was water's blue, not the land's grey, and is under a lamp on the screen: down
+    /// from its glow); by day no reflection, nor any water marked: the picture is the one without.
+    #[test]
+    fn lights_are_mirrored_on_the_water_alone() {
+        let Some(gpu) = gpu() else { return };
+        let fixtures = std::sync::Arc::new(crate::io::DirTiles::fixtures());
+        let v = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 60.0, bearing: 20.0, position: None };
+        let size = [800.0, 520.0];
+        let mut lights = Vec::new();
+        for i in 0..17 {
+            for j in 0..13 {
+                let lon = v.longitude + 0.0015 * (f64::from(i) - 8.0);
+                let lat = v.latitude + 0.001 * (f64::from(j) - 4.0);
+                lights.push(([lon, lat, 8.0], Instance::new([0.0; 3], [255, 200, 140], 6.0, 1.0)));
+            }
+        }
+        let shot = |now: f64, reflect: bool, name: &str| {
+            let mut scene = SceneInput::new(v, size, 1.0, Basemap::Realistic);
+            scene.local_now_ms = now;
+            scene.feed_now_ms = now;
+            scene.earth = crate::layers::earth::Input::SHOWN;
+            scene.sky = crate::layers::sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+            scene.ground = crate::layers::ground::Input::SHOWN;
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            renderer.set_tiles(fixtures.clone(), None);
+            for layer in ["street-lights", "traffic"] {
+                renderer.remove_layer(layer);
+            }
+            let init = renderer.init(&gpu);
+            let mut layer = Lights::new(&init, [v.longitude, v.latitude], lights.clone(), None);
+            layer.reflect = reflect;
+            renderer.add_layer(Box::new(layer));
+            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            image.save_png(&shots_dir().join(name)).expect("png");
+            image
+        };
+        let lit = shot(NIGHT, true, "b10-reflections-v5-night.png");
+        let plain = shot(NIGHT, false, "b10-reflections-v5-night-none.png");
+        let (mut brighter, mut on_water) = (0, 0);
+        for (a, b) in lit.rgba.chunks_exact(4).zip(plain.rgba.chunks_exact(4)) {
+            let sum = |p: &[u8]| p[..3].iter().map(|&c| u32::from(c)).sum::<u32>();
+            if sum(a) > sum(b) + 6 {
+                brighter += 1;
+                // the night's water is blue over the grey of the land and the paving
+                if i32::from(b[2]) > i32::from(b[0]) + 12 {
+                    on_water += 1;
+                }
+            }
+            assert!(sum(a) + 3 >= sum(b), "a reflection only adds light");
+        }
+        eprintln!("{brighter} pixels brighter, {on_water} of them water's");
+        assert!(brighter > 400, "{brighter}");
+        assert!(on_water as f64 > 0.9 * brighter as f64, "{on_water} of {brighter}");
+        let day = shot(NOON, true, "b10-reflections-v5-day.png");
+        let day_plain = shot(NOON, false, "b10-reflections-v5-day-none.png");
+        assert!(day.rgba == day_plain.rgba, "by day nothing is mirrored");
     }
 
     /// A light's colour by the way it is seen from (`twin::seen`): a split light its colour towards

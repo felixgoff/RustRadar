@@ -86,7 +86,7 @@ use crate::jobs::Cancel;
 use crate::layers::vector_map::{CLIP_MARK, CLIP_RESET, CLIPPED, MAX_REQUESTS};
 use crate::layers::{DrawCx, Init, LodSelect, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
 use crate::pipelines::fill::{self, Fill};
-use crate::state::DrawState;
+use crate::state::{DrawState, LOW_STENCIL, WATER_STENCIL};
 
 /// The zooms OpenMapTiles' tiles serve in the city ground (`cityGroundSources`).
 pub const OMT_ZOOMS: [u32; 6] = [9, 10, 11, 12, 13, 14];
@@ -153,6 +153,33 @@ pub fn upload(device: &wgpu::Device, decoded: &GroundTile) -> CityMeshes {
 /// Depth written inside the tile's square (the platforms' state, `layers::ground::rails`).
 pub const DECKS: DrawState = DrawState { depth_write: true, ..CLIPPED };
 
+/// At night, the stencil's water bit ([`WATER_STENCIL`]) set where a tile's water is drawn, inside
+/// its square ([`CLIPPED`]'s test of the low bits), for the lights' reflections on it
+/// (`pipelines::glow`)...
+pub const WATER_MARK: DrawState = DrawState {
+    stencil: Some(wgpu::StencilFaceState {
+        compare: wgpu::CompareFunction::NotEqual,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Keep,
+        pass_op: wgpu::StencilOperation::Replace,
+    }),
+    stencil_masks: [LOW_STENCIL, WATER_STENCIL],
+    ..CLIPPED
+};
+
+/// ...after the tile's square has cleared it, so a coarser tile's water under it does not stay
+/// water under this tile's land.
+pub const WATER_CLEAR: DrawState = DrawState {
+    stencil: Some(wgpu::StencilFaceState {
+        compare: wgpu::CompareFunction::Always,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Zero,
+        pass_op: wgpu::StencilOperation::Zero,
+    }),
+    stencil_masks: [LOW_STENCIL, WATER_STENCIL],
+    ..CLIP_MARK
+};
+
 /// The tile's square, `[0, 1]²` in tile units, and the stencil passes that clip a tile to it.
 struct Clip {
     square: fill::Mesh<fill::Vertex>,
@@ -160,6 +187,9 @@ struct Clip {
     mark_style: fill::Style,
     reset: Fill,
     reset_style: fill::Style,
+    /// The water's bit cleared over the square ([`WATER_CLEAR`]).
+    water: Fill,
+    water_style: fill::Style,
 }
 
 impl Clip {
@@ -171,7 +201,9 @@ impl Clip {
         let reset = Fill::new(init, "city ground clip reset", CLIP_RESET);
         let mark_style = mark.style(device, fill::OPAQUE);
         let reset_style = reset.style(device, fill::OPAQUE);
-        Clip { square, mark, mark_style, reset, reset_style }
+        let water = Fill::new(init, "city ground water clear", WATER_CLEAR);
+        let water_style = water.style(device, fill::OPAQUE);
+        Clip { square, mark, mark_style, reset, reset_style, water, water_style }
     }
 }
 
@@ -181,6 +213,9 @@ pub struct GroundCity {
     /// The ground shader's areas and lines inside the tile's square ([`CLIPPED`]).
     areas: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
+    /// The water's stencil ([`WATER_MARK`]), drawn while [`GroundCity::mark_water`] asks.
+    water: wgpu::RenderPipeline,
+    marks_water: bool,
     /// The bridges' structures.
     structures: BridgeStructures,
     clip: Clip,
@@ -206,12 +241,20 @@ impl GroundCity {
             tiles,
             areas: shader.areas(init, "city ground areas", CLIPPED),
             lines: shader.lines(init, "city ground lines", CLIPPED),
+            water: shader.water(init, "city ground water", WATER_MARK),
+            marks_water: false,
             structures: BridgeStructures::new(init, "city ground bridges"),
             clip: Clip::new(init),
             roads,
             shown: false,
             drawn: Vec::new(),
         }
+    }
+
+    /// Whether this frame's draws mark where the water is in the stencil (at night: the lights'
+    /// reflections show there alone).
+    pub fn mark_water(&mut self, on: bool) {
+        self.marks_water = on;
     }
 
     /// The survey's road widths (item R9; tests).
@@ -261,9 +304,16 @@ impl GroundCity {
             let Some(m) = self.tiles.get(tile) else { continue };
             let width = line_width(tile);
             clip.mark.draw(pass, cx, slot, &clip.mark_style, &clip.square);
+            if self.marks_water {
+                clip.water.draw(pass, cx, slot, &clip.water_style, &clip.square);
+            }
             if m.areas.index_count() > 0 {
                 shader.begin(pass, &self.areas, width);
                 shader.draw_areas(pass, cx, slot, &m.areas);
+                if self.marks_water {
+                    shader.begin(pass, &self.water, width);
+                    shader.draw_areas(pass, cx, slot, &m.areas);
+                }
             }
             if !m.edges.is_empty() || !m.lines.is_empty() {
                 shader.begin(pass, &self.lines, width);

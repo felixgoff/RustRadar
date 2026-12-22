@@ -218,6 +218,33 @@ fn fs_track(g: GroundOut) -> @location(0) vec4<f32> {
     return colour;
 }
 
+// ------------------------------------------------------------------ the water's stencil
+
+// `vs_water`/`fs_water`: a tile's areas again, at night, the water alone (a surface whose layer is
+// −1), writing no colour: its pipeline sets the stencil's water bit where they cover
+// (`state::WATER_STENCIL`, `layers::ground::city`), for the lights' reflections on it
+// (`glow.wgsl`'s `vs_reflect`). Any other area is a triangle of no size, off the screen.
+struct WaterOut {
+    @builtin(position) clip: vec4<f32>,
+}
+
+@vertex
+fn vs_water(@location(0) position: vec3<f32>, @location(1) paint: vec4<u32>) -> WaterOut {
+    var out: WaterOut;
+    let id = paint.w;
+    if (id >= SURFACE_COUNT || ground.surfaces[2u * id].x >= 0.0) {
+        out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    out.clip = project_local(position).clip;
+    return out;
+}
+
+@fragment
+fn fs_water() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
 // ------------------------------------------------------------------ lines
 
 const EPSILON: f32 = 0.001;

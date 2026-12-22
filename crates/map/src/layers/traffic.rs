@@ -367,6 +367,8 @@ pub struct Traffic {
     bodies: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     lamps: wgpu::RenderPipeline,
+    /// The lamps mirrored on the water at night (`vs_vehicle_reflect`).
+    reflections: wgpu::RenderPipeline,
     beams: wgpu::RenderPipeline,
     /// The lamps' [`Params`] (the glow pipeline's group 2).
     lamp_params: Sprites,
@@ -477,6 +479,20 @@ impl Traffic {
             },
             glow::color_target(init.color_format),
         );
+        let reflections = build_blended(
+            init,
+            &Desc {
+                label: "vehicles' lamps on the water",
+                module: &glow_module,
+                vertex_entry: "vs_vehicle_reflect",
+                fragment_entry: "fs_reflect",
+                buffers: &[Some(CAR_LAYOUT)],
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                state: glow::REFLECT_STATE,
+                groups: &[glow.params_layout(), &layout],
+            },
+            glow::color_target(init.color_format),
+        );
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("traffic"),
             size: size_of::<TrafficUniform>() as u64,
@@ -498,6 +514,7 @@ impl Traffic {
             tiles,
             meshes: Meshes::new(device),
             bodies,
+            reflections,
             shadows,
             lamps,
             beams,
@@ -618,6 +635,14 @@ impl Traffic {
             each(pass, &|d| d.bodies && d.beams, &|pass, t, _| {
                 pass.set_vertex_buffer(0, t.cars.slice(..));
                 pass.draw(0..glow::QUAD_VERTICES, 0..t.len());
+            });
+        }
+        if self.lamps_on && self.lamp_params.reflects() {
+            pass.set_pipeline(&self.reflections);
+            pass.set_bind_group(glow::PARAMS_GROUP, self.lamp_params.params_group(), &[]);
+            each(pass, &|_| true, &|pass, t, _| {
+                pass.set_vertex_buffer(0, t.cars.slice(..));
+                pass.draw(0..LAMP_VERTICES, 0..t.len());
             });
         }
         if self.lamps_on {

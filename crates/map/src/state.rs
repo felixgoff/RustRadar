@@ -63,9 +63,18 @@ pub const SHADOW_STENCIL: wgpu::StencilFaceState = wgpu::StencilFaceState {
     pass_op: wgpu::StencilOperation::IncrementClamp,
 };
 
-/// The stencil reference value the `SHADOW` preset compares with (set once per pass with
-/// `set_stencil_reference`; 0 is also wgpu's default).
-pub const SHADOW_STENCIL_REFERENCE: u32 = 0;
+/// The stencil reference value of the map pass (set once per pass with `set_stencil_reference`):
+/// the water's bit, [`WATER_STENCIL`]. Every other test reads and writes the low bits alone
+/// ([`LOW_STENCIL`]), where the reference is 0, as the `SHADOW` preset and the flat map's tile clip
+/// compare it.
+pub const SHADOW_STENCIL_REFERENCE: u32 = WATER_STENCIL;
+
+/// The stencil's high bit: the realistic map's water at night, set where the ground draws water
+/// (`layers::ground::city`) and read by the lights' reflections on it (`pipelines::glow`), so they
+/// show on water alone. Nothing else reads or writes it.
+pub const WATER_STENCIL: u32 = 0x80;
+/// The stencil's other bits: the shadows' and the tile clip's counts.
+pub const LOW_STENCIL: u32 = 0x7f;
 
 /// One row of the table above.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +85,9 @@ pub struct DrawState {
     pub depth_compare: wgpu::CompareFunction,
     /// The stencil test for both faces, `None` for no stencil use.
     pub stencil: Option<wgpu::StencilFaceState>,
+    /// The stencil's read and write masks: [`LOW_STENCIL`] for every test but the water's
+    /// ([`WATER_STENCIL`]).
+    pub stencil_masks: [u32; 2],
 }
 
 impl DrawState {
@@ -85,6 +97,7 @@ impl DrawState {
         depth_write: true,
         depth_compare: wgpu::CompareFunction::LessEqual,
         stencil: None,
+        stencil_masks: [LOW_STENCIL; 2],
     };
     /// `NO_CULL` (G:327): camera-facing quads and geometry with inconsistent winding.
     pub const NO_CULL: DrawState = DrawState { cull: None, ..Self::DEFAULT };
@@ -108,6 +121,7 @@ impl DrawState {
         depth_write: false,
         depth_compare: wgpu::CompareFunction::Always,
         stencil: None,
+        stencil_masks: [LOW_STENCIL; 2],
     };
     /// `THROUGH_GROUND` (G:1885).
     pub const THROUGH_GROUND: DrawState = Self::LABEL;
@@ -119,6 +133,7 @@ impl DrawState {
         depth_write: false,
         depth_compare: wgpu::CompareFunction::LessEqual,
         stencil: Some(SHADOW_STENCIL),
+        stencil_masks: [LOW_STENCIL; 2],
     };
 
     /// The primitive state for this preset (counter-clockwise front faces).
@@ -137,7 +152,7 @@ impl DrawState {
     /// The depth/stencil state for the map pass's [`DEPTH_FORMAT`] attachment.
     pub fn depth_stencil(&self) -> wgpu::DepthStencilState {
         let stencil = match self.stencil {
-            Some(face) => wgpu::StencilState { front: face, back: face, read_mask: 0xff, write_mask: 0xff },
+            Some(face) => wgpu::StencilState { front: face, back: face, read_mask: self.stencil_masks[0], write_mask: self.stencil_masks[1] },
             None => wgpu::StencilState::default(),
         };
         wgpu::DepthStencilState {
@@ -189,8 +204,11 @@ mod tests {
             assert_eq!(face.fail_op, wgpu::StencilOperation::Keep);
             assert_eq!(face.depth_fail_op, wgpu::StencilOperation::Keep);
         }
-        assert_eq!((ds.stencil.read_mask, ds.stencil.write_mask), (0xff, 0xff));
-        assert_eq!(SHADOW_STENCIL_REFERENCE, 0);
+        // (the low bits alone: the high one is the water's, under which the reference is 0, so the
+        // shadows' test is what it was before the water took the bit, on any style)
+        assert_eq!((ds.stencil.read_mask, ds.stencil.write_mask), (LOW_STENCIL, LOW_STENCIL));
+        assert_eq!(SHADOW_STENCIL_REFERENCE & LOW_STENCIL, 0);
+        assert_eq!(LOW_STENCIL & WATER_STENCIL, 0);
         // the other presets leave the stencil alone
         let plain = DrawState::DEFAULT.depth_stencil();
         assert!(!plain.stencil.is_enabled());

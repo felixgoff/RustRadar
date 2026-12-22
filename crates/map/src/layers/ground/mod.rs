@@ -55,7 +55,7 @@ use super::{DrawCx, Init, Layer, PrepareCx};
 use crate::frame::FrameSlot;
 use crate::look::{LightUniform, Look};
 use crate::pipelines::path::{MAX_SAFE_INTEGER, Segment as PathSegment};
-use crate::pipelines::{Desc, build};
+use crate::pipelines::{Desc, build, build_blended};
 use crate::shaders;
 use crate::state::DrawState;
 use crate::textures::{Bytes, LoadOptions, Sampling};
@@ -329,6 +329,25 @@ impl GroundShader {
         self.pipeline(init, label, "vs_area", "fs_area", &[Some(AREA_LAYOUT)], state)
     }
 
+    /// The water's stencil pipeline (`vs_water`, `fs_water`: a tile's water areas alone, writing no
+    /// colour) with `state`, which sets the stencil's water bit ([`crate::state::WATER_STENCIL`]).
+    pub fn water(&self, init: &Init<'_>, label: &str, state: DrawState) -> wgpu::RenderPipeline {
+        build_blended(
+            init,
+            &Desc {
+                label,
+                module: &self.module,
+                vertex_entry: "vs_water",
+                fragment_entry: "fs_water",
+                buffers: &[Some(AREA_LAYOUT)],
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                state,
+                groups: &[self.light.layout(), &self.layout],
+            },
+            wgpu::ColorTargetState { format: init.color_format, blend: None, write_mask: wgpu::ColorWrites::empty() },
+        )
+    }
+
     /// The lines' pipeline (`vs_line`, `fs_line`) with `state`.
     pub fn lines(&self, init: &Init<'_>, label: &str, state: DrawState) -> wgpu::RenderPipeline {
         self.pipeline(init, label, "vs_line", "fs_line", &[Some(CORNER_LAYOUT), Some(SEGMENT_LAYOUT)], state)
@@ -507,7 +526,10 @@ impl Layer for Ground {
         }
         load_textures(cx);
         self.textures_loading = cx.textures.pending();
-        self.look = Some(self.shader.prepare(cx));
+        let look = self.shader.prepare(cx);
+        // the water's stencil for the lights' reflections, while they are lit
+        self.city.mark_water(crate::pipelines::glow::GlowStyle::lit(&look) > 0.0);
+        self.look = Some(look);
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {

@@ -123,6 +123,7 @@ pub fn render_on_with(gpu: &Gpu, options: &Options, setup: impl FnOnce(&mut AppS
         state.aircraft = Aircraft::with_feeds(None);
         state.liveries = Liveries::with_source(None);
         state.taxiways = Taxiways::with_source(None);
+        state.airport_osm = crate::state::airport_osm::AirportOsm::with_source(None);
         // nor do the ships (VesselFinder), the signal blocks, a selected flight's stream and the
         // airport board (H1, T5, A8, U13): each shows what it shows with no source
         state.ships = Ships::with_feeds(None);

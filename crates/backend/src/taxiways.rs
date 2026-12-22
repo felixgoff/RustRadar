@@ -21,7 +21,7 @@ use crate::CmdResult;
 use crate::osm_platforms::overpass_failed;
 
 /// The main public instance, then a mirror if it fails.
-const URLS: [&str; 2] = [
+pub(crate) const URLS: [&str; 2] = [
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
 ];
@@ -77,11 +77,18 @@ fn client() -> Result<&'static reqwest::Client, String> {
     Ok(CLIENT.get_or_init(|| c))
 }
 
-fn now_s() -> i64 {
+pub(crate) fn now_s() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or_default()
+}
+
+/// One Overpass request of the app's at a time (the taxi lines', an airport's buildings): the
+/// public instances ask clients to keep to a couple at once, and the platforms' have their own.
+pub(crate) async fn overpass_slot() -> tokio::sync::MutexGuard<'static, ()> {
+    static SLOT: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    SLOT.get_or_init(Default::default).lock().await
 }
 
 /// The Overpass QL query for the centrelines within `RADIUS_M` of a point.
@@ -92,7 +99,7 @@ pub fn query(lat: f64, lon: f64) -> String {
 }
 
 /// `application/x-www-form-urlencoded` encoding of one value.
-fn form_encode(s: &str) -> String {
+pub(crate) fn form_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
         match b {
@@ -153,6 +160,7 @@ pub fn parse(body: &str) -> Result<Vec<Line>, String> {
 async fn fetch(lat: f64, lon: f64) -> Result<Vec<Line>, String> {
     let http = client()?;
     let body = format!("data={}", form_encode(&query(lat, lon)));
+    let _slot = overpass_slot().await;
     let mut last_error = String::new();
     for url in URLS {
         let answer = http
@@ -207,7 +215,7 @@ async fn load(lat: f64, lon: f64, cache_file: Option<&Path>) -> Result<Vec<Line>
 }
 
 /// An ICAO code as used for the cache: four letters or digits.
-fn icao(code: &str) -> Option<String> {
+pub(crate) fn icao(code: &str) -> Option<String> {
     let code = code.trim().to_ascii_uppercase();
     (code.len() == 4 && code.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(code)
 }

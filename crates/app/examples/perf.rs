@@ -24,9 +24,9 @@
 //!   and `prepare`). `--pan` moves the camera every frame (nothing laid out for the last frame is
 //!   kept), `--labels` turns the aircraft labels on. `--now` sets the clock (Unix ms; default
 //!   2026-06-21 10:00 UTC), `--tiles` a tile folder other than the committed set, `--airfields` a
-//!   folder whose airports, runways and taxi lines (`reference_data.json`, `runways.json`,
-//!   `taxiways/`, as a `--fixture` folder holds them) the feed hands over (the realistic map's
-//!   painted and lit airports).
+//!   folder whose airports, runways, taxi lines and OSM bundles (`reference_data.json`,
+//!   `runways.json`, `taxiways/`, `airport_osm/`, as a `--fixture` folder holds them) the feed
+//!   hands over (the realistic map's painted and lit airports, their floodlights).
 //!
 //! - `fixture`: a `--fixture` folder for the app's `--screenshot` with `N` synthetic aircraft over
 //!   the view (as `frame` makes them) and the committed tiles linked in as `tiles`.
@@ -321,7 +321,7 @@ fn frame(args: &[String]) -> Result<(), Error> {
     let start_ms: f64 = arg(args, "--now").unwrap_or(NOW_MS);
     let dir = fixture_dir(&snapshot(count, bounds, start_ms))?;
     if let Some(airfields) = args.iter().position(|a| a == "--airfields").and_then(|i| args.get(i + 1)) {
-        for name in ["reference_data.json", "runways.json", "taxiways"] {
+        for name in ["reference_data.json", "runways.json", "taxiways", "airport_osm"] {
             let from = PathBuf::from(airfields).join(name);
             #[cfg(unix)]
             if from.exists() {

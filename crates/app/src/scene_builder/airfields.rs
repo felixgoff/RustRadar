@@ -3,34 +3,39 @@
 //! airports nearest the view hand over their runways (OurAirports', asked for as the selected
 //! flight's route asks for them) and, for the nearest [`TAXI_AIRPORTS`], their OSM taxi lines
 //! (wanted from the taxiway state, which also hands them to the motion model, from the paint's
-//! [`MIN_ZOOM`] on; further out the lines it already has). The input keeps its `Arc`s while what it is made from is the same, so the
-//! map makes its paint again only when something arrived or the airports in view changed.
+//! [`MIN_ZOOM`] on; further out the lines it already has) and their OpenStreetMap bundles (wanted
+//! from the airport OSM state alongside, for the apron floodlights, `map::layers::apron_lights`).
+//! The inputs keep their `Arc`s while what they are made from is the same, so the map makes its
+//! paint and lights again only when something arrived or the airports in view changed.
 
 use std::sync::Arc;
 
 use rustradar_core::geo::{Basemap, meters_per_pixel};
-use rustradar_core::model::{Airport, Runway, TaxiLine};
+use rustradar_core::model::{Airport, AirportFeature, Runway, TaxiLine};
 use rustradar_map::SceneInput;
 use rustradar_map::layers::airfield_lights::MIN_ZOOM as LIGHTS_MIN_ZOOM;
 use rustradar_map::layers::airport_paint::{Input, MIN_ZOOM};
+use rustradar_map::layers::apron_lights;
 
 use crate::state::AppState;
 
 /// At most this many airports are painted at once.
 pub const MAX_AIRPORTS: usize = 4;
-/// The nearest this many also want their taxiways.
+/// The nearest this many also want their taxiways and OSM bundles.
 pub const TAXI_AIRPORTS: usize = 2;
 /// An airport's runways reach this far from its reference point, metres.
 const AIRPORT_REACH_M: f64 = 5000.0;
 
-/// What one painted airport was made from: its code, its runways' place and count, its lines.
-type Key = (String, usize, usize, usize);
+/// What one painted airport was made from: its code, its runways' place and count, its lines, its
+/// OSM bundle.
+type Key = (String, usize, usize, usize, usize);
 
 /// The painted airports, kept between refreshes.
 #[derive(Debug, Default)]
 pub struct Airfields {
     key: Vec<Key>,
     input: Input,
+    osm: apron_lights::Input,
 }
 
 /// Metres between two points, roughly (equirectangular).
@@ -67,6 +72,7 @@ impl Airfields {
         let (runways, taxi) = wanted(scene.basemap, view.zoom);
         if !runways {
             scene.airport_paint = Input::default();
+            scene.airport_osm = apron_lights::Input::default();
             return;
         }
         let now = scene.local_now_ms;
@@ -74,7 +80,7 @@ impl Airfields {
         let [w, h] = scene.size;
         let stretch = (1.0 / view.pitch.to_radians().cos().max(0.25)).min(4.0);
         let radius = meters_per_pixel(view.zoom, view.latitude) * 0.5 * w.hypot(h) * stretch + AIRPORT_REACH_M;
-        let AppState { aircraft, flight, taxiways, .. } = state;
+        let AppState { aircraft, flight, taxiways, airport_osm, .. } = state;
         let near = airports_near(aircraft.reference_airports(), [view.longitude, view.latitude], radius, MAX_AIRPORTS);
         let mut key = Vec::with_capacity(near.len());
         for (i, airport) in near.iter().enumerate() {
@@ -82,22 +88,35 @@ impl Airfields {
             let (ptr, len) = flight.field_runways(airport, now).map_or((0, 0), |r| (r.as_ptr() as usize, r.len()));
             if i < TAXI_AIRPORTS && taxi {
                 taxiways.want(airport, now);
+                airport_osm.want(airport, now);
             }
             let lines = taxiways.lines(&code).map_or(0, |l| Arc::as_ptr(l) as usize);
-            key.push((code, ptr, len, lines));
+            let osm = airport_osm.features(&code).map_or(0, |f| Arc::as_ptr(f) as usize);
+            key.push((code, ptr, len, lines, osm));
         }
         if key != self.key {
-            let mut runways: Vec<Runway> = Vec::new();
-            for airport in &near {
-                if let Some(r) = flight.field_runways(airport, now) {
-                    runways.extend_from_slice(r);
+            // (the paint and the airfield lights made again only when theirs changed, the
+            // floodlights only when the bundles did)
+            let paint_key = |k: &[Key]| k.iter().map(|(c, p, n, l, _)| (c.clone(), *p, *n, *l)).collect::<Vec<_>>();
+            if paint_key(&key) != paint_key(&self.key) {
+                let mut runways: Vec<Runway> = Vec::new();
+                for airport in &near {
+                    if let Some(r) = flight.field_runways(airport, now) {
+                        runways.extend_from_slice(r);
+                    }
                 }
+                let lines: Vec<TaxiLine> = key.iter().filter_map(|(code, ..)| taxiways.lines(code)).flat_map(|l| l.iter().cloned()).collect();
+                self.input = Input { runways: Arc::new(runways), taxi_lines: Arc::new(lines) };
             }
-            let lines: Vec<TaxiLine> = key.iter().filter_map(|(code, ..)| taxiways.lines(code)).flat_map(|l| l.iter().cloned()).collect();
-            self.input = Input { runways: Arc::new(runways), taxi_lines: Arc::new(lines) };
+            let osm_key = |k: &[Key]| k.iter().filter(|k| k.4 != 0).map(|k| k.4).collect::<Vec<_>>();
+            if osm_key(&key) != osm_key(&self.key) {
+                let features: Vec<AirportFeature> = key.iter().filter_map(|(code, ..)| airport_osm.features(code)).flat_map(|f| f.iter().cloned()).collect();
+                self.osm = apron_lights::Input { features: Arc::new(features) };
+            }
             self.key = key;
         }
         scene.airport_paint = self.input.clone();
+        scene.airport_osm = self.osm.clone();
     }
 }
 
@@ -142,9 +161,10 @@ mod fixture_tests {
 
     const NOW: f64 = 1_782_036_000_000.0;
 
-    /// Through the app: with the `--fixture` folder's reference data and runways, a realistic
-    /// view of Arlanda at zoom 14 hands the map its runways once they have been asked for and
-    /// have come, and keeps the same input while nothing changes; the dark map hands none.
+    /// Through the app: with the `--fixture` folder's reference data, runways and OSM bundle, a
+    /// realistic view of Arlanda at zoom 14 hands the map its runways and bundle once they have
+    /// been asked for and have come, and keeps the same input while nothing changes; the dark map
+    /// hands none.
     #[test]
     fn the_scene_hands_the_map_the_runways_in_view() {
         let dir = std::env::temp_dir().join(format!("rustradar-airfields-fixture-{}", std::process::id()));
@@ -157,6 +177,10 @@ mod fixture_tests {
         let runway = Runway { length_ft: Some(10830.0), width_ft: Some(148.0), surface: "ASP".into(), ends: [end("01L", 59.6373, 17.9132), end("19R", 59.6664, 17.9238)], lighted: None };
         let runways = std::collections::HashMap::from([("ESSA".to_string(), vec![runway.clone()])]);
         std::fs::write(dir.join(crate::state::flight::FIXTURE_RUNWAYS), serde_json::to_vec(&runways).unwrap()).unwrap();
+        // Arlanda's OSM bundle as Overpass answers it (the scene crate's fixture)
+        let osm = dir.join(crate::state::airport_osm::FIXTURE_DIR);
+        std::fs::create_dir_all(&osm).unwrap();
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../scene/tests/data/airport_osm/ESSA.json"), osm.join("ESSA.json")).unwrap();
 
         let view = ViewState { latitude: 59.65, longitude: 17.92, zoom: 14.0, pitch: 0.0, bearing: 0.0, position: None };
         let startup = Startup { basemap: Some(Basemap::Realistic), fixture: Some(dir.clone()), ..Default::default() };
@@ -164,22 +188,28 @@ mod fixture_tests {
         let clocks = Clocks { local_ms: NOW, feed_ms: NOW };
         let mut builder = SceneBuilder::default();
         let mut runways_seen = 0;
+        let mut features_seen = 0;
         for _ in 0..20 {
             state.poll(NOW);
-            runways_seen = builder.build(&mut state, clocks, 1.0).airport_paint.runways.len();
-            if runways_seen > 0 {
+            let scene = builder.build(&mut state, clocks, 1.0);
+            runways_seen = scene.airport_paint.runways.len();
+            features_seen = scene.airport_osm.features.len();
+            if runways_seen > 0 && features_seen > 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(runways_seen, 1, "the fixture's runway handed over");
-        let a = builder.build(&mut state, clocks, 1.0).airport_paint;
-        let b = builder.build(&mut state, clocks, 1.0).airport_paint;
+        assert!(features_seen > 300, "the fixture's OSM bundle handed over: {features_seen}");
+        let (a, b) = (builder.build(&mut state, clocks, 1.0), builder.build(&mut state, clocks, 1.0));
+        assert!(Arc::ptr_eq(&a.airport_osm.features, &b.airport_osm.features), "the same bundle while nothing changed");
+        let (a, b) = (a.airport_paint, b.airport_paint);
         assert_eq!(a.runways[0], runway);
         assert!(Arc::ptr_eq(&a.runways, &b.runways) && Arc::ptr_eq(&a.taxi_lines, &b.taxi_lines), "the same input while nothing changed");
         // on the dark map: none
         state.persisted.settings.basemap = Basemap::Dark;
-        assert!(builder.build(&mut state, clocks, 1.0).airport_paint.runways.is_empty());
+        let dark = builder.build(&mut state, clocks, 1.0);
+        assert!(dark.airport_paint.runways.is_empty() && dark.airport_osm.features.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

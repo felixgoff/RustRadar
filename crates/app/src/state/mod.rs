@@ -21,6 +21,7 @@
 //! | [`flight`] | the selected flight: follow stream, OpenSky, adsb.lol | A8 |
 //! | [`liveries`] | airline livery colours | A2 |
 //! | [`taxiways`] | taxiway networks for the motion model | A11 |
+//! | [`airport_osm`] | airports' OSM buildings and floodlight masts for the realistic map | — |
 //! | [`airport`] | the airport board | U13 |
 //! | [`trains`] | trains in view, the selected train, its route | T1 |
 //! | [`blocks`] | signal blocks | T5 |
@@ -31,6 +32,7 @@
 
 pub mod aircraft;
 pub mod airport;
+pub mod airport_osm;
 pub mod basemap;
 pub mod blocks;
 pub mod camera;
@@ -292,6 +294,7 @@ pub struct AppState {
     pub flight: flight::Flight,
     pub liveries: liveries::Liveries,
     pub taxiways: taxiways::Taxiways,
+    pub airport_osm: airport_osm::AirportOsm,
     pub airport: airport::Airport,
     pub trains: trains::Trains,
     pub blocks: blocks::Blocks,
@@ -360,6 +363,7 @@ impl AppState {
             flight: Default::default(),
             liveries: Default::default(),
             taxiways: Default::default(),
+            airport_osm: Default::default(),
             airport: Default::default(),
             trains: Default::default(),
             blocks: Default::default(),
@@ -421,6 +425,7 @@ impl AppState {
         self.flight.poll(&mut cx);
         self.liveries.poll(&mut cx);
         self.taxiways.poll(&mut cx);
+        self.airport_osm.poll(&mut cx);
         self.airport.poll(&mut cx);
         self.trains.set_flight_open(self.flight.selected_id().is_some());
         self.trains.poll(&mut cx);

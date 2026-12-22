@@ -33,6 +33,7 @@
 //! | [`trees::Trees`] | 8 trees | R7 |
 //! | [`traffic::Traffic`] | the realistic map's road traffic: vehicles and their lamps | — |
 //! | [`airfield_lights::AirfieldLights`] | the realistic airports' runway, approach and taxiway lights | — |
+//! | [`apron_lights::ApronLights`] | the realistic airports' apron floodlights and their light on the aprons | — |
 //! | [`street_lights::StreetLights`] | the realistic map's street lamps and their light on the ground | — |
 //! | [`ships::Ships`] | 9–11 ship halo, ships, ship ring | H2–H4 |
 //! | [`blocks::Blocks`] | 12 signal blocks | T5 |
@@ -71,6 +72,7 @@
 pub mod aircraft;
 pub mod airfield_lights;
 pub mod airport_paint;
+pub mod apron_lights;
 pub mod blocks;
 pub mod building_shadows;
 pub mod buildings;
@@ -413,6 +415,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(trees::Trees::new(init)),
         Box::new(traffic::Traffic::with_glow(init, &glow)),
         Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
+        Box::new(apron_lights::ApronLights::with_glow(init, glow.clone())),
         Box::new(street_lights::StreetLights::with_glow(init, glow.clone())),
 
         Box::new(ships::Ships::new(init)),

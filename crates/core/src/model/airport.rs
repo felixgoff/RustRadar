@@ -145,6 +145,65 @@ pub struct TaxiLine {
     pub points: Vec<[f64; 2]>,
 }
 
+/// What an [`AirportFeature`] is (its OpenStreetMap tags, `RS:airport_osm.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AirportFeatureKind {
+    /// A terminal or concourse building (`aeroway=terminal`, `building=terminal`).
+    Terminal,
+    /// A passenger boarding bridge (`aeroway=jet_bridge`), a line from the terminal to the cab.
+    JetBridge,
+    /// A gate (`aeroway=gate`), a point at the terminal's door.
+    Gate,
+    /// An aircraft stand (`aeroway=parking_position`): a point, or a line from the lead-in to
+    /// where the nose stops.
+    Stand,
+    /// An apron (`aeroway=apron`), an area.
+    Apron,
+    /// The control tower (`aeroway=tower`, `man_made=tower` with `tower:type=aircraft_control`).
+    Tower,
+    /// A hangar (`aeroway=hangar`, `building=hangar`).
+    Hangar,
+    /// A floodlight mast (`man_made=mast` or `tower` with `tower:type=lighting`).
+    LightMast,
+    /// A multi-storey car park (`amenity=parking` with `parking=multi-storey`, `building=parking`).
+    ParkingDeck,
+}
+
+impl AirportFeatureKind {
+    /// Whether a closed way of this kind is an area (a building or a paved surface) rather than a
+    /// loop of a line.
+    pub fn is_areal(self) -> bool {
+        !matches!(self, AirportFeatureKind::JetBridge | AirportFeatureKind::Gate | AirportFeatureKind::Stand)
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// One airport feature from OpenStreetMap: a point, a line or an area's outer ring (a multipolygon
+/// gives one feature per outer ring).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AirportFeature {
+    pub kind: AirportFeatureKind,
+    /// Designator where tagged, e.g. a stand's or gate's `A12`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r#ref: Option<String>,
+    /// Height in metres where tagged (`height`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_m: Option<f64>,
+    /// Storeys where tagged (`building:levels`, a car park's `levels`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub levels: Option<f64>,
+    /// `[lon, lat]` pairs: one for a point, a line's, or an area's ring (first and last the same).
+    pub points: Vec<[f64; 2]>,
+    /// Whether `points` is an area's ring.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub area: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +316,18 @@ mod tests {
         assert_eq!(bare.r#ref, None);
         let runway: TaxiLine = round_trip(json!({"kind": "runway", "ref": "04L/22R", "points": [[1.0, 2.0]]}));
         assert_eq!(runway.kind, TaxiKind::Runway);
+    }
+
+    #[test]
+    fn airport_feature_round_trips() {
+        let stand: AirportFeature = round_trip(json!({"kind": "stand", "ref": "A3", "points": [[4.76, 52.31], [4.77, 52.32]]}));
+        assert_eq!(stand.kind, AirportFeatureKind::Stand);
+        assert!(!stand.area && stand.height_m.is_none());
+        let terminal: AirportFeature = round_trip(json!({"kind": "terminal", "heightM": 20.0, "levels": 4.0, "points": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]], "area": true}));
+        assert!(terminal.area && terminal.kind.is_areal());
+        assert_eq!(terminal.height_m, Some(20.0));
+        let mast: AirportFeature = round_trip(json!({"kind": "light_mast", "points": [[1.0, 2.0]]}));
+        assert_eq!(mast.kind, AirportFeatureKind::LightMast);
+        assert!(!AirportFeatureKind::JetBridge.is_areal());
     }
 }

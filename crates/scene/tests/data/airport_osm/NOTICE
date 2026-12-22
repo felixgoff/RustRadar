@@ -1,0 +1,13 @@
+Airport OpenStreetMap bundles for the tests (crates/scene/src/apron_lights.rs, the map's
+apron_lights layer, the app's airport OSM state).
+
+ESSA.json, KSFO.json: Overpass `out geom` answers, as the app's airport bundle query
+(crates/backend/src/airport_osm.rs) would give them, made from one-off OpenStreetMap API extracts
+of Stockholm Arlanda (bbox 17.875,59.625,17.975,59.680) and San Francisco International
+(bbox -122.400,37.598,-122.355,37.640) fetched 2026-12-20, keeping only the elements the query
+selects and only the tags the app reads.
+
+These files are third-party data, kept here only so that the tests run without the network. They
+are not covered by the licence of this repository's code.
+© OpenStreetMap contributors, under the Open Database License (ODbL) 1.0,
+https://www.openstreetmap.org/copyright

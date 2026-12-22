@@ -8,6 +8,7 @@
 //! module state stay free functions in their modules (`trains::in_view`, `ships::details`, ...).
 
 pub mod adsblol;
+pub mod airport_osm;
 pub mod board;
 pub mod building_lod;
 pub mod canopy;
@@ -81,8 +82,8 @@ pub const APP_ID: &str = "com.felix.rustradar";
 /// version. The version is this crate's, which the version tools keep at the app's (`cargo xtask
 /// bump` and `scripts/version.mjs` count `crates/backend`), so a build carries the version CI writes
 /// into the files before building it, as today's `src-tauri` modules carried the Tauri app's. The
-/// requests with a purpose of their own name it in their module (`adsblol`, `geocode`, `taxiways`,
-/// `train_media`).
+/// requests with a purpose of their own name it in their module (`adsblol`, `airport_osm`,
+/// `geocode`, `taxiways`, `train_media`).
 pub const USER_AGENT: &str = concat!("RustRadar/", env!("CARGO_PKG_VERSION"), " (+https://github.com/felixgoff/RustRadar)");
 
 /// Unix milliseconds now.
@@ -1224,6 +1225,10 @@ mod tests {
         assert_eq!(
             taxiways::USER_AGENT,
             agent(&format!("desktop flight radar; airport taxiways for ground traffic; {repository}"))
+        );
+        assert_eq!(
+            airport_osm::USER_AGENT,
+            agent(&format!("desktop flight radar; airport buildings and floodlights for the 3D map; {repository}"))
         );
         assert_eq!(train_media::USER_AGENT, agent(&format!("{repository}; train pictures")));
     }

@@ -92,6 +92,8 @@ pub struct SceneInput {
     pub imagery: layers::imagery::Input,
     pub ground: layers::ground::Input,
     pub airport_paint: layers::airport_paint::Input,
+    /// The OSM bundles of the airports near the view (their floodlights).
+    pub airport_osm: layers::apron_lights::Input,
     pub hillshade: layers::hillshade::Input,
     pub clouds: layers::clouds::Input,
     pub vector_map: layers::vector_map::Input,
@@ -136,6 +138,7 @@ impl SceneInput {
             imagery: Default::default(),
             ground: Default::default(),
             airport_paint: Default::default(),
+            airport_osm: Default::default(),
             hillshade: Default::default(),
             clouds: Default::default(),
             vector_map: Default::default(),

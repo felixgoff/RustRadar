@@ -1,25 +1,36 @@
 //! The realistic map's apron floodlights at night: the floodlight masts round the aprons and
 //! stands of the airports near the view, made by `scene::apron_lights` from their OpenStreetMap
 //! bundles ([`Input`]: mapped masts, else generated at the stand heads and along the aprons'
-//! edges), each drawn as its lamp heads' glow (`pipelines::glow`), and their light on the ground as
-//! light maps baked with them (`shaders/apron_light.wgsl`: the pools added up, mostly on the
-//! pavement), so at night a pier's stands are a floodlit apron of its own shape under the dark sky.
+//! edges), and their light on the ground as light maps baked with them. Two layers:
+//! - [`ApronLightMaps`] (`apron-light-maps`, drawn after the ground and its paint, before the
+//!   buildings): makes the lights, and draws the light maps as grids lying on the ground
+//!   (`shaders/apron_light.wgsl`) that light the ground's own colour, so at night a pier's stands
+//!   are a floodlit apron of its own shape, its concrete and markings showing, under the dark sky.
+//!   The buildings, vehicles and aircraft drawn after it are not touched by it (the aircraft take
+//!   the light of the ground under them themselves, [`Floodlit::on`]).
+//! - [`ApronLights`] (`apron-lights`, drawn after the buildings, testing the depth without writing
+//!   it so the buildings in front hide them): the masts' lamp heads as glows (`pipelines::glow`).
+//!
+//! The first hands what it made to the second and to the aircraft through a [`Floodlit`] they
+//! share, each frame.
 //!
 //! **When**: on the realistic basemap with its ground shown, from zoom [`MIN_ZOOM`], while the
-//! lamps are lit (through the blue hour and at night, as the street lamps:
-//! [`street_lights::lamp_gain`], [`street_lights::pool_gain`]). By day nothing is made, uploaded
-//! or drawn, and a build under way is dropped, so the picture is the one without them.
+//! lamps are lit: the heads through the blue hour and at night as the street lamps'
+//! ([`street_lights::lamp_gain`]), the light on the ground with the night's darkness
+//! ([`map_gain`]: about half with the sun 5° down, all of it at night; the ground is lighter in
+//! the blue hour already). By day nothing is made, uploaded or drawn, and a build under way is
+//! dropped, so the picture is the one without them.
 //!
 //! **Made** on the worker pool from each new bundle (the airports near the view change as it pans,
-//! their bundles come in); the lights drawn stay until the new ones are in. A light map is a
-//! texture of up to [`MAX_TEXELS`] a side, uploaded once (within the frame's upload budget).
+//! their bundles come in; a new bundle the same as the one made is not made again); the lights
+//! drawn stay until the new ones are in. A light map is a texture of up to [`MAX_TEXELS`] a side,
+//! uploaded once (within the frame's upload budget).
 //!
-//! Drawn after the trees and the airfield lights, testing the depth without writing it, so the
-//! buildings in front hide the light and the heads. On the 3D terrain the heads and the light
-//! maps' grids ([`GRID`] cells a side) stand on the ground under them (`Drape::Offset`: drawn in
-//! the map pass), stood again when that ground changes.
+//! On the 3D terrain the heads and the light maps' grids ([`GRID`] cells a side) stand on the
+//! ground under them (`Drape::Offset`: drawn in the map pass), stood again when that ground
+//! changes.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rustradar_core::geo::Basemap;
 use rustradar_core::model::AirportFeature;
@@ -29,6 +40,7 @@ use super::street_lights;
 use super::{DrawCx, Drape, Init, Layer, PrepareCx};
 use crate::frame::FrameSlot;
 use crate::jobs::{Job, JobPoll};
+use crate::look::Look;
 use crate::pipelines::bitmap::{self, Vertex};
 use crate::pipelines::fill::Mesh;
 use crate::pipelines::glow::{self, Anchor, Glow, GlowStyle, Instance, Params, Sprites};
@@ -48,8 +60,17 @@ const BUILD_PRIORITY: f64 = 10.0;
 pub const GRID: usize = 24;
 /// The grid lies this far over the ground, metres (as the street lamps' pools).
 pub const LIFT_M: f64 = street_lights::POOL_LIFT_M;
-/// `apron_light.wgsl`'s `MAP_STRENGTH`: a light map's full light against the screen's white.
-pub const MAP_STRENGTH: f64 = 0.42;
+/// `apron_light.wgsl`'s `MAP_MULTIPLY` and `MAP_ADD`: for a light of 1 at the night's full gain,
+/// what each of the two multiplying draws multiplies the ground by, less one, and the light added.
+pub const MAP_MULTIPLY: f64 = 1.0;
+pub const MAP_ADD: f64 = 0.1;
+/// `apron_light.wgsl`'s `MAP_BALANCE`: the multiplying light by channel (the lamps' warm white out
+/// of the night's blue ground).
+pub const MAP_BALANCE: [f64; 3] = [1.0, 0.92, 0.74];
+/// The light on the ground comes on with the night from this [`Look::night`] (the sun about 3.5°
+/// down), full at 1 (7° down); it multiplies the ground by its power 1.5 (the blue hour's ground
+/// is lighter already), so 5° down about half of it.
+pub const MAP_NIGHT_FROM: f64 = 0.6;
 
 /// A mast's lamp heads as one glow: its radius, metres, how bright, and its least and most
 /// radius on the screen, CSS pixels.
@@ -61,11 +82,63 @@ pub const HEAD_PIXELS: [f64; 2] = [2.0, 14.0];
 pub const HEAD_BEHIND: f64 = -0.35;
 pub const HEAD_BACK_SHARE: f64 = 0.3;
 
+/// An aircraft this low (metres up) on a lit apron takes its light ([`Floodlit::on`])...
+pub const AIRCRAFT_LOW_M: f64 = 30.0;
+/// ...this much of it (the light added onto its colour).
+pub const AIRCRAFT_SHARE: f64 = 0.4;
+
 /// What the scene builder hands over (`SceneInput::airport_osm`): the OSM bundles of the airports
-/// near the view, joined. A new `Arc` makes the lights again.
+/// near the view, joined. A new `Arc` makes the lights again (unless it holds the same).
 #[derive(Debug, Clone, Default)]
 pub struct Input {
     pub features: Arc<Vec<AirportFeature>>,
+}
+
+/// How bright the light on the ground is under `look`: none until the sun is about 3.5° down,
+/// about 0.6 at 5° (its power 1.5 multiplying the ground: about half), all of it from 7° (b8's
+/// review: through the blue hour the lit aprons were the brightest thing on the screen).
+pub fn map_gain(look: &Look) -> f64 {
+    rustradar_core::num::clamp01((look.night - MAP_NIGHT_FROM) / (1.0 - MAP_NIGHT_FROM))
+}
+
+/// This frame's floodlights, as the light-map layer made them: for the heads' layer and the
+/// aircraft.
+#[derive(Debug, Clone, Default)]
+pub struct Lit {
+    /// None while they are off (another basemap, by day, zoomed out).
+    pub lights: Option<Arc<Built>>,
+    /// The light on the ground's gain ([`map_gain`]).
+    pub gain: f64,
+}
+
+/// [`Lit`] shared between the layers, written by [`ApronLightMaps::prepare`] (drawn, and so
+/// prepared, before the others).
+#[derive(Debug, Clone, Default)]
+pub struct Floodlit(Arc<Mutex<Lit>>);
+
+impl Floodlit {
+    pub fn get(&self) -> Lit {
+        self.0.lock().map(|l| l.clone()).unwrap_or_default()
+    }
+
+    fn set(&self, lit: Lit) {
+        if let Ok(mut l) = self.0.lock() {
+            *l = lit;
+        }
+    }
+
+    /// The floodlight on an aircraft at `[lon, lat, metres up]` (RGB as the screen shows it, to
+    /// add onto its colour times its colour; alpha unused): the light on the ground under it while
+    /// it is low.
+    pub fn on(lit: &Lit, [lon, lat, h]: [f64; 3]) -> [u8; 4] {
+        let Some(lights) = &lit.lights else { return [0; 4] };
+        if lit.gain <= 0.0 || h > AIRCRAFT_LOW_M {
+            return [0; 4];
+        }
+        let l = lights.light_at([lon, lat]);
+        let k = lit.gain * AIRCRAFT_SHARE * 255.0;
+        [(l[0] * k).round() as u8, (l[1] * k).round() as u8, (l[2] * k).round() as u8, 0]
+    }
 }
 
 /// A mast's heads as a glow at `position` (an [`Anchor::local`]).
@@ -101,43 +174,43 @@ pub fn grid(map: &LightMap, place: impl Fn([f64; 2]) -> [f32; 3]) -> (Vec<Vertex
     (vertices, indices)
 }
 
+/// The multiplying draws' colour target: `dst + src · dst`, its alpha left as it is.
+fn multiply_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    let multiply = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+    let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
+    wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: multiply, alpha: keep }), write_mask: wgpu::ColorWrites::ALL }
+}
+
 /// A light map on the GPU: its texture's bind group, and its grid once stood on the ground.
 struct MapOnGpu {
     group: wgpu::BindGroup,
     mesh: Option<Mesh<Vertex>>,
 }
 
-/// The floodlights: the glow pipeline and the heads, the light maps' pipeline, the lights of the
-/// last input.
-pub struct ApronLights {
-    glow: Glow,
-    heads: Sprites,
-    map_params: Sprites,
-    pipeline: wgpu::RenderPipeline,
+/// The floodlights' light on the ground: makes the lights, draws the light maps.
+pub struct ApronLightMaps {
+    floodlit: Floodlit,
+    /// The maps' [`Params`] (no instances).
+    params: Sprites,
+    multiply: wgpu::RenderPipeline,
+    add: wgpu::RenderPipeline,
     map_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     maps: Vec<MapOnGpu>,
     anchor: Anchor,
-    lights: Built,
+    lights: Arc<Built>,
     /// What `lights` were made from.
     built: Option<Arc<Vec<AirportFeature>>>,
     /// The lights being made on the pool, and from what.
     building: Option<(Arc<Vec<AirportFeature>>, Job<Built>)>,
-    /// The ground the heads and grids stand on ([`super::terrain::ground::Ground::version`]).
+    /// The ground the grids stand on ([`super::terrain::ground::Ground::version`]).
     stood_on: Option<u64>,
     slot: Option<FrameSlot>,
-    /// Kept from frame to frame.
-    scratch: Vec<Instance>,
 }
 
-impl ApronLights {
-    /// With a glow pipeline of its own (tests).
-    pub fn new(init: &Init<'_>) -> Self {
-        Self::with_glow(init, Glow::new(init, "apron floodlights"))
-    }
-
-    /// Drawing its heads with `glow` (shared with the other lights).
-    pub fn with_glow(init: &Init<'_>, glow: Glow) -> Self {
+impl ApronLightMaps {
+    /// Handing what it makes to `floodlit`; its params laid out as `glow`'s.
+    pub fn new(init: &Init<'_>, glow: &Glow, floodlit: Floodlit) -> Self {
         let device = &init.gpu.device;
         let map_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("apron light map"),
@@ -161,20 +234,24 @@ impl ApronLights {
             ],
         });
         let module = shaders::module(device, "apron light maps", SHADER);
-        let pipeline = build_blended(
-            init,
-            &Desc {
-                label: "apron light maps",
-                module: &module,
-                vertex_entry: "vs",
-                fragment_entry: "fs",
-                buffers: &[Some(Vertex::LAYOUT)],
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                state: glow::STATE,
-                groups: &[glow.params_layout(), &map_layout],
-            },
-            glow::color_target(init.color_format),
-        );
+        let pipeline = |label: &str, entry: &str, target: wgpu::ColorTargetState| {
+            build_blended(
+                init,
+                &Desc {
+                    label,
+                    module: &module,
+                    vertex_entry: "vs",
+                    fragment_entry: entry,
+                    buffers: &[Some(Vertex::LAYOUT)],
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    state: glow::STATE,
+                    groups: &[glow.params_layout(), &map_layout],
+                },
+                target,
+            )
+        };
+        let multiply = pipeline("apron light maps (multiplying)", "fs_multiply", multiply_target(init.color_format));
+        let add = pipeline("apron light maps (adding)", "fs_add", glow::color_target(init.color_format));
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("apron light map"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -182,27 +259,25 @@ impl ApronLights {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            // (seen at a slant from afar, the aprons' edges stay sharp: the light is smooth enough
-            // inside them not to shimmer from the finer levels)
+            // (the whole chain: far off and at a slant the light is the mean of what is under the
+            // pixel, so the pavement's edges do not shimmer as the view pans)
             anisotropy_clamp: 8,
-            lod_max_clamp: 1.0,
             ..Default::default()
         });
-        ApronLights {
-            heads: Sprites::new(device, &glow, "apron floodlights"),
-            map_params: Sprites::new(device, &glow, "apron light maps"),
-            pipeline,
+        ApronLightMaps {
+            floodlit,
+            params: Sprites::new(device, glow, "apron light maps"),
+            multiply,
+            add,
             map_layout,
             sampler,
-            glow,
             maps: Vec::new(),
             anchor: Anchor::at([0.0, 0.0]),
-            lights: Built::default(),
+            lights: Arc::default(),
             built: None,
             building: None,
             stood_on: None,
             slot: None,
-            scratch: Vec::new(),
         }
     }
 
@@ -233,11 +308,16 @@ impl ApronLights {
         }
         true
     }
+
+    fn off(&mut self) {
+        self.slot = None;
+        self.floodlit.set(Lit::default());
+    }
 }
 
-impl Layer for ApronLights {
+impl Layer for ApronLightMaps {
     fn name(&self) -> &'static str {
-        "apron-lights"
+        "apron-light-maps"
     }
 
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
@@ -246,15 +326,21 @@ impl Layer for ApronLights {
         let shown = scene.ground.shown && scene.basemap == Basemap::Realistic && scene.view.zoom >= MIN_ZOOM && !input.features.is_empty();
         // (off, or out by day: nothing made, uploaded or drawn, nothing waited for)
         if !shown || GlowStyle::NIGHT.gain(&cx.look) <= 0.0 {
-            self.slot = None;
             self.building = None;
+            self.off();
             return;
         }
         let fresh = self.built.as_ref().is_some_and(|b| Arc::ptr_eq(b, &input.features));
         if !fresh && !self.building.as_ref().is_some_and(|(from, _)| Arc::ptr_eq(from, &input.features)) {
-            let features = input.features.clone();
-            let job = cx.tiles.pool.spawn(BUILD_PRIORITY, move |_| build(&features));
-            self.building = Some((input.features.clone(), job));
+            if self.built.as_ref().is_some_and(|b| **b == *input.features) {
+                // (the same bundles again, panned away and back: kept)
+                self.built = Some(input.features.clone());
+                self.building = None;
+            } else {
+                let features = input.features.clone();
+                let job = cx.tiles.pool.spawn(BUILD_PRIORITY, move |_| build(&features));
+                self.building = Some((input.features.clone(), job));
+            }
         }
         if let Some((from, job)) = &mut self.building {
             let made = match job.poll() {
@@ -269,24 +355,22 @@ impl Layer for ApronLights {
                 if let Some(first) = lights.masts.first() {
                     self.anchor = Anchor::at(first.at);
                 }
-                self.lights = lights;
+                self.lights = Arc::new(lights);
                 self.maps.clear();
                 self.stood_on = None;
             }
         }
         if self.built.is_none() || self.lights.masts.is_empty() {
-            self.slot = None;
+            self.off();
             return;
         }
+        let gain = map_gain(&cx.look);
+        self.floodlit.set(Lit { lights: Some(self.lights.clone()), gain });
         let uploaded = self.upload_maps(cx);
         // (standing on the 3D terrain's ground, again when that changes)
         let ground = &scene.stands_on;
         if uploaded && self.stood_on != Some(ground.version()) {
             let anchor = self.anchor;
-            let heads = &mut self.scratch;
-            heads.clear();
-            heads.extend(self.lights.masts.iter().map(|m| head(m, anchor.local(m.at, m.height_m + ground.at(m.at)))));
-            self.heads.write(&cx.gpu.device, &cx.gpu.queue, heads);
             for (gpu_map, map) in self.maps.iter_mut().zip(&self.lights.maps) {
                 let (vertices, indices) = grid(map, |at| anchor.local(at, ground.at(at) + LIFT_M));
                 gpu_map.mesh = Some(Mesh::new(&cx.gpu.device, "apron light map", &vertices, &indices));
@@ -294,8 +378,7 @@ impl Layer for ApronLights {
             self.stood_on = Some(ground.version());
         }
         let params = Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT);
-        self.heads.set_params(&cx.gpu.queue, &Params { gain: street_lights::lamp_gain(&cx.look) as f32, ..params });
-        self.map_params.set_params(&cx.gpu.queue, &Params { gain: street_lights::pool_gain(&cx.look) as f32, ..params });
+        self.params.set_params(&cx.gpu.queue, &Params { gain: gain as f32, ..params });
         self.slot = Some(cx.frames.push(&self.anchor.frame(cx.view)));
     }
 
@@ -305,18 +388,87 @@ impl Layer for ApronLights {
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
         let Some(slot) = self.slot else { return };
-        if !cx.pass.draws(self.drape()) {
+        if !cx.pass.draws(self.drape()) || self.params.gain() <= 0.0 {
             return;
         }
-        if self.map_params.gain() > 0.0 {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(glow::PARAMS_GROUP, self.map_params.params_group(), &[]);
+        // the ground multiplied twice, then the light added
+        for pipeline in [&self.multiply, &self.multiply, &self.add] {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(glow::PARAMS_GROUP, self.params.params_group(), &[]);
             cx.bind_frame(pass, slot);
             for map in &self.maps {
                 let Some(mesh) = &map.mesh else { continue };
                 pass.set_bind_group(MAP_GROUP, &map.group, &[]);
                 mesh.draw(pass);
             }
+        }
+    }
+
+    fn drape(&self) -> Drape {
+        Drape::Offset
+    }
+}
+
+/// The floodlights' lamp heads.
+pub struct ApronLights {
+    glow: Glow,
+    heads: Sprites,
+    floodlit: Floodlit,
+    anchor: Anchor,
+    /// The lights the heads were written from, and the ground they stand on.
+    written: Option<(Arc<Built>, u64)>,
+    slot: Option<FrameSlot>,
+    /// Kept from frame to frame.
+    scratch: Vec<Instance>,
+}
+
+impl ApronLights {
+    /// Drawing the heads of what `floodlit` holds with `glow` (shared with the other lights).
+    pub fn with_glow(init: &Init<'_>, glow: Glow, floodlit: Floodlit) -> Self {
+        ApronLights {
+            heads: Sprites::new(&init.gpu.device, &glow, "apron floodlights"),
+            glow,
+            floodlit,
+            anchor: Anchor::at([0.0, 0.0]),
+            written: None,
+            slot: None,
+            scratch: Vec::new(),
+        }
+    }
+}
+
+impl Layer for ApronLights {
+    fn name(&self) -> &'static str {
+        "apron-lights"
+    }
+
+    fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
+        let Some(lights) = self.floodlit.get().lights else {
+            self.slot = None;
+            return;
+        };
+        let ground = &cx.scene.stands_on;
+        let fresh = self.written.as_ref().is_some_and(|(w, v)| Arc::ptr_eq(w, &lights) && *v == ground.version());
+        if !fresh {
+            if let Some(first) = lights.masts.first() {
+                self.anchor = Anchor::at(first.at);
+            }
+            let anchor = self.anchor;
+            let heads = &mut self.scratch;
+            heads.clear();
+            heads.extend(lights.masts.iter().map(|m| head(m, anchor.local(m.at, m.height_m + ground.at(m.at)))));
+            self.heads.write(&cx.gpu.device, &cx.gpu.queue, heads);
+            self.written = Some((lights, ground.version()));
+        }
+        let params = Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT);
+        self.heads.set_params(&cx.gpu.queue, &Params { gain: street_lights::lamp_gain(&cx.look) as f32, ..params });
+        self.slot = Some(cx.frames.push(&self.anchor.frame(cx.view)));
+    }
+
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
+        let Some(slot) = self.slot else { return };
+        if !cx.pass.draws(self.drape()) {
+            return;
         }
         self.heads.draw(pass, &self.glow, cx, slot);
     }
@@ -378,6 +530,7 @@ mod tests {
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
         renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
         if !lit {
+            renderer.remove_layer("apron-light-maps");
             renderer.remove_layer("apron-lights");
         }
         let image = render_with(&gpu, &mut renderer, &scene(view, now, &essa()), 1.0).expect("rendered");
@@ -389,7 +542,9 @@ mod tests {
     #[test]
     fn shader_constants_match_their_twins() {
         use crate::pipelines::fill::tests::wgsl_const;
-        assert_eq!(wgsl_const(SHADER, "MAP_STRENGTH"), [MAP_STRENGTH]);
+        assert_eq!(wgsl_const(SHADER, "MAP_MULTIPLY"), [MAP_MULTIPLY]);
+        assert_eq!(wgsl_const(SHADER, "MAP_ADD"), [MAP_ADD]);
+        assert_eq!(wgsl_const(SHADER, "MAP_BALANCE"), MAP_BALANCE);
         assert_eq!(wgsl_const(SHADER, "AERIAL_RAMP"), [rustradar_scene::look::AERIAL_RAMP]);
     }
 
@@ -448,9 +603,41 @@ mod tests {
         let features = essa();
         renderer.update(scene(v4, NIGHT, &features));
         renderer.prepare(&gpu, NIGHT);
-        assert!(renderer.pending_layers().contains(&"apron-lights"), "{:?}", renderer.pending_layers());
+        assert!(renderer.pending_layers().contains(&"apron-light-maps"), "{:?}", renderer.pending_layers());
         renderer.update(scene(v4, NOON, &features));
         renderer.prepare(&gpu, NOON);
-        assert!(!renderer.pending_layers().contains(&"apron-lights"), "{:?}", renderer.pending_layers());
+        assert!(!renderer.pending_layers().contains(&"apron-light-maps"), "{:?}", renderer.pending_layers());
+    }
+
+    /// The light on the ground: none with the sun up or just down, about half 5° down (the blue
+    /// hour: b8's review found the aprons as bright then as at night, white sheets in the
+    /// evening), all of it at night; the heads are on through the blue hour.
+    #[test]
+    fn the_light_on_the_ground_comes_with_the_dark() {
+        let at = |alt: f64| {
+            let sun = [0.0, -alt.to_radians().cos(), alt.to_radians().sin()];
+            rustradar_scene::look::look_for(&PRESETS.sunny, sun, 2000.0)
+        };
+        assert_eq!(map_gain(&at(10.0)), 0.0);
+        assert_eq!(map_gain(&at(-2.0)), 0.0);
+        let dusk = map_gain(&at(-5.0));
+        assert!((0.5..=0.7).contains(&dusk) && (0.4..=0.55).contains(&(dusk * dusk.sqrt())), "{dusk}");
+        assert!(street_lights::lamp_gain(&at(-5.0)) > 0.9);
+        assert_eq!(map_gain(&at(-20.0)), 1.0);
+    }
+
+    /// An aircraft on a lit stand takes the light of the ground under it; one far off, or up in
+    /// the air over the apron, none; none while the light is off.
+    #[test]
+    fn aircraft_on_a_lit_stand_are_floodlit() {
+        let lights = Arc::new(build(&essa()));
+        let stand = lights.pools.iter().find(|p| p.radius_m == rustradar_scene::apron_lights::STAND_POOL_M).expect("a stand").at;
+        let lit = Lit { lights: Some(lights.clone()), gain: 1.0 };
+        let on = Floodlit::on(&lit, [stand[0], stand[1], 3.0]);
+        assert!(on[0] > 60 && on[0] >= on[2], "{on:?}");
+        assert_eq!(Floodlit::on(&lit, [stand[0], stand[1], 300.0]), [0; 4]);
+        assert_eq!(Floodlit::on(&lit, [stand[0] + 1.0, stand[1], 3.0]), [0; 4]);
+        assert_eq!(Floodlit::on(&Lit { gain: 0.0, ..lit.clone() }, [stand[0], stand[1], 3.0]), [0; 4]);
+        assert_eq!(Floodlit::on(&Lit::default(), [stand[0], stand[1], 3.0]), [0; 4]);
     }
 }

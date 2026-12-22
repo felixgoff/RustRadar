@@ -4,10 +4,13 @@
 //! flight's route asks for them) and, for the nearest [`TAXI_AIRPORTS`], their OSM taxi lines
 //! (wanted from the taxiway state, which also hands them to the motion model, from the paint's
 //! [`MIN_ZOOM`] on; further out the lines it already has) and their OpenStreetMap bundles (wanted
-//! from the airport OSM state alongside, for the apron floodlights, `map::layers::apron_lights`).
-//! The inputs keep their `Arc`s while what they are made from is the same, so the map makes its
-//! paint and lights again only when something arrived or the airports in view changed.
+//! from the airport OSM state from the apron floodlights' own zoom on,
+//! `map::layers::apron_lights`), joined in their codes' order with what two bundles both hold
+//! (airports a few kilometres apart) only once. The inputs keep their `Arc`s while what they are
+//! made from is the same (the same airports in any order), so the map makes its paint and lights
+//! again only when something arrived or the airports in view changed.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use rustradar_core::geo::{Basemap, meters_per_pixel};
@@ -59,17 +62,33 @@ pub fn airports_near(airports: &[Arc<Airport>], centre: [f64; 2], radius_m: f64,
 }
 
 /// Whether at `zoom` on `basemap` the airports in view hand over their runways (to be lit, and
-/// painted from the paint's zoom), and whether their taxi lines are asked for.
-pub fn wanted(basemap: Basemap, zoom: f64) -> (bool, bool) {
+/// painted from the paint's zoom), whether their taxi lines are asked for, and whether their OSM
+/// bundles are (from the floodlights' zoom: b8's review found them asked for only from the
+/// paint's, a zoom later than the floodlights are drawn).
+pub fn wanted(basemap: Basemap, zoom: f64) -> (bool, bool, bool) {
     let realistic = basemap == Basemap::Realistic;
-    (realistic && zoom >= LIGHTS_MIN_ZOOM.min(MIN_ZOOM), realistic && zoom >= MIN_ZOOM)
+    let runways = realistic && zoom >= LIGHTS_MIN_ZOOM.min(MIN_ZOOM);
+    (runways, realistic && zoom >= MIN_ZOOM, runways && zoom >= apron_lights::MIN_ZOOM)
+}
+
+/// The OSM bundles `bundles` (in their airports' codes' order) joined, what more than one holds
+/// (the same element in two airports' overlapping bundles) only once.
+pub fn join_bundles<'a>(bundles: impl IntoIterator<Item = &'a [AirportFeature]>) -> Vec<AirportFeature> {
+    let mut seen: HashSet<(rustradar_core::model::AirportFeatureKind, Vec<[u64; 2]>)> = HashSet::new();
+    let mut out = Vec::new();
+    for f in bundles.into_iter().flatten() {
+        if seen.insert((f.kind, f.points.iter().map(|p| p.map(f64::to_bits)).collect())) {
+            out.push(f.clone());
+        }
+    }
+    out
 }
 
 impl Airfields {
     /// Fills `scene.airport_paint` from `state`.
     pub fn build(&mut self, state: &mut AppState, scene: &mut SceneInput) {
         let view = scene.view;
-        let (runways, taxi) = wanted(scene.basemap, view.zoom);
+        let (runways, taxi, osm_wanted) = wanted(scene.basemap, view.zoom);
         if !runways {
             scene.airport_paint = Input::default();
             scene.airport_osm = apron_lights::Input::default();
@@ -88,6 +107,8 @@ impl Airfields {
             let (ptr, len) = flight.field_runways(airport, now).map_or((0, 0), |r| (r.as_ptr() as usize, r.len()));
             if i < TAXI_AIRPORTS && taxi {
                 taxiways.want(airport, now);
+            }
+            if i < TAXI_AIRPORTS && osm_wanted {
                 airport_osm.want(airport, now);
             }
             let lines = taxiways.lines(&code).map_or(0, |l| Arc::as_ptr(l) as usize);
@@ -108,10 +129,16 @@ impl Airfields {
                 let lines: Vec<TaxiLine> = key.iter().filter_map(|(code, ..)| taxiways.lines(code)).flat_map(|l| l.iter().cloned()).collect();
                 self.input = Input { runways: Arc::new(runways), taxi_lines: Arc::new(lines) };
             }
-            let osm_key = |k: &[Key]| k.iter().filter(|k| k.4 != 0).map(|k| k.4).collect::<Vec<_>>();
-            if osm_key(&key) != osm_key(&self.key) {
-                let features: Vec<AirportFeature> = key.iter().filter_map(|(code, ..)| airport_osm.features(code)).flat_map(|f| f.iter().cloned()).collect();
-                self.osm = apron_lights::Input { features: Arc::new(features) };
+            // (by code, not nearest first: the same bundles in the same order whichever is nearer)
+            let osm_key = |k: &[Key]| {
+                let mut v: Vec<(String, usize)> = k.iter().filter(|k| k.4 != 0).map(|k| (k.0.clone(), k.4)).collect();
+                v.sort();
+                v
+            };
+            let now_key = osm_key(&key);
+            if now_key != osm_key(&self.key) {
+                let bundles: Vec<Arc<Vec<AirportFeature>>> = now_key.iter().filter_map(|(code, _)| airport_osm.features(code).cloned()).collect();
+                self.osm = apron_lights::Input { features: Arc::new(join_bundles(bundles.iter().map(|b| b.as_slice()))) };
             }
             self.key = key;
         }
@@ -132,11 +159,23 @@ mod tests {
     /// for from the paint's; on the realistic map only.
     #[test]
     fn runways_from_the_lights_zoom_and_taxi_lines_from_the_paints() {
-        assert_eq!(wanted(Basemap::Realistic, 10.9), (false, false));
-        assert_eq!(wanted(Basemap::Realistic, 11.5), (true, false));
-        assert_eq!(wanted(Basemap::Realistic, 12.0), (true, true));
-        assert_eq!(wanted(Basemap::Dark, 15.0), (false, false));
+        assert_eq!(wanted(Basemap::Realistic, 10.9), (false, false, false));
+        assert_eq!(wanted(Basemap::Realistic, 11.5), (true, false, true), "the bundles from the floodlights' zoom");
+        assert_eq!(wanted(Basemap::Realistic, 12.0), (true, true, true));
+        assert_eq!(wanted(Basemap::Dark, 15.0), (false, false, false));
         const { assert!(LIGHTS_MIN_ZOOM < MIN_ZOOM) };
+        const { assert!(apron_lights::MIN_ZOOM <= LIGHTS_MIN_ZOOM) };
+    }
+
+    /// Two airports' overlapping bundles: what both hold once, in the order given.
+    #[test]
+    fn overlapping_bundles_are_joined_once() {
+        use rustradar_core::model::AirportFeatureKind as Kind;
+        let f = |kind: Kind, p: [f64; 2]| AirportFeature { kind, r#ref: None, height_m: None, levels: None, points: vec![p], area: false, holes: Vec::new() };
+        let lfpb = vec![f(Kind::LightMast, [2.44, 48.97]), f(Kind::Stand, [2.45, 48.97])];
+        let lfpg = vec![f(Kind::LightMast, [2.44, 48.97]), f(Kind::LightMast, [2.55, 49.0]), f(Kind::Stand, [2.44, 48.97])];
+        let joined = join_bundles([lfpb.as_slice(), lfpg.as_slice()]);
+        assert_eq!(joined, [lfpb[0].clone(), lfpb[1].clone(), lfpg[1].clone(), lfpg[2].clone()]);
     }
 
     #[test]

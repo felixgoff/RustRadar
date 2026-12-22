@@ -529,7 +529,12 @@ mod tests {
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
         renderer.set_tiles(fixtures.clone(), None);
         let watch = watched(&mut renderer, &gpu);
-        let alps = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+        // (its 65 tiles, some nine million triangles, take a little over a minute to settle on
+        // the software renderer, past the shots' own wait: cut short there, the near ground was
+        // not yet in and the test failed on the time, not the picture; it still stops as soon as
+        // everything is in)
+        let wait = crate::headless::max_wait().max(std::time::Duration::from_secs(300));
+        let alps = crate::headless::render_waiting(&gpu, &mut renderer, &scene, 1.0, wait).expect("rendered");
         alps.save_png(&shots_dir().join("z1-skyline-realistic.png")).expect("saved");
         let sky_only = {
             let mut scene = scene.clone();

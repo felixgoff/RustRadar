@@ -44,6 +44,8 @@ pub struct Aircraft {
     icons: icons::Icons,
     /// Row 29: aircraft labels.
     labels: labels::Labels,
+    /// The apron floodlights' light, for the aircraft on a lit stand (the realistic map's).
+    floodlit: Option<super::apron_lights::Floodlit>,
 }
 
 impl Aircraft {
@@ -61,7 +63,13 @@ impl Aircraft {
             lights: lights::Lights::with_glow(init, glow),
             icons: icons::Icons::new(init),
             labels: labels::Labels::new(init),
+            floodlit: None,
         }
+    }
+
+    /// Lit on the aprons by the floodlights `floodlit` holds.
+    pub fn floodlit_by(self, floodlit: super::apron_lights::Floodlit) -> Self {
+        Aircraft { floodlit: Some(floodlit), ..self }
     }
 
     /// The aircraft labels drawn this frame.
@@ -94,7 +102,8 @@ impl Layer for Aircraft {
         self.assets.poll(cx.gpu);
         let scene = &cx.scene.aircraft.scene;
         self.shadows.prepare(cx, &self.assets, scene);
-        self.meshes.prepare(cx, &self.assets, scene);
+        let lit = self.floodlit.as_ref().map(|f| f.get()).unwrap_or_default();
+        self.meshes.prepare(cx, &self.assets, scene, &lit);
         self.lights.prepare(cx, scene);
         self.icons.prepare(cx, &self.assets, scene);
         self.labels.prepare(cx, &cx.scene.aircraft.labels);

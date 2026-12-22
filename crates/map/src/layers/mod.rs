@@ -23,6 +23,7 @@
 //! | [`ground::rails::GroundRails`] | 3f `ground-rails-*`, `ground-platforms` (realistic) | R9 |
 //! | [`earth::Land`] | 3i `land` | E5 |
 //! | [`hillshade::Hillshade`] | 3b, 3g, 3j shaded relief | R12 |
+//! | [`apron_lights::ApronLightMaps`] | the realistic airports' floodlights' light on the aprons (lighting the ground's colour) | — |
 //! | [`clouds::Clouds`] | 3h `clouds-*` | R10 |
 //! | [`vector_map::VectorMap`] | 3k `map-*`, 3l `aeroway-true-*` | B2, B3 |
 //! | [`rail::Rail`] | 4 rail network | T4, T7 |
@@ -33,7 +34,7 @@
 //! | [`trees::Trees`] | 8 trees | R7 |
 //! | [`traffic::Traffic`] | the realistic map's road traffic: vehicles and their lamps | — |
 //! | [`airfield_lights::AirfieldLights`] | the realistic airports' runway, approach and taxiway lights | — |
-//! | [`apron_lights::ApronLights`] | the realistic airports' apron floodlights and their light on the aprons | — |
+//! | [`apron_lights::ApronLights`] | the realistic airports' apron floodlights' lamp heads | — |
 //! | [`street_lights::StreetLights`] | the realistic map's street lamps and their light on the ground | — |
 //! | [`ships::Ships`] | 9–11 ship halo, ships, ship ring | H2–H4 |
 //! | [`blocks::Blocks`] | 12 signal blocks | T5 |
@@ -393,6 +394,8 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
     // (the airfield's lights, the street lamps and the aircraft's lights are drawn with one glow
     // pipeline, the vehicles' lamps with its params)
     let glow = crate::pipelines::glow::Glow::new(init, "glows");
+    // (the apron floodlights' maps hand what they make to their heads and the aircraft)
+    let floodlit = apron_lights::Floodlit::default();
     vec![
         Box::new(sky::Sky::new(init)),
         Box::new(earth::Earth::new(init)),
@@ -405,6 +408,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(ground::rails::GroundRails::new(init)),
         Box::new(earth::Land::new(init)),
         Box::new(hillshade::Hillshade::new(init)),
+        Box::new(apron_lights::ApronLightMaps::new(init, &glow, floodlit.clone())),
         Box::new(clouds::Clouds::new(init)),
         Box::new(vector_map::VectorMap::new(init)),
         Box::new(rail::Rail::new(init)),
@@ -415,7 +419,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(trees::Trees::new(init)),
         Box::new(traffic::Traffic::with_glow(init, &glow)),
         Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
-        Box::new(apron_lights::ApronLights::with_glow(init, glow.clone())),
+        Box::new(apron_lights::ApronLights::with_glow(init, glow.clone(), floodlit.clone())),
         Box::new(street_lights::StreetLights::with_glow(init, glow.clone())),
 
         Box::new(ships::Ships::new(init)),
@@ -424,7 +428,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(labels::Labels::new(init)),
         Box::new(route::Route::new(init)),
         Box::new(markers::Markers::new(init)),
-        Box::new(aircraft::Aircraft::with_glow(init, glow)),
+        Box::new(aircraft::Aircraft::with_glow(init, glow).floodlit_by(floodlit)),
         Box::new(markers::SelectionRing::new(init)),
     ]
 }

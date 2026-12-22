@@ -54,6 +54,7 @@ use rustradar_scene::aircraft_models::ModelKind;
 
 use super::assets::{AircraftAssets, AircraftShape};
 use crate::frame::ViewFrame;
+use crate::layers::apron_lights::{Floodlit, Lit};
 use crate::layers::{DrawCx, Init, Pass, PrepareCx};
 use crate::pipelines::mesh::{Instance, Instances, Material, MeshPipeline, Shape, Style, StyleUniform, orientation_matrix};
 use crate::state::DrawState;
@@ -211,7 +212,8 @@ impl Meshes {
 
     /// Once a frame: this frame's gear and airframes of `scene`'s mesh groups, with the material of
     /// the scene's model depth and the scene's lights.
-    pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, assets: &AircraftAssets, scene: &AircraftScene) {
+    /// Those low on a lit apron take `lit`'s floodlight ([`Floodlit::on`]).
+    pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, assets: &AircraftAssets, scene: &AircraftScene, lit: &Lit) {
         self.active = 0;
         if scene.groups.is_empty() {
             return;
@@ -223,10 +225,23 @@ impl Meshes {
             let mesh = Mesh::of(group);
             let Some(shape) = mesh.shape(assets) else { continue };
             let gear = !group.gear.is_empty() && mesh.gear(assets).is_some();
-            let base = airframe_instances(view, group);
+            let mut base = airframe_instances(view, group);
+            if lit.lights.is_some() {
+                for (i, m) in base.iter_mut().zip(&group.instances) {
+                    i.flood = Floodlit::on(lit, m.position);
+                }
+            }
             for elements in draws(gear, frame.livery_amount, shape.parts.iter().map(|(part, _)| *part)) {
                 let instances = match elements {
-                    Elements::Gear => gear_instances(view, group),
+                    Elements::Gear => {
+                        let mut gear = gear_instances(view, group);
+                        if lit.lights.is_some() {
+                            for (i, g) in gear.iter_mut().zip(&group.gear) {
+                                i.flood = Floodlit::on(lit, g.position);
+                            }
+                        }
+                        gear
+                    }
                     Elements::Combined => base.clone(),
                     Elements::Part(part) => recolored(&base, group, part),
                 };
@@ -573,7 +588,7 @@ mod tests {
 
         fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
             self.assets.poll(cx.gpu);
-            self.meshes.prepare(cx, &self.assets, &self.scene);
+            self.meshes.prepare(cx, &self.assets, &self.scene, &Lit::default());
             *self.drawn.borrow_mut() = self.meshes.drawn();
         }
 

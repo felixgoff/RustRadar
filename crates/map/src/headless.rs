@@ -150,10 +150,15 @@ pub fn render(scene: &SceneInput, scale_factor: f64) -> Result<Image, GpuError> 
 /// frame's upload budget) but not drawn: nobody sees them, and on a software rasteriser a map
 /// pass can take seconds (P1: five at V2's dark map on SwiftShader).
 pub fn render_with(gpu: &Gpu, renderer: &mut MapRenderer, scene: &SceneInput, scale_factor: f64) -> Result<Image, GpuError> {
+    render_waiting(gpu, renderer, scene, scale_factor, max_wait())
+}
+
+/// [`render_with`], waiting at most `wait` for the layers to settle (a scene heavier than a shot's
+/// own, such as a test's mountains on the software renderer).
+pub fn render_waiting(gpu: &Gpu, renderer: &mut MapRenderer, scene: &SceneInput, scale_factor: f64, wait: Duration) -> Result<Image, GpuError> {
     let target = Offscreen::new(gpu, surface_size(scene, scale_factor));
     renderer.update(scene.clone());
     let started = Instant::now();
-    let wait = max_wait();
     let poll = || gpu.device.poll(wgpu::PollType::wait_indefinitely()).map(|_| ()).map_err(|e| GpuError::Device(e.to_string()));
     loop {
         renderer.prepare(gpu, scene.local_now_ms);
@@ -250,6 +255,9 @@ mod tests {
         assert_uniform(&read_texture(&gpu, &texture, [64, 48]).expect("read"), CLEAR_RGB);
     }
 
+    /// (b8's review: the apron floodlights' light maps are a layer of their own, `apron-light-maps`,
+    /// drawn after the ground and its paint and before the clouds and the buildings, so it lights
+    /// the ground's colour and nothing drawn over it; their heads stay `apron-lights`.)
     #[test]
     fn the_layers_come_in_the_order_of_doc_03_section_3() {
         let Some(gpu) = gpu() else { return };
@@ -258,7 +266,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "sky", "earth", "terrain", "imagery", "ground-land", "ground-land-cover", "ground", "airport-paint", "ground-rails", "land", "hillshade", "clouds", "vector-map", "rail", "radar",
+                "sky", "earth", "terrain", "imagery", "ground-land", "ground-land-cover", "ground", "airport-paint", "ground-rails", "land", "hillshade", "apron-light-maps", "clouds", "vector-map", "rail", "radar",
                 "night",
                 "buildings", "buildings-realistic", "trees", "traffic", "airfield-lights", "apron-lights", "street-lights", "ships", "blocks", "trains", "labels", "route", "markers", "aircraft", "selection-ring"
             ]

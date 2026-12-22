@@ -183,7 +183,7 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// One airport feature from OpenStreetMap: a point, a line or an area's outer ring (a multipolygon
-/// gives one feature per outer ring).
+/// gives one feature per outer ring, with the inner rings that lie in it).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AirportFeature {
@@ -202,6 +202,10 @@ pub struct AirportFeature {
     /// Whether `points` is an area's ring.
     #[serde(default, skip_serializing_if = "is_false")]
     pub area: bool,
+    /// An area's holes: a multipolygon's inner rings within this outer one (a grass island in an
+    /// apron), each closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<[f64; 2]>>,
 }
 
 #[cfg(test)]

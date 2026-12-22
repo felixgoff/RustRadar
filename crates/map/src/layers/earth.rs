@@ -180,6 +180,7 @@ pub fn earth_instance(view: &ViewFrame, basemap: Basemap) -> Instance {
         offset: (DVec3::ZERO - view.common_centre).as_vec3().into(),
         color: [r, g, b, 255],
         highlight: Instance::NO_HIGHLIGHT,
+        flood: [0; 4],
     }
 }
 

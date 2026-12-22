@@ -44,6 +44,8 @@ struct MeshInstance {
     @location(7) color: vec4<f32>,
     // the hover highlight colour; alpha 0 for none
     @location(8) highlight: vec4<f32>,
+    // light from round it besides the scene's (the apron floodlights), added times its colour
+    @location(9) flood: vec4<f32>,
 }
 
 struct Varyings {
@@ -54,6 +56,7 @@ struct Varyings {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     @location(3) highlight: vec4<f32>,
+    @location(4) flood: vec3<f32>,
 }
 
 struct LocalVaryings {
@@ -83,13 +86,14 @@ fn vs(v: MeshVertex, i: MeshInstance) -> Varyings {
     out.normal = unit(model * v.normal);
     out.color = vec4<f32>(v.color * i.color.rgb, i.color.a);
     out.highlight = i.highlight;
+    out.flood = i.flood.rgb;
     return out;
 }
 
 @fragment
 fn fs(in: Varyings) -> @location(0) vec4<f32> {
     let color = highlighted(in.color, in.highlight);
-    let rgb = shade(lights, style, color.rgb, globals.camera_common, in.position, in.normal, lights.key_common);
+    let rgb = shade(lights, style, color.rgb, globals.camera_common, in.position, in.normal, lights.key_common) + color.rgb * in.flood;
     return vec4<f32>(rgb, color.a * style.opacity);
 }
 

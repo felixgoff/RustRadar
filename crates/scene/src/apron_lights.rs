@@ -1,7 +1,7 @@
 //! The realistic map's apron floodlights at night: where each floodlight mast stands round an
-//! airport's aprons and stands, which way its lamps face, and the pool of light it throws on the
-//! apron, made from the airport's OpenStreetMap bundle (`rustradar_core::airport_osm`). The map's
-//! `apron_lights` layer draws the lamp heads as glows and the pools as light on the ground.
+//! airport's aprons and stands, which way its lamps face, and the light they throw on the apron,
+//! made from the airport's OpenStreetMap bundle (`rustradar_core::airport_osm`). The map's
+//! `apron_lights` layer draws the lamp heads as glows and the light maps as light on the ground.
 //!
 //! **Masts**:
 //! - **Mapped** (`man_made=mast` with `tower:type=lighting`): kept where they light an apron or a
@@ -18,26 +18,31 @@
 //!
 //!   Aprons smaller than [`MIN_APRON_M2`] with no stand (a small field's tie-down area) stay dark.
 //!   A stand's stop point is its line's end nearer a terminal, jet bridge, gate or hangar (OSM
-//!   draws stands either way), else its last point; a stand mapped as a point is its own.
+//!   draws stands either way), else its last point; a stand mapped as a point is its own, one
+//!   mapped as an area its middle.
 //!
 //! **Light**: an LED floodlight's warm white, an older sodium mast's orange on
-//! [`SODIUM_SHARE`] of them (by the mast's place, so the same mast every time). A mast's pool lies
-//! [`POOL_AHEAD`] of its height ahead of it along its lamps' facing, [`POOL_PER_HEIGHT`] of its
-//! height round, and each stand has a smaller one of its own over the aircraft ([`STAND_POOL_M`]):
-//! a pier's masts light its stands as one floodlit apron with brighter patches, as the real ones
-//! do (ICAO's stands want about 20 lux, even to 4:1).
+//! [`SODIUM_SHARE`] of them (by the mast's place on the Earth, so the same mast every time,
+//! whatever else the bundle holds). A mast's pool lies [`POOL_AHEAD`] of its height ahead of it
+//! along its lamps' facing, [`POOL_PER_HEIGHT`] of its height round, and each stand has a smaller
+//! one of its own over the aircraft ([`STAND_POOL_M`]); the terminals' fronts and the jet bridges
+//! over a lit apron have a row of small ones ([`FRONT_SPACING_M`]: the lamps under the eaves and
+//! the bridges' own), so the light is brightest along the gate line and falls off across the
+//! apron, as at a real pier (ICAO's stands want about 20 lux, even to 4:1).
 //!
-//! **Light maps** ([`LightMap`]): the pools are added up on the CPU into a texture over each group
-//! of masts ([`bake`]: a few metres a texel), mostly on the pavement: the aprons and the stands
-//! light fully, the ground round them only [`SPILL`] of it, with a soft edge
-//! ([`MASK_SOFT_M`]), and a lit apron has some light all over it ([`APRON_BASE`]), so at night the
-//! aprons read as floodlit islands of their own shape, not as round blots. A pool's light falls
-//! off as `(1 − c)² · e^(−c)` over `c`, its squared distance from the middle against its radius's;
-//! the sum is kept as `1 − e^(−x)` so where many overlap it saturates softly, not to a flat white
-//! (on the amount of light, its colour the pools' mean: warm however many overlap), and it is
-//! patchy over [`SLAB_M`] as a real apron's worn slabs are ([`slabs`]).
-//! Light off the pavement is cut so hard because the light is added to the map (the ground's own
-//! colour does not show it less on grass than on concrete).
+//! **Light maps** ([`LightMap`]): the pools are added up on the CPU into textures over each group
+//! of masts ([`bake`]: [`TEXEL_M`] a texel, a big airport's group cut into maps of at most
+//! [`MAX_TEXELS`] a side), on the pavement: the lit aprons (less their mapped holes: grass
+//! islands) and the stands, the gaps between them narrower than [`PAVEMENT_GAP_M`] filled, light
+//! fully, with a soft edge ([`MASK_SOFT_M`]); the light spills off
+//! them only over [`SPILL_M`] by its distance from their edge, not round each pool; and a lit
+//! apron has some light all over it ([`APRON_BASE`]), so at night the aprons read as floodlit
+//! islands of their own shape, not as round blots. A pool's light falls off as `(1 − c)² · e^(−c)`
+//! over `c`, its squared distance from the middle against its radius's; the sum is kept as
+//! `1 − e^(−x)` so where many overlap it saturates softly, not to a flat white (on the amount of
+//! light, its colour the pools' mean: warm however many overlap). The map lights the ground's own
+//! colour (the map layer multiplies the ground by it), so the concrete's slabs, stains and
+//! markings show through it and grass stays darker than concrete under the same light.
 
 use glam::DVec2;
 use rustradar_core::model::{AirportFeature, AirportFeatureKind as Kind};
@@ -75,30 +80,40 @@ pub const POOL_PER_HEIGHT: f64 = 4.0;
 pub const STAND_POOL_M: f64 = 45.0;
 pub const STAND_POOL_STRENGTH: f64 = 0.45;
 pub const STAND_POOL_OUT_M: f64 = 22.0;
-/// The light maps: metres a texel at least, texels a side at most, masts this far apart in one
-/// map's group at most, metres.
-pub const TEXEL_M: f64 = 4.0;
+/// The gate line's light: a small pool this often along a terminal's front over a lit apron
+/// (and along a jet bridge), metres, this far out from the wall, this big round, this bright
+/// against a mast's.
+pub const FRONT_SPACING_M: f64 = 20.0;
+pub const FRONT_OUT_M: f64 = 10.0;
+pub const FRONT_POOL_M: f64 = 42.0;
+pub const FRONT_STRENGTH: f64 = 0.35;
+/// The light maps: metres a texel, texels a side at most (a bigger group is cut into several
+/// maps), masts this far apart in one group at most, metres.
+pub const TEXEL_M: f64 = 3.5;
 pub const MAX_TEXELS: u32 = 1024;
 pub const GROUP_GAP_M: f64 = 1500.0;
-/// Off the pavement the light is this share of what it is on it...
-pub const SPILL: f64 = 0.06;
-/// ...over a soft edge this wide, metres.
+/// Off the pavement the light falls off over this many metres from its edge...
+pub const SPILL_M: f64 = 20.0;
+/// ...from this share of what it is on it.
+pub const SPILL: f64 = 0.5;
+/// The pavement's edge is this soft, metres.
 pub const MASK_SOFT_M: f64 = 5.0;
-/// The stands' pavement is taken as this far round the aircraft, metres (where no apron is mapped).
+/// A stand off any mapped apron: its pavement taken as this far round the aircraft, metres.
 pub const STAND_PAVEMENT_M: f64 = 40.0;
+/// The gaps in the lit pavement narrower than this are filled, metres: the lanes between piers'
+/// stands and the aprons' unmapped parts between them (OSM often maps an airport's aprons in
+/// pieces, its stands off them); the ground's own colour shows what is grass there.
+pub const PAVEMENT_GAP_M: f64 = 250.0;
 /// How strongly the sum of the pools is kept (`1 − e^(−k·x)`).
 pub const MAP_EXPOSURE: f64 = 1.1;
 /// A lit apron's light everywhere on it besides its masts' pools (the many lamps' light from
 /// afar), in a pool's middle's units.
-pub const APRON_BASE: f64 = 0.15;
-/// The pavement's patches under the light: how big, metres, and how deep (a share either way).
-pub const SLAB_M: f64 = 28.0;
-pub const SLAB_DEPTH: f64 = 0.16;
+pub const APRON_BASE: f64 = 0.4;
 /// The lamps' colours (as the screen shows them): an LED floodlight's warm white, a sodium lamp's.
-pub const LED: [u8; 3] = [255, 222, 178];
-pub const SODIUM: [u8; 3] = [255, 172, 92];
+pub const LED: [u8; 3] = [255, 236, 212];
+pub const SODIUM: [u8; 3] = [255, 176, 100];
 /// The share of masts with sodium lamps.
-pub const SODIUM_SHARE: f64 = 0.25;
+pub const SODIUM_SHARE: f64 = 0.12;
 
 /// A floodlight mast.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,7 +129,7 @@ pub struct Mast {
     pub mapped: bool,
 }
 
-/// A mast's (or a stand's) light on the ground.
+/// A mast's (or a stand's, or the gate line's) light on the ground.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pool {
     /// Its middle, `[lon, lat]`.
@@ -126,9 +141,9 @@ pub struct Pool {
     pub strength: f64,
 }
 
-/// The floodlights' light on the ground over a group of masts, a texture: each texel the light
-/// added to the ground under it (the screen's RGB, `1 − e^(−x)` of the pools' sum), rows from the
-/// north, texels from the west.
+/// The floodlights' light on the ground over (part of) a group of masts, a texture: each texel
+/// the light on the ground under it (the screen's RGB, `1 − e^(−x)` of the pools' sum), rows from
+/// the north, texels from the west.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LightMap {
     /// `[lon, lat]` of its north-west corner, and of its south-east one.
@@ -158,10 +173,17 @@ impl LightMap {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ApronLights {
     pub masts: Vec<Mast>,
-    /// The masts' pools and the stands'.
+    /// The masts' pools, the stands', then the gate line's.
     pub pools: Vec<Pool>,
-    /// Their light on the ground, a map for each group of masts.
+    /// Their light on the ground: maps side by side over each group of masts.
     pub maps: Vec<LightMap>,
+}
+
+impl ApronLights {
+    /// The light on the ground at `[lon, lat]` (0 to 1 each): its map's, black off every map.
+    pub fn light_at(&self, at: [f64; 2]) -> [f64; 3] {
+        self.maps.iter().map(|m| m.at(at)).find(|l| l.iter().any(|&c| c > 0.0)).unwrap_or([0.0; 3])
+    }
 }
 
 /// Metres east and north of a reference point, and back (equirectangular: an airport's few
@@ -191,51 +213,53 @@ impl Local {
     }
 }
 
-/// A ring in local metres with its box.
+/// An area in local metres: its outer ring, its holes, its box.
 #[derive(Debug, Clone)]
 struct Ring {
     points: Vec<DVec2>,
+    holes: Vec<Vec<DVec2>>,
     min: DVec2,
     max: DVec2,
 }
 
 impl Ring {
-    fn new(points: Vec<DVec2>) -> Self {
+    fn new(points: Vec<DVec2>, holes: Vec<Vec<DVec2>>) -> Self {
         let min = points.iter().copied().reduce(DVec2::min).unwrap_or_default();
         let max = points.iter().copied().reduce(DVec2::max).unwrap_or_default();
-        Ring { points, min, max }
+        Ring { points, holes, min, max }
     }
 
-    /// Twice-signed area: positive counter-clockwise (east, north).
+    /// Every ring's edges: the outer one's, then the holes'.
+    fn edges(&self) -> impl Iterator<Item = (DVec2, DVec2)> + '_ {
+        std::iter::once(&self.points).chain(&self.holes).flat_map(|p| (0..p.len()).map(move |i| (p[i], p[(i + 1) % p.len()])))
+    }
+
+    /// Twice-signed area of the outer ring: positive counter-clockwise (east, north).
     fn signed_area(&self) -> f64 {
         let p = &self.points;
         (0..p.len()).map(|i| p[i].perp_dot(p[(i + 1) % p.len()])).sum::<f64>() * 0.5
     }
 
+    /// Whether `q` is inside it (even-odd: not in a hole).
     fn contains(&self, q: DVec2) -> bool {
         if q.x < self.min.x || q.y < self.min.y || q.x > self.max.x || q.y > self.max.y {
             return false;
         }
-        let p = &self.points;
         let mut inside = false;
-        let mut j = p.len() - 1;
-        for i in 0..p.len() {
-            let (a, b) = (p[i], p[j]);
+        for (a, b) in self.edges() {
             if (a.y > q.y) != (b.y > q.y) && q.x < (b.x - a.x) * (q.y - a.y) / (b.y - a.y) + a.x {
                 inside = !inside;
             }
-            j = i;
         }
         inside
     }
 
-    /// Metres from `q` to the ring's edge (0 inside it).
+    /// Metres from `q` to the area (0 inside it).
     fn distance(&self, q: DVec2) -> f64 {
         if self.contains(q) {
             return 0.0;
         }
-        let p = &self.points;
-        (0..p.len()).map(|i| segment_distance(q, p[i], p[(i + 1) % p.len()])).fold(f64::INFINITY, f64::min)
+        self.edges().map(|(a, b)| segment_distance(q, a, b)).fold(f64::INFINITY, f64::min)
     }
 
     fn near(&self, q: DVec2, d: f64) -> bool {
@@ -250,12 +274,17 @@ fn segment_distance(q: DVec2, a: DVec2, b: DVec2) -> f64 {
 }
 
 /// A ring's points without the closing repeat, at least three.
-fn open_ring(local: &Local, f: &AirportFeature) -> Option<Ring> {
-    let mut pts: Vec<DVec2> = f.points.iter().map(|&p| local.to(p)).collect();
+fn open(local: &Local, points: &[[f64; 2]]) -> Option<Vec<DVec2>> {
+    let mut pts: Vec<DVec2> = points.iter().map(|&p| local.to(p)).collect();
     if pts.len() >= 2 && pts.first() == pts.last() {
         pts.pop();
     }
-    (pts.len() >= 3).then(|| Ring::new(pts))
+    (pts.len() >= 3).then_some(pts)
+}
+
+/// An area feature's rings in local metres.
+fn area_of(local: &Local, f: &AirportFeature) -> Option<Ring> {
+    Some(Ring::new(open(local, &f.points)?, f.holes.iter().filter_map(|h| open(local, h)).collect()))
 }
 
 /// A stand: where the nose stops and the way it points (east, north; zero for a point stand with
@@ -271,12 +300,16 @@ fn nearest(points: &[DVec2], q: DVec2, reach: f64) -> Option<(DVec2, f64)> {
     points.iter().map(|&p| (p, p.distance(q))).filter(|&(_, d)| d <= reach).min_by(|a, b| a.1.total_cmp(&b.1))
 }
 
-/// A stand from its feature (local metres), its stop point the end nearer `buildings`' points.
+/// A stand from its feature (local metres), its stop point the end nearer `buildings`' points; a
+/// stand mapped as a point stops there, one mapped as an area (a closed way) at its middle, its
+/// nose towards the nearest building.
 fn stand_of(points: &[DVec2], buildings: &[DVec2]) -> Option<Stand> {
     let (&first, &last) = (points.first()?, points.last()?);
     if points.len() == 1 || first.distance(last) < 1.0 {
-        let nose = nearest(buildings, first, STOP_NEAR_M).map_or(DVec2::ZERO, |(b, _)| (b - first).normalize_or_zero());
-        return Some(Stand { stop: first, nose });
+        let ring = &points[..points.len() - usize::from(points.len() > 1)];
+        let stop = ring.iter().copied().sum::<DVec2>() / ring.len() as f64;
+        let nose = nearest(buildings, stop, STOP_NEAR_M).map_or(DVec2::ZERO, |(b, _)| (b - stop).normalize_or_zero());
+        return Some(Stand { stop, nose });
     }
     let d = |p: DVec2| nearest(buildings, p, STOP_NEAR_M).map_or(f64::INFINITY, |(_, d)| d);
     let reversed = d(first) < d(last);
@@ -284,16 +317,17 @@ fn stand_of(points: &[DVec2], buildings: &[DVec2]) -> Option<Stand> {
     Some(Stand { stop, nose: (stop - before).normalize_or_zero() })
 }
 
-/// Hashes a place to 0..1 (the same mast the same colour every time).
-fn hash01(p: DVec2) -> f64 {
-    let x = (p.x.round() as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (p.y.round() as i64 as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+/// Hashes two whole numbers to 0..1.
+fn hash01(x: i64, y: i64) -> f64 {
+    let x = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
     let x = (x ^ (x >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     ((x ^ (x >> 29)) >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// The lamps' colour at `p`.
-pub fn colour_at(p: DVec2) -> [u8; 3] {
-    if hash01(p) < SODIUM_SHARE { SODIUM } else { LED }
+/// The lamps' colour of a mast at `[lon, lat]`: by its place on the Earth (to about a metre), so
+/// the same mast is the same colour whatever bundles it was made with.
+pub fn colour_at([lon, lat]: [f64; 2]) -> [u8; 3] {
+    if hash01((lon * 1e5).round() as i64, (lat * 1e5).round() as i64) < SODIUM_SHARE { SODIUM } else { LED }
 }
 
 /// Masts by place, for "is one within so far".
@@ -313,13 +347,22 @@ impl Placed {
     }
 }
 
+/// The reference point of `features`' local metres: the south-west corner of their box (the same
+/// whatever order they come in).
+fn origin(features: &[AirportFeature]) -> Option<[f64; 2]> {
+    let first = features.iter().find_map(|f| f.points.first().copied())?;
+    let local = Local::new(first);
+    let min = features.iter().flat_map(|f| f.points.iter()).map(|&p| local.to(p)).reduce(DVec2::min)?;
+    Some(local.from(min))
+}
+
 /// An airport's floodlights from its OSM `features`.
 pub fn build(features: &[AirportFeature]) -> ApronLights {
-    let Some(origin) = features.iter().find_map(|f| f.points.first().copied()) else { return ApronLights::default() };
+    let Some(origin) = origin(features) else { return ApronLights::default() };
     let local = Local::new(origin);
     let of = |k: Kind| features.iter().filter(move |f| f.kind == k);
-    let aprons: Vec<Ring> = of(Kind::Apron).filter(|f| f.area).filter_map(|f| open_ring(&local, f)).collect();
-    let terminals: Vec<Ring> = of(Kind::Terminal).chain(of(Kind::Hangar)).filter(|f| f.area).filter_map(|f| open_ring(&local, f)).collect();
+    let aprons: Vec<Ring> = of(Kind::Apron).filter(|f| f.area).filter_map(|f| area_of(&local, f)).collect();
+    let terminals: Vec<Ring> = of(Kind::Terminal).chain(of(Kind::Hangar)).filter(|f| f.area).filter_map(|f| area_of(&local, f)).collect();
     // the points a stand's nose stops towards
     let buildings: Vec<DVec2> = features
         .iter()
@@ -410,27 +453,75 @@ pub fn build(features: &[AirportFeature]) -> ApronLights {
     }
 
     // the pools: each mast's, and each lit stand's over its aircraft
+    let colours: Vec<[u8; 3]> = placed.masts.iter().map(|m| colour_at(local.from(m.0))).collect();
     let mut pools: Vec<(DVec2, f64, [u8; 3], f64)> = Vec::with_capacity(placed.masts.len() + stands.len());
-    for &(at, height, aim, _) in &placed.masts {
-        pools.push((at + aim * POOL_AHEAD * height, POOL_PER_HEIGHT * height, colour_at(at), 1.0));
+    for (&(at, height, aim, _), &colour) in placed.masts.iter().zip(&colours) {
+        pools.push((at + aim * POOL_AHEAD * height, POOL_PER_HEIGHT * height, colour, 1.0));
     }
     let aircraft: Vec<DVec2> = stands.iter().map(|s| s.stop - s.nose * STAND_POOL_OUT_M).collect();
     for &a in &aircraft {
-        if let Some(&(m, ..)) = placed.masts.iter().min_by(|x, y| x.0.distance_squared(a).total_cmp(&y.0.distance_squared(a))) {
-            pools.push((a, STAND_POOL_M, colour_at(m), STAND_POOL_STRENGTH));
+        if let Some(k) = (0..placed.masts.len()).min_by(|&x, &y| placed.masts[x].0.distance_squared(a).total_cmp(&placed.masts[y].0.distance_squared(a))) {
+            pools.push((a, STAND_POOL_M, colours[k], STAND_POOL_STRENGTH));
         }
     }
     // (the aprons a mast lights: the others stay dark but for the light spilling onto them)
     let lit: Vec<Ring> = aprons.iter().filter(|a| placed.masts.iter().any(|m| a.near(m.0, MAPPED_REACH_M))).cloned().collect();
-    let pavement = Pavement { aprons: &lit, stands: &aircraft };
+    // the gate line: along the terminals' fronts and the jet bridges over a lit apron
+    let on_lit = |q: DVec2| lit.iter().any(|a| a.contains(q)) || aircraft.iter().any(|s| s.distance(q) <= STAND_PAVEMENT_M);
+    if !placed.masts.is_empty() {
+        for t in of(Kind::Terminal).filter(|f| f.area).filter_map(|f| area_of(&local, f)) {
+            let ccw = t.signed_area() > 0.0;
+            walk(&t.points, true, |p, d| {
+                let out = if ccw { -d.perp() } else { d.perp() };
+                let q = p + out * FRONT_OUT_M;
+                if on_lit(q) {
+                    pools.push((q, FRONT_POOL_M, LED, FRONT_STRENGTH));
+                }
+            });
+        }
+        for f in of(Kind::JetBridge).filter(|f| !f.area) {
+            let pts: Vec<DVec2> = f.points.iter().map(|&p| local.to(p)).collect();
+            walk(&pts, false, |p, _| {
+                if on_lit(p) {
+                    pools.push((p, FRONT_POOL_M, LED, FRONT_STRENGTH));
+                }
+            });
+        }
+    }
+    // (a stand off every mapped apron is its own pavement)
+    let loose: Vec<DVec2> = aircraft.iter().copied().filter(|&s| !aprons.iter().any(|a| a.contains(s))).collect();
+    let pavement = Pavement { aprons: &lit, stands: &loose };
+    let reach = pools.iter().map(|p| p.1).fold(0.0, f64::max) + POOL_AHEAD * MAST_HEIGHT_RANGE_M[1] + SPILL_M;
     let maps = groups(&placed.masts.iter().map(|m| m.0).collect::<Vec<_>>())
         .into_iter()
-        .map(|group| bake(&local, &pools, &group, &pavement))
+        .flat_map(|[min, max]| tiles(min - DVec2::splat(reach), max + DVec2::splat(reach)))
+        .map(|tile| bake(&local, &pools, tile, &pavement))
         .collect();
     ApronLights {
-        masts: placed.masts.iter().map(|&(at, height_m, aim, mapped)| Mast { at: local.from(at), height_m, aim: aim.to_array(), colour: colour_at(at), mapped }).collect(),
+        masts: placed.masts.iter().zip(&colours).map(|(&(at, height_m, aim, mapped), &colour)| Mast { at: local.from(at), height_m, aim: aim.to_array(), colour, mapped }).collect(),
         pools: pools.iter().map(|&(at, radius_m, colour, strength)| Pool { at: local.from(at), radius_m, colour, strength }).collect(),
         maps,
+    }
+}
+
+/// Calls `each(place, direction)` every [`FRONT_SPACING_M`] along `points` (round the ring when
+/// `closed`), half a spacing in.
+fn walk(points: &[DVec2], closed: bool, mut each: impl FnMut(DVec2, DVec2)) {
+    let n = points.len();
+    let segments = if closed { n } else { n.saturating_sub(1) };
+    let (mut walked, mut next) = (0.0, 0.5 * FRONT_SPACING_M);
+    for i in 0..segments {
+        let (p, q) = (points[i], points[(i + 1) % n]);
+        let len = p.distance(q);
+        if len <= 1e-6 {
+            continue;
+        }
+        let d = (q - p) / len;
+        while next <= walked + len {
+            each(p + d * (next - walked), d);
+            next += FRONT_SPACING_M;
+        }
+        walked += len;
     }
 }
 
@@ -474,7 +565,39 @@ fn groups(masts: &[DVec2]) -> Vec<[DVec2; 2]> {
     boxes.into_values().collect()
 }
 
-/// Where the pavement is: the aprons, and round the stands' aircraft.
+/// A light map's place: its north-west corner (local metres) and its texels across and down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Tile {
+    north_west: DVec2,
+    size: [usize; 2],
+}
+
+/// The box `[min, max]` (local metres) cut into light maps side by side, [`TEXEL_M`] a texel and
+/// at most [`MAX_TEXELS`] a side, about the same size each.
+fn tiles(min: DVec2, max: DVec2) -> Vec<Tile> {
+    let total = ((max - min) / TEXEL_M).ceil().max(DVec2::ONE);
+    let [nx, ny] = [total.x as usize, total.y as usize];
+    let cuts = |n: usize| {
+        let k = n.div_ceil(MAX_TEXELS as usize);
+        // texels in each of the k pieces, the first ones a texel more where n does not divide
+        (0..k).map(move |i| n / k + usize::from(i < n % k))
+    };
+    let top = min.y + ny as f64 * TEXEL_M;
+    let mut out = Vec::new();
+    let mut y = 0;
+    for h in cuts(ny) {
+        let mut x = 0;
+        for w in cuts(nx) {
+            out.push(Tile { north_west: DVec2::new(min.x + x as f64 * TEXEL_M, top - y as f64 * TEXEL_M), size: [w, h] });
+            x += w;
+        }
+        y += h;
+    }
+    out
+}
+
+/// Where the pavement is: the lit aprons (less their holes), and round the stands' aircraft that
+/// are on no mapped apron.
 struct Pavement<'a> {
     aprons: &'a [Ring],
     stands: &'a [DVec2],
@@ -486,43 +609,28 @@ pub fn falloff(c: f64) -> f64 {
     if c >= 1.0 { 0.0 } else { (1.0 - c) * (1.0 - c) * (-c).exp() }
 }
 
-/// The pavement's patchiness under the light (worn and stained slabs, the lamps not all alike):
-/// a smooth noise over [`SLAB_M`] by place, about 1, from `1 − SLAB_DEPTH` to 1 + it.
-pub fn slabs(p: DVec2) -> f64 {
-    let q = p / SLAB_M;
-    let c = q.floor();
-    let f = q - c;
-    let s = f * f * (DVec2::splat(3.0) - 2.0 * f);
-    let n = |dx: f64, dy: f64| hash01(c + DVec2::new(dx, dy));
-    let v = (n(0.0, 0.0) * (1.0 - s.x) + n(1.0, 0.0) * s.x) * (1.0 - s.y) + (n(0.0, 1.0) * (1.0 - s.x) + n(1.0, 1.0) * s.x) * s.y;
-    1.0 + SLAB_DEPTH * (2.0 * v - 1.0)
-}
-
-/// The light map over the masts' box `group` (grown by the pools' reach): the pools added up,
-/// mostly on the pavement.
-fn bake(local: &Local, pools: &[(DVec2, f64, [u8; 3], f64)], group: &[DVec2; 2], pavement: &Pavement<'_>) -> LightMap {
-    let reach = pools.iter().map(|p| p.1).fold(0.0, f64::max) + MASK_SOFT_M;
-    let (min, max) = (group[0] - DVec2::splat(reach + POOL_AHEAD * MAST_HEIGHT_RANGE_M[1]), group[1] + DVec2::splat(reach + POOL_AHEAD * MAST_HEIGHT_RANGE_M[1]));
-    let extent = max - min;
-    let texel = TEXEL_M.max(extent.x.max(extent.y) / f64::from(MAX_TEXELS));
-    let (w, h) = ((extent.x / texel).ceil().max(1.0) as usize, (extent.y / texel).ceil().max(1.0) as usize);
+/// The light map over `tile`: the pools added up, on the pavement.
+fn bake(local: &Local, pools: &[(DVec2, f64, [u8; 3], f64)], tile: Tile, pavement: &Pavement<'_>) -> LightMap {
+    let texel = TEXEL_M;
+    let [w, h] = tile.size;
+    let north_west = tile.north_west;
     // texel (i, j)'s middle: from the north-west corner
-    let north_west = DVec2::new(min.x, min.y + h as f64 * texel);
     let middle = |i: usize, j: usize| DVec2::new(north_west.x + (i as f64 + 0.5) * texel, north_west.y - (j as f64 + 0.5) * texel);
     let texel_of = |p: DVec2| ((p.x - north_west.x) / texel, (north_west.y - p.y) / texel);
 
-    // the pavement mask: the aprons filled by rows, the stands' discs; then softened
+    // the pavement mask: the aprons' outer rings filled by rows, the loose stands' discs, the gaps
+    // between them filled; then the aprons' holes (grass islands) cut out
     let mut mask = vec![0f32; w * h];
-    for a in pavement.aprons {
-        let (_, j0) = texel_of(DVec2::new(0.0, a.max.y));
-        let (_, j1) = texel_of(DVec2::new(0.0, a.min.y));
+    let fill = |mask: &mut [f32], ring: &[DVec2], value: f32| {
+        let (top, bottom) = ring.iter().fold((f64::NEG_INFINITY, f64::INFINITY), |(t, b), p| (t.max(p.y), b.min(p.y)));
+        let (_, j0) = texel_of(DVec2::new(0.0, top));
+        let (_, j1) = texel_of(DVec2::new(0.0, bottom));
         let mut xs: Vec<f64> = Vec::new();
         for j in (j0.floor().max(0.0) as usize)..(j1.ceil().max(0.0) as usize).min(h) {
             let y = middle(0, j).y;
             xs.clear();
-            let n = a.points.len();
-            for k in 0..n {
-                let (p, q) = (a.points[k], a.points[(k + 1) % n]);
+            for (k, &p) in ring.iter().enumerate() {
+                let q = ring[(k + 1) % ring.len()];
                 if (p.y > y) != (q.y > y) {
                     xs.push(p.x + (y - p.y) / (q.y - p.y) * (q.x - p.x));
                 }
@@ -532,10 +640,13 @@ fn bake(local: &Local, pools: &[(DVec2, f64, [u8; 3], f64)], group: &[DVec2; 2],
                 let i0 = ((pair[0] - north_west.x) / texel - 0.5).ceil().max(0.0) as usize;
                 let i1 = (((pair[1] - north_west.x) / texel - 0.5).floor() + 1.0).clamp(0.0, w as f64) as usize;
                 for i in i0..i1.max(i0) {
-                    mask[j * w + i] = 1.0;
+                    mask[j * w + i] = value;
                 }
             }
         }
+    };
+    for a in pavement.aprons {
+        fill(&mut mask, &a.points, 1.0);
     }
     let r = (STAND_PAVEMENT_M / texel).ceil() as i64;
     for &s in pavement.stands {
@@ -549,7 +660,14 @@ fn bake(local: &Local, pools: &[(DVec2, f64, [u8; 3], f64)], group: &[DVec2; 2],
             }
         }
     }
-    soften(&mut mask, w, h, (0.5 * MASK_SOFT_M / texel).round() as usize);
+    close(&mut mask, w, h, ((0.25 * PAVEMENT_GAP_M / texel).round() as usize).max(1));
+    for hole in pavement.aprons.iter().flat_map(|a| &a.holes) {
+        fill(&mut mask, hole, 0.0);
+    }
+    // the spill: the mask spread over SPILL_M (two box blurs, each half of it either way)
+    let mut spill = mask.clone();
+    soften(&mut spill, w, h, ((0.5 * SPILL_M / texel).round() as usize).max(1));
+    soften(&mut mask, w, h, ((0.5 * MASK_SOFT_M / texel).round() as usize).max(1));
 
     // the pools added up: how much light, and its colour (the pools' weighted mean)
     let mut sum = vec![[0f32; 4]; w * h];
@@ -575,14 +693,14 @@ fn bake(local: &Local, pools: &[(DVec2, f64, [u8; 3], f64)], group: &[DVec2; 2],
     }
     let mut rgba = vec![255u8; w * h * 4];
     let led = LED.map(|c| f64::from(c) / 255.0);
-    for (k, (s, m)) in sum.iter().zip(&mask).enumerate() {
+    for (k, ((s, m), sp)) in sum.iter().zip(&mask).zip(&spill).enumerate() {
         let m = f64::from(*m);
-        let on = SPILL + (1.0 - SPILL) * m;
-        let (j, i) = (k / w, k % w);
-        let x = (f64::from(s[0]) + APRON_BASE * m) * on * MAP_EXPOSURE * slabs(middle(i, j));
+        // on the pavement, and off it falling off from its edge
+        let on = m + (1.0 - m) * SPILL * (2.0 * f64::from(*sp)).min(1.0);
+        let weight = f64::from(s[0]) + APRON_BASE * m;
+        let x = weight * on * MAP_EXPOSURE;
         // (saturating on the amount, not on each channel: the many pools' sum stays warm)
         let level = 1.0 - (-x).exp();
-        let weight = f64::from(s[0]) + APRON_BASE * m;
         for c in 0..3 {
             let tint = if weight > 0.0 { (f64::from(s[c + 1]) + led[c] * APRON_BASE * m) / weight } else { led[c] };
             rgba[k * 4 + c] = (level * tint * 255.0).round() as u8;
@@ -596,20 +714,33 @@ fn bake(local: &Local, pools: &[(DVec2, f64, [u8; 3], f64)], group: &[DVec2; 2],
     }
 }
 
+/// Closes `mask` (`w` × `h`, 0 or 1): fills its gaps narrower than about `4 r` texels (grown by
+/// two box blurs `r` each way, then shrunk by as much).
+fn close(mask: &mut [f32], w: usize, h: usize, r: usize) {
+    soften(mask, w, h, r);
+    for m in mask.iter_mut() {
+        *m = if *m > 1e-3 { 1.0 } else { 0.0 };
+    }
+    soften(mask, w, h, r);
+    for m in mask.iter_mut() {
+        *m = if *m > 1.0 - 1e-3 { 1.0 } else { 0.0 };
+    }
+}
+
 /// Softens `mask` (`w` × `h`) by two box blurs `r` texels each way.
 fn soften(mask: &mut [f32], w: usize, h: usize, r: usize) {
     if r == 0 {
         return;
     }
     let mut tmp = vec![0f32; mask.len()];
+    let mut prefix = Vec::with_capacity(w.max(h) + 1);
     for _ in 0..2 {
         // along rows, then along columns (running sums)
         for j in 0..h {
-            let row = &mask[j * w..(j + 1) * w];
-            let mut acc = 0.0;
-            let mut prefix = Vec::with_capacity(w + 1);
+            prefix.clear();
             prefix.push(0.0);
-            for &v in row {
+            let mut acc = 0.0;
+            for &v in &mask[j * w..(j + 1) * w] {
                 acc += v;
                 prefix.push(acc);
             }
@@ -619,9 +750,9 @@ fn soften(mask: &mut [f32], w: usize, h: usize, r: usize) {
             }
         }
         for i in 0..w {
-            let mut acc = 0.0;
-            let mut prefix = Vec::with_capacity(h + 1);
+            prefix.clear();
             prefix.push(0.0);
+            let mut acc = 0.0;
             for j in 0..h {
                 acc += tmp[j * w + i];
                 prefix.push(acc);
@@ -644,7 +775,7 @@ mod tests {
     }
 
     fn feature(kind: Kind, pts: &[(f64, f64)], area: bool) -> AirportFeature {
-        AirportFeature { kind, r#ref: None, height_m: None, levels: None, points: pts.iter().map(|&(x, y)| at(x, y)).collect(), area }
+        AirportFeature { kind, r#ref: None, height_m: None, levels: None, points: pts.iter().map(|&(x, y)| at(x, y)).collect(), area, holes: Vec::new() }
     }
 
     fn rect(kind: Kind, x0: f64, y0: f64, x1: f64, y1: f64) -> AirportFeature {
@@ -682,6 +813,11 @@ mod tests {
         assert!((p.nose - DVec2::Y).length() < 1e-9, "a point stand noses towards the building");
         let far = stand_of(&[DVec2::new(0.0, -3000.0)], &b).unwrap();
         assert_eq!(far.nose, DVec2::ZERO);
+        // a stand mapped as an area (a closed way): its middle, its nose towards the building
+        let square = [(0.0, -40.0), (20.0, -40.0), (20.0, -20.0), (0.0, -20.0), (0.0, -40.0)].map(|(x, y)| DVec2::new(x, y));
+        let s = stand_of(&square, &b).unwrap();
+        assert!((s.stop - DVec2::new(10.0, -30.0)).length() < 1e-9, "{:?}", s.stop);
+        assert!(s.nose.y > 0.9);
     }
 
     /// One generated mast for about two stands, behind the noses (between the stands and the
@@ -703,7 +839,16 @@ mod tests {
             let stop = DVec2::new(25.0 + 50.0 * f64::from(i), -10.0);
             assert!(lights.masts.iter().any(|m| local(m).distance(stop) <= COVER_M), "stand {i}");
         }
-        assert_eq!(lights.pools.len(), lights.masts.len() + 8, "the masts' and the stands'");
+        // the masts' and the stands', then the gate line's: along the terminal's front over the
+        // apron (its south face, 400 m, every FRONT_SPACING_M), none along its back (b8's review:
+        // the light brightest along the gate line)
+        let front: Vec<&Pool> = lights.pools[lights.masts.len() + 8..].iter().collect();
+        assert!(front.iter().all(|p| p.radius_m == FRONT_POOL_M && p.strength == FRONT_STRENGTH));
+        assert!((18..=21).contains(&front.len()), "{}", front.len());
+        for p in &front {
+            let q = Local::new([18.0, 59.65]).to(p.at);
+            assert!((q.y + FRONT_OUT_M).abs() < 1e-6 && q.x > 0.0 && q.x < 400.0, "{q}");
+        }
         let pool = Local::new([18.0, 59.65]).to(lights.pools[0].at);
         assert!((pool - local(&lights.masts[0])).y < -15.0, "the pool lies out over the stands");
         assert!((lights.pools[0].radius_m - POOL_PER_HEIGHT * MAST_HEIGHT_M).abs() < 1e-9);
@@ -792,7 +937,7 @@ mod tests {
         let lights = build(&[rect(Kind::Apron, 0.0, 0.0, 3000.0, 2000.0)]);
         let sodium = lights.masts.iter().filter(|m| m.colour == SODIUM).count() as f64;
         let share = sodium / lights.masts.len() as f64;
-        assert!(lights.masts.len() > 100 && (share - SODIUM_SHARE).abs() < 0.12, "{share} of {}", lights.masts.len());
+        assert!(lights.masts.len() > 100 && (share - SODIUM_SHARE).abs() < 0.07, "{share} of {}", lights.masts.len());
         assert!(lights.masts.iter().all(|m| m.colour == SODIUM || m.colour == LED));
         assert_eq!(build(&[rect(Kind::Apron, 0.0, 0.0, 3000.0, 2000.0)]), lights, "the same every time");
         assert!(lights.pools.iter().zip(&lights.masts).all(|(p, m)| p.colour == m.colour));
@@ -817,6 +962,81 @@ mod tests {
         assert_eq!(map.at(at(5000.0, 0.0)), [0.0; 3], "outside the map");
         // softly saturating: never flat white where many pools meet
         assert!(map.rgba.chunks_exact(4).all(|t| t[2] < 255));
+        // off the pavement the light falls off from its edge (not round each pool): some just
+        // south of the apron's edge (y = -150), none past SPILL_M of it
+        let (near, far) = (map.at(at(200.0, -153.0))[1], map.at(at(200.0, -150.0 - SPILL_M - 2.0 * TEXEL_M))[1]);
+        assert!(near > 0.05 && far == 0.0, "{near} {far}");
+    }
+
+    /// A hole in an apron (a grass island in an apron relation) stays dark; the apron round it is
+    /// lit, and no mast stands in it.
+    #[test]
+    fn an_aprons_holes_stay_dark() {
+        let mut apron = rect(Kind::Apron, 0.0, 0.0, 600.0, 600.0);
+        apron.holes = vec![[(200.0, 200.0), (400.0, 200.0), (400.0, 400.0), (200.0, 400.0), (200.0, 200.0)].iter().map(|&(x, y)| at(x, y)).collect()];
+        let lights = build(&[apron]);
+        let p = |x, y| lights.light_at(at(x, y))[1];
+        let (hole, round) = (p(300.0, 300.0), p(300.0, 150.0));
+        assert!(round > 0.3 && hole < 0.2 * round, "{hole} {round}");
+        for m in &lights.masts {
+            let q = local(m);
+            assert!(!(q.x > 200.0 && q.x < 400.0 && q.y > 200.0 && q.y < 400.0), "{q} in the hole");
+        }
+    }
+
+    /// Aprons mapped in pieces: a lane narrower than PAVEMENT_GAP_M between two is lit as one
+    /// apron (the lanes between piers' stands, unmapped), a wider one stays dark.
+    #[test]
+    fn narrow_gaps_between_aprons_are_lit() {
+        let lights = build(&[rect(Kind::Apron, 0.0, 0.0, 400.0, 400.0), rect(Kind::Apron, 520.0, 0.0, 920.0, 400.0), rect(Kind::Apron, 1500.0, 0.0, 1900.0, 400.0)]);
+        let p = |x, y| lights.light_at(at(x, y))[1];
+        assert!(p(460.0, 200.0) > 0.4 * p(200.0, 200.0), "{} {}", p(460.0, 200.0), p(200.0, 200.0));
+        assert!(p(1210.0, 200.0) < 0.05, "{}", p(1210.0, 200.0));
+    }
+
+    /// A mast's colour is its place's on the Earth: the same bundle with another feature far off
+    /// put first (another origin) gives the same masts the same colours.
+    #[test]
+    fn colours_stay_with_their_masts() {
+        let plain = build(&pier());
+        let mut f = vec![feature(Kind::Tower, &[(-6000.0, 9000.0)], false)];
+        f.extend(pier());
+        let moved = build(&f);
+        assert_eq!(plain.masts.len(), moved.masts.len());
+        for (a, b) in plain.masts.iter().zip(&moved.masts) {
+            assert!((a.at[0] - b.at[0]).abs() < 1e-7 && (a.at[1] - b.at[1]).abs() < 1e-7);
+            assert_eq!(a.colour, b.colour);
+        }
+        let many = build(&[rect(Kind::Apron, 0.0, 0.0, 3000.0, 2000.0)]);
+        assert!(many.masts.iter().all(|m| m.colour == colour_at(m.at)));
+    }
+
+    /// A big airport's light is cut into maps side by side, each at most MAX_TEXELS a side at
+    /// TEXEL_M a texel (b8's review: one map of coarse texels made a big airport's edges stair-step),
+    /// and the light runs on across their seams.
+    #[test]
+    fn big_airports_are_cut_into_maps_of_fine_texels() {
+        let lights = build(&[rect(Kind::Apron, 0.0, 0.0, 7000.0, 2500.0)]);
+        assert!(lights.maps.len() >= 3, "{}", lights.maps.len());
+        let l = Local::new([18.0, 59.65]);
+        let mut area = 0.0;
+        for m in &lights.maps {
+            assert!(m.size[0] <= MAX_TEXELS && m.size[1] <= MAX_TEXELS);
+            let (nw, se) = (l.to(m.north_west), l.to(m.south_east));
+            assert!(((se.x - nw.x) / f64::from(m.size[0]) - TEXEL_M).abs() < 0.01);
+            assert!(((nw.y - se.y) / f64::from(m.size[1]) - TEXEL_M).abs() < 0.01);
+            area += (se.x - nw.x) * (nw.y - se.y);
+        }
+        // side by side, not overlapping: one box's area between them
+        let nw = lights.maps.iter().map(|m| l.to(m.north_west)).reduce(|a, b| DVec2::new(a.x.min(b.x), a.y.max(b.y))).unwrap();
+        let se = lights.maps.iter().map(|m| l.to(m.south_east)).reduce(|a, b| DVec2::new(a.x.max(b.x), a.y.min(b.y))).unwrap();
+        assert!((area - (se.x - nw.x) * (nw.y - se.y)).abs() < 1.0, "{area}");
+        // across the first seam the light is the same within a texel's change
+        let seam = l.to(lights.maps[0].south_east).x;
+        for y in [300.0, 1200.0, 2000.0] {
+            let (a, b) = (lights.light_at(at(seam - 1.0, y)), lights.light_at(at(seam + 1.0, y)));
+            assert!(a[1] > 0.2 && (a[1] - b[1]).abs() < 0.05, "{a:?} {b:?}");
+        }
     }
 
     /// Two airports far apart: a map each, at the finest texels their size allows.

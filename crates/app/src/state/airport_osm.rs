@@ -251,7 +251,7 @@ mod tests {
     }
 
     fn mast() -> Arc<Vec<AirportFeature>> {
-        Arc::new(vec![AirportFeature { kind: AirportFeatureKind::LightMast, r#ref: None, height_m: None, levels: None, points: vec![[17.92, 59.65]], area: false }])
+        Arc::new(vec![AirportFeature { kind: AirportFeatureKind::LightMast, r#ref: None, height_m: None, levels: None, points: vec![[17.92, 59.65]], area: false, holes: Vec::new() }])
     }
 
     #[test]

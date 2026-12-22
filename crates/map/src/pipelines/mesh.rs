@@ -122,19 +122,23 @@ pub struct Instance {
     pub color: [u8; 4],
     /// The hover highlight (deck's `highlightColor` on the hovered instance), alpha 0 for none.
     pub highlight: [u8; 4],
+    /// Light from round it besides the scene's (the apron floodlights on an aircraft on its
+    /// stand): RGB added onto its colour times the colour, as the screen shows it; alpha unused.
+    /// Zero for none.
+    pub flood: [u8; 4],
 }
 
 impl Instance {
     /// No highlight.
     pub const NO_HIGHLIGHT: [u8; 4] = [0; 4];
 
-    /// The instance buffer layout: the three columns, the offset, the colour and the highlight at
-    /// locations 3 to 8.
+    /// The instance buffer layout: the three columns, the offset, the colour, the highlight and the
+    /// floodlight at locations 3 to 9.
     pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: size_of::<Instance>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &wgpu::vertex_attr_array![
-            3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 6 => Float32x3, 7 => Unorm8x4, 8 => Unorm8x4
+            3 => Float32x3, 4 => Float32x3, 5 => Float32x3, 6 => Float32x3, 7 => Unorm8x4, 8 => Unorm8x4, 9 => Unorm8x4
         ],
     };
 
@@ -152,6 +156,7 @@ impl Instance {
             offset: offset.into(),
             color,
             highlight,
+            flood: [0; 4],
         }
     }
 
@@ -761,12 +766,13 @@ pub(crate) mod tests {
     fn layouts_match_the_wgsl() {
         assert_eq!(size_of::<Vertex>(), 36);
         assert_eq!(Vertex::LAYOUT.array_stride, 36);
-        assert_eq!(size_of::<Instance>(), 56);
+        assert_eq!(size_of::<Instance>(), 60);
         assert_eq!(std::mem::offset_of!(Instance, offset), 36);
         assert_eq!(std::mem::offset_of!(Instance, color), 48);
         assert_eq!(std::mem::offset_of!(Instance, highlight), 52);
+        assert_eq!(std::mem::offset_of!(Instance, flood), 56);
         let offsets: Vec<u64> = Instance::LAYOUT.attributes.iter().map(|a| a.offset).collect();
-        assert_eq!(offsets, [0, 12, 24, 36, 48, 52]);
+        assert_eq!(offsets, [0, 12, 24, 36, 48, 52, 56]);
         let (size, members) = wgsl_members(SHADER, "Lights");
         assert_eq!(size as usize, size_of::<LightsUniform>());
         let rust = [

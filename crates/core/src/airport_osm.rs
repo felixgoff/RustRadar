@@ -104,9 +104,20 @@ pub fn rings(mut pieces: Vec<Vec<[f64; 2]>>) -> Vec<Vec<[f64; 2]>> {
     out
 }
 
+/// Whether the closed ring `ring` holds `[lon, lat]` (even-odd).
+pub fn contains(ring: &[[f64; 2]], [x, y]: [f64; 2]) -> bool {
+    let mut inside = false;
+    for (a, b) in ring.iter().zip(ring.iter().skip(1)) {
+        if (a[1] > y) != (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0] {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 /// The features in an Overpass `out geom` JSON answer. Elements of no kind the bundle keeps, and
 /// ones without a located point, are left out; a closed way of an areal kind is an area, a
-/// multipolygon one area per outer ring.
+/// multipolygon one area per outer ring, with its inner rings as its holes.
 pub fn parse(body: &str) -> Result<Vec<Feature>, String> {
     let json: Value = serde_json::from_str(body).map_err(|e| format!("bad Overpass answer: {e}"))?;
     overpass_failed(&json)?;
@@ -119,7 +130,7 @@ pub fn parse(body: &str) -> Result<Vec<Feature>, String> {
         let r#ref = tag("ref").map(str::to_owned);
         let height_m = tag("height").and_then(metres);
         let levels = tag("building:levels").or_else(|| tag("levels")).and_then(|v| v.parse::<f64>().ok()).filter(|l| l.is_finite() && *l > 0.0 && *l < 200.0);
-        let feature = |points: Vec<[f64; 2]>, area: bool| Feature { kind, r#ref: r#ref.clone(), height_m, levels, points, area };
+        let feature = |points: Vec<[f64; 2]>, area: bool| Feature { kind, r#ref: r#ref.clone(), height_m, levels, points, area, holes: Vec::new() };
         match el["type"].as_str() {
             Some("node") => {
                 let (Some(lat), Some(lon)) = (el["lat"].as_f64(), el["lon"].as_f64()) else { continue };
@@ -137,15 +148,24 @@ pub fn parse(body: &str) -> Result<Vec<Feature>, String> {
                 out.push(feature(pts, area));
             }
             Some("relation") => {
-                let outer: Vec<Vec<[f64; 2]>> = el["members"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|m| m["type"].as_str() == Some("way") && matches!(m["role"].as_str(), Some("outer" | "")))
-                    .map(|m| points(&m["geometry"]))
-                    .collect();
-                for ring in rings(outer) {
-                    out.push(feature(ring, kind.is_areal()));
+                let members = |inner: bool| -> Vec<Vec<[f64; 2]>> {
+                    el["members"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|m| m["type"].as_str() == Some("way"))
+                        .filter(|m| if inner { m["role"].as_str() == Some("inner") } else { matches!(m["role"].as_str(), Some("outer" | "")) })
+                        .map(|m| points(&m["geometry"]))
+                        .collect()
+                };
+                let mut inner = if kind.is_areal() { rings(members(true)) } else { Vec::new() };
+                for ring in rings(members(false)) {
+                    let mut f = feature(ring, kind.is_areal());
+                    // (each inner ring to the outer one it lies in)
+                    let (mine, rest): (Vec<_>, Vec<_>) = inner.into_iter().partition(|h: &Vec<[f64; 2]>| f.area && contains(&f.points, h[0]));
+                    f.holes = mine;
+                    inner = rest;
+                    out.push(f);
                 }
             }
             _ => {}
@@ -200,8 +220,10 @@ mod tests {
         assert_eq!((f[3].height_m, f[3].levels), (Some(20.0), Some(4.0)));
         assert!(!f[4].area);
         assert!(f[5].area);
-        // the multipolygon's three outer pieces joined into one ring, the inner left out
+        // the multipolygon's three outer pieces joined into one ring, the inner one its hole
         assert!(f[6].area && f[6].points.len() == 4 && f[6].points[0] == f[6].points[3]);
+        assert_eq!(f[6].holes, [vec![[0.1, 0.1], [0.1, 0.2], [0.2, 0.2], [0.1, 0.1]]]);
+        assert!(f.iter().enumerate().all(|(i, f)| i == 6 || f.holes.is_empty()));
         assert_eq!(f[6].height_m, Some(40.0));
         assert_eq!(f[7].levels, Some(6.0));
         assert!((f[8].height_m.unwrap() - 67.36).abs() < 0.01);
@@ -237,6 +259,6 @@ mod tests {
         let f = parse(SAMPLE).unwrap();
         let json = serde_json::to_value(&f[0]).unwrap();
         assert_eq!(json["kind"], "light_mast");
-        assert!(json.get("ref").is_none() && json.get("area").is_none() && json.get("heightM").is_none());
+        assert!(json.get("ref").is_none() && json.get("area").is_none() && json.get("heightM").is_none() && json.get("holes").is_none());
     }
 }

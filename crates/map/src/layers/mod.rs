@@ -281,11 +281,12 @@ impl PrepareCx<'_> {
         let listening = DRAWN_CHANGES.with(|c| c.borrow().is_some());
         let before: Vec<TileIndex> = if listening { set.visible().map(|(t, _)| t).collect() } else { Vec::new() };
         let changed = set.update(&self.view.viewport, self.budget, |tile, decoded| upload(gpu, tile, decoded));
-        if listening && changed {
-            // (the terrain's covers: what came, what went, or all drawn when only their content changed)
+        if listening {
+            // (the terrain's covers: what came, what went, or all drawn when only their content
+            // changed; a selected tile's content arriving changes no visibility, so always compare)
             let after: Vec<TileIndex> = set.visible().map(|(t, _)| t).collect();
             let mut moved: Vec<TileIndex> = before.iter().filter(|t| !after.contains(t)).chain(after.iter().filter(|t| !before.contains(t))).copied().collect();
-            if moved.is_empty() {
+            if moved.is_empty() && changed {
                 moved = after;
             }
             DRAWN_CHANGES.with(|c| c.borrow_mut().as_mut().map(|log| log.extend(moved)));

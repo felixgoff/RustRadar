@@ -582,7 +582,9 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         lamps += pow(max(night.rgb - NIGHT_PICTURE_LAND, vec3<f32>(0.0)), vec3<f32>(CITY_LIGHTS_LIFT)) * CITY_LIGHTS * wash;
     }
     lamps *= far * dark;
-    return vec4<f32>(rl_display(rl_aerial(rl, lit) + lamps * max(rl_clear(rl), CITY_LIGHTS_THROUGH)), 1.0);
+    // (down to the haze's own share at the horizon, so the land still meets the sky without a seam)
+    let through = max(rl_clear(rl), CITY_LIGHTS_THROUGH * smoothstep(0.02, 0.15, v.z));
+    return vec4<f32>(rl_display(rl_aerial(rl, lit) + lamps * through), 1.0);
 }
 
 @fragment

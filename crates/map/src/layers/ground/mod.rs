@@ -665,7 +665,7 @@ pub mod twin {
         let wash = (rl.eye.length() / 1.2e6).powf(0.6).clamp(0.1, 1.0);
         let picture = (f.night - DVec3::splat(0.015)).max(DVec3::ZERO);
         let lamps = if f.line { DVec3::ZERO } else { DVec3::new(picture.x.powf(0.7), picture.y.powf(0.7), picture.z.powf(0.7)) * DVec3::new(0.65, 0.5, 0.32) * wash * far_lit * dark };
-        light::display(look, light::aerial(look, rl, lit) + lamps * light::clear(look, rl).max(0.6))
+        light::display(look, light::aerial(look, rl, lit) + lamps * light::clear(look, rl).max(0.6 * smoothstep(0.02, 0.15, v.z)))
     }
 
     /// One of the realistic map's files decoded on the CPU (tests, and colours the CPU must know):

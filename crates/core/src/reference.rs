@@ -156,6 +156,19 @@ impl Runways {
         std::mem::take(&mut self.wanted)
     }
 
+    /// Every airport whose runways have loaded is asked for again (they keep their runways until
+    /// the new answer): what the backend answers for them changed (the FAA's runway lights landed).
+    pub fn refresh(&mut self) {
+        let mut codes: Vec<String> = self.by_icao.keys().filter(|c| self.asked.get(*c) != Some(&None)).cloned().collect();
+        codes.sort();
+        for code in codes {
+            self.asked.insert(code.clone(), None);
+            if !self.wanted.contains(&code) {
+                self.wanted.push(code);
+            }
+        }
+    }
+
     /// The download for `code` ended: `found` is the backend's answer by ICAO code (`code`
     /// missing from it means no runways are known), or `None` when it failed (offline, or the
     /// download failed), and then the code is asked for again [`RUNWAYS_RETRY_MS`] later.
@@ -163,6 +176,7 @@ impl Runways {
         match found {
             Some(found) => {
                 self.by_icao.insert(code.to_owned(), found.get(code).cloned().unwrap_or_default());
+                self.asked.remove(code);
             }
             None => {
                 self.asked.insert(code.to_owned(), Some(now_ms + RUNWAYS_RETRY_MS));
@@ -298,6 +312,27 @@ mod tests {
         rw.settled("ESSA", Some(&found), 30);
         let known = rw.get(Some(&arlanda), 40).expect("known");
         assert_eq!(known.iter().map(|r| r.ends[0].ident.as_str()).collect::<Vec<_>>(), ["01L", "08"]);
+        assert!(rw.take_wanted().is_empty());
+    }
+
+    /// After a refresh the airports known are asked for again once, keeping their runways until
+    /// the new answer replaces them; one still awaited is not asked twice.
+    #[test]
+    fn refreshed_runways_are_asked_for_again_and_kept_meanwhile() {
+        let arlanda = airport(1, "ARN", "ESSA", "Stockholm Arlanda");
+        let skavsta = airport(3, "NYO", "ESKN", "Skavsta");
+        let mut rw = Runways::new();
+        rw.get(Some(&arlanda), 0);
+        rw.get(Some(&skavsta), 0);
+        assert_eq!(rw.take_wanted(), ["ESSA", "ESKN"]);
+        rw.settled("ESSA", Some(&HashMap::from([("ESSA".to_owned(), vec![runway("01L")])])), 1);
+        rw.refresh();
+        assert_eq!(rw.take_wanted(), ["ESSA"], "ESKN is still awaited");
+        rw.refresh();
+        assert!(rw.take_wanted().is_empty(), "nor is ESSA asked twice while awaited");
+        assert_eq!(rw.get(Some(&arlanda), 2).map(<[Runway]>::len), Some(1), "kept meanwhile");
+        rw.settled("ESSA", Some(&HashMap::from([("ESSA".to_owned(), vec![runway("01L"), runway("08")])])), 3);
+        assert_eq!(rw.get(Some(&arlanda), 4).map(<[Runway]>::len), Some(2));
         assert!(rw.take_wanted().is_empty());
     }
 

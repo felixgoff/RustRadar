@@ -123,13 +123,14 @@ pub struct EndLights {
     /// e.g. `P4L`, `P2R`, `V4L`; empty for none.
     #[serde(default)]
     pub glide: String,
+    /// The flags: `None` where the survey leaves them blank (unknown, not "no").
     #[serde(default)]
-    pub centreline: bool,
+    pub centreline: Option<bool>,
     #[serde(default)]
-    pub touchdown: bool,
+    pub touchdown: Option<bool>,
     /// Runway end identifier lights (strobes).
     #[serde(default)]
-    pub reil: bool,
+    pub reil: Option<bool>,
 }
 
 /// A runway (`api.ts:335`).

@@ -10,11 +10,16 @@
 //!   archive works too.
 //! - The cycle in effect is tried first, then the one before it (the FAA posts each a little
 //!   ahead, and takes the old ones down after a while).
-//! - The ends kept ([`NasrEnd`]): every runway end located, helipads left out (about 18,000),
-//!   cached on disk for a cycle; a stale copy is used while a fetch fails.
-//! - [`attach`] gives a runway's ends their lights where an end of the same name lies within
-//!   [`MATCH_M`] of it: the NASR's own airport codes are FAA ones (`SFO`), not ICAO's, so ends are
-//!   matched by place.
+//! - The ends kept ([`NasrEnd`]): every runway end located with at least one of its lighting
+//!   fields filled in, helipads left out (about 3,500), cached on disk ([`CACHE_FILE`]) for the
+//!   cycle it was fetched in ([`fresh`]); a stale copy is used while a fetch fails. A blank flag is
+//!   unknown, not "no" (`None`: the map keeps its guess), and an end with all five blank is not
+//!   surveyed at all.
+//! - [`attach`] gives a runway's ends their lights where an end of the same name (`1L` as
+//!   `01L`) lies within [`MATCH_M`] of it: the NASR's own airport codes are FAA ones (`SFO`), not
+//!   ICAO's, so ends are matched by place.
+//! - The backend never waits for them: the first US airport asked for starts their load in the
+//!   background, and the app asks again when they land.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -29,12 +34,13 @@ use serde::{Deserialize, Serialize};
 pub const BASE: &str = "https://nfdc.faa.gov/webContent/28DaySub/extra/";
 /// The archive's member read.
 pub const MEMBER: &str = "APT_RWY_END.csv";
-/// Refetch after a cycle.
-const MAX_AGE_S: i64 = 28 * 86_400;
+/// The ends' copy on disk (its name changes with what its fields mean).
+pub const CACHE_FILE: &str = "nasr_runway_ends_v2.json";
 /// How much of the archive's end is read for its central directory.
 const TAIL_BYTES: u64 = 65_536;
-/// A runway end matches a NASR end of its name this close, metres.
-pub const MATCH_M: f64 = 300.0;
+/// A runway end matches a NASR end of its name this close, metres (OurAirports places some ends
+/// at a displaced threshold, the NASR at the pavement's end).
+pub const MATCH_M: f64 = 600.0;
 
 /// A runway end of the NASR, located, and its lights.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,26 +86,26 @@ fn civil(days: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
-/// The cached ends if fresh, else the cycle's (falling back to the stale copy if the fetch fails).
-pub async fn load(http: &reqwest::Client, cache_file: &Path, now_ms: i64) -> Result<NasrData, String> {
-    let cached = std::fs::read(cache_file).ok().and_then(|bytes| serde_json::from_slice::<NasrData>(&bytes).ok());
-    if let Some(data) = &cached
-        && now_s() - data.fetched_at < MAX_AGE_S
-    {
-        return Ok(data.clone());
+/// The copy on disk, however old.
+pub fn read_cache(cache_file: &Path) -> Option<NasrData> {
+    std::fs::read(cache_file).ok().and_then(|bytes| serde_json::from_slice::<NasrData>(&bytes).ok())
+}
+
+/// Whether ends were fetched in the AIRAC cycle in effect at `now_ms` (Unix ms): none newer is out.
+pub fn fresh(data: &NasrData, now_ms: i64) -> bool {
+    data.fetched_at.saturating_mul(1000) >= airac_cycle(now_ms).effective_ms
+}
+
+/// The cycle's ends from the FAA, written to `cache_file`.
+pub async fn fetch_and_cache(http: &reqwest::Client, cache_file: &Path, now_ms: i64) -> Result<NasrData, String> {
+    let data = fetch(http, now_ms).await?;
+    if let Some(dir) = cache_file.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
-    match fetch(http, now_ms).await {
-        Ok(data) => {
-            if let Some(dir) = cache_file.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(bytes) = serde_json::to_vec(&data) {
-                let _ = std::fs::write(cache_file, bytes);
-            }
-            Ok(data)
-        }
-        Err(e) => cached.ok_or(e),
+    if let Ok(bytes) = serde_json::to_vec(&data) {
+        let _ = std::fs::write(cache_file, bytes);
     }
+    Ok(data)
 }
 
 async fn fetch(http: &reqwest::Client, now_ms: i64) -> Result<NasrData, String> {
@@ -245,8 +251,8 @@ fn fields(line: &str) -> Vec<String> {
     crate::runways::fields(line)
 }
 
-/// The located runway ends of `APT_RWY_END.csv` (helipads and ends without a place left out),
-/// with their lights.
+/// The located runway ends of `APT_RWY_END.csv` with their lights (helipads, ends without a place
+/// and ends whose five lighting fields are all blank, unsurveyed, left out). A blank flag is `None`.
 pub fn parse(csv: &str) -> Result<Vec<NasrEnd>, String> {
     let mut lines = csv.lines();
     let header = fields(lines.next().ok_or("the runway ends' list is empty")?);
@@ -264,13 +270,16 @@ pub fn parse(csv: &str) -> Result<Vec<NasrEnd>, String> {
             continue;
         }
         let (Some(lat), Some(lon)) = (number(lat).filter(|v| v.abs() <= 90.0), number(lon).filter(|v| v.abs() <= 180.0)) else { continue };
-        let yes = |i: usize| text(i) == "Y";
-        out.push(NasrEnd {
-            ident: name.to_string(),
-            lat,
-            lon,
-            lights: EndLights { approach: text(approach).to_string(), glide: text(glide).to_string(), centreline: yes(centreline), touchdown: yes(touchdown), reil: yes(reil) },
-        });
+        let flag = |i: usize| match text(i) {
+            "Y" | "y" => Some(true),
+            "N" | "n" => Some(false),
+            _ => None,
+        };
+        let lights = EndLights { approach: text(approach).to_string(), glide: text(glide).to_string(), centreline: flag(centreline), touchdown: flag(touchdown), reil: flag(reil) };
+        if lights.approach.is_empty() && lights.glide.is_empty() && lights.centreline.is_none() && lights.touchdown.is_none() && lights.reil.is_none() {
+            continue;
+        }
+        out.push(NasrEnd { ident: name.to_string(), lat, lon, lights });
     }
     if out.is_empty() {
         return Err("the runway ends' list has no located ends".into());
@@ -278,18 +287,28 @@ pub fn parse(csv: &str) -> Result<Vec<NasrEnd>, String> {
     Ok(out)
 }
 
-/// The ends by a grid of tenths of a degree, to find those near a place.
-pub struct Ends<'a> {
-    cells: HashMap<(i32, i32), Vec<&'a NasrEnd>>,
+/// The ends by a grid of tenths of a degree, to find those near a place (made once per load).
+#[derive(Debug, Default)]
+pub struct Ends {
+    cells: HashMap<(i32, i32), Vec<NasrEnd>>,
+}
+
+/// A runway end's name without the leading zero of its number: `01L` and `1L` are one.
+fn plain_ident(ident: &str) -> &str {
+    let t = ident.trim();
+    match t.strip_prefix('0') {
+        Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => rest,
+        _ => t,
+    }
 }
 
 fn cell(lat: f64, lon: f64) -> (i32, i32) {
     ((lat * 10.0).floor() as i32, (lon * 10.0).floor() as i32)
 }
 
-impl<'a> Ends<'a> {
-    pub fn new(ends: &'a [NasrEnd]) -> Self {
-        let mut cells: HashMap<(i32, i32), Vec<&NasrEnd>> = HashMap::new();
+impl Ends {
+    pub fn new(ends: Vec<NasrEnd>) -> Self {
+        let mut cells: HashMap<(i32, i32), Vec<NasrEnd>> = HashMap::new();
         for e in ends {
             cells.entry(cell(e.lat, e.lon)).or_default().push(e);
         }
@@ -297,7 +316,8 @@ impl<'a> Ends<'a> {
     }
 
     /// The end named `ident` nearest `[lat, lon]` within [`MATCH_M`].
-    pub fn near(&self, ident: &str, lat: f64, lon: f64) -> Option<&'a NasrEnd> {
+    pub fn near(&self, ident: &str, lat: f64, lon: f64) -> Option<&NasrEnd> {
+        let ident = plain_ident(ident);
         let (y, x) = cell(lat, lon);
         let metres = |e: &NasrEnd| {
             let dy = (e.lat - lat) * 111_320.0;
@@ -308,8 +328,8 @@ impl<'a> Ends<'a> {
             .flat_map(|j| (x - 1..=x + 1).map(move |i| (j, i)))
             .filter_map(|k| self.cells.get(&k))
             .flatten()
-            .filter(|e| e.ident.eq_ignore_ascii_case(ident.trim()))
-            .map(|e| (metres(e), *e))
+            .filter(|e| plain_ident(&e.ident).eq_ignore_ascii_case(ident))
+            .map(|e| (metres(e), e))
             .filter(|(m, _)| *m <= MATCH_M)
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .map(|(_, e)| e)
@@ -318,7 +338,7 @@ impl<'a> Ends<'a> {
 
 /// Gives the runways' ends the lights of the NASR's ends of their names at their places (left as
 /// they are where none matches).
-pub fn attach(runways: &mut [Runway], ends: &Ends<'_>) {
+pub fn attach(runways: &mut [Runway], ends: &Ends) {
     for r in runways {
         for e in &mut r.ends {
             if let Some(n) = ends.near(&e.ident, e.lat, e.lon) {
@@ -349,17 +369,22 @@ mod tests {
 "2026/11/26","02187.*A","SFO","10R/28L","28L",37.61171194,-122.35834916,"P4L","MALSR","N","Y","N"
 "2026/11/26","02187.*A","SFO","H1","H1",37.62,-122.38,"","","","",""
 "2026/11/26","00103.","0J0","18/36","18",,,"P2L","","","",""
+"2026/11/26","00104.","0J1","09/27","09",30.1,-85.2,"","","","",""
+"2026/11/26","00104.","0J1","09/27","27",30.1,-85.19,"","","","Y",""
 "#;
 
     #[test]
     fn reads_each_end_s_lights() {
         let ends = parse(SAMPLE).unwrap();
-        assert_eq!(ends.len(), 8, "the helipad and the end with no place left out");
+        assert_eq!(ends.len(), 9, "the helipad, the end with no place and the unsurveyed end left out");
         let by = |id: &str| ends.iter().find(|e| e.ident == id).unwrap();
-        assert_eq!(by("28R").lights, EndLights { approach: "ALSF2".into(), glide: "P4L".into(), centreline: true, touchdown: true, reil: false });
+        assert_eq!(by("28R").lights, EndLights { approach: "ALSF2".into(), glide: "P4L".into(), centreline: Some(true), touchdown: Some(true), reil: Some(false) });
         assert_eq!(by("28L").lights.approach, "MALSR");
         assert_eq!(by("19L").lights.approach, "MALSF");
-        assert!(by("01L").lights.reil && by("01L").lights.approach.is_empty() && by("01L").lights.glide.is_empty());
+        assert!(by("01L").lights.reil == Some(true) && by("01L").lights.approach.is_empty() && by("01L").lights.glide.is_empty());
+        // a blank flag is unknown, not "no"; an end with all five blank is not surveyed
+        assert!(ends.iter().all(|e| e.ident != "09"));
+        assert_eq!(by("27").lights, EndLights { centreline: Some(true), ..EndLights::default() });
         assert!((by("10L").lon + 122.39339186).abs() < 1e-9);
         assert!(parse("\"RWY_END_ID\"\n").is_err());
     }
@@ -368,19 +393,33 @@ mod tests {
     /// end of another name, nor of one too far.
     #[test]
     fn runways_take_the_lights_of_their_ends() {
-        let ends = parse(SAMPLE).unwrap();
-        let index = Ends::new(&ends);
+        let index = Ends::new(parse(SAMPLE).unwrap());
         let end = |ident: &str, lat: f64, lon: f64| RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft: 0.0, lights: None };
         let mut runways = vec![
             Runway { surface: "ASP".into(), ends: [end("10L", 37.6287, -122.3934), end("28R", 37.6135, -122.3571)], ..Runway::default() },
             // another airport's 10/28 in the next cell, and a 28L 2 km off
             Runway { surface: "ASP".into(), ends: [end("10", 37.70, -122.40), end("28L", 37.63, -122.36)], ..Runway::default() },
+            // OurAirports' "1L" without its zero, 450 m in from the NASR's end (a displaced threshold)
+            Runway { surface: "ASP".into(), ends: [end("1L", 37.6115, -122.3804), end("19R", 37.6264, -122.3706)], ..Runway::default() },
         ];
         attach(&mut runways, &index);
         assert_eq!(runways[0].ends[1].lights.as_ref().unwrap().approach, "ALSF2");
-        assert!(runways[0].ends[0].lights.as_ref().unwrap().reil);
+        assert_eq!(runways[0].ends[0].lights.as_ref().unwrap().reil, Some(true));
         assert_eq!(runways[1].ends[0].lights, None);
         assert_eq!(runways[1].ends[1].lights, None);
+        assert_eq!(runways[2].ends[0].lights.as_ref().unwrap().reil, Some(true), "1L is 01L");
+        assert_eq!(runways[2].ends[1].lights.as_ref().unwrap().glide, "P4L");
+        assert_eq!((plain_ident("09"), plain_ident(" 01L"), plain_ident("10"), plain_ident("0")), ("9", "1L", "10", "0"));
+    }
+
+    /// Ends fetched in the cycle in effect are fresh; those of the cycle before are not.
+    #[test]
+    fn ends_are_fresh_for_the_cycle_they_were_fetched_in() {
+        let effective = 1_795_651_200_000; // 2026-11-26
+        let data = |fetched_ms: i64| NasrData { fetched_at: fetched_ms / 1000, archive: String::new(), ends: Vec::new() };
+        assert!(fresh(&data(effective + 3_600_000), effective + 20 * 86_400_000));
+        assert!(!fresh(&data(effective - 3_600_000), effective + 86_400_000), "fetched the day before the cycle");
+        assert!(!fresh(&data(effective + 3_600_000), effective + 29 * 86_400_000), "the next cycle");
     }
 
     #[test]
@@ -452,7 +491,7 @@ mod tests {
         }
         assert!(zip::find(dir, "APT_BASE.csv").is_err());
         let entry = zip::find(dir, MEMBER).unwrap();
-        assert_eq!(parse(&String::from_utf8(zip::extract(&archive[entry.local_offset as usize..], &entry).unwrap()).unwrap()).unwrap().len(), 8);
+        assert_eq!(parse(&String::from_utf8(zip::extract(&archive[entry.local_offset as usize..], &entry).unwrap()).unwrap()).unwrap().len(), 9);
         assert!(zip::end_of_directory(b"not a zip at all, nothing here").is_err());
         assert_eq!(zip::content_range("bytes 8447983-8513518/8513519"), Some((8_447_983, 8_513_519)));
         assert_eq!(zip::content_range("bytes */100"), None);
@@ -465,7 +504,7 @@ mod tests {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
         let data = fetch(&reqwest::Client::new(), now).await.unwrap();
         assert!(data.ends.len() > 15_000, "{}", data.ends.len());
-        let index = Ends::new(&data.ends);
+        let index = Ends::new(data.ends);
         assert_eq!(index.near("28R", 37.6135, -122.3571).unwrap().lights.approach, "ALSF2");
     }
 }

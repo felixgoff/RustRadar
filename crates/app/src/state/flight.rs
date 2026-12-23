@@ -192,6 +192,11 @@ pub trait FlightFeeds: Send {
     fn adsb(&mut self, query: &AdsbQuery) -> Answer<Result<AdsbSnapshot, String>>;
     /// `airportRunways(codes)`.
     fn airport_runways(&mut self, codes: Vec<String>) -> Answer<Result<HashMap<String, Vec<Runway>>, String>>;
+    /// Answers once what `airport_runways` answers has changed since `seen` changes (from 0): the
+    /// count of changes then. `None` where it never changes.
+    fn runways_changed(&mut self, _seen: u64) -> Option<Answer<u64>> {
+        None
+    }
 }
 
 /// The backend's streams and requests, on its runtime.
@@ -229,6 +234,11 @@ impl FlightFeeds for BackendFeeds {
     fn airport_runways(&mut self, codes: Vec<String>) -> Answer<Result<HashMap<String, Vec<Runway>>, String>> {
         let backend = self.backend.clone();
         self.requests.request(async move { backend.airport_runways(codes).await }).into()
+    }
+
+    fn runways_changed(&mut self, seen: u64) -> Option<Answer<u64>> {
+        let backend = self.backend.clone();
+        Some(self.requests.request(async move { backend.runway_lights_changed(seen).await }).into())
     }
 }
 
@@ -373,6 +383,10 @@ pub struct Flight {
     runways: Runways,
     runway_requests: Vec<(String, Answer<Result<RunwaysFound, String>>)>,
     runways_version: u64,
+    /// Told when the backend's runways change (the FAA's lights landed): how many times so far,
+    /// and the question waiting.
+    runways_changes: u64,
+    runways_changed: Option<Answer<u64>>,
     route: Option<Route>,
     route_for: Option<RouteKey>,
 
@@ -520,6 +534,8 @@ impl Flight {
             runways: Runways::new(),
             runway_requests: Vec::new(),
             runways_version: 0,
+            runways_changes: 0,
+            runways_changed: None,
             route: None,
             route_for: None,
             place: None,
@@ -838,6 +854,17 @@ impl Flight {
             }
         }
         self.runway_requests = kept;
+        // the backend's runways changed: those loaded are asked for again (kept meanwhile)
+        if let Some(changes) = self.runways_changed.as_ref().and_then(Answer::poll) {
+            self.runways_changes = changes;
+            self.runways_changed = None;
+            self.runways.refresh();
+            self.ask_runways(now);
+        }
+        if self.runways_changed.is_none() {
+            let seen = self.runways_changes;
+            self.runways_changed = self.feeds().and_then(|feeds| feeds.runways_changed(seen));
+        }
         arrived
     }
 
@@ -1102,6 +1129,8 @@ mod tests {
         opensky: Vec<(String, Answering<Vec<OpenSkyPoint>>)>,
         adsb: Vec<(AdsbQuery, Answering<AdsbSnapshot>)>,
         runways: Vec<(Vec<String>, Answering<RunwaysFound>)>,
+        /// `runways_changed(seen)` questions.
+        changes: Vec<(u64, Sender<u64>)>,
     }
 
     struct Fake(Arc<Mutex<Log>>);
@@ -1133,6 +1162,12 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             self.0.lock().unwrap().runways.push((codes, tx));
             rx.into()
+        }
+
+        fn runways_changed(&mut self, seen: u64) -> Option<Answer<u64>> {
+            let (tx, rx) = mpsc::channel();
+            self.0.lock().unwrap().changes.push((seen, tx));
+            Some(rx.into())
         }
     }
 
@@ -1587,8 +1622,22 @@ mod tests {
         // ESSA's download fails: asked again a minute later, at a route that wants it
         w.log.lock().unwrap().runways[0].1.send(Err("offline".into())).unwrap();
         w.frame(T0 + 200.0);
-        let after = w.flight().route().expect("a route");
+        let after = w.flight().route().expect("a route").clone();
         assert_ne!(after.arrival, before.arrival, "the arrival runway now known: {:?}", after.arrival);
         assert_eq!(w.log.lock().unwrap().runways.len(), 2);
+
+        // the backend's runways change (the FAA's lights landed): EKCH, loaded, is asked for again,
+        // once, and keeps its runways meanwhile; the next change is waited for from there
+        let seen: Vec<u64> = w.log.lock().unwrap().changes.iter().map(|c| c.0).collect();
+        assert_eq!(seen, [0], "asked once, from no change");
+        w.log.lock().unwrap().changes[0].1.send(1).unwrap();
+        w.frame(T0 + 300.0);
+        w.frame(T0 + 400.0);
+        let asked: Vec<Vec<String>> = w.log.lock().unwrap().runways.iter().map(|(c, _)| c.clone()).collect();
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[2], ["EKCH"]);
+        assert_eq!(w.flight().route().expect("a route").arrival, after.arrival, "kept meanwhile");
+        let seen: Vec<u64> = w.log.lock().unwrap().changes.iter().map(|c| c.0).collect();
+        assert_eq!(seen, [0, 1]);
     }
 }

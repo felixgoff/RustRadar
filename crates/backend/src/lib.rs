@@ -299,6 +299,22 @@ pub struct Backend {
     inner: Arc<Inner>,
 }
 
+/// After a failed load of the FAA's runway lights, they are tried again this much later.
+const NASR_RETRY: Duration = Duration::from_secs(300);
+/// A load of the FAA's runway lights gives up after this long.
+const NASR_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The FAA's runway lights as loaded so far, and how their load goes.
+#[derive(Default)]
+struct NasrSlot {
+    ends: Option<Arc<nasr::Ends>>,
+    /// Fetched in the AIRAC cycle in effect: not loaded again.
+    fresh: bool,
+    loading: bool,
+    /// After a failure: not tried again before.
+    retry_at: Option<Instant>,
+}
+
 struct Inner {
     /// Swapped out when signing in or out.
     fr24: RwLock<Arc<Fr24>>,
@@ -308,9 +324,11 @@ struct Inner {
     reference: tokio::sync::Mutex<Option<Arc<reference::ReferenceData>>>,
     /// Runways by airport, loaded once.
     runways: tokio::sync::Mutex<Option<Arc<runways::RunwayData>>>,
-    /// The FAA's runway end lights (US runways), loaded once when a US airport's runways are
-    /// asked for; `Err` for a load that failed (not tried again this session).
-    nasr: tokio::sync::Mutex<Option<Result<Arc<nasr::NasrData>, String>>>,
+    /// The FAA's runway end lights (US runways), loaded in the background when a US airport's
+    /// runways are first asked for ([`Backend::nasr`]).
+    nasr: Mutex<NasrSlot>,
+    /// Counts the loads of `nasr` that landed ([`Backend::runway_lights_changed`]).
+    nasr_landed: tokio::sync::watch::Sender<u64>,
     /// Logo-derived livery colours per IATA code, loaded from disk on first use.
     colors: tokio::sync::Mutex<Option<liveries::ColorCache>>,
     /// The newest volume from each 3D radar source, keyed by its name.
@@ -504,7 +522,8 @@ impl Backend {
                 follow: Mutex::new(None),
                 reference: tokio::sync::Mutex::new(None),
                 runways: tokio::sync::Mutex::new(None),
-                nasr: tokio::sync::Mutex::new(None),
+                nasr: Mutex::new(NasrSlot::default()),
+                nasr_landed: tokio::sync::watch::Sender::new(0),
                 colors: tokio::sync::Mutex::new(None),
                 radar: tokio::sync::Mutex::new(HashMap::new()),
                 radar_fetching: Mutex::new(HashSet::new()),
@@ -726,11 +745,19 @@ impl Backend {
             .collect();
         // US runways' ends take the FAA's lights (approach lights, PAPI, centreline...): the
         // realistic map's airfield lights; anything else, or a failed load, leaves them as they are
-        let american = |r: &runways::Runway| r.ends.iter().any(|e| (15.0..=72.0).contains(&e.lat) && (-180.0..=-64.0).contains(&e.lon));
+        // (North America and the Caribbean, with Guam and the Northern Marianas, and American Samoa)
+        let american = |r: &runways::Runway| {
+            r.ends.iter().any(|e| {
+                ((15.0..=72.0).contains(&e.lat) && (-180.0..=-64.0).contains(&e.lon))
+                    || ((13.0..=21.0).contains(&e.lat) && (144.0..=146.5).contains(&e.lon))
+                    || ((-15.0..=-10.0).contains(&e.lat) && (-172.0..=-168.0).contains(&e.lon))
+            })
+        };
+        // (never waited for: the runways go out at once, and the app asks again when the lights
+        // land, [`Backend::runway_lights_changed`])
         if found.values().flatten().any(american)
-            && let Some(nasr) = self.nasr().await
+            && let Some(ends) = self.nasr()
         {
-            let ends = nasr::Ends::new(&nasr.ends);
             for list in found.values_mut() {
                 nasr::attach(list, &ends);
             }
@@ -738,23 +765,71 @@ impl Backend {
         Ok(found)
     }
 
-    /// The FAA's runway end lights, loaded once (from a disk cache refreshed each cycle); `None`
-    /// when they could not be (logged once).
-    async fn nasr(&self) -> Option<Arc<nasr::NasrData>> {
-        let mut slot = self.inner.nasr.lock().await;
-        if slot.is_none() {
-            let path = self.inner.dirs.cache_file("nasr_runway_ends.json");
-            let http = self.client().http().clone();
-            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default();
-            let loaded = tokio::time::timeout(std::time::Duration::from_secs(60), nasr::load(&http, &path, now_ms))
-                .await
-                .unwrap_or_else(|_| Err("the FAA's runway lights took too long".into()));
-            if let Err(e) = &loaded {
-                log::warn!("{e}");
-            }
-            *slot = Some(loaded.map(Arc::new));
+    /// The FAA's runway end lights as loaded so far, never waited for: asking starts their load in
+    /// the background when they are not this cycle's (the copy on disk first, however old, then
+    /// the FAA's), and a failed load is tried again [`NASR_RETRY`] later.
+    fn nasr(&self) -> Option<Arc<nasr::Ends>> {
+        let mut slot = self.inner.nasr.lock().unwrap();
+        let due = !slot.fresh && !slot.loading && slot.retry_at.is_none_or(|t| Instant::now() >= t);
+        if due {
+            slot.loading = true;
+            let backend = self.clone();
+            self.inner.rt.spawn(async move { backend.load_nasr().await });
         }
-        slot.as_ref().and_then(|r| r.as_ref().ok()).cloned()
+        slot.ends.clone()
+    }
+
+    /// Loads the FAA's runway lights into the slot (see [`Backend::nasr`]).
+    async fn load_nasr(&self) {
+        let path = self.inner.dirs.cache_file(nasr::CACHE_FILE);
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or_default();
+        let have = self.inner.nasr.lock().unwrap().ends.is_some();
+        if !have {
+            let cached = path.clone();
+            if let Ok(Some(data)) = tokio::task::spawn_blocking(move || nasr::read_cache(&cached)).await {
+                let fresh = nasr::fresh(&data, now_ms);
+                self.nasr_loaded(data, fresh);
+                if fresh {
+                    self.inner.nasr.lock().unwrap().loading = false;
+                    return;
+                }
+            }
+        }
+        let http = self.client().http().clone();
+        let fetched = tokio::time::timeout(NASR_TIMEOUT, nasr::fetch_and_cache(&http, &path, now_ms))
+            .await
+            .unwrap_or_else(|_| Err("the FAA's runway lights took too long".into()));
+        match fetched {
+            Ok(data) => self.nasr_loaded(data, true),
+            Err(e) => {
+                log::warn!("{e} (tried again in {} s)", NASR_RETRY.as_secs());
+                self.inner.nasr.lock().unwrap().retry_at = Some(Instant::now() + NASR_RETRY);
+            }
+        }
+        self.inner.nasr.lock().unwrap().loading = false;
+    }
+
+    fn nasr_loaded(&self, data: nasr::NasrData, fresh: bool) {
+        let ends = Arc::new(nasr::Ends::new(data.ends));
+        {
+            let mut slot = self.inner.nasr.lock().unwrap();
+            slot.ends = Some(ends);
+            slot.fresh = fresh;
+        }
+        self.inner.nasr_landed.send_modify(|n| *n += 1);
+    }
+
+    /// Waits until the FAA's runway lights have landed more than `seen` times (start from 0), and
+    /// says how many times: then the runways of US airports asked for before have changed, and
+    /// are worth asking for again.
+    pub async fn runway_lights_changed(&self, seen: u64) -> u64 {
+        let mut landed = self.inner.nasr_landed.subscribe();
+        let landed = landed.wait_for(|n| *n > seen).await.map(|n| *n);
+        match landed {
+            Ok(n) => n,
+            // (the sender lives as long as the backend this holds)
+            Err(_) => std::future::pending().await,
+        }
     }
 
     /// Arrivals or departures at an airport (IATA code), one page at a time.
@@ -1193,6 +1268,38 @@ mod tests {
         // a view nothing covers fetches nothing, and that is no failure
         let pacific = bbox(-40.0, -10.0, -150.0, -120.0);
         assert!(backend.radar_frame(Some(pacific)).await.unwrap().is_empty());
+    }
+
+    /// A US airport's runways come at once, without the FAA's lights while they load (here from
+    /// this cycle's copy on disk, nothing fetched); their landing is told, and the runways asked
+    /// for again then carry them.
+    #[tokio::test]
+    async fn runway_lights_never_hold_the_runways_up() {
+        let temp = TempDirs::new("nasr");
+        let (backend, _events) = quiet_backend(temp.0.clone(), Handle::current());
+        let end = |ident: &str, lat: f64, lon: f64| runways::RunwayEnd { ident: ident.into(), lat, lon, elevation_ft: None, displaced_ft: 0.0, lights: None };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        let ksfo = runways::Runway { surface: "ASP".into(), ends: [end("10L", 37.6287, -122.3934), end("28R", 37.6135, -122.3571)], ..runways::Runway::default() };
+        let data = runways::RunwayData { fetched_at: now, airports: HashMap::from([("KSFO".to_string(), vec![ksfo])]) };
+        std::fs::create_dir_all(&temp.0.cache).unwrap();
+        std::fs::write(temp.0.cache_file("runways.json"), serde_json::to_vec(&data).unwrap()).unwrap();
+        let lit = |approach: &str| rustradar_core::model::EndLights { approach: approach.into(), centreline: Some(true), ..Default::default() };
+        let ends = vec![
+            nasr::NasrEnd { ident: "10L".into(), lat: 37.62873872, lon: -122.39339186, lights: lit("") },
+            nasr::NasrEnd { ident: "28R".into(), lat: 37.61353361, lon: -122.35714111, lights: lit("ALSF2") },
+        ];
+        let cached = nasr::NasrData { fetched_at: now, archive: "test".into(), ends };
+        std::fs::write(temp.0.cache_file(nasr::CACHE_FILE), serde_json::to_vec(&cached).unwrap()).unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(5), backend.airport_runways(vec!["KSFO".into()])).await.unwrap().unwrap();
+        assert_eq!(first["KSFO"][0].ends[1].lights, None, "not waited for");
+        let landed = tokio::time::timeout(Duration::from_secs(5), backend.runway_lights_changed(0)).await.unwrap();
+        assert_eq!(landed, 1);
+        let again = backend.airport_runways(vec!["KSFO".into()]).await.unwrap();
+        assert_eq!(again["KSFO"][0].ends[1].lights.as_ref().unwrap().approach, "ALSF2");
+        // this cycle's: not loaded again
+        assert!(!backend.inner.nasr.lock().unwrap().loading);
+        assert!(tokio::time::timeout(Duration::from_millis(200), backend.runway_lights_changed(1)).await.is_err());
     }
 
     #[tokio::test]

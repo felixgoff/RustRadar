@@ -353,12 +353,15 @@ impl Plan {
 }
 
 /// The approach system a survey's code names (the FAA NASR's `APCH_LGT_SYSTEM_CODE`): `Some` of
-/// it (`Approach::None` for none), or `None` for one not drawn as such (a lead-in system, one not
-/// standard), whose runway keeps the system [`plan`] chose. The simplified short systems are drawn
-/// as the MALS they resemble.
+/// it (`Approach::None` for none), or `None` for a code not known here, whose end keeps the system
+/// [`build`] guessed for it (with the precision approach at one end only). The simplified short
+/// systems are drawn as the MALS they resemble; a runway lead-in system (`RLLS`: sequenced
+/// flashers far out over the ground, no approach bars) as none, and a non-standard one (`NSTD`)
+/// as the simple system.
 pub fn surveyed_approach(code: &str) -> Option<Approach> {
     Some(match code.trim().to_ascii_uppercase().as_str() {
-        "" => Approach::None,
+        "" | "NONE" | "RLLS" => Approach::None,
+        "NSTD" => Approach::Simple,
         "ALSF2" | "ALSAF" => Approach::Alsf2,
         "ALSF1" => Approach::Alsf1,
         "MALSR" | "SSALR" => Approach::Malsr,
@@ -371,7 +374,9 @@ pub fn surveyed_approach(code: &str) -> Option<Approach> {
 
 /// A survey's glide slope indicator (the NASR's `VGSI_CODE`: `P4L` a four-box PAPI left of the
 /// runway, `V2R` a two-bar VASI right of it, ...): how many boxes it is drawn with and whether on
-/// the right; `None` for none (or one, as a tri-colour or pulsating one, drawn as none).
+/// the right; `None` for none. A VASI is drawn as the PAPI of as many boxes; the single-unit
+/// pulsating (`PSIL`, `PNIL`), tri-colour (`TRIL`) and non-standard (`NSTD`) ones, about a hundred
+/// ends, are drawn as none.
 pub fn surveyed_glide(code: &str) -> Option<(usize, bool)> {
     let code = code.trim().to_ascii_uppercase();
     let mut chars = code.chars();
@@ -392,25 +397,30 @@ pub fn surveyed_glide(code: &str) -> Option<(usize, bool)> {
 }
 
 impl Plan {
-    /// The lights a survey gives its two ends ([`surveyed_approach`], [`surveyed_glide`]):
-    /// touchdown zone, strobes (and an ODALS's) as it says, centreline lights (every 15 m) where
-    /// it says either end has them; an approach system it names but this does not draw stays as
-    /// planned.
+    /// The lights a survey gives its two ends ([`surveyed_approach`], [`surveyed_glide`]) over the
+    /// guessed plan (`self`, with its precision end chosen): touchdown zone, strobes (and an
+    /// ODALS's) as it says, centreline lights (every 15 m) where it says either end has them. What
+    /// it leaves unknown (a blank flag, a code not known here) stays as guessed, made to fit the
+    /// surveyed approach system: a touchdown zone with a Cat II system, strobes with no system.
     pub fn surveyed(mut self, lights: [&EndLights; 2]) -> Self {
         for (e, l) in lights.iter().enumerate() {
             if let Some(system) = surveyed_approach(&l.approach) {
                 self.approach[e] = system;
             }
-            self.touchdown[e] = l.touchdown;
-            self.reil[e] = l.reil || self.approach[e] == Approach::Odals;
+            let system = self.approach[e];
+            self.touchdown[e] = l.touchdown.unwrap_or(system.precision_cat2());
+            let guessed_reil = self.reil[e] && matches!(system, Approach::None | Approach::Simple);
+            self.reil[e] = l.reil.unwrap_or(guessed_reil) || system == Approach::Odals;
             let glide = surveyed_glide(&l.glide);
             self.papi[e] = glide.is_some();
             (self.papi_boxes[e], self.papi_right[e]) = glide.unwrap_or((4, false));
         }
-        self.centreline = lights.iter().any(|l| l.centreline);
-        if self.centreline {
-            self.centre_spacing_m = 15.0;
+        if lights.iter().any(|l| l.centreline == Some(true)) {
+            self.centreline = true;
+        } else if lights.iter().all(|l| l.centreline == Some(false)) {
+            self.centreline = false;
         }
+        self.centre_spacing_m = if self.centreline { 15.0 } else { 30.0 };
         self
     }
 }
@@ -807,11 +817,11 @@ pub fn build(runways: &[Runway], lines: &[TaxiLine]) -> Vec<Light> {
         let displaced = [0, 1].map(|e| (r.ends[e].displaced_ft.max(0.0) * FT).min(0.4 * l));
         let place = world_to_lng_lat(f.quad.ends[0].to_array());
         let faa = faa_region(place);
-        // what a survey says of both ends, else a guess with the precision end into the wind
-        let planned = plan(l, f.quad.width_m, faa);
+        // a guess with the precision end into the wind, and what a survey says of both ends over it
+        let guessed = plan(l, f.quad.width_m, faa).one_precision_end(into_wind_end(east_north(f.dir), prevailing_wind_from(place)), faa);
         let mut plan = match (&r.ends[0].lights, &r.ends[1].lights) {
-            (Some(a), Some(b)) => planned.surveyed([a, b]),
-            _ => planned.one_precision_end(into_wind_end(east_north(f.dir), prevailing_wind_from(place)), faa),
+            (Some(a), Some(b)) => guessed.surveyed([a, b]),
+            _ => guessed,
         };
         cat2.push(plan.centreline);
         // an approach system that would run over another runway stops short, or is left out (with
@@ -1332,7 +1342,13 @@ mod tests {
     #[test]
     fn surveyed_runways_have_the_lights_the_survey_says() {
         let origin = [-122.4, 37.6];
-        let lights = |approach: &str, glide: &str, centreline: bool, touchdown: bool, reil: bool| EndLights { approach: approach.into(), glide: glide.into(), centreline, touchdown, reil };
+        let lights = |approach: &str, glide: &str, centreline: bool, touchdown: bool, reil: bool| EndLights {
+            approach: approach.into(),
+            glide: glide.into(),
+            centreline: Some(centreline),
+            touchdown: Some(touchdown),
+            reil: Some(reil),
+        };
         let with = |a: EndLights, b: EndLights, length: f64| {
             let mut r = runway(origin[0], origin[1], length, 60.0);
             r.ends[0].lights = Some(a);
@@ -1372,13 +1388,29 @@ mod tests {
         // the codes
         assert_eq!(surveyed_approach("SSALR"), Some(Approach::Malsr));
         assert_eq!(surveyed_approach(""), Some(Approach::None));
-        assert_eq!(surveyed_approach("NSTD"), None);
+        assert_eq!(surveyed_approach("NSTD"), Some(Approach::Simple));
+        assert_eq!(surveyed_approach("RLLS"), Some(Approach::None));
+        assert_eq!(surveyed_approach("XYZ"), None);
         assert_eq!(surveyed_glide("V4L"), Some((4, false)));
         assert_eq!(surveyed_glide("PSIL"), None);
         assert_eq!(surveyed_glide(""), None);
-        // a non-standard system keeps the guess (MALSR for a medium runway in the Americas)
-        let nstd = with(lights("NSTD", "", false, false, false), lights("", "", false, false, false), 2000.0);
-        assert_eq!(of(&nstd, Kind::Strobe).len(), 5);
+        // a code not known keeps the guess, its precision system at the end into the wind alone
+        // (not the long runway's system at both ends)
+        let unknown = with(lights("XYZ", "", false, false, false), lights("XYZ", "", false, false, false), 3000.0);
+        let xs: Vec<f64> = of(&unknown, Kind::Approach).iter().map(|l| metres(origin, l.at).x).collect();
+        assert!(!xs.is_empty() && (xs.iter().all(|&x| x < 0.0) || xs.iter().all(|&x| x > 3000.0)), "{xs:?}");
+        // blank flags (unknown) keep the guess fitted to the survey's system: ALSF-2 with its
+        // touchdown zone, the long runway's centreline; no strobes with it
+        let blank = EndLights { approach: "ALSF2".into(), glide: "P4L".into(), ..EndLights::default() };
+        let none = EndLights { glide: "P4L".into(), ..EndLights::default() };
+        let b = with(none.clone(), blank, 3000.0);
+        assert!(!of(&b, Kind::Touchdown).is_empty() && of(&b, Kind::Touchdown).iter().all(|l| metres(origin, l.at).x > 1500.0));
+        assert!(!of(&b, Kind::Centre).is_empty());
+        let reil = |v: &[Light]| of(v, Kind::Strobe).into_iter().filter(|l| !l.flash.is_some_and(|f| f.period_s == RABBIT_PERIOD_S && f.duty < 0.08)).collect::<Vec<_>>();
+        assert!(reil(&b).iter().all(|l| metres(origin, l.at).x < 1.0), "strobes at the end without a system alone");
+        // ... and a short runway's blank centreline stays without one, its blank strobes guessed
+        let short = with(none.clone(), none, 1200.0);
+        assert!(of(&short, Kind::Centre).is_empty());
         // only one end surveyed: the guess for both
         let mut half = runway(origin[0], origin[1], 3000.0, 60.0);
         half.ends[0].lights = Some(lights("", "", false, false, false));

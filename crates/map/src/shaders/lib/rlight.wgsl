@@ -228,9 +228,10 @@ fn rl_sun_light(rl: RlVary) -> vec3<f32> {
 }
 
 // how much of the day's sky light there is here: all of it, but from far over the globe only where
-// the sun is up here, fading through twilight to a little at night
+// the sun is up here, fading through twilight to a little at night (all the way over to that halfway
+// out, as the frame's light is half the day's by then)
 fn rl_day_here(rl: RlVary) -> f32 {
-    return mix(1.0, mix(0.015, 1.0, smoothstep(-0.12, 0.12, rl.sun.z)), rlight.globe);
+    return mix(1.0, mix(0.015, 1.0, smoothstep(-0.12, 0.12, rl.sun.z)), smoothstep(0.0, 0.5, rlight.globe));
 }
 
 // how much of the blue hour's afterglow there is looking along `dir` (east, north, up), as the sky

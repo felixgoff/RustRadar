@@ -50,8 +50,18 @@ const WATER_DAY_TINT: vec3<f32> = vec3<f32>(0.38, 0.74, 0.82);
 const TOWN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.6, 0.25);
 const ROAD_GLOW: f32 = 0.3;
 const BUILT_GLOW: f32 = 0.022;
-// (the night picture's own light under them, faint: distant tiles carry no built land)
-const TOWN_WASH: f32 = 0.025;
+// The towns' lights as the Black Marble has them, on all the far ground however far the camera is,
+// less the dim grey it has its land in (linear: the picture is sRGB, so sampling decodes it), dim
+// towns lifted by CITY_LIGHTS_LIFT so they outlast the picture's smaller mips far out. Lamps shine
+// through haze: the air takes at most the rest of CITY_LIGHTS_THROUGH. The picture's texels are
+// some 10 km, so closer than CITY_LIGHTS_FULL_M its wash fades (to CITY_LIGHTS_NEAR at the least),
+// leaving the towns to their roads' glow and lamps.
+const CITY_LIGHTS: vec3<f32> = vec3<f32>(0.65, 0.5, 0.32);
+const CITY_LIGHTS_LIFT: f32 = 0.7;
+const CITY_LIGHTS_FULL_M: f32 = 1.2e6;
+const CITY_LIGHTS_NEAR: f32 = 0.1;
+const NIGHT_PICTURE_LAND: f32 = 0.015;
+const CITY_LIGHTS_THROUGH: f32 = 0.6;
 
 // `layers::ground::GroundUniform`.
 struct Ground {
@@ -397,7 +407,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     let duvdx = dpdx(g.uv);
     let duvdy = dpdy(g.uv);
     let earth = textureSample(earth_color, globe_sampler, g.e);
-    let night = textureSample(earth_night, globe_sampler, g.e);
+    let night = textureSampleBias(earth_night, globe_sampler, g.e, -1.0);
 
     let id = g.paint.w;
     if (id >= SURFACE_COUNT) {
@@ -552,6 +562,9 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         lit += max(albedo, vec3<f32>(PAVED_NIGHT_FLOOR)) * PAVED_NIGHT_LIGHT * (more.x * rlight.night);
     }
     let dark = 1.0 - smoothstep(-0.12, 0.03, rl.sun.z);
+    // (a close view's near ground has its own street lamps)
+    let far = max(rlight.globe, smoothstep(15000.0, 30000.0, length(rl.eye)));
+    var lamps = vec3<f32>(0.0);
     // (only the zoomed-out ground draws its lines no thinner than a hairline)
     if (ground.line.x > 0.0) {
         let town = smoothstep(0.1, 0.55, max(night.r, night.g));
@@ -561,17 +574,15 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         } else if (!line && (id == 5u || id == 9u || id == 10u)) {
             glow = BUILT_GLOW * town;
         }
-        let wash = select(rl_linear(night.rgb) * TOWN_WASH, vec3<f32>(0.0), line);
-        // (a close view's far ground is drawn this way too, and its street lamps already light it)
-        let far = smoothstep(15000.0, 30000.0, length(rl.eye));
-        lit += (TOWN_GLOW * glow + wash) * ((1.0 - rlight.globe) * dark * far);
+        lamps = TOWN_GLOW * glow * (1.0 - rlight.globe);
     }
-    // from far over the globe, its towns' lights where the sun has set (NASA's Black Marble); not
-    // on lines
-    if (!line && rlight.globe > 0.0) {
-        lit += rl_linear(night.rgb) * 0.55 * rlight.globe * dark;
+    // not on lines
+    if (!line) {
+        let wash = clamp(pow(length(rl.eye) / CITY_LIGHTS_FULL_M, 0.6), CITY_LIGHTS_NEAR, 1.0);
+        lamps += pow(max(night.rgb - NIGHT_PICTURE_LAND, vec3<f32>(0.0)), vec3<f32>(CITY_LIGHTS_LIFT)) * CITY_LIGHTS * wash;
     }
-    return vec4<f32>(rl_display(rl_aerial(rl, lit)), 1.0);
+    lamps *= far * dark;
+    return vec4<f32>(rl_display(rl_aerial(rl, lit) + lamps * max(rl_clear(rl), CITY_LIGHTS_THROUGH)), 1.0);
 }
 
 @fragment

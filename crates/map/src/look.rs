@@ -355,7 +355,7 @@ pub mod twin {
 
     /// `rl_dayHere`.
     pub fn day_here(look: &Look, rl: &Vary) -> f64 {
-        mix(1.0, mix(0.015, 1.0, smoothstep(-0.12, 0.12, rl.sun.z)), look.globe)
+        mix(1.0, mix(0.015, 1.0, smoothstep(-0.12, 0.12, rl.sun.z)), smoothstep(0.0, 0.5, look.globe))
     }
 
     /// `rl_afterglow_share`: how much of the blue hour's afterglow there is looking along `dir`.

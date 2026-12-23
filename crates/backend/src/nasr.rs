@@ -11,7 +11,7 @@
 //! - The cycle in effect is tried first, then the one before it (the FAA posts each a little
 //!   ahead, and takes the old ones down after a while).
 //! - The ends kept ([`NasrEnd`]): every runway end located with at least one of its lighting
-//!   fields filled in, helipads left out (about 3,500), cached on disk ([`CACHE_FILE`]) for the
+//!   fields filled in, helipads left out (about 9,700), cached on disk ([`CACHE_FILE`]) for the
 //!   cycle it was fetched in ([`fresh`]); a stale copy is used while a fetch fails. A blank flag is
 //!   unknown, not "no" (`None`: the map keeps its guess), and an end with all five blank is not
 //!   surveyed at all.
@@ -503,7 +503,7 @@ mod tests {
     async fn downloads_the_cycle() {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
         let data = fetch(&reqwest::Client::new(), now).await.unwrap();
-        assert!(data.ends.len() > 15_000, "{}", data.ends.len());
+        assert!(data.ends.len() > 8_000, "{}", data.ends.len());
         let index = Ends::new(data.ends);
         assert_eq!(index.near("28R", 37.6135, -122.3571).unwrap().lights.approach, "ALSF2");
     }

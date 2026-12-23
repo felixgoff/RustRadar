@@ -397,13 +397,15 @@ pub fn surveyed_glide(code: &str) -> Option<(usize, bool)> {
 }
 
 impl Plan {
-    /// The lights a survey gives its two ends ([`surveyed_approach`], [`surveyed_glide`]) over the
+    /// The lights a survey gives its ends ([`surveyed_approach`], [`surveyed_glide`]) over the
     /// guessed plan (`self`, with its precision end chosen): touchdown zone, strobes (and an
     /// ODALS's) as it says, centreline lights (every 15 m) where it says either end has them. What
-    /// it leaves unknown (a blank flag, a code not known here) stays as guessed, made to fit the
-    /// surveyed approach system: a touchdown zone with a Cat II system, strobes with no system.
-    pub fn surveyed(mut self, lights: [&EndLights; 2]) -> Self {
+    /// it leaves unknown (an end not surveyed, a blank flag, a code not known here) stays as
+    /// guessed, made to fit the surveyed approach system: a touchdown zone with a Cat II system,
+    /// strobes with no system.
+    pub fn surveyed(mut self, lights: [Option<&EndLights>; 2]) -> Self {
         for (e, l) in lights.iter().enumerate() {
+            let Some(l) = l else { continue };
             if let Some(system) = surveyed_approach(&l.approach) {
                 self.approach[e] = system;
             }
@@ -415,9 +417,10 @@ impl Plan {
             self.papi[e] = glide.is_some();
             (self.papi_boxes[e], self.papi_right[e]) = glide.unwrap_or((4, false));
         }
-        if lights.iter().any(|l| l.centreline == Some(true)) {
+        let known = || lights.iter().flatten();
+        if known().any(|l| l.centreline == Some(true)) {
             self.centreline = true;
-        } else if lights.iter().all(|l| l.centreline == Some(false)) {
+        } else if known().next().is_some() && known().all(|l| l.centreline == Some(false)) {
             self.centreline = false;
         }
         self.centre_spacing_m = if self.centreline { 15.0 } else { 30.0 };
@@ -817,12 +820,9 @@ pub fn build(runways: &[Runway], lines: &[TaxiLine]) -> Vec<Light> {
         let displaced = [0, 1].map(|e| (r.ends[e].displaced_ft.max(0.0) * FT).min(0.4 * l));
         let place = world_to_lng_lat(f.quad.ends[0].to_array());
         let faa = faa_region(place);
-        // a guess with the precision end into the wind, and what a survey says of both ends over it
+        // a guess with the precision end into the wind, and what a survey says of its ends over it
         let guessed = plan(l, f.quad.width_m, faa).one_precision_end(into_wind_end(east_north(f.dir), prevailing_wind_from(place)), faa);
-        let mut plan = match (&r.ends[0].lights, &r.ends[1].lights) {
-            (Some(a), Some(b)) => guessed.surveyed([a, b]),
-            _ => guessed,
-        };
+        let mut plan = guessed.surveyed([r.ends[0].lights.as_ref(), r.ends[1].lights.as_ref()]);
         cat2.push(plan.centreline);
         // an approach system that would run over another runway stops short, or is left out (with
         // strobes instead) when it would lose more than half of itself
@@ -1411,10 +1411,17 @@ mod tests {
         // ... and a short runway's blank centreline stays without one, its blank strobes guessed
         let short = with(none.clone(), none, 1200.0);
         assert!(of(&short, Kind::Centre).is_empty());
-        // only one end surveyed: the guess for both
+        // only one end surveyed: its survey, the other end's guess (about 290 US runways have one
+        // end with every field blank; this pinned the guess for both before)
         let mut half = runway(origin[0], origin[1], 3000.0, 60.0);
-        half.ends[0].lights = Some(lights("", "", false, false, false));
-        assert_eq!(build(std::slice::from_ref(&half), &[]), build(&[runway(origin[0], origin[1], 3000.0, 60.0)], &[]));
+        half.ends[0].lights = Some(lights("MALSF", "P2R", false, false, false));
+        let half = build(&[half], &[]);
+        let guess = build(&[runway(origin[0], origin[1], 3000.0, 60.0)], &[]);
+        let east = |v: &[Light], kind: Kind| of(v, kind).into_iter().filter(|l| metres(origin, l.at).x > 3000.0).collect::<Vec<_>>();
+        assert_eq!(east(&half, Kind::Approach), east(&guess, Kind::Approach));
+        assert!(!east(&half, Kind::Approach).is_empty(), "the guess's precision system at the end into the wind");
+        assert_eq!(of(&half, Kind::Strobe).into_iter().filter(|l| metres(origin, l.at).x < 0.0).count(), flasher_stations(Approach::Malsf).len());
+        assert_eq!((of(&guess, Kind::Papi).len(), of(&half, Kind::Papi).len()), (8, 2 + 4));
     }
 
     /// A runway's precision approach is the one into the prevailing wind: San Francisco's 28 not

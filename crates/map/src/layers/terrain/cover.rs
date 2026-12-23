@@ -33,8 +33,8 @@
 //!   plus one, thinner on the screen close in, as today.
 //! - **The covers** ([`Covers`], `scene::terrain::cover`): one `Rgba8Unorm` texture a terrain tile
 //!   drawn, its size by today's patched rule (1024 texels; the deepest tiles with the view's zoom,
-//!   to 2048), kept within [`BUDGET`], drawn at most [`COVERS_PER_FRAME`] a frame, never-drawn
-//!   first. A cover is drawn again when a cover layer's tiles drawn change within its square
+//!   to 2048), kept within [`BUDGET`], drawn at most [`COVERS_PER_FRAME`] a frame (never-drawn
+//!   ones first, and more of those: `FRESH_COVERS_PER_FRAME`). A cover is drawn again when a cover layer's tiles drawn change within its square
 //!   ([`crate::layers::drawn_changes`]: `update_tiles`, and `note_drawn_changes` for shadows recast
 //!   under a new sun), where what a layer that is not tiled draws changed ([`DrawnArea`], noted by
 //!   `note_drawn_area`: only the covers that show the change, item G3), and every cover when what
@@ -61,8 +61,8 @@
 //!
 //! Deviations, each with its reason:
 //! - Budget and pace: deck keeps a cover for every cached terrain tile and draws all that need it
-//!   at once; here at most two a frame (a tile shows the bare mesh colour, or its last picture, a
-//!   few frames longer) and within the memory budget, the smallest on the screen halved first.
+//!   at once; here at most two a frame, eight of those never drawn (a tile shows the bare mesh
+//!   colour, or its last picture, a few frames longer) and within the memory budget, the smallest on the screen halved first.
 //! - The cover passes draw with the map pass's 4× MSAA (resolved), where deck's framebuffer has
 //!   none: the layers' pipelines are built for the map pass. Edges in the cover are smoother.
 //! - deck's cover framebuffer has no depth or stencil attachment, so its shadows darken twice where
@@ -1144,6 +1144,31 @@ mod tests {
     }
 
     // ------------------------------------------------------------------ on the GPU
+
+    /// The realistic map's draped ground is lit once: over a surface at sea level it is as bright
+    /// as on the flat map (lit again by the rig, its highlight made a mirror of the ground).
+    #[test]
+    fn a_flat_terrain_leaves_the_realistic_ground_as_the_flat_map_has_it() {
+        let Some(gpu) = gpu() else { return };
+        let shoot = |terrain| {
+            let mut scene = realistic(V5, V5_SIZE, terrain);
+            scene.hillshade = hillshade::Input::default();
+            let mut renderer = renderer_on(&gpu, fixtures_on(|_| 0.0));
+            render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered")
+        };
+        let (flat, draped) = (shoot(false), shoot(true));
+        // the ground, well under the horizon
+        let (mut off, mut n) = (0u64, 0u64);
+        for y in (flat.height / 3..flat.height).step_by(4) {
+            for x in (0..flat.width).step_by(4) {
+                off += flat.pixel(x, y).iter().zip(draped.pixel(x, y)).take(3).map(|(&a, b)| u64::from(a.abs_diff(b))).sum::<u64>();
+                n += 3;
+            }
+        }
+        let mean = off as f64 / n as f64;
+        eprintln!("the draped ground is {mean:.2} levels off the flat map's");
+        assert!(mean < 5.0, "{mean:.2}");
+    }
 
     /// The registration: over a surface at sea level the draped map is the flat map where it is
     /// plain water or plain land (the covers' colours shown as they are under a rig that leaves

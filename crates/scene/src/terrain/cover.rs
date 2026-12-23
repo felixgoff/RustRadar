@@ -40,6 +40,8 @@ pub const MAX_COVER_SIZE: u32 = 2048;
 pub const MIN_COVER_SIZE: u32 = 64;
 /// Covers drawn (or drawn again) in one frame (plan 1.4.4).
 pub const COVERS_PER_FRAME: usize = 2;
+/// Covers never drawn yet may take a frame up to this many: without one a tile is near black.
+pub const FRESH_COVERS_PER_FRAME: usize = 8;
 /// The covers' texels on desktop, bytes (plan 1.4.12).
 pub const DESKTOP_BUDGET: usize = 256 * 1024 * 1024;
 /// The covers' texels on a phone, bytes (plan 1.4.12).
@@ -325,14 +327,17 @@ impl CoverCache {
         }
     }
 
-    /// The covers to draw now, at most `max`: the drawn tiles' covers never drawn, then those out of
-    /// date, the largest on the screen first. They count as drawn from here.
+    /// The covers to draw now: the drawn tiles' covers never drawn (up to
+    /// [`FRESH_COVERS_PER_FRAME`], or `max` if larger), then those out of date to make up `max`,
+    /// the largest on the screen first. They count as drawn from here.
     pub fn next(&mut self, max: usize) -> Vec<TileIndex> {
         let mut waiting: Vec<(TileIndex, &Cover)> = self.covers.iter().filter(|(_, c)| c.waiting()).map(|(&t, c)| (t, c)).collect();
         waiting.sort_by(|(ta, a), (tb, b)| {
             (a.state != CoverState::Fresh).cmp(&(b.state != CoverState::Fresh)).then(b.weight.total_cmp(&a.weight)).then(ta.cmp_key(*tb))
         });
-        let chosen: Vec<TileIndex> = waiting.into_iter().take(max).map(|(t, _)| t).collect();
+        let fresh = waiting.iter().filter(|(_, c)| c.state == CoverState::Fresh).count();
+        let take = max.max(fresh.min(FRESH_COVERS_PER_FRAME));
+        let chosen: Vec<TileIndex> = waiting.into_iter().take(take).map(|(t, _)| t).collect();
         for tile in &chosen {
             if let Some(cover) = self.covers.get_mut(tile) {
                 cover.state = CoverState::Drawn;
@@ -487,7 +492,7 @@ mod tests {
         assert_eq!(cache.waiting(), 3);
     }
 
-    /// Never drawn first, then out of date, the largest on the screen first, a few at a time; a
+    /// Never drawn first (more of those at a time), then out of date, the largest on the screen first; a
     /// change draped over a tile's square (or one holding it, or inside it) puts its cover out of
     /// date, others not.
     #[test]
@@ -496,10 +501,8 @@ mod tests {
         let wants: Vec<Want> = (0..5).map(|x| Want { tile: TileIndex::new(x, 0, 3), size: 1024, weight: f64::from(x) }).collect();
         cache.plan(&wants, |_| true);
         assert_eq!(cache.waiting(), 5);
-        assert_eq!(cache.next(2), [TileIndex::new(4, 0, 3), TileIndex::new(3, 0, 3)]);
-        assert_eq!(cache.next(2), [TileIndex::new(2, 0, 3), TileIndex::new(1, 0, 3)]);
-        assert_eq!(cache.waiting(), 1);
-        assert_eq!(cache.next(2), [TileIndex::new(0, 0, 3)]);
+        // never drawn: not held to the two a frame, so no tile waits bare
+        assert_eq!(cache.next(2), [4, 3, 2, 1, 0].map(|x| TileIndex::new(x, 0, 3)));
         assert!(cache.next(2).is_empty());
         // a z5 ground tile inside tile 1's square, and a z1 tile holding tiles 0 to 3
         cache.invalidate(&[TileIndex::new(5, 1, 5)]);
@@ -514,6 +517,7 @@ mod tests {
         cache.plan(&more, |_| true);
         assert_eq!(cache.next(1), [TileIndex::new(7, 7, 3)]);
         assert_eq!(cache.next(1), [TileIndex::new(3, 0, 3)]);
+        assert_eq!(FRESH_COVERS_PER_FRAME, 8);
         cache.invalidate_all();
         assert_eq!(cache.waiting(), 6);
         // a cover whose tile is not drawn waits for it to be drawn again

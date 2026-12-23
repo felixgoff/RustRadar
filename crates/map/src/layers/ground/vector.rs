@@ -273,6 +273,42 @@ mod tests {
         (0..3).map(|i| (f64::from(a[i]) - f64::from(b[i])).powi(2)).sum::<f64>().sqrt()
     }
 
+    /// At night the zoomed-out ground, which has no street lamps, lights its roads warm, well over
+    /// the land beside them.
+    #[test]
+    fn the_roads_of_the_far_ground_glow_at_night() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
+        let mut scene = SceneInput::new(V3, SIZE, 1.0, Basemap::Realistic);
+        // 2026-12-20 22:00 UTC: night over Stockholm
+        scene.local_now_ms = 1_797_804_000_000.0;
+        scene.earth = earth::Input::SHOWN;
+        scene.sky = sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+        scene.ground = ground::Input::SHOWN;
+        let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+        image.save_png(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots/r2-ground-v3-night.png")).expect("png");
+        assert!(!renderer.pending(), "{:?}", renderer.pending_layers());
+        let view = ViewFrame::new(&V3, SIZE, 1.0, 0.0);
+        let map = SurfaceMap::new(&view, [1440, 900], &[32, 33]);
+        let (mut road, mut beside) = (Vec::new(), Vec::new());
+        let [x0, y0, x1, y1] = MAP;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = image.pixel(x, y);
+                let d = map.road_distance[y as usize * 1440 + x as usize];
+                if d <= 0.3 {
+                    road.push([p[0], p[1], p[2]]);
+                } else if (2.5..=3.5).contains(&d) {
+                    beside.push([p[0], p[1], p[2]]);
+                }
+            }
+        }
+        let (road, beside) = (median(&mut road), median(&mut beside));
+        eprintln!("night: a road {road:?}, beside it {beside:?}");
+        assert!(road[0] > beside[0].saturating_add(20) && road[0] > road[2].saturating_add(15), "{road:?} {beside:?}");
+    }
+
     /// R2's acceptance (V3 realistic, midsummer noon and a sunny sky): the globe's ground from the
     /// fixture tiles shows water, woods, fields, gardens, towns and the land under them, each class
     /// its own colour, well apart; and the roads show as hairlines apart from the land round them.

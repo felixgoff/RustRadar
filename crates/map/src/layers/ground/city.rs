@@ -14,7 +14,7 @@
 //!   every tile in view). Refined `best-available`: a loaded coarser tile (or finer ones) stands
 //!   in for a tile still to come, clipped to what is left of it (below), so no place is drawn twice
 //!   and none is left bare while its tiles load. [`MAX_REQUESTS`] requests at a time, a cache of
-//!   five times the selection.
+//!   `DEFAULT_CACHE_SCALE` times the selection.
 //! - **Two sources** (`cityGroundSources`, §13.5): zooms 9–14 from OpenMapTiles (OpenFreeMap,
 //!   `io::OPENFREEMAP`) reading [`GROUND_LAYERS`], zoom 16 from Streets GL (`io::STREETS_GL`,
 //!   `backend::streets_gl`: its only zoom; `sglFetch` asks for no other) reading

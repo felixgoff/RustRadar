@@ -43,6 +43,13 @@ const PAVED_NIGHT_LIGHT: vec3<f32> = vec3<f32>(0.026, 0.026, 0.029);
 // (as if it were at least this pale: dark asphalt too catches the towns' light)
 const PAVED_NIGHT_FLOOR: f32 = 0.14;
 const WATER_NIGHT_MIRROR: f32 = 4.0;
+// The towns from up high at night, on the zoomed-out ground (no street lamps there): its roads and
+// built land glow, more where NASA's Black Marble has a town (`layers::ground::twin::town_glow`).
+const TOWN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.6, 0.25);
+const ROAD_GLOW: f32 = 0.3;
+const BUILT_GLOW: f32 = 0.022;
+// (the night picture's own light under them, faint: distant tiles carry no built land)
+const TOWN_WASH: f32 = 0.025;
 
 // `layers::ground::GroundUniform`.
 struct Ground {
@@ -278,7 +285,9 @@ fn vs_line(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     let next_local = select(segment.end, segment.right, is_end);
 
     // project_size_to_pixel(width, UNIT.meters): the view centre's scale
-    let width_pixels = clamp(segment.width * globals.centre.z * globals.pixels_per_unit, ground.line.x, ground.line.y) / 2.0;
+    // (a terrain cover pass is squeezed onto the hills: its hairlines twice as wide, or they fade)
+    let min_pixels = ground.line.x * select(1.0, 2.0, globals.mercator.y > 0.5);
+    let width_pixels = clamp(segment.width * globals.centre.z * globals.pixels_per_unit, min_pixels, ground.line.y) / 2.0;
 
     let prev_position = project_local(prev_local).rel;
     let curr_position = project_local(curr_local).rel;
@@ -538,10 +547,22 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     } else {
         lit += max(albedo, vec3<f32>(PAVED_NIGHT_FLOOR)) * PAVED_NIGHT_LIGHT * (more.x * rlight.night);
     }
+    let dark = 1.0 - smoothstep(-0.12, 0.03, rl.sun.z);
+    // (only the zoomed-out ground draws its lines no thinner than a hairline)
+    if (ground.line.x > 0.0) {
+        let town = smoothstep(0.1, 0.55, max(night.r, night.g));
+        var glow = 0.0;
+        if (line && (id == 32u || id == 33u)) {
+            glow = ROAD_GLOW * (0.25 + 0.75 * town);
+        } else if (!line && (id == 5u || id == 9u || id == 10u)) {
+            glow = BUILT_GLOW * town;
+        }
+        let wash = select(rl_linear(night.rgb) * TOWN_WASH, vec3<f32>(0.0), line);
+        lit += (TOWN_GLOW * glow + wash) * ((1.0 - rlight.globe) * dark);
+    }
     // from far over the globe, its towns' lights where the sun has set (NASA's Black Marble); not
     // on lines
     if (!line && rlight.globe > 0.0) {
-        let dark = 1.0 - smoothstep(-0.12, 0.03, rl.sun.z);
         lit += rl_linear(night.rgb) * 0.55 * rlight.globe * dark;
     }
     return vec4<f32>(rl_display(rl_aerial(rl, lit)), 1.0);

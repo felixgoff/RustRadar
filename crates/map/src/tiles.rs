@@ -21,7 +21,7 @@
 //!    parent stays drawn in its place;
 //! 5. prunes requests (`_pruneRequests`): while more tiles are loading than `max_requests`, those
 //!    neither selected nor visible are cancelled, oldest first;
-//! 6. trims the cache (`_resizeCache`) to `max_cache_size` tiles (by default five times the
+//! 6. trims the cache (`_resizeCache`) to `max_cache_size` tiles (by default `DEFAULT_CACHE_SCALE` times the
 //!    selection) and `max_cache_bytes`, dropping the least recently used tiles that are neither
 //!    selected nor visible;
 //! 7. issues requests (the scheduler's pass): the waiting requests are re-prioritised, those of
@@ -64,9 +64,9 @@ use crate::jobs::{Cancel, Job, JobPoll, Pool};
 
 /// Requests in flight per tile set unless its spec says otherwise (plan 1.4.8).
 pub const MAX_REQUESTS: usize = 8;
-/// Without a size or byte limit, the cache holds this many times the selected tiles
-/// (`DEFAULT_CACHE_SCALE`).
-pub const DEFAULT_CACHE_SCALE: usize = 5;
+/// Without a size or byte limit, the cache holds this many times the selected tiles: enough that
+/// going back over the globe finds its tiles still there (less on a phone, short of memory).
+pub const DEFAULT_CACHE_SCALE: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 7 } else { 10 };
 /// Tiles uploaded per frame, over all tile sets (plan 1.4.4).
 pub const UPLOAD_TILES_PER_FRAME: usize = 4;
 /// Bytes uploaded per frame, over all tile sets (plan 1.4.4).
@@ -1562,13 +1562,13 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_holds_five_times_the_selection_by_default() {
+    fn the_cache_holds_a_multiple_of_the_selection_by_default() {
         let mut h = harness(TileSetOptions::default());
-        let tiles = row(8);
+        let tiles = row(DEFAULT_CACHE_SCALE as u32 + 3);
         for &tile in &tiles {
             h.choose(&[tile]);
             h.load_all();
-            assert!(h.set.len() <= 5);
+            assert!(h.set.len() <= DEFAULT_CACHE_SCALE);
         }
         assert_eq!(h.set.cached().collect::<Vec<_>>(), tiles[3..]);
     }

@@ -11,7 +11,7 @@
 //! - **Tiles.** deck's TileLayer: 256-px tiles ([`TILE_SIZE`]) of zoom [`MIN_ZOOM`] to
 //!   [`MAX_ZOOM`] by deck's own rule (deeper views stretch zoom 14's: finer is finer than the
 //!   land cover itself), at most [`MAX_REQUESTS`] loading, best-available refinement, a cache of
-//!   five times the selection. Each tile's land cover (`landCover`, `backend::landcover`: NMD's
+//!   `DEFAULT_CACHE_SCALE` times the selection. Each tile's land cover (`landCover`, `backend::landcover`: NMD's
 //!   classes in Sweden, WorldCover's where NMD is clear or not to be had) is asked of the tile
 //!   fetcher as the source [`LAND_COVER`], whose answer is its classes ([`grid_of`]); the trees
 //!   (`layers::trees`) ask the same source, so the backend's one cache serves both, as today's.

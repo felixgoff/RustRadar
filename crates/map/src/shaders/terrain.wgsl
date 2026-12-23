@@ -14,7 +14,9 @@
 //   colours premultiplied by their coverage, drawn over a clear transparent texture), then
 //   the smooth normal (from each vertex's slope) and Phong lighting on that colour, as
 //   `terrain_surface.wgsl` lights the bare mesh (deck's `material: false` is the default Phong
-//   material, which lights the draped colour too). `fs_air` adds `TERRAIN_AIR` at the end
+//   material, which lights the draped colour too). `fs_air`, the realistic map's, does not light it
+//   again (its cover is lit already, and the rig's highlight made the ground a mirror): the rig
+//   only shades the relief, as a share of what flat ground would get. It adds `TERRAIN_AIR` at the end
 //   (`realistic.ts:979-983`): `rgb = rgb · t + display(air) · (1 − t) · a`, with `t = rl_clear()`
 //   and `air = rl_aerial(0) / max(1 − t, 1e-4)`, in display space over the draped colour.
 //
@@ -36,8 +38,9 @@ struct Varyings {
     // `rl_vertex`'s `eye` and `sun` (what the air needs)
     @location(2) eye: vec3<f32>,
     @location(3) sun: vec3<f32>,
-    // its smooth normal in the render frame
+    // its smooth normal in the render frame, and flat ground's there
     @location(4) normal: vec3<f32>,
+    @location(5) up: vec3<f32>,
 }
 
 // The surface's normal in the render frame from its slope (metres of height per tile unit east and
@@ -66,28 +69,39 @@ fn vs(@location(0) position: vec3<f32>, @location(1) slope: vec2<f32>) -> Varyin
     out.eye = rl.eye;
     out.sun = rl.sun;
     out.normal = surface_normal(local, select(slope, vec2<f32>(0.0), position.z <= 0.0));
+    out.up = surface_normal(local, vec2<f32>(0.0));
     return out;
 }
 
-// The draped colour over the mesh colour, lit (uniform control flow: the derivatives and the
-// cover's sample come before any branch).
-fn surface(in: Varyings) -> vec4<f32> {
-    let normal = unit(in.normal);
+// The draped colour over the mesh colour (uniform control flow: the derivatives and the cover's
+// sample come before any branch).
+fn draped(in: Varyings) -> vec4<f32> {
     let pixel = textureSample(cover, cover_sampler, in.uv);
-    let color = pixel + style.color * (1.0 - pixel.a);
-    let rgb = shade(lights, style, color.rgb, globals.camera_render, in.rel, normal, lights.key_render);
-    return vec4<f32>(rgb, color.a * style.opacity);
+    return pixel + style.color * (1.0 - pixel.a);
 }
 
 @fragment
 fn fs(in: Varyings) -> @location(0) vec4<f32> {
-    return surface(in);
+    let color = draped(in);
+    let rgb = shade(lights, style, color.rgb, globals.camera_render, in.rel, unit(in.normal), lights.key_render);
+    return vec4<f32>(rgb, color.a * style.opacity);
+}
+
+// How the rig shades ground facing `normal` against flat ground here, without its highlight.
+fn relief(in: Varyings, normal: vec3<f32>) -> f32 {
+    var matte = style;
+    matte.specular = vec3<f32>(0.0);
+    let white = vec3<f32>(1.0);
+    let here = shade(lights, matte, white, globals.camera_render, in.rel, normal, lights.key_render);
+    let flat_ground = shade(lights, matte, white, globals.camera_render, in.rel, unit(in.up), lights.key_render);
+    return here.g / max(flat_ground.g, 1e-3);
 }
 
 // The realistic map's: with the air between the surface and the camera (`TERRAIN_AIR`).
 @fragment
 fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
-    let lit = surface(in);
+    let color = draped(in);
+    let lit = vec4<f32>(color.rgb * relief(in, unit(in.normal)), color.a * style.opacity);
     let rl = RlVary(in.eye, in.sun, vec2<f32>(0.0), vec2<f32>(0.0));
     let t = rl_clear(rl);
     let air = rl_aerial(rl, vec3<f32>(0.0)) / max(1.0 - t, 1e-4);

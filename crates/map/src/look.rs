@@ -390,8 +390,8 @@ pub mod twin {
     /// `RL_NIGHT_TINT`: the night sky's light, bluer than the day's grey.
     pub const NIGHT_TINT: DVec3 = DVec3::new(0.5, 0.8, 1.6);
     /// `RL_SUN_TINT` and `RL_SHADE_TINT`: a sunny day's warm sun and blue shade.
-    pub const SUN_TINT: DVec3 = DVec3::new(1.1, 1.0, 0.86);
-    pub const SHADE_TINT: DVec3 = DVec3::new(0.76, 0.94, 1.32);
+    pub const SUN_TINT: DVec3 = DVec3::new(1.06, 1.0, 0.92);
+    pub const SHADE_TINT: DVec3 = DVec3::new(0.93, 0.99, 1.08);
     /// `RL_SKY_LIGHT`: `scene::look`'s clear day's sky light, what the rough reflection of the sky
     /// is worth by day; at night it dims with the sky's own light.
     pub use rustradar_scene::look::SKY_LIGHT;

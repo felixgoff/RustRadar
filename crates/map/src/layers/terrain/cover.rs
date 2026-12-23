@@ -907,7 +907,7 @@ mod tests {
     use super::*;
     use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
-    use crate::headless::{FORMAT, Image, render_with};
+    use crate::headless::{FORMAT, Image, render_waiting, render_with};
     use crate::io::{self, DirTiles, FnFetcher, TileFetcher};
     use crate::layers::{earth, ground, hillshade, sky, terrain, vector_map};
     use crate::pipelines::fill::tests::wgsl_members;
@@ -1154,7 +1154,10 @@ mod tests {
             let mut scene = realistic(V5, V5_SIZE, terrain);
             scene.hillshade = hillshade::Input::default();
             let mut renderer = renderer_on(&gpu, fixtures_on(|_| 0.0));
-            render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered")
+            // (the covers are redrawn a couple a frame as tiles arrive: more than a shot's wait on the software renderer)
+            let image = render_waiting(&gpu, &mut renderer, &scene, 1.0, std::time::Duration::from_secs(600)).expect("rendered");
+            assert!(!renderer.pending(), "{:?}", renderer.pending_layers());
+            image
         };
         let (flat, draped) = (shoot(false), shoot(true));
         // the ground, well under the horizon

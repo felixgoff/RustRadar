@@ -42,8 +42,8 @@ const RL_AERIAL_GREY: f32 = 0.3;
 const RL_NIGHT_TINT: vec3<f32> = vec3<f32>(0.5, 0.8, 1.6);
 // a sunny day: the sun warm and the sky's light, which is all the shade gets, blue
 // (`look::twin::SUN_TINT`, `SHADE_TINT`)
-const RL_SUN_TINT: vec3<f32> = vec3<f32>(1.1, 1.0, 0.86);
-const RL_SHADE_TINT: vec3<f32> = vec3<f32>(0.76, 0.94, 1.32);
+const RL_SUN_TINT: vec3<f32> = vec3<f32>(1.06, 1.0, 0.92);
+const RL_SHADE_TINT: vec3<f32> = vec3<f32>(0.93, 0.99, 1.08);
 // the sky's light on a clear day (`scene::look::SKY_LIGHT`): what the rough reflection of the sky
 // (`rl_irradiance` over `ambient`, about 1) is worth; at night it dims with the sky's own light
 const RL_SKY_LIGHT: f32 = 0.26;

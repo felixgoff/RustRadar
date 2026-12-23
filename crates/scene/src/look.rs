@@ -97,8 +97,8 @@ pub const SUN: f64 = 3.2;
 /// Optical depth of a clear atmosphere straight up (Rayleigh and aerosol), red, green, blue.
 const TAU: Rgb = [0.13, 0.19, 0.33];
 const DAY_ZENITH: Rgb = [0.12, 0.24, 0.52];
-/// A pale blue-grey: the far land fades into it, and the sky meets it at the horizon.
-const DAY_HORIZON: Rgb = [0.52, 0.6, 0.7];
+/// A pale blue: the far land fades into it, and the sky meets it at the horizon.
+const DAY_HORIZON: Rgb = [0.44, 0.57, 0.76];
 const DUSK_HORIZON: Rgb = [0.75, 0.38, 0.16];
 /// A clear night's sky: deep navy overhead, a lighter blue towards the horizon, where the far land
 /// fades into it (dark, so a night scene is lit by its lights, not by a grey haze).
@@ -156,7 +156,7 @@ const EXPOSURE: f64 = 0.88;
 /// ([`AERIAL_CENTRE`] times the camera's distance) takes about 6 % of the light there, a quarter
 /// three times as far, more than four fifths ten times as far; close in, as for a camera
 /// [`AERIAL_NEAREST_M`] out (the air is clear over a few hundred metres).
-const AERIAL_CENTRE: f64 = 0.12;
+const AERIAL_CENTRE: f64 = 0.09;
 const AERIAL_NEAREST_M: f64 = 2000.0;
 /// How much of the air's depth counts in a straight line besides its square (see [`Look::haze_aerial`]).
 pub const AERIAL_RAMP: f64 = 0.4;
@@ -736,7 +736,7 @@ mod tests {
         assert!(near(l.ambient, 0.19517347778271896));
         assert!(near(l.haze_density, 0.0005733333333333334));
         assert!(near(l.haze_start, 750.0));
-        assert!(near(l.haze_aerial, 0.12 / 2000.0));
+        assert!(near(l.haze_aerial, 0.09 / 2000.0));
         assert!(near(l.exposure, 4.238916829091104));
         assert!(near(l.night, 0.00824379029842004));
         // the sun just up: no blue hour yet
@@ -752,7 +752,7 @@ mod tests {
         assert!(near(l.ambient, 0.024));
         assert!(near(l.haze_density, 5.5e-07));
         assert!(near(l.haze_start, 120_000.0));
-        assert!(near(l.haze_aerial, 1.251028806584362e-7));
+        assert!(near(l.haze_aerial, 1.251028806584362e-7 * 0.09 / 0.12));
         assert!(near(l.exposure, 2.002176));
         assert_eq!(l.night, 1.0);
         // under cloud, and from far out: no stars
@@ -765,7 +765,7 @@ mod tests {
 
     /// What the TypeScript wrote, in the port's own sky colours (the dusk's moved a level or two
     /// with the night batch's navy night sky, which the evening sky is mixed from, and a level
-    /// again with its bluer one).
+    /// again with its bluer one; the day's horizon is bluer too).
     #[test]
     fn sky_gradient_writes_what_the_typescript_wrote() {
         let sunny = look(PRESETS.sunny, [0.4, -0.55, 0.73]);
@@ -773,14 +773,14 @@ mod tests {
             css(&sky_gradient(&sunny, -5.0, 0.7, Some([400.4, 120.5]), 0.0)),
             "radial-gradient(circle at 400px 121px, rgb(255 252 240 / 0.85) 0px, rgb(255 250 235 / 0.85) 14px, \
              rgb(255 255 255 / 0.47) 40px, rgb(255 255 255 / 0) 320px), \
-             linear-gradient(to bottom, rgb(180 191 204) 0%, rgb(180 191 204) 70%, rgb(180 191 204) 100%)"
+             linear-gradient(to bottom, rgb(167 187 212) 0%, rgb(167 187 212) 70%, rgb(167 187 212) 100%)"
         );
         let dusk = look(PRESETS.sunny, [0.1, 0.9, 0.05]);
         assert_eq!(
             css(&sky_gradient(&dusk, 20.0, 1.3, Some([-30.5, 2.5]), 0.3)),
             "radial-gradient(circle at -30px 3px, rgb(255 252 240 / 0.10) 0px, rgb(255 250 235 / 0.10) 14px, \
-             rgb(255 255 209 / 0.05) 40px, rgb(255 255 209 / 0) 320px), \
-             linear-gradient(to bottom, rgb(129 130 155) 0%, rgb(174 155 150) 100%, rgb(174 155 150) 100%)"
+             rgb(255 255 214 / 0.05) 40px, rgb(255 255 214 / 0) 320px), \
+             linear-gradient(to bottom, rgb(127 130 156) 0%, rgb(170 153 154) 100%, rgb(170 153 154) 100%)"
         );
         let night = look(PRESETS.snow, [0.0, 0.0, -1.0]);
         assert_eq!(

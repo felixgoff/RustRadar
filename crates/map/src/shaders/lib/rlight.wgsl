@@ -36,10 +36,14 @@ const RL_PI: f32 = 3.14159265;
 // `scene::look::AERIAL_RAMP`
 const RL_AERIAL_RAMP: f32 = 0.4;
 // how much of its colour what is lost in the air loses besides (`look::twin::AERIAL_GREY`)
-const RL_AERIAL_GREY: f32 = 0.6;
+const RL_AERIAL_GREY: f32 = 0.3;
 // the night sky's light on the land, against the day's grey: bluer, as the eye sees it at night
 // (`look::twin::NIGHT_TINT`)
 const RL_NIGHT_TINT: vec3<f32> = vec3<f32>(0.5, 0.8, 1.6);
+// a sunny day: the sun warm and the sky's light, which is all the shade gets, blue
+// (`look::twin::SUN_TINT`, `SHADE_TINT`)
+const RL_SUN_TINT: vec3<f32> = vec3<f32>(1.1, 1.0, 0.86);
+const RL_SHADE_TINT: vec3<f32> = vec3<f32>(0.76, 0.94, 1.32);
 // the sky's light on a clear day (`scene::look::SKY_LIGHT`): what the rough reflection of the sky
 // (`rl_irradiance` over `ambient`, about 1) is worth; at night it dims with the sky's own light
 const RL_SKY_LIGHT: f32 = 0.26;
@@ -220,7 +224,7 @@ fn rl_sun_light(rl: RlVary) -> vec3<f32> {
     let up = rl.sun.z;
     let far = rlight.globe;
     let dusk = mix(vec3<f32>(1.0), vec3<f32>(1.0, 0.62, 0.38), far * (1.0 - smoothstep(0.0, 0.3, up)));
-    return rlight.sun_color * dusk * smoothstep(mix(-0.02, -0.03, far), mix(0.02, 0.22, far), up);
+    return rlight.sun_color * RL_SUN_TINT * dusk * smoothstep(mix(-0.02, -0.03, far), mix(0.02, 0.22, far), up);
 }
 
 // how much of the day's sky light there is here: all of it, but from far over the globe only where
@@ -268,10 +272,11 @@ fn rl_sky(rl: RlVary, dir: vec3<f32>) -> vec3<f32> {
     return mix(sky, rlight.ground_color, 1.0 - smoothstep(-0.2, 0.0, up)) * rl_day_here(rl);
 }
 
-// all the light a surface facing `n` gets from the sky: grey, as Streets GL has it (a little less
-// facing down); at night and through the blue hour a navy blue
+// all the light a surface facing `n` gets from the sky (a little less facing down): blue while the
+// sun is strong, grey under cloud, a navy blue at night and through the blue hour
 fn rl_irradiance(rl: RlVary, n: vec3<f32>) -> vec3<f32> {
-    let tint = mix(vec3<f32>(1.0), RL_NIGHT_TINT, max(rlight.night, rlight.twilight));
+    let sunny = clamp(dot(rlight.sun_color, vec3<f32>(0.2126, 0.7152, 0.0722)) / 1.5, 0.0, 1.0);
+    let tint = mix(mix(vec3<f32>(1.0), RL_SHADE_TINT, sunny), RL_NIGHT_TINT, max(rlight.night, rlight.twilight));
     return vec3<f32>(rlight.ambient * rl_day_here(rl)) * mix(0.6, 1.0, clamp(0.5 + 0.5 * n.z, 0.0, 1.0)) * tint;
 }
 

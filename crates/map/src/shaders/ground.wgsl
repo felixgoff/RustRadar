@@ -43,6 +43,8 @@ const PAVED_NIGHT_LIGHT: vec3<f32> = vec3<f32>(0.026, 0.026, 0.029);
 // (as if it were at least this pale: dark asphalt too catches the towns' light)
 const PAVED_NIGHT_FLOOR: f32 = 0.14;
 const WATER_NIGHT_MIRROR: f32 = 4.0;
+// By day water is a deep teal, not the whitish sky it mirrors (its bright glints stay white).
+const WATER_DAY_TINT: vec3<f32> = vec3<f32>(0.38, 0.74, 0.82);
 // The towns from up high at night, on the zoomed-out ground (no street lamps there): its roads and
 // built land glow, more where NASA's Black Marble has a town (`layers::ground::twin::town_glow`).
 const TOWN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.6, 0.25);
@@ -379,7 +381,7 @@ fn mean_colour(layer: f32) -> vec3<f32> {
 // same brightness (`layers::ground::twin::natural`).
 fn natural(c: vec3<f32>) -> vec3<f32> {
     let l = dot(c, LUM);
-    let muted = mix(vec3<f32>(l), c, 0.6);
+    let muted = mix(vec3<f32>(l), c, 0.85);
     let green = smoothstep(0.0, 0.5, (muted.g - max(muted.r, muted.b)) / max(l, 1e-4));
     return muted * mix(vec3<f32>(1.0), vec3<f32>(1.15, 0.97, 0.8), green);
 }
@@ -539,6 +541,8 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     }
     var lit = rl_shade(rl, albedo, n, v, rough, 0.0, 1.0, rl_sun_visible(rl), glint);
     if (layer < 0.0) {
+        let by_day = (1.0 - max(rlight.night, rlight.twilight)) * (1.0 - smoothstep(0.4, 1.0, dot(lit, LUM)));
+        lit *= mix(vec3<f32>(1.0), WATER_DAY_TINT, by_day);
         let glance = 0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
         // (less in the blue hour, whose haze is bright: the water a deep blue, not a pale sheet)
         // (the hazy horizon it mirrors warmer towards where the sun has set, in the blue hour)

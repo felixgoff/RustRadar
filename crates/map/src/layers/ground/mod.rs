@@ -620,7 +620,7 @@ pub mod twin {
     /// `natural`: the land's colours greyer, its greens muted towards olive, as bright.
     pub fn natural(c: DVec3) -> DVec3 {
         let l = c.dot(LUM);
-        let muted = DVec3::splat(l).lerp(c, 0.6);
+        let muted = DVec3::splat(l).lerp(c, 0.85);
         let green = smoothstep(0.0, 0.5, (muted.y - muted.x.max(muted.z)) / l.max(1e-4));
         muted * DVec3::ONE.lerp(DVec3::new(1.15, 0.97, 0.8), green)
     }

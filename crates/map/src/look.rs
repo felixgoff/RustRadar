@@ -350,7 +350,7 @@ pub mod twin {
         let up = rl.sun.z;
         let far = look.globe;
         let dusk = DVec3::ONE.lerp(DVec3::new(1.0, 0.62, 0.38), far * (1.0 - smoothstep(0.0, 0.3, up)));
-        v3(look.sun_color) * dusk * smoothstep(mix(-0.02, -0.03, far), mix(0.02, 0.22, far), up)
+        v3(look.sun_color) * SUN_TINT * dusk * smoothstep(mix(-0.02, -0.03, far), mix(0.02, 0.22, far), up)
     }
 
     /// `rl_dayHere`.
@@ -389,13 +389,17 @@ pub mod twin {
 
     /// `RL_NIGHT_TINT`: the night sky's light, bluer than the day's grey.
     pub const NIGHT_TINT: DVec3 = DVec3::new(0.5, 0.8, 1.6);
+    /// `RL_SUN_TINT` and `RL_SHADE_TINT`: a sunny day's warm sun and blue shade.
+    pub const SUN_TINT: DVec3 = DVec3::new(1.1, 1.0, 0.86);
+    pub const SHADE_TINT: DVec3 = DVec3::new(0.76, 0.94, 1.32);
     /// `RL_SKY_LIGHT`: `scene::look`'s clear day's sky light, what the rough reflection of the sky
     /// is worth by day; at night it dims with the sky's own light.
     pub use rustradar_scene::look::SKY_LIGHT;
 
     /// `rl_irradiance`.
     pub fn irradiance(look: &Look, rl: &Vary, n: DVec3) -> DVec3 {
-        let tint = DVec3::ONE.lerp(NIGHT_TINT, look.night.max(look.twilight));
+        let sunny = (v3(look.sun_color).dot(DVec3::new(0.2126, 0.7152, 0.0722)) / 1.5).clamp(0.0, 1.0);
+        let tint = DVec3::ONE.lerp(SHADE_TINT, sunny).lerp(NIGHT_TINT, look.night.max(look.twilight));
         DVec3::splat(look.ambient * day_here(look, rl)) * mix(0.6, 1.0, (0.5 + 0.5 * n.z).clamp(0.0, 1.0)) * tint
     }
 
@@ -443,7 +447,7 @@ pub mod twin {
     }
 
     /// `RL_AERIAL_GREY`.
-    pub const AERIAL_GREY: f64 = 0.6;
+    pub const AERIAL_GREY: f64 = 0.3;
 
     /// `rl_aerial`.
     pub fn aerial(look: &Look, rl: &Vary, c: DVec3) -> DVec3 {
@@ -476,6 +480,8 @@ mod tests {
     #[test]
     fn the_light_s_constants_are_the_twin_s() {
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_NIGHT_TINT"), twin::NIGHT_TINT.to_array());
+        assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SUN_TINT"), twin::SUN_TINT.to_array());
+        assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SHADE_TINT"), twin::SHADE_TINT.to_array());
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SKY_LIGHT"), [twin::SKY_LIGHT]);
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_AERIAL_GREY"), [twin::AERIAL_GREY]);
         // the afterglow the sky's (sky.wgsl's `AFTERGLOW*`)

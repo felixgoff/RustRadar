@@ -86,10 +86,23 @@ pub fn sources() -> Vec<Source> {
     vec![Source::at(io::OPENFREEMAP, omt), Source::at(io::STREETS_GL, vec![SGL_ZOOM])]
 }
 
+/// A tile's lamps, and whether the tile has water they may be mirrored on
+/// (`scene::tess::ground::has_water`).
+pub struct Decoded {
+    pub lamps: Vec<Lamp>,
+    pub water: bool,
+}
+
+impl crate::tiles::ByteSize for Decoded {
+    fn byte_size(&self) -> usize {
+        crate::tiles::ByteSize::byte_size(&self.lamps)
+    }
+}
+
 /// The decode step, on the worker pool: a tile's lamps (none: nothing to draw).
-pub fn decode(tile: TileIndex, bytes: &[u8]) -> Option<Vec<Lamp>> {
+pub fn decode(tile: TileIndex, bytes: &[u8]) -> Option<Decoded> {
     let lamps = street_lights::decode(street_lights::TileIndex { x: tile.x, y: tile.y, z: tile.z }, bytes, tile.z >= SGL_ZOOM);
-    (!lamps.is_empty()).then_some(lamps)
+    (!lamps.is_empty()).then(|| Decoded { lamps, water: rustradar_scene::tess::ground::has_water(bytes) })
 }
 
 /// How much of the blue hour the lamps and their pools of light show: the lamps are on through it
@@ -189,6 +202,8 @@ pub mod twin {
 /// A tile's lamps on the GPU, standing on the ground of its [`Footing`].
 pub struct TileLamps {
     lamps: Vec<Lamp>,
+    /// Whether its tile has water (its lamps' reflections are drawn only then).
+    water: bool,
     glows: Option<wgpu::Buffer>,
     pools: Option<wgpu::Buffer>,
     stood_on: Option<Footing>,
@@ -255,7 +270,7 @@ struct Scratch {
 
 /// The street lamps' layer.
 pub struct StreetLights {
-    tiles: TileSet<Vec<Lamp>, TileLamps>,
+    tiles: TileSet<Decoded, TileLamps>,
     glow: Glow,
     /// The lamps' [`Params`] (no instances of its own: each tile keeps its lamps), and their pools'
     /// ([`pool_gain`]).
@@ -309,7 +324,7 @@ impl StreetLights {
     }
 
     /// The tile set (tests).
-    pub fn tiles(&self) -> &TileSet<Vec<Lamp>, TileLamps> {
+    pub fn tiles(&self) -> &TileSet<Decoded, TileLamps> {
         &self.tiles
     }
 
@@ -341,8 +356,8 @@ impl Layer for StreetLights {
         // below when the ground under a tile changes: the 3D terrain's tiles coming in)
         let ground = scene.stands_on.clone();
         let scratch = &mut self.scratch;
-        let changed = cx.update_tiles(&mut self.tiles, |gpu, tile, lamps| {
-            let mut t = TileLamps { lamps, glows: None, pools: None, stood_on: None };
+        let changed = cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| {
+            let mut t = TileLamps { lamps: decoded.lamps, water: decoded.water, glows: None, pools: None, stood_on: None };
             t.stand(gpu, tile, ground.footing(tile), scratch);
             t
         });
@@ -393,11 +408,11 @@ impl Layer for StreetLights {
         if cx.pass != super::Pass::Map {
             return;
         }
-        // their reflections on the water at night, then the lamps
-        if self.lights.reflects() {
+        // their reflections on the water at night (a tile's with water), then the lamps
+        if self.lights.reflects() && cx.water {
             self.lights.bind_reflect(pass, &self.glow);
             for &(slot, tile) in &self.drawn {
-                let Some(t) = self.tiles.get(tile) else { continue };
+                let Some(t) = self.tiles.get(tile).filter(|t| t.water) else { continue };
                 let Some(glows) = &t.glows else { continue };
                 Sprites::draw_bound(pass, cx, slot, glows, t.lamps.len() as u32);
             }

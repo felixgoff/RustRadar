@@ -267,6 +267,9 @@ pub struct PrepareCx<'a> {
     /// This frame's realistic light (`look::frame_look` for the frame's camera and the local
     /// clock), worked out once a frame for every layer that reads it.
     pub look: crate::look::Look,
+    /// Whether the ground marks water in the stencil this frame (`state::WATER_STENCIL`: set by
+    /// the realistic ground's prepare, before the lights' layers; [`DrawCx::water`]).
+    pub water: bool,
 }
 
 impl PrepareCx<'_> {
@@ -332,6 +335,9 @@ pub struct DrawCx<'a> {
     /// [`crate::pipelines::build`].
     pub globals: &'a wgpu::BindGroup,
     pub pass: Pass,
+    /// Whether any water is marked for the lights' reflections this frame ([`PrepareCx::water`]):
+    /// none drawn when not.
+    pub water: bool,
 }
 
 impl DrawCx<'_> {

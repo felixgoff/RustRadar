@@ -17,8 +17,8 @@
 //! **When**: on the realistic basemap with its ground shown, from zoom [`MIN_ZOOM`], while the
 //! lamps are lit: the heads through the blue hour and at night as the street lamps'
 //! ([`street_lights::lamp_gain`]), the light on the ground with the night's darkness
-//! ([`map_gain`]: about half with the sun 5° down, all of it at night; the ground is lighter in
-//! the blue hour already). By day nothing is made, uploaded or drawn, and a build under way is
+//! ([`map_gain`]: a little through the blue hour, as the floodlights come on at dusk; about half
+//! with the sun 5° down, all of it at night; the ground is lighter in the blue hour already). By day nothing is made, uploaded or drawn, and a build under way is
 //! dropped, so the picture is the one without them.
 //!
 //! **Made** on the worker pool from each new bundle (the airports near the view change as it pans,
@@ -71,6 +71,9 @@ pub const MAP_BALANCE: [f64; 3] = [1.0, 0.92, 0.74];
 /// down), full at 1 (7° down); it multiplies the ground by its power 1.5 (the blue hour's ground
 /// is lighter already), so 5° down about half of it.
 pub const MAP_NIGHT_FROM: f64 = 0.6;
+/// Through the blue hour at least this share of it, as much as [`Look::twilight`] (b10's review:
+/// the street lamps lit and the aprons still dark at dusk, where the floodlights are on by then).
+pub const MAP_BLUE_HOUR: f64 = 0.35;
 
 /// A mast's lamp heads as one glow: its radius, metres, how bright, and its least and most
 /// radius on the screen, CSS pixels.
@@ -98,7 +101,7 @@ pub struct Input {
 /// about 0.6 at 5° (its power 1.5 multiplying the ground: about half), all of it from 7° (b8's
 /// review: through the blue hour the lit aprons were the brightest thing on the screen).
 pub fn map_gain(look: &Look) -> f64 {
-    rustradar_core::num::clamp01((look.night - MAP_NIGHT_FROM) / (1.0 - MAP_NIGHT_FROM))
+    rustradar_core::num::clamp01((look.night - MAP_NIGHT_FROM) / (1.0 - MAP_NIGHT_FROM)).max(MAP_BLUE_HOUR * look.twilight)
 }
 
 /// This frame's floodlights, as the light-map layer made them: for the heads' layer and the
@@ -609,8 +612,9 @@ mod tests {
         assert!(!renderer.pending_layers().contains(&"apron-light-maps"), "{:?}", renderer.pending_layers());
     }
 
-    /// The light on the ground: none with the sun up or just down, about half 5° down (the blue
-    /// hour: b8's review found the aprons as bright then as at night, white sheets in the
+    /// The light on the ground: none with the sun up, a little just after sunset (b10's review: the
+    /// floodlights are on at dusk; this pinned none at 2° down before), about half 5° down (the
+    /// blue hour: b8's review found the aprons as bright then as at night, white sheets in the
     /// evening), all of it at night; the heads are on through the blue hour.
     #[test]
     fn the_light_on_the_ground_comes_with_the_dark() {
@@ -619,7 +623,8 @@ mod tests {
             rustradar_scene::look::look_for(&PRESETS.sunny, sun, 2000.0)
         };
         assert_eq!(map_gain(&at(10.0)), 0.0);
-        assert_eq!(map_gain(&at(-2.0)), 0.0);
+        let sunset = map_gain(&at(-2.0));
+        assert!(sunset > 0.1 && sunset <= MAP_BLUE_HOUR, "{sunset}");
         let dusk = map_gain(&at(-5.0));
         assert!((0.5..=0.7).contains(&dusk) && (0.4..=0.55).contains(&(dusk * dusk.sqrt())), "{dusk}");
         assert!(street_lights::lamp_gain(&at(-5.0)) > 0.9);

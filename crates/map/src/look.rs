@@ -163,7 +163,9 @@ pub struct RLight {
     /// The blue hour (`Look::twilight`; doc 04's block had a spare slot here).
     pub twilight: f32,
     pub eye: [f32; 3],
-    pub pad1: f32,
+    /// The blue hour's afterglow, 0 to 1 (`scene::look::afterglow`; the port's own, in the
+    /// padding after `eye`).
+    pub afterglow: f32,
     /// The share of rooms lit by kind of building (`Look::rooms_lit`: homes, offices, shops,
     /// halls), for `building.wgsl`'s windows at night (the port's own, after doc 04's block).
     pub rooms: [f32; 4],
@@ -221,7 +223,7 @@ impl RLight {
             haze_aerial: look.haze_aerial as f32,
             twilight: look.twilight as f32,
             eye: [0.0; 3],
-            pad1: 0.0,
+            afterglow: rustradar_scene::look::afterglow(look) as f32,
             rooms: look.rooms_lit.map(|r| r as f32),
         }
     }
@@ -356,12 +358,32 @@ pub mod twin {
         mix(1.0, mix(0.015, 1.0, smoothstep(-0.12, 0.12, rl.sun.z)), look.globe)
     }
 
+    /// `rl_afterglow_share`: how much of the blue hour's afterglow there is looking along `dir`.
+    pub fn afterglow_share(look: &Look, rl: &Vary, dir: DVec3) -> f64 {
+        use crate::layers::sky::{AFTERGLOW_DEG, AFTERGLOW_MIX, AFTERGLOW_POWER};
+        let sun = rl.sun.normalize().truncate();
+        let flat = dir.truncate();
+        let toward = 0.5 + 0.5 * flat.dot(sun) / (flat.length() * sun.length()).max(1e-6);
+        let elevation = (dir.z / dir.length().max(1e-6)).clamp(-1.0, 1.0).asin().to_degrees();
+        rustradar_scene::look::afterglow(look) * AFTERGLOW_MIX * toward.powf(AFTERGLOW_POWER) * (-elevation.max(0.0) / AFTERGLOW_DEG).exp()
+    }
+
+    /// `rl_afterglow_mix`: a linear colour mixed by `k` towards the afterglow on the screen.
+    pub fn afterglow_mix(look: &Look, c: DVec3, k: f64) -> DVec3 {
+        let e = look.exposure.max(1e-6);
+        let shown = (c * e).clamp(DVec3::ZERO, DVec3::ONE).powf(1.0 / 2.2);
+        shown.lerp(DVec3::from_array(crate::layers::sky::AFTERGLOW), k).powf(2.2) / e
+    }
+
     /// `rl_sky`.
     pub fn sky(look: &Look, rl: &Vary, dir: DVec3) -> DVec3 {
         let up = dir.z.clamp(-1.0, 1.0);
         let mut sky = v3(look.sky_horizon).lerp(v3(look.sky_zenith), up.max(0.0).sqrt());
         let to_sun = dir.dot(rl.sun.normalize()).max(0.0);
         sky += sun_light(look, rl) * (0.04 * to_sun.powf(6.0) + 0.5 * to_sun.powf(900.0));
+        if rustradar_scene::look::afterglow(look) > 0.0 {
+            sky = afterglow_mix(look, sky, afterglow_share(look, rl, dir));
+        }
         sky.lerp(v3(look.ground_color), 1.0 - smoothstep(-0.2, 0.0, up)) * day_here(look, rl)
     }
 
@@ -428,7 +450,10 @@ pub mod twin {
         let t = clear(look, rl);
         let to_here = -rl.eye / rl.eye.length().max(1e-3);
         let forward = to_here.dot(rl.sun.normalize()).max(0.0).powf(8.0);
-        let air = v3(look.haze_color) * day_here(look, rl) + sun_light(look, rl) * 0.06 * forward;
+        let mut air = v3(look.haze_color) * day_here(look, rl) + sun_light(look, rl) * 0.06 * forward;
+        if rustradar_scene::look::afterglow(look) > 0.0 {
+            air = afterglow_mix(look, air, afterglow_share(look, rl, to_here));
+        }
         let grey = DVec3::splat(c.dot(DVec3::new(0.2126, 0.7152, 0.0722)));
         c.lerp(grey, AERIAL_GREY * (1.0 - t)) * t + air * (1.0 - t)
     }
@@ -453,12 +478,18 @@ mod tests {
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_NIGHT_TINT"), twin::NIGHT_TINT.to_array());
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SKY_LIGHT"), [twin::SKY_LIGHT]);
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_AERIAL_GREY"), [twin::AERIAL_GREY]);
+        // the afterglow the sky's (sky.wgsl's `AFTERGLOW*`)
+        use crate::layers::sky::{AFTERGLOW, AFTERGLOW_DEG, AFTERGLOW_MIX, AFTERGLOW_POWER};
+        assert_eq!(wgsl_const(shaders::RLIGHT, "RL_AFTERGLOW"), AFTERGLOW);
+        let one = |name: &str| wgsl_const(shaders::RLIGHT, name)[0];
+        assert_eq!(["RL_AFTERGLOW_MIX", "RL_AFTERGLOW_DEG", "RL_AFTERGLOW_POWER"].map(one), [AFTERGLOW_MIX, AFTERGLOW_DEG, AFTERGLOW_POWER]);
     }
 
     /// doc 04 §4.1: the block's members at their std140 offsets (`globe` 160, `cover` 164, `eye`
     /// 176), the Rust struct's the same; the port's `twilight` in the block's spare slot at 172, so
     /// every offset of doc 04's stays; after its 192 bytes the port's own `rooms` (the rooms lit
-    /// at night by kind of building, the lit-windows rework), 208 bytes in all.
+    /// at night by kind of building, the lit-windows rework), 208 bytes in all; the blue hour's
+    /// afterglow in the padding after `eye`, at 188.
     #[test]
     fn the_uniform_is_the_block_of_doc_04() {
         let (size, members) = wgsl_members(shaders::RLIGHT, "RLight");
@@ -474,7 +505,7 @@ mod tests {
         }
         same!(sun_dir, sun_up, sun_color, ambient, sky_zenith, exposure, sky_horizon, haze_density, haze_color, wet,
             ground_color, snow, sun_globe, haze_start, origin, period, period_metres, cloud_origin, cloud_period,
-            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, eye, rooms);
+            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, eye, afterglow, rooms);
     }
 
     /// The weather gives way to a fine day between 3 and 10 km up (G:3656), and `None` (no sky yet,

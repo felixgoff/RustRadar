@@ -131,6 +131,8 @@ pub fn decode_surveyed(tile: TileIndex, bytes: &[u8], survey: &Survey, cancel: &
 /// A tile on the GPU: its passes and its bridges' structures.
 pub struct CityMeshes {
     pub areas: fill::Mesh<GroundVertex>,
+    /// Its water's areas alone ([`water_areas`]), which mark the water at night.
+    pub water: fill::Mesh<GroundVertex>,
     pub edges: LineMesh,
     pub lines: LineMesh,
     pub bridge_edges: LineMesh,
@@ -138,10 +140,34 @@ pub struct CityMeshes {
     pub structures: Option<TileBridges>,
 }
 
+/// A tile's water's triangles (those of a surface whose layer is −1, as `vs_water` keeps them), as
+/// a mesh of their own: their vertices and indices into them.
+pub fn water_areas(decoded: &GroundTile) -> (Vec<GroundVertex>, Vec<u32>) {
+    let layers = rustradar_scene::ground::surface_table(|s| s.layer());
+    let water = |v: &GroundVertex| layers.get(usize::from(v.surface)).is_some_and(|&l| l < 0.0);
+    let mut renumbered: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+    for t in decoded.indices.chunks_exact(3) {
+        if !t.iter().all(|&i| decoded.vertices.get(i as usize).is_some_and(water)) {
+            continue;
+        }
+        for &i in t {
+            let k = *renumbered.entry(i).or_insert_with(|| {
+                vertices.push(decoded.vertices[i as usize]);
+                vertices.len() as u32 - 1
+            });
+            indices.push(k);
+        }
+    }
+    (vertices, indices)
+}
+
 /// The upload step, on the main thread.
 pub fn upload(device: &wgpu::Device, decoded: &GroundTile) -> CityMeshes {
+    let (water_vertices, water_indices) = water_areas(decoded);
     CityMeshes {
         areas: fill::Mesh::new(device, "city ground areas", &decoded.vertices, &decoded.indices),
+        water: fill::Mesh::new(device, "city ground water", &water_vertices, &water_indices),
         edges: LineMesh::new(device, "city ground edges", &decoded.edges),
         lines: LineMesh::new(device, "city ground lines", &decoded.lines),
         bridge_edges: LineMesh::new(device, "city ground bridge edges", &decoded.bridge_edges),
@@ -252,9 +278,10 @@ impl GroundCity {
     }
 
     /// Whether this frame's draws mark where the water is in the stencil (at night: the lights'
-    /// reflections show there alone).
-    pub fn mark_water(&mut self, on: bool) {
+    /// reflections show there alone); whether any water is marked (a tile drawn has some).
+    pub fn mark_water(&mut self, on: bool) -> bool {
         self.marks_water = on;
+        on && self.drawn.iter().any(|&(_, tile)| self.tiles.get(tile).is_some_and(|m| m.water.index_count() > 0))
     }
 
     /// The survey's road widths (item R9; tests).
@@ -310,10 +337,10 @@ impl GroundCity {
             if m.areas.index_count() > 0 {
                 shader.begin(pass, &self.areas, width);
                 shader.draw_areas(pass, cx, slot, &m.areas);
-                if self.marks_water {
-                    shader.begin(pass, &self.water, width);
-                    shader.draw_areas(pass, cx, slot, &m.areas);
-                }
+            }
+            if self.marks_water && m.water.index_count() > 0 {
+                shader.begin(pass, &self.water, width);
+                shader.draw_areas(pass, cx, slot, &m.water);
             }
             if !m.edges.is_empty() || !m.lines.is_empty() {
                 shader.begin(pass, &self.lines, width);
@@ -412,6 +439,24 @@ mod tests {
     /// V5 (plan section 8): Stockholm city, pitched, on a 1440 × 900 canvas.
     const V5: ViewState = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 60.0, bearing: 20.0, position: None };
     const SIZE: [f64; 2] = [1440.0, 900.0];
+
+    /// A tile's water is a mesh of its own: its water's triangles alone (a lake's two, the land's
+    /// and a mixed one left out), their vertices renumbered from 0, each once; a tile without has
+    /// none.
+    #[test]
+    fn a_tile_s_water_is_a_mesh_of_its_own() {
+        let v = |x: f32, surface: u8| GroundVertex { position: [x, 0.0, 0.0], tint: [255; 3], surface };
+        let tile = GroundTile {
+            vertices: vec![v(0.0, 2), v(1.0, 2), v(2.0, 2), v(3.0, WATER_ID), v(4.0, WATER_ID), v(5.0, WATER_ID), v(6.0, WATER_ID)],
+            indices: vec![0, 1, 2, 3, 4, 5, 4, 5, 6, 2, 3, 4],
+            ..GroundTile::default()
+        };
+        let (vertices, indices) = water_areas(&tile);
+        assert_eq!(indices, [0, 1, 2, 1, 2, 3]);
+        assert_eq!(vertices.iter().map(|v| v.position[0]).collect::<Vec<_>>(), [3.0, 4.0, 5.0, 6.0]);
+        let land = GroundTile { indices: vec![0, 1, 2], ..tile };
+        assert!(water_areas(&land).1.is_empty());
+    }
 
     fn shots_dir() -> PathBuf {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");

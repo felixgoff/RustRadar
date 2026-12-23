@@ -532,7 +532,9 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     if (layer < 0.0) {
         let glance = 0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
         // (less in the blue hour, whose haze is bright: the water a deep blue, not a pale sheet)
-        lit += rlight.haze_color * glance * WATER_NIGHT_MIRROR * rlight.night * (1.0 - 0.75 * rlight.twilight);
+        // (the hazy horizon it mirrors warmer towards where the sun has set, in the blue hour)
+        let mirrored = rl_haze_toward(rl, reflect(-v, n));
+        lit += mirrored * glance * WATER_NIGHT_MIRROR * rlight.night * (1.0 - 0.75 * rlight.twilight);
     } else {
         lit += max(albedo, vec3<f32>(PAVED_NIGHT_FLOOR)) * PAVED_NIGHT_LIGHT * (more.x * rlight.night);
     }

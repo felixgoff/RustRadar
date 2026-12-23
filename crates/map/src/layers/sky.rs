@@ -252,12 +252,6 @@ pub fn night_twin(night: &NightSky, lights: f64, view: &ViewState, size: [f64; 2
     }
     let elevation = elevation(view, size, xy);
     let mut rgb = rgb;
-    if night.afterglow > 0.0 {
-        let d = direction(view, size, xy);
-        let toward = 0.5 + 0.5 * (d[0].atan2(d[1]) - night.sun_azimuth).cos();
-        let k = night.afterglow * AFTERGLOW_MIX * toward.powf(AFTERGLOW_POWER) * (-elevation.max(0.0) / AFTERGLOW_DEG).exp();
-        rgb = std::array::from_fn(|i| rgb[i] + (AFTERGLOW[i] - rgb[i]) * k);
-    }
     if night.glow > 0.0 && elevation.abs() < CITY_GLOW_SKIP_DEG {
         let strength = night.glow * (CITY_GLOW_FLOOR + (1.0 - CITY_GLOW_FLOOR) * lights);
         let glow = strength * CITY_GLOW_MIX * (-elevation.abs() / CITY_GLOW_DEG).exp();
@@ -269,6 +263,14 @@ pub fn night_twin(night: &NightSky, lights: f64, view: &ViewState, size: [f64; 2
             let light = (stars * light).min(1.0);
             rgb = std::array::from_fn(|i| rgb[i] + (tint[i] - rgb[i]) * light);
         }
+    }
+    // (the afterglow last, over the towns' glow too, as the land's haze takes it over all it has:
+    // `look::twin::aerial`)
+    if night.afterglow > 0.0 {
+        let d = direction(view, size, xy);
+        let toward = 0.5 + 0.5 * (d[0].atan2(d[1]) - night.sun_azimuth).cos();
+        let k = night.afterglow * AFTERGLOW_MIX * toward.powf(AFTERGLOW_POWER) * (-elevation.max(0.0) / AFTERGLOW_DEG).exp();
+        rgb = std::array::from_fn(|i| rgb[i] + (AFTERGLOW[i] - rgb[i]) * k);
     }
     rgb
 }
@@ -693,6 +695,49 @@ mod tests {
         let [toward, away] = [warmth[0], warmth[1]];
         assert!(toward[0] > away[0] + 25.0, "towards the sun {toward:?}, away {away:?}");
         assert!(toward[0] > toward[1] + 10.0, "the afterglow hugs the horizon: {toward:?}");
+    }
+
+    /// In the blue hour, looking towards where the sun has set over Stockholm, the land's haze
+    /// meets the sky's afterglow without a seam: down each column across the horizon no step of
+    /// more than a few levels, the land's far haze as warm as the sky just over it (b10's afterglow
+    /// was the sky's alone: a rose band over a grey-blue strip, some 50 levels apart).
+    #[test]
+    fn the_blue_hour_s_land_meets_its_sky_without_a_seam() {
+        let Some(gpu) = gpu() else { return };
+        let input = Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+        let look = look::frame_look(&input, &ViewState { zoom: 12.5, ..stockholm(82.0, 0.0) }, SIZE, MIDWINTER_DUSK);
+        let sun_bearing = look.sun_dir[0].atan2(look.sun_dir[1]).to_degrees();
+        // (far enough out that the land's far edge is lost in the haze; its lights left out)
+        let view = ViewState { zoom: 12.5, ..stockholm(82.0, sun_bearing) };
+        let mut scene = SceneInput::new(view, SIZE, 1.0, Basemap::Realistic);
+        scene.local_now_ms = MIDWINTER_DUSK;
+        scene.feed_now_ms = MIDWINTER_DUSK;
+        scene.sky = input;
+        scene.earth = crate::layers::earth::Input::SHOWN;
+        scene.ground = crate::layers::ground::Input::SHOWN;
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        renderer.set_tiles(std::sync::Arc::new(crate::io::DirTiles::fixtures()), None);
+        for layer in ["street-lights", "traffic"] {
+            renderer.remove_layer(layer);
+        }
+        let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+        save(&image, "b10-dusk-horizon.png");
+        let horizon = (gradient(&look, &view, SIZE).horizon_percent / 100.0 * SIZE[1]) as u32;
+        let mut worst = (0, [0, 0]);
+        for x in (40..1060).step_by(60) {
+            for y in horizon.saturating_sub(30)..horizon + 30 {
+                let (a, b) = (image.pixel(x, y), image.pixel(x, y + 1));
+                let step = (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap_or(0);
+                if step > worst.0 {
+                    worst = (step, [x, y]);
+                }
+            }
+        }
+        eprintln!("the horizon at {horizon} px; the biggest step down a column {worst:?}");
+        assert!(worst.0 <= 6, "a seam at {:?}: {worst:?}", worst.1);
+        // (and the afterglow is there, on the land's haze too: warm under the horizon)
+        let under = image.pixel(550, horizon + 6);
+        assert!(i32::from(under[0]) > i32::from(under[2]) + 10, "{under:?}");
     }
 
     /// On a clear night, tilted up as far as following a vehicle lets it (85°, 13° of sky over the

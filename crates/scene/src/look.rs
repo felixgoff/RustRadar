@@ -370,10 +370,17 @@ pub struct NightSky {
 /// (where the globe hangs in space) and none by day.
 pub fn night_sky(l: &Look, space: f64) -> NightSky {
     let near = (1.0 - l.globe) * (1.0 - space);
-    let afterglow = l.twilight * near;
+    let afterglow = afterglow(l) * (1.0 - space);
     // (none, and no azimuth, when there is no afterglow: by day the night sky is the default)
     let sun_azimuth = if afterglow > 0.0 { l.sun_dir[0].atan2(l.sun_dir[1]) } else { 0.0 };
     NightSky { stars: l.night_sky * near, glow: l.night * l.night * near, afterglow, sun_azimuth }
+}
+
+/// The blue hour's afterglow over the horizon the sun has set behind, 0 to 1: the twilight, none
+/// from far over the globe (the haze and the sky's reflections take it as the sky does: the map's
+/// `RLight::afterglow`; the sky has less of it where it hangs in space, [`night_sky`]).
+pub fn afterglow(l: &Look) -> f64 {
+    l.twilight * (1.0 - l.globe)
 }
 
 /// What the sky is drawn for (`Globe.svelte`'s `updateLook`, doc 04 §3.6): [`sky_gradient`]'s

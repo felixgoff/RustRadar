@@ -141,6 +141,13 @@ impl GroundTile {
     }
 }
 
+/// Whether a vector tile (OpenMapTiles' or Streets GL's, as served, decompressed) has any water
+/// area: a polygon in its `water` layer, as the ground draws water (the tile's buffer round it
+/// included). The lights of a tile without are not mirrored on any water.
+pub fn has_water(bytes: &[u8]) -> bool {
+    rustradar_core::mvt::layers_named(bytes, &["water"]).iter().any(|l| l.features().any(|f| f.kind == rustradar_core::mvt::GeomType::Polygon))
+}
+
 /// The ground of one vector tile (`bytes`, as served, decompressed) at `tile`: the source layers
 /// `layers` ([`GROUND_LAYERS`] for OpenMapTiles, [`SGL_GROUND_LAYERS`] for Streets GL), as the
 /// globe's layer draws them (`flat` false) or the flat map's (`flat` true, bridges raised). See
@@ -687,6 +694,17 @@ mod tests {
             ),
             ("landcover", vec![polygon(&[("class", V::S("wood")), ("subclass", V::S("forest"))], &[&square(1500, 500, 500)])]),
         ])
+    }
+
+    /// A tile with a lake has water; one with a river line alone, or none, has none.
+    #[test]
+    fn a_tile_has_water_where_its_water_layer_has_an_area() {
+        assert!(has_water(&tile_bytes()));
+        let river = encode(&[("waterway", vec![line(&[("class", V::S("river"))], &[&[(0, 3000), (4096, 3100)]])])]);
+        assert!(!has_water(&river));
+        let land = encode(&[("landuse", vec![polygon(&[("class", V::S("residential"))], &[&square(0, 0, 4096)])])]);
+        assert!(!has_water(&land));
+        assert!(!has_water(&[]));
     }
 
     #[test]

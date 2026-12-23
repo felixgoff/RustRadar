@@ -43,6 +43,13 @@ const RL_NIGHT_TINT: vec3<f32> = vec3<f32>(0.5, 0.8, 1.6);
 // the sky's light on a clear day (`scene::look::SKY_LIGHT`): what the rough reflection of the sky
 // (`rl_irradiance` over `ambient`, about 1) is worth; at night it dims with the sky's own light
 const RL_SKY_LIGHT: f32 = 0.26;
+// `layers::sky::AFTERGLOW*`: the blue hour's afterglow, which the sky mixes in on the screen low
+// over the horizon towards the sun (sky.wgsl's `afterglow`); the haze and the sky's reflections
+// take it the same way, so the land meets the sky without a seam (`look::twin::afterglow_*`)
+const RL_AFTERGLOW: vec3<f32> = vec3<f32>(1.0, 0.64, 0.48);
+const RL_AFTERGLOW_MIX: f32 = 0.5;
+const RL_AFTERGLOW_DEG: f32 = 7.0;
+const RL_AFTERGLOW_POWER: f32 = 2.0;
 
 // `look::RLight`: doc 04 §4.1's block, member for member (208 bytes; `globe` at 160, `cover` at 164,
 // `haze_aerial` at 168, `twilight` at 172, `eye` at 176, `rooms` at 192).
@@ -77,6 +84,8 @@ struct RLight {
     // the blue hour, 0 to 1 (`scene::look::Look::twilight`; in doc 04's block a spare slot)
     twilight: f32,
     eye: vec3<f32>,
+    // the blue hour's afterglow, 0 to 1 (`scene::look::afterglow`; the sky's `top.a`)
+    afterglow: f32,
     // the share of rooms lit at the place's hour by kind of building: homes, offices, shops, halls
     // (`scene::night_windows::rooms_lit`; `building.wgsl`'s windows at night)
     rooms: vec4<f32>,
@@ -220,12 +229,41 @@ fn rl_day_here(rl: RlVary) -> f32 {
     return mix(1.0, mix(0.015, 1.0, smoothstep(-0.12, 0.12, rl.sun.z)), rlight.globe);
 }
 
-// the sky's light from a direction, with the sun's glow round it; below the horizon, the ground's
+// how much of the blue hour's afterglow there is looking along `dir` (east, north, up), as the sky
+// has it: towards the sun's azimuth, fading up the sky, as much below the horizon as at it
+fn rl_afterglow_share(rl: RlVary, dir: vec3<f32>) -> f32 {
+    let sun = rl_to_sun(rl).xy;
+    let toward = 0.5 + 0.5 * dot(dir.xy, sun) / max(length(dir.xy) * length(sun), 1e-6);
+    let elevation = degrees(asin(clamp(dir.z / max(length(dir), 1e-6), -1.0, 1.0)));
+    return rlight.afterglow * RL_AFTERGLOW_MIX * pow(toward, RL_AFTERGLOW_POWER) * exp(-max(elevation, 0.0) / RL_AFTERGLOW_DEG);
+}
+
+// a linear colour mixed by `k` towards the afterglow on the screen (through the exposure and the
+// gamma there and back), as the sky mixes it
+fn rl_afterglow_mix(c: vec3<f32>, k: f32) -> vec3<f32> {
+    let e = max(rlight.exposure, 1e-6);
+    let shown = pow(clamp(c * e, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    return pow(mix(shown, RL_AFTERGLOW, k), vec3<f32>(2.2)) / e;
+}
+
+// the haze's colour seen along `dir`: in the blue hour warmer towards where the sun has set
+fn rl_haze_toward(rl: RlVary, dir: vec3<f32>) -> vec3<f32> {
+    if (rlight.afterglow <= 0.0) {
+        return rlight.haze_color;
+    }
+    return rl_afterglow_mix(rlight.haze_color, rl_afterglow_share(rl, dir));
+}
+
+// the sky's light from a direction, with the sun's glow round it (and the blue hour's afterglow);
+// below the horizon, the ground's
 fn rl_sky(rl: RlVary, dir: vec3<f32>) -> vec3<f32> {
     let up = clamp(dir.z, -1.0, 1.0);
     var sky = mix(rlight.sky_horizon, rlight.sky_zenith, sqrt(max(up, 0.0)));
     let to_sun = max(dot(dir, rl_to_sun(rl)), 0.0);
     sky += rl_sun_light(rl) * (0.04 * pow(to_sun, 6.0) + 0.5 * pow(to_sun, 900.0));
+    if (rlight.afterglow > 0.0) {
+        sky = rl_afterglow_mix(sky, rl_afterglow_share(rl, dir));
+    }
     // (the GLSL's smoothstep(0.0, -0.2, up), its edges turned round)
     return mix(sky, rlight.ground_color, 1.0 - smoothstep(-0.2, 0.0, up)) * rl_day_here(rl);
 }
@@ -300,12 +338,16 @@ fn rl_clear(rl: RlVary) -> f32 {
 }
 
 // the air between here and the camera: dimming and greying what is behind it and adding its own
-// light (brighter towards the sun)
+// light (brighter towards the sun; in the blue hour the afterglow over the horizon there, as the
+// sky just over it has it)
 fn rl_aerial(rl: RlVary, c: vec3<f32>) -> vec3<f32> {
     let t = rl_clear(rl);
     let to_here = -rl.eye / max(length(rl.eye), 1e-3);
     let forward = pow(max(dot(to_here, rl_to_sun(rl)), 0.0), 8.0);
-    let air = rlight.haze_color * rl_day_here(rl) + rl_sun_light(rl) * 0.06 * forward;
+    var air = rlight.haze_color * rl_day_here(rl) + rl_sun_light(rl) * 0.06 * forward;
+    if (rlight.afterglow > 0.0) {
+        air = rl_afterglow_mix(air, rl_afterglow_share(rl, to_here));
+    }
     let grey = vec3<f32>(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)));
     return mix(c, grey, RL_AERIAL_GREY * (1.0 - t)) * t + air * (1.0 - t);
 }

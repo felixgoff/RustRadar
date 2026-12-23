@@ -1468,6 +1468,7 @@ mod tests {
                 budget: &mut *cx.budget,
                 textures: &mut *cx.textures,
                 look: cx.look,
+                water: cx.water,
             };
             self.0.borrow_mut().prepare(&mut inner);
         }

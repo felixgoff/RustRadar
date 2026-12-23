@@ -184,7 +184,7 @@ fn night_sky(rgb_in: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
     return rgb;
 }
 
-// The blue hour's afterglow over `rgb` at the CSS pixel `css` (`layers::sky::night_twin`'s first
+// The blue hour's afterglow over `rgb` at the CSS pixel `css` (`layers::sky::night_twin`'s last
 // step).
 fn afterglow(rgb: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
     let d = normalize(direction(css));
@@ -230,11 +230,13 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         }
         rgb = g.rgb + rgb * (1.0 - g.a);
     }
-    if (sky.top.a > 0.0) {
-        rgb = afterglow(rgb, css);
-    }
     if (sky.night.x > 0.0 || sky.night.y > 0.0) {
         rgb = night_sky(rgb, css);
+    }
+    // (last, over the towns' glow too: the land's haze takes it over all it has, lib/rlight.wgsl's
+    // `rl_aerial`, so the two meet at the horizon)
+    if (sky.top.a > 0.0) {
+        rgb = afterglow(rgb, css);
     }
     return vec4<f32>(rgb, 1.0);
 }

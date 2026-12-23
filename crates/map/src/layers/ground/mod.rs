@@ -528,7 +528,8 @@ impl Layer for Ground {
         self.textures_loading = cx.textures.pending();
         let look = self.shader.prepare(cx);
         // the water's stencil for the lights' reflections, while they are lit
-        self.city.mark_water(crate::pipelines::glow::GlowStyle::lit(&look) > 0.0);
+        // (and whether the lights' layers after this one draw them)
+        cx.water |= self.city.mark_water(crate::pipelines::glow::GlowStyle::lit(&look) > 0.0);
         self.look = Some(look);
     }
 

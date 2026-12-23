@@ -404,6 +404,8 @@ pub struct MapRenderer {
     handed: Option<SceneInput>,
     /// This frame's realistic light, made by `prepare` (`PrepareCx::look`).
     look: crate::look::Look,
+    /// Whether the ground marked water this frame (`PrepareCx::water`), for the draws.
+    water: bool,
 }
 
 impl MapRenderer {
@@ -423,6 +425,7 @@ impl MapRenderer {
             camera: scene.view,
             camera_size: scene.size,
             look: crate::look::Look::default(),
+            water: false,
             view: scene_view.clone(),
             scene_view,
             scene,
@@ -667,6 +670,7 @@ impl MapRenderer {
             budget: &mut budget,
             textures: &mut self.textures,
             look: frame_look,
+            water: false,
         };
         // while the 3D terrain is drawn, what the cover layers draw differently puts its covers out
         // of date
@@ -684,6 +688,7 @@ impl MapRenderer {
                 areas.extend(layers::drawn_areas());
             }
         }
+        self.water = cx.water;
         // what the next frames stand on (Z3)
         self.ground = self.layers.iter().find_map(|l| l.ground()).unwrap_or_default();
         self.frames.upload(&gpu.device, &gpu.queue, &self.bindings.frame_layout);
@@ -713,7 +718,7 @@ impl MapRenderer {
                 pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);
                 pass.set_bind_group(GLOBALS_GROUP, globals, &[]);
                 frames.bind(pass, FrameArena::DEFAULT);
-                let cx = DrawCx { scene, view, frames, globals, pass: Pass::Cover };
+                let cx = DrawCx { scene, view, frames, globals, pass: Pass::Cover, water: false };
                 for layer in layers.iter().filter(|l| l.drape().into_covers()) {
                     layer.draw(pass, &cx);
                 }
@@ -761,6 +766,7 @@ impl MapRenderer {
                 frames: &self.frames,
                 globals: self.bindings.globals_group(),
                 pass: Pass::Map,
+                water: self.water,
             };
             // (while the 3D terrain is drawn the cover layers are drawn into its covers instead)
             let draping = self.scene.terrain.shown;

@@ -305,6 +305,9 @@ pub struct TileTraffic {
     pub kinds: [u32; 6],
     /// How many lanes.
     pub lanes: usize,
+    /// Whether the tile has water its lamps may be mirrored on (`tess::ground::has_water`: set by
+    /// the map's decode).
+    pub water: bool,
 }
 
 impl TileTraffic {
@@ -873,7 +876,7 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads, left: bool, main_o
         cars.extend(list);
         kinds[k + 1] = cars.len() as u32;
     }
-    TileTraffic { texels, cars, kinds, lanes }
+    TileTraffic { texels, cars, kinds, lanes, water: false }
 }
 
 /// The length of `points` along the ground, metres.

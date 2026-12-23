@@ -146,7 +146,7 @@ pub fn sources() -> Vec<Source> {
 /// drives there).
 pub fn decode(tile: TileIndex, bytes: &[u8], runways: &[RunwayEnds]) -> Option<TileTraffic> {
     let t = traffic::decode(tile, bytes, tile.z >= SGL_ZOOM, runways);
-    (!t.is_empty()).then_some(t)
+    (!t.is_empty()).then(|| TileTraffic { water: rustradar_scene::tess::ground::has_water(bytes), ..t })
 }
 
 /// At most this many runways are kept for the traffic (the oldest go first).
@@ -314,6 +314,8 @@ pub struct TileCars {
     group: wgpu::BindGroup,
     cars: wgpu::Buffer,
     stood_on: Option<Footing>,
+    /// Whether its tile has water (its lamps' reflections are drawn only then).
+    water: bool,
 }
 
 impl TileCars {
@@ -637,12 +639,14 @@ impl Traffic {
                 pass.draw(0..glow::QUAD_VERTICES, 0..t.len());
             });
         }
-        if self.lamps_on && self.lamp_params.reflects() {
+        if self.lamps_on && self.lamp_params.reflects() && cx.water {
             pass.set_pipeline(&self.reflections);
             pass.set_bind_group(glow::PARAMS_GROUP, self.lamp_params.params_group(), &[]);
             each(pass, &|_| true, &|pass, t, _| {
-                pass.set_vertex_buffer(0, t.cars.slice(..));
-                pass.draw(0..LAMP_VERTICES, 0..t.len());
+                if t.water {
+                    pass.set_vertex_buffer(0, t.cars.slice(..));
+                    pass.draw(0..LAMP_VERTICES, 0..t.len());
+                }
             });
         }
         if self.lamps_on {
@@ -787,7 +791,7 @@ impl Uploader<'_> {
             device,
             &wgpu::util::BufferInitDescriptor { label: Some("vehicles"), contents: bytemuck::cast_slice(&t.cars), usage: wgpu::BufferUsages::VERTEX },
         );
-        let mut out = TileCars { texels: t.texels, kinds: t.kinds, texture, group, cars, stood_on: None };
+        let mut out = TileCars { texels: t.texels, kinds: t.kinds, texture, group, cars, stood_on: None, water: t.water };
         out.stand(&gpu.queue, tile, footing, scratch);
         out
     }
@@ -1064,6 +1068,74 @@ mod tests {
         assert!(with.rgba == without.rgba, "the dark map's picture is the one without traffic");
     }
 
+    /// The traffic with its lamps' reflections on the water or without (else as the layer is).
+    struct Mirrored(Traffic, bool);
+
+    impl Layer for Mirrored {
+        fn name(&self) -> &'static str {
+            "traffic"
+        }
+
+        fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
+            self.0.prepare(cx);
+            if !self.1 {
+                let params = Params { gain: self.0.lamp_params.gain(), reflect: 0.0, ..Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT) };
+                self.0.lamp_params.set_params(&cx.gpu.queue, &params);
+            }
+        }
+
+        fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
+            self.0.draw(pass, cx);
+        }
+
+        fn drape(&self) -> Drape {
+            self.0.drape()
+        }
+
+        fn pending(&self) -> bool {
+            self.0.pending()
+        }
+    }
+
+    /// Stockholm at 22:00 (V5, with its water): the vehicles' lamps mirrored on the water hold
+    /// still from one frame to the next, not drawn anew each frame with other lengths and ripples
+    /// (b10's flicker: each lamp's hash was its place, which moves). A few milliseconds on (the
+    /// vehicles a few centimetres further) next to nothing changes where the reflections light the
+    /// water (about 1% of it; with the place's hash about 8%).
+    #[test]
+    fn the_lamps_reflections_hold_still_from_frame_to_frame() {
+        let Some(gpu) = gpu() else { return };
+        // (the vehicles alone: the street lamps' reflections hold still anyway)
+        let shot = |now: f64, reflect: bool, name: &str| {
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
+            for layer in ["traffic", "street-lights"] {
+                renderer.remove_layer(layer);
+            }
+            let traffic = Traffic::new(&renderer.init(&gpu));
+            renderer.add_layer(Box::new(Mirrored(traffic, reflect)));
+            let image = render_with(&gpu, &mut renderer, &scene(now), 1.0).expect("rendered");
+            image.save_png(&shots_dir().join(name)).expect("png");
+            image
+        };
+        let first = shot(NIGHT, true, "b10-traffic-reflections.png");
+        let next = shot(NIGHT + 4.0, true, "b10-traffic-reflections-4ms.png");
+        let plain = shot(NIGHT, false, "b10-traffic-reflections-none.png");
+        let sum = |p: &[u8]| p[..3].iter().map(|&c| i32::from(c)).sum::<i32>();
+        let (mut mirrored, mut flickered) = (0, 0);
+        for ((a, b), c) in first.rgba.chunks_exact(4).zip(next.rgba.chunks_exact(4)).zip(plain.rgba.chunks_exact(4)) {
+            if sum(a) > sum(c) + 6 {
+                mirrored += 1;
+                if a.iter().zip(b.iter()).take(3).any(|(x, y)| x.abs_diff(*y) > 12) {
+                    flickered += 1;
+                }
+            }
+        }
+        eprintln!("{mirrored} pixels lit by the lamps' reflections, {flickered} of them changed 4 ms on");
+        assert!(mirrored > 100, "{mirrored}");
+        assert!(flickered * 30 < mirrored, "{flickered} of {mirrored}");
+    }
+
     /// One synthetic tile's traffic drawn by itself: the GPU's vehicles against their CPU twin.
     struct OneTile {
         traffic: Traffic,
@@ -1115,7 +1187,7 @@ mod tests {
         let step = traffic::LANE_STEP_M / size;
         let texels: Vec<[f32; 4]> = (0..120).map(|i| [(0.1 + step * f64::from(i)) as f32, 0.5, 0.0, 0.0]).collect();
         let car = Car { lane: [0, 120], motion: [0.37, 40.0], colour: [200, 40, 40, 0], size: [45, 90, 72, VehicleKind::Sedan as u8] };
-        let data = TileTraffic { texels: texels.clone(), cars: vec![car], kinds: [0, 1, 1, 1, 1, 1], lanes: 1 };
+        let data = TileTraffic { texels: texels.clone(), cars: vec![car], kinds: [0, 1, 1, 1, 1, 1], lanes: 1, water: false };
         let render = |now: f64, pitch: f64, bearing: f64, with: bool, centre: [f64; 2], name: &str| -> (Image, crate::renderer::MapRenderer) {
             let view = ViewState { latitude: centre[0], longitude: centre[1], zoom: 19.0, pitch, bearing, position: None };
             let mut scene = SceneInput::new(view, [600.0, 400.0], 1.0, Basemap::Dark);

@@ -115,10 +115,16 @@ pub const REFLECT_PULL: f64 = 0.002;
 /// water glints from above too), times this...
 pub const REFLECT_FLOOR: f64 = 0.1;
 pub const REFLECT_GAIN: f64 = 1.2;
-/// ...broken into ripples this many CSS pixels tall, each shifted sideways by up to this many half
-/// widths...
-pub const REFLECT_BAND_PX: f64 = 2.5;
+/// ...broken into ripples this many radians tall (bands fixed in angle from the mirror point, about
+/// 2.5 CSS pixels: they stay put while the camera zooms or tilts), each shifted sideways by up to
+/// this many half widths...
+pub const REFLECT_BAND_RAD: f64 = 0.0022;
 pub const REFLECT_JITTER: f64 = 1.0;
+/// ...mirrored the less for a glow under this many CSS pixels across (far lights' columns of a
+/// pixel or two would make a sheet of the far water), a column at least this many CSS pixels
+/// either side...
+pub const REFLECT_FULL_PX: f64 = 3.0;
+pub const REFLECT_MIN_HALF_PX: f64 = 0.75;
 /// ...and not drawn under this much light in a channel.
 pub const REFLECT_MIN: f64 = 0.01;
 
@@ -534,7 +540,7 @@ impl Sprites {
         if count == 0 || self.gain <= 0.0 {
             return;
         }
-        if self.reflects() {
+        if self.reflects() && cx.water {
             self.bind_reflect(pass, glow);
             Self::draw_bound(pass, cx, slot, buffer, count);
         }
@@ -549,7 +555,8 @@ impl Sprites {
         pass.set_bind_group(PARAMS_GROUP, &self.group, &[]);
     }
 
-    /// Whether the lights' reflections on the water are drawn this frame (at night, while lit).
+    /// Whether the lights' reflections on the water are drawn this frame (at night, while lit; and
+    /// only while the ground marks some water, [`DrawCx::water`]).
     pub fn reflects(&self) -> bool {
         self.reflect > 0.0 && self.gain > 0.0
     }
@@ -590,7 +597,7 @@ impl Sprites {
         cx.bind_frame(pass, slot);
         pass.set_bind_group(PARAMS_GROUP, &self.group, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..u64::from(self.count) * size_of::<Instance>() as u64));
-        if self.reflects() {
+        if self.reflects() && cx.water {
             pass.set_pipeline(&glow.reflect);
             pass.draw(0..QUAD_VERTICES, 0..self.count);
         }
@@ -894,7 +901,9 @@ pub(crate) mod tests {
             ("REFLECT_PULL", REFLECT_PULL),
             ("REFLECT_FLOOR", REFLECT_FLOOR),
             ("REFLECT_GAIN", REFLECT_GAIN),
-            ("REFLECT_BAND_PX", REFLECT_BAND_PX),
+            ("REFLECT_BAND_RAD", REFLECT_BAND_RAD),
+            ("REFLECT_FULL_PX", REFLECT_FULL_PX),
+            ("REFLECT_MIN_HALF_PX", REFLECT_MIN_HALF_PX),
             ("REFLECT_JITTER", REFLECT_JITTER),
             ("REFLECT_MIN", REFLECT_MIN),
         ] {

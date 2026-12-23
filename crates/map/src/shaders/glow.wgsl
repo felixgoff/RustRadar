@@ -293,9 +293,11 @@ fn light_quad(corner: vec2<f32>, light: Light) -> Vary {
 // - Its light: the light's own (as its glow's, `light_seen`) times the water's reflectance at the
 //   angle it is seen at (Schlick's, at least `REFLECT_FLOOR`: rough water glints from above too)
 //   times `REFLECT_GAIN` and the night's `reflect`; a Gaussian along the column (`REFLECT_SIGMA` of
-//   its reach), its sides soft, and broken into ripples `REFLECT_BAND_PX` CSS pixels tall, each
-//   shifted sideways and lit its own way (a hash of the band and the light: still while the view
-//   is; `REFLECT_JITTER` half widths at most). Under `REFLECT_MIN` a channel: none drawn.
+//   its reach), its sides soft, and broken into ripples `REFLECT_BAND_RAD` radians tall (about
+//   2.5 CSS pixels), each shifted sideways and lit its own way (a hash of the band and the
+//   light's steady seed: still while the view is; `REFLECT_JITTER` half widths at most). A light
+//   whose glow is under `REFLECT_FULL_PX` is mirrored the less (far ones would make a sheet), a
+//   column at least `REFLECT_MIN_HALF_PX` either side. Under `REFLECT_MIN` a channel: none drawn.
 
 // `glow::REFLECT_*`
 const REFLECT_ANGLE: f32 = 0.045;
@@ -304,7 +306,9 @@ const REFLECT_WIDTH: f32 = 0.6;
 const REFLECT_PULL: f32 = 0.002;
 const REFLECT_FLOOR: f32 = 0.1;
 const REFLECT_GAIN: f32 = 1.2;
-const REFLECT_BAND_PX: f32 = 2.5;
+const REFLECT_BAND_RAD: f32 = 0.0022;
+const REFLECT_FULL_PX: f32 = 3.0;
+const REFLECT_MIN_HALF_PX: f32 = 0.75;
 const REFLECT_MIN: f32 = 0.01;
 const REFLECT_SPREAD: f32 = 0.4;
 const REFLECT_JITTER: f32 = 1.0;
@@ -332,34 +336,34 @@ fn hash_u32(x: u32) -> u32 {
     return (h >> 22u) ^ h;
 }
 
-// The corner `corner` (x across, y +1 towards the camera) of `light`'s reflection.
-fn reflect_quad(corner: vec2<f32>, light: Light) -> Mirror {
+// A light's hash by where it stands: steady for a light that stays put (a lamp, an airfield light).
+fn place_seed(light: Light) -> u32 {
+    return hash_u32(bitcast<u32>(light.position.x) ^ hash_u32(bitcast<u32>(light.position.y)));
+}
+
+// The corner `corner` (x across, y +1 towards the camera) of `light`'s reflection; `seed` the
+// light's hash, the same frame after frame (its column's length and ripples).
+fn reflect_quad(corner: vec2<f32>, light: Light, seed: u32) -> Mirror {
     var out: Mirror;
     out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
     if (globals.mode != MODE_FLAT || params.reflect <= 0.0 || light.position.z <= 0.0) {
         return out;
     }
+    // (the geometry first, and the light's own reckoning only for a column on the screen: on the
+    // flat map the light's mirror image is as far under its foot as the light is over it)
     let p = project_local(light.position);
-    let seen = light_seen(light, p);
     let foot = project_local(vec3<f32>(light.position.xy, 0.0)).rel;
-    let image = project_local(vec3<f32>(light.position.xy, -light.position.z)).rel;
     let eye = globals.camera_render;
     let height = eye.z - foot.z;
-    let below = foot.z - image.z;
+    let below = p.rel.z - foot.z;
     let level = foot.xy - eye.xy;
     let far = length(level);
-    if (height <= 0.0 || far <= 1e-6) {
+    if (height <= 0.0 || far <= 1e-6 || below <= 0.0) {
         return out;
     }
     let away = level / far;
     let mirror = far * height / (height + below);
     let dip = atan2(height, mirror);
-    // the water's reflectance at the angle the mirror point is seen at
-    let fresnel = REFLECT_FLOOR + (1.0 - REFLECT_FLOOR) * pow(1.0 - sin(dip), 5.0);
-    let light_rgb = seen.light * (params.reflect * REFLECT_GAIN * fresnel);
-    if (max(light_rgb.r, max(light_rgb.g, light_rgb.b)) < REFLECT_MIN) {
-        return out;
-    }
     let m = vec3<f32>(eye.xy + away * mirror, foot.z);
     let m_clip = globals.centre_cam * vec4<f32>(m, 1.0);
     if (m_clip.w <= 0.0) {
@@ -367,14 +371,28 @@ fn reflect_quad(corner: vec2<f32>, light: Light) -> Mirror {
     }
     let focal_w = (globals.centre_cam * vec4<f32>(0.0, 0.0, 0.0, 1.0)).w;
     let pixels_a_unit = globals.pixels_per_unit * focal_w / m_clip.w;
+    let pixels_a_radian = length(m - eye) * pixels_a_unit;
+    // a mirror point further off the screen than the longest column and the widest glow: none
+    let margin = 2.0 * (REFLECT_ANGLE * pixels_a_radian + light.pixels.y) / globals.viewport.xy;
+    if (any(abs(m_clip.xy / m_clip.w) > vec2<f32>(1.0) + margin)) {
+        return out;
+    }
+    let seen = light_seen(light, p);
+    // the water's reflectance at the angle the mirror point is seen at; a light too small on the
+    // screen to make out mirrored less (a far one's column of a pixel or two, else a sheet)
+    let fresnel = REFLECT_FLOOR + (1.0 - REFLECT_FLOOR) * pow(1.0 - sin(dip), 5.0);
+    let small = min(seen.radius / REFLECT_FULL_PX, 1.0);
+    let light_rgb = seen.light * (params.reflect * REFLECT_GAIN * fresnel * small);
+    if (max(light_rgb.r, max(light_rgb.g, light_rgb.b)) < REFLECT_MIN) {
+        return out;
+    }
     // the column's ends along the ground: the angles either side, no further out than the foot
     // (its reach a little longer or shorter by the light, so a row's columns are not a comb)
-    let seed = hash_u32(bitcast<u32>(light.position.x) ^ hash_u32(bitcast<u32>(light.position.y)));
     let reach = REFLECT_ANGLE * (1.0 - REFLECT_SPREAD * f32(seed & 255u) / 255.0);
     let near = height / tan(min(dip + reach, 1.55));
     let out_far = min(height / tan(max(dip - reach, 0.002)), far);
     let along = select(out_far, near, corner.y > 0.0);
-    let half = max(REFLECT_WIDTH * seen.radius, 1.0) / pixels_a_unit;
+    let half = max(REFLECT_WIDTH * seen.radius, REFLECT_MIN_HALF_PX) / pixels_a_unit;
     var c = vec3<f32>(eye.xy + away * along + vec2<f32>(-away.y, away.x) * (corner.x * half), foot.z);
     let to_eye = eye - c;
     let distance = length(to_eye);
@@ -382,7 +400,7 @@ fn reflect_quad(corner: vec2<f32>, light: Light) -> Mirror {
     out.position = globals.centre_cam * vec4<f32>(c, 1.0);
     out.at = vec2<f32>(mirror - along, corner.x);
     out.light = light_rgb;
-    out.geometry = vec4<f32>(height, mirror, dip, length(m - eye) * pixels_a_unit);
+    out.geometry = vec4<f32>(height, mirror, dip, pixels_a_radian);
     out.seed = seed;
     out.reach = reach;
     return out;
@@ -390,15 +408,16 @@ fn reflect_quad(corner: vec2<f32>, light: Light) -> Mirror {
 
 @vertex
 fn vs_reflect(@builtin(vertex_index) index: u32, light: Light) -> Mirror {
-    return reflect_quad(quad_corner(index), light);
+    return reflect_quad(quad_corner(index), light, place_seed(light));
 }
 
 @fragment
 fn fs_reflect(in: Mirror) -> @location(0) vec4<f32> {
     let height = in.geometry.x;
     let off = atan2(height, max(in.geometry.y - in.at.x, 1e-6)) - in.geometry.z;
-    // the ripple band this pixel is in, down the column from the mirror point
-    let band = i32(floor(off * in.geometry.w / REFLECT_BAND_PX));
+    // the ripple band this pixel is in, down the column from the mirror point (bands of a fixed
+    // angle: the ripples stay as they are while the camera zooms or tilts)
+    let band = i32(floor(off / REFLECT_BAND_RAD));
     let h = hash_u32(bitcast<u32>(band) ^ in.seed);
     let shift = f32(h & 1023u) / 1023.0 - 0.5;
     let lit = f32((h >> 10u) & 1023u) / 1023.0;
@@ -488,10 +507,12 @@ fn vs_vehicle(@builtin(vertex_index) index: u32, car: CarIn) -> Vary {
     return light_quad(vehicle_corner(index), vehicle_light(index, car));
 }
 
-// `vs_vehicle`'s lamps mirrored on the water (`vs_reflect`).
+// `vs_vehicle`'s lamps mirrored on the water (`vs_reflect`), each lamp's hash its car's and its
+// own (a moving lamp's place would give it new ripples every frame).
 @vertex
 fn vs_vehicle_reflect(@builtin(vertex_index) index: u32, car: CarIn) -> Mirror {
-    return reflect_quad(vehicle_corner(index), vehicle_light(index, car));
+    let seed = hash_u32(car.lane.x ^ hash_u32(bitcast<u32>(car.motion.x) ^ hash_u32(index / 6u)));
+    return reflect_quad(vehicle_corner(index), vehicle_light(index, car), seed);
 }
 
 // The quad's corner of a lamp's vertex `index`: six vertices a lamp (a triangle list).

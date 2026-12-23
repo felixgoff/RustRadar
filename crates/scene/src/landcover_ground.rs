@@ -39,7 +39,7 @@ pub const MIN_ZOOM: u32 = 10;
 pub const MAX_ZOOM: u32 = 14;
 pub const TILE_SIZE: u32 = 256;
 /// At most this many tiles loading at once.
-pub const MAX_REQUESTS: usize = 4;
+pub const MAX_REQUESTS: usize = 8;
 
 /// A mask's values averaged with their neighbours', `passes` times over (as a `Float32Array`
 /// holds them; each sum is a double).

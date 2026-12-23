@@ -10,14 +10,14 @@
 use rustradar_scene::bridges::Structures;
 
 use crate::frame::FrameSlot;
-use crate::layers::vector_map::CLIPPED;
+use super::city::SQUARE;
 use crate::layers::{DrawCx, Init, Pass, PrepareCx};
 use crate::pipelines::fill::{self, Fill};
 use crate::pipelines::mesh::{Material, MeshPipeline, Shape, Style, StyleUniform, Vertex};
 use crate::state::DrawState;
 
 /// Inside the tile's square, unculled, depth written.
-pub const STRUCTURES: DrawState = DrawState { depth_write: true, cull: None, ..CLIPPED };
+pub const STRUCTURES: DrawState = DrawState { depth_write: true, cull: None, ..SQUARE };
 
 /// The shadows' colour (the building shadows' blue-black), its alpha their strength.
 const SHADOW: [u8; 4] = [6, 12, 28, 84];
@@ -90,7 +90,7 @@ impl BridgeStructures {
         let device = &init.gpu.device;
         let pipeline = MeshPipeline::local(init, label, STRUCTURES);
         let style = pipeline.style(device, &StyleUniform::new(&Material::DECK_DEFAULT, 1.0, [255; 4]));
-        let shadows = Fill::new(init, label, CLIPPED);
+        let shadows = Fill::new(init, label, SQUARE);
         let shadow_style = shadows.style(device, fill::OPAQUE);
         BridgeStructures { pipeline, style, shadows, shadow_style, light: [0.0, 0.0, -1.0] }
     }

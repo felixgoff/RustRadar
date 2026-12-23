@@ -955,7 +955,7 @@ pub const SGL_TREE_LAYERS: [&str; 6] = ["natural", "common", "water", "buildings
 /// Planted tiles kept; the least recently used go once there are more than this.
 pub const MAX_CACHED: usize = 256;
 /// At most this many tiles loading at once.
-pub const MAX_LOADING: usize = 4;
+pub const MAX_LOADING: usize = 8;
 
 /// A tile near a point, and how far its nearest point is, metres.
 #[derive(Debug, Clone, Copy, PartialEq)]

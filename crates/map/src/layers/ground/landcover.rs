@@ -425,7 +425,7 @@ mod tests {
 
     #[test]
     fn the_layer_is_today_s() {
-        assert_eq!((MIN_ZOOM, MAX_ZOOM, TILE_SIZE, MAX_REQUESTS), (10, 14, 256, 4));
+        assert_eq!((MIN_ZOOM, MAX_ZOOM, TILE_SIZE, MAX_REQUESTS), (10, 14, 256, 8));
         assert_eq!((LAND_COVER, NMD, WORLDCOVER), ("landcover", "nmd", "worldcover"));
         // deck's rule for 256-px tiles: round(zoom + 1), zoom 14 at V4 and V5, none under 8.5
         for view in [V4, V5, ViewState { zoom: 18.0, ..V5 }] {

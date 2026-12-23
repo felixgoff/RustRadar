@@ -11,11 +11,10 @@
 //!   [`ground_lod`] (levels 9–14 and 16, bias 0.5, nothing past 80 km; 512-px tiles, no zoom
 //!   offset, no `minZoom`), each tile's zoom from its distance to the camera (doc 04 §13.2), with
 //!   the look-ahead while zooming (§13.3: the view a level further on, at most 32 tiles, after
-//!   every tile in view). Refined by `keepCoarserUntilIn` ([`Refinement::KeepCoarserUntilIn`],
-//!   §13.4): a coarser tile is drawn in place of finer ones until they are all in, never with
-//!   them, and stays for a finer one that came back empty or failed, so no place is drawn twice
-//!   and none is left bare while its tiles load. deck's TileLayer defaults otherwise: 6 requests
-//!   at a time (`maxRequests`), a cache of five times the selection.
+//!   every tile in view). Refined `best-available`: a loaded coarser tile (or finer ones) stands
+//!   in for a tile still to come, clipped to what is left of it (below), so no place is drawn twice
+//!   and none is left bare while its tiles load. [`MAX_REQUESTS`] requests at a time, a cache of
+//!   five times the selection.
 //! - **Two sources** (`cityGroundSources`, §13.5): zooms 9–14 from OpenMapTiles (OpenFreeMap,
 //!   `io::OPENFREEMAP`) reading [`GROUND_LAYERS`], zoom 16 from Streets GL (`io::STREETS_GL`,
 //!   `backend::streets_gl`: its only zoom; `sglFetch` asks for no other) reading
@@ -34,9 +33,9 @@
 //!   joints and caps, at least 0.6 px wide on OpenMapTiles' tiles and as wide as they are on
 //!   Streets GL's (`renderCityGround`: `lineWidthMinPixels: z >= 16 ? 0 : 0.6`; [`line_width`]).
 //! - **Clipped to the tile's square** (MVTLayer's `ClipExtension` on the flat map, every pass):
-//!   with the stencil, as the vector map does ([`CLIP_MARK`], [`CLIPPED`], [`CLIP_RESET`]
-//!   of `vector_map`: the square raises the stencil, the passes draw where it is
-//!   raised, the square sets it back to 0), so a tile's buffer never shows.
+//!   with the stencil, as the vector map does, so a tile's buffer never shows. The tiles are drawn
+//!   finest first and each sample once ([`SQUARE`]): a finer tile shows as soon as it is in, the
+//!   coarser one standing in (`best-available`) filling only what is left.
 //!
 //! The survey's road widths (`withSurvey`, item R9) are [`super::roads`]': from zoom 14 the layer
 //! asks for them round the view's centre ([`Roads::prepare`]), decodes its tiles with them
@@ -83,10 +82,10 @@ use super::{GroundShader, GroundVertex, LineMesh, LineWidth};
 use crate::frame::FrameSlot;
 use crate::io;
 use crate::jobs::Cancel;
-use crate::layers::vector_map::{CLIP_MARK, CLIP_RESET, CLIPPED, MAX_REQUESTS};
-use crate::layers::{DrawCx, Init, LodSelect, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
+use crate::layers::vector_map::{CLIP_MARK, CLIP_RESET, CLIPPED};
+use crate::layers::{DrawCx, Init, LodSelect, PrepareCx, Source, TileIndex, TileSet, TileSetOptions};
 use crate::pipelines::fill::{self, Fill};
-use crate::state::{DrawState, LOW_STENCIL, WATER_STENCIL};
+use crate::state::{DrawState, LOW_STENCIL, SHADOW_STENCIL_REFERENCE, WATER_STENCIL};
 
 /// The zooms OpenMapTiles' tiles serve in the city ground (`cityGroundSources`).
 pub const OMT_ZOOMS: [u32; 6] = [9, 10, 11, 12, 13, 14];
@@ -179,31 +178,36 @@ pub fn upload(device: &wgpu::Device, decoded: &GroundTile) -> CityMeshes {
 /// Depth written inside the tile's square (the platforms' state, `layers::ground::rails`).
 pub const DECKS: DrawState = DrawState { depth_write: true, ..CLIPPED };
 
+/// City ground tiles loading at once: as many as the backend asks of one host.
+pub const MAX_REQUESTS: usize = 12;
+
+// The tiles are drawn finest first, each sample once, so a finer tile shows as soon as it is in and
+// the coarser one standing in fills only what is left. In the stencil's low bits: 0 untouched, 1 the
+// square being drawn, 2 drawn by a finer tile.
+
+/// The stencil reference while the tiles are drawn: 1 in the low bits, with the water's bit.
+const REFERENCE: u32 = WATER_STENCIL | 1;
+
+const fn stencil(compare: wgpu::CompareFunction, pass_op: wgpu::StencilOperation) -> Option<wgpu::StencilFaceState> {
+    let keep = wgpu::StencilOperation::Keep;
+    Some(wgpu::StencilFaceState { compare, fail_op: keep, depth_fail_op: keep, pass_op })
+}
+
+/// The tile's square sets 1 on the samples no finer tile has drawn (the reference, 1, over their 0).
+const MARK: DrawState = DrawState { stencil: stencil(wgpu::CompareFunction::Greater, wgpu::StencilOperation::IncrementClamp), ..CLIP_MARK };
+
+/// Drawn only where the square's 1 is.
+pub const SQUARE: DrawState = DrawState { stencil: stencil(wgpu::CompareFunction::Equal, wgpu::StencilOperation::Keep), ..CLIPPED };
+
+/// The square again, its 1s now 2: taken.
+const SEAL: DrawState = DrawState { stencil: stencil(wgpu::CompareFunction::Equal, wgpu::StencilOperation::IncrementClamp), ..CLIP_MARK };
+
 /// At night, the stencil's water bit ([`WATER_STENCIL`]) set where a tile's water is drawn, inside
-/// its square ([`CLIPPED`]'s test of the low bits), for the lights' reflections on it
-/// (`pipelines::glow`)...
+/// its square, for the lights' reflections on it (`pipelines::glow`).
 pub const WATER_MARK: DrawState = DrawState {
-    stencil: Some(wgpu::StencilFaceState {
-        compare: wgpu::CompareFunction::NotEqual,
-        fail_op: wgpu::StencilOperation::Keep,
-        depth_fail_op: wgpu::StencilOperation::Keep,
-        pass_op: wgpu::StencilOperation::Replace,
-    }),
+    stencil: stencil(wgpu::CompareFunction::Equal, wgpu::StencilOperation::Replace),
     stencil_masks: [LOW_STENCIL, WATER_STENCIL],
     ..CLIPPED
-};
-
-/// ...after the tile's square has cleared it, so a coarser tile's water under it does not stay
-/// water under this tile's land.
-pub const WATER_CLEAR: DrawState = DrawState {
-    stencil: Some(wgpu::StencilFaceState {
-        compare: wgpu::CompareFunction::Always,
-        fail_op: wgpu::StencilOperation::Keep,
-        depth_fail_op: wgpu::StencilOperation::Zero,
-        pass_op: wgpu::StencilOperation::Zero,
-    }),
-    stencil_masks: [LOW_STENCIL, WATER_STENCIL],
-    ..CLIP_MARK
 };
 
 /// The tile's square, `[0, 1]²` in tile units, and the stencil passes that clip a tile to it.
@@ -211,11 +215,10 @@ struct Clip {
     square: fill::Mesh<fill::Vertex>,
     mark: Fill,
     mark_style: fill::Style,
+    seal: Fill,
+    seal_style: fill::Style,
     reset: Fill,
     reset_style: fill::Style,
-    /// The water's bit cleared over the square ([`WATER_CLEAR`]).
-    water: Fill,
-    water_style: fill::Style,
 }
 
 impl Clip {
@@ -223,20 +226,20 @@ impl Clip {
         let device = &init.gpu.device;
         let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[u, v]| fill::Vertex { position: [u, v, 0.0], color: [0; 4] });
         let square = fill::Mesh::new(device, "city ground clip", &corners, &[0, 1, 2, 0, 2, 3]);
-        let mark = Fill::new(init, "city ground clip", CLIP_MARK);
+        let mark = Fill::new(init, "city ground clip", MARK);
+        let seal = Fill::new(init, "city ground clip seal", SEAL);
         let reset = Fill::new(init, "city ground clip reset", CLIP_RESET);
         let mark_style = mark.style(device, fill::OPAQUE);
         let reset_style = reset.style(device, fill::OPAQUE);
-        let water = Fill::new(init, "city ground water clear", WATER_CLEAR);
-        let water_style = water.style(device, fill::OPAQUE);
-        Clip { square, mark, mark_style, reset, reset_style, water, water_style }
+        let seal_style = seal.style(device, fill::OPAQUE);
+        Clip { square, mark, mark_style, seal, seal_style, reset, reset_style }
     }
 }
 
 /// `ground-city`'s tiles and their pipelines.
 pub struct GroundCity {
     tiles: TileSet<Decoded, CityMeshes>,
-    /// The ground shader's areas and lines inside the tile's square ([`CLIPPED`]).
+    /// The ground shader's areas and lines inside the tile's square ([`SQUARE`]).
     areas: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
     /// The water's stencil ([`WATER_MARK`]), drawn while [`GroundCity::mark_water`] asks.
@@ -260,13 +263,13 @@ impl GroundCity {
         let tiles = init.tile_set(
             sources(),
             LodSelect::new(ground_lod(), TILE_SIZE),
-            TileSetOptions { max_requests: MAX_REQUESTS, refinement: Refinement::KeepCoarserUntilIn, ..Default::default() },
+            TileSetOptions { max_requests: MAX_REQUESTS, ..Default::default() },
             move |tile, bytes, cancel| decode_surveyed(tile, &bytes, &survey, cancel),
         );
         GroundCity {
             tiles,
-            areas: shader.areas(init, "city ground areas", CLIPPED),
-            lines: shader.lines(init, "city ground lines", CLIPPED),
+            areas: shader.areas(init, "city ground areas", SQUARE),
+            lines: shader.lines(init, "city ground lines", SQUARE),
             water: shader.water(init, "city ground water", WATER_MARK),
             marks_water: false,
             structures: BridgeStructures::new(init, "city ground bridges"),
@@ -327,13 +330,11 @@ impl GroundCity {
     /// Each tile's passes and bridges inside its square, after `shader`'s `prepare` this frame.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader) {
         let clip = &self.clip;
-        for &(slot, tile) in &self.drawn {
+        pass.set_stencil_reference(REFERENCE);
+        for &(slot, tile) in self.drawn.iter().rev() {
             let Some(m) = self.tiles.get(tile) else { continue };
             let width = line_width(tile);
             clip.mark.draw(pass, cx, slot, &clip.mark_style, &clip.square);
-            if self.marks_water {
-                clip.water.draw(pass, cx, slot, &clip.water_style, &clip.square);
-            }
             if m.areas.index_count() > 0 {
                 shader.begin(pass, &self.areas, width);
                 shader.draw_areas(pass, cx, slot, &m.areas);
@@ -353,8 +354,13 @@ impl GroundCity {
                 shader.draw_lines(pass, cx, slot, &m.bridge_edges);
                 shader.draw_lines(pass, cx, slot, &m.bridge_lines);
             }
+            clip.seal.draw(pass, cx, slot, &clip.seal_style, &clip.square);
+        }
+        // (the low bits back to 0 for what is drawn after, and the reference with them)
+        for &(slot, _) in &self.drawn {
             clip.reset.draw(pass, cx, slot, &clip.reset_style, &clip.square);
         }
+        pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);
     }
 
     /// Whether tiles in view (or the survey's roads) are still to come.
@@ -416,6 +422,7 @@ impl TileOverlay {
 mod tests {
     use std::collections::{BTreeMap, HashSet};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
 
@@ -478,12 +485,18 @@ mod tests {
                 return Err(format!("{a:?} and {b:?} are both drawn"));
             }
         }
-        fn covered(tile: TileIndex, drawn: &[TileIndex]) -> bool {
-            if drawn.iter().any(|d| d.contains(tile)) {
-                return true;
-            }
-            tile.z < 20 && drawn.iter().any(|&d| tile.contains(d)) && tile.children().iter().all(|&c| covered(c, drawn))
+        gaps(drawn, selected)
+    }
+
+    fn covered(tile: TileIndex, drawn: &[TileIndex]) -> bool {
+        if drawn.iter().any(|d| d.contains(tile)) {
+            return true;
         }
+        tile.z < 20 && drawn.iter().any(|&d| tile.contains(d)) && tile.children().iter().all(|&c| covered(c, drawn))
+    }
+
+    /// Whether every place of `selected` lies under a drawn tile.
+    fn gaps(drawn: &[TileIndex], selected: &[TileIndex]) -> Result<(), String> {
         match selected.iter().find(|&&s| !covered(s, drawn)) {
             Some(gap) => Err(format!("nothing drawn over {gap:?}")),
             None => Ok(()),
@@ -610,6 +623,8 @@ mod tests {
         sgl: Vec<u8>,
         /// While `Some`, Streets GL's requests wait here.
         held: Mutex<Option<Vec<Sender<FetchResult>>>>,
+        /// Every other Streets GL tile (by column and row) is empty.
+        half: AtomicBool,
     }
 
     impl Everywhere {
@@ -620,6 +635,7 @@ mod tests {
                 omt: bytes(io::OPENFREEMAP, TileIndex::new(9014, 4818, 14)),
                 sgl: bytes(io::STREETS_GL, TileIndex::new(36057, 19273, 16)),
                 held: Mutex::new(hold.then(Vec::new)),
+                half: AtomicBool::new(false),
             })
         }
 
@@ -639,17 +655,18 @@ mod tests {
         fn fetch(&self, request: FetchRequest) -> Receiver<FetchResult> {
             let (tx, rx) = mpsc::channel();
             if &*request.source == io::STREETS_GL {
+                if self.half.load(Ordering::Relaxed) && (request.tile.x + request.tile.y).is_multiple_of(2) {
+                    let _ = tx.send(Ok(None));
+                    return rx;
+                }
                 if let Some(waiting) = self.held.lock().unwrap().as_mut() {
                     waiting.push(tx);
                     return rx;
                 }
                 let _ = tx.send(Ok(Some(self.sgl.clone())));
-            } else if [super::super::rails::RAIL_SOURCE, super::super::roads::ROAD_WIDTHS].contains(&&*request.source) {
-                // the ground rails' tiles and the survey's road widths (R9): nothing
-                let _ = tx.send(Ok(None));
             } else {
-                assert_eq!(&*request.source, io::OPENFREEMAP);
-                let _ = tx.send(Ok(Some(self.omt.clone())));
+                // (the ground rails, the road widths, the land cover: nothing)
+                let _ = tx.send(Ok((&*request.source == io::OPENFREEMAP).then(|| self.omt.clone())));
             }
             rx
         }
@@ -793,8 +810,8 @@ mod tests {
     }
 
     /// Zooming in (§13.4): while Streets GL's zoom 16 tiles are on their way, the coarser tiles
-    /// already in stand in for them (no gap, nothing drawn twice); once they are in, they are drawn
-    /// and the coarser ones over them are not.
+    /// already in stand in for them (no gap); once they are in, they are drawn and the coarser ones
+    /// over them are not.
     #[test]
     fn zooming_in_the_coarser_tiles_stand_in_until_the_finer_are_in() {
         let Some(gpu) = gpu() else { return };
@@ -822,8 +839,8 @@ mod tests {
             let fine: Vec<TileIndex> = now.selected.iter().copied().filter(|t| t.z == SGL_ZOOM).collect();
             assert!(!fine.is_empty() && fine.iter().all(|t| now.loading.contains(t)), "zoom 16's tiles are held back");
             assert!(now.drawn.iter().all(|t| t.z <= 14), "a zoom-16 tile drawn while held: {:?}", by_zoom(&now.drawn));
-            // each zoom-16 tile wanted has a coarser one drawn over its place, and nothing is twice
-            partition(&now.drawn, &fine).unwrap_or_else(|e| panic!("frame {frame}: {e}"));
+            // each zoom-16 tile wanted has a coarser one drawn over its place
+            gaps(&now.drawn, &fine).unwrap_or_else(|e| panic!("frame {frame}: {e}"));
             stand_ins = now.drawn.iter().filter(|d| fine.iter().any(|&f| d.contains(f))).count();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -836,6 +853,45 @@ mod tests {
         assert!(after.drawn.iter().all(|t| t.z == SGL_ZOOM), "{:?}", by_zoom(&after.drawn));
         partition(&after.drawn, &after.selected).expect("covered once");
         assert_eq!(after.drawn.len(), after.selected.len());
+    }
+
+    /// Zooming in, each zoom-16 tile shows as soon as it is in, without waiting for its neighbours:
+    /// with every other one empty (as one still to come), the others look as they do once all are
+    /// in, and the coarser tile fills the empty ones' places.
+    #[test]
+    fn each_zoom_16_tile_shows_as_soon_as_it_is_in() {
+        let Some(gpu) = gpu() else { return };
+        let shot = |hold: bool| {
+            let fetcher = Everywhere::new(false);
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            renderer.set_tiles(fetcher.clone(), None);
+            let scene = |view: ViewState| SceneInput { ground: ground::Input::SHOWN, ..bare(view) };
+            render_with(&gpu, &mut renderer, &scene(ViewState { zoom: 13.0, ..V5 }), 1.0).expect("rendered");
+            fetcher.half.store(hold, Ordering::Relaxed);
+            render_with(&gpu, &mut renderer, &scene(V5), 1.0).expect("rendered")
+        };
+        let (all, half) = (shot(false), shot(true));
+        let frame = ViewFrame::new(&V5, SIZE, 1.0, 0.0);
+        let selected = rustradar_scene::lod::distance_tile_indices(&frame.viewport, &ground_lod(), None, 0.0);
+        let tile = |x: u32, y: u32| tile_at(&selected, frame.viewport.unproject([f64::from(x) + 0.5, f64::from(y) + 0.5], 0.0));
+        // [pixels of the tiles that are in, of the held ones]: how many, how many differ
+        let mut seen = [[0u32; 2]; 2];
+        for y in (all.height / 2..all.height - 8).step_by(3) {
+            for x in (8..all.width - 8).step_by(3) {
+                let Some(t) = tile(x, y).filter(|t| t.z == SGL_ZOOM) else { continue };
+                if [(x - 4, y - 4), (x + 4, y - 4), (x - 4, y + 4), (x + 4, y + 4)].iter().any(|&(x, y)| tile(x, y) != Some(t)) {
+                    continue;
+                }
+                let held = usize::from((t.x + t.y).is_multiple_of(2));
+                let differs = all.pixel(x, y).iter().zip(half.pixel(x, y)).any(|(&a, b)| a.abs_diff(b) > 8);
+                seen[held][0] += 1;
+                seen[held][1] += u32::from(differs);
+            }
+        }
+        eprintln!("in: {:?}, held: {:?}", seen[0], seen[1]);
+        assert!(seen[0][0] > 500 && seen[1][0] > 500, "too little to tell: {seen:?}");
+        assert!(seen[0][1] * 100 < seen[0][0], "a tile that is in is not drawn as it is: {seen:?}");
+        assert!(seen[1][1] * 10 > seen[1][0], "the held tiles look loaded, so this tells nothing: {seen:?}");
     }
 
     /// The city ground is the flat map's: on the globe (zoom 12 and under) it asks for nothing and

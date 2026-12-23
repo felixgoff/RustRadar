@@ -1,0 +1,9 @@
+Data for the screenshot harness (scripts/shots/shots.sh).
+
+taxiways/*.json, stands.json and the ESSA runways in runways.json are derived from OpenStreetMap
+(extracts fetched 2026-12-20): © OpenStreetMap contributors, Open Database License (ODbL) 1.0,
+https://www.openstreetmap.org/copyright
+The KSFO runways in runways.json come from the FAA's NASR (public domain).
+reference_data.json holds the two airports' basic facts.
+
+These files are third-party data and are not covered by the licence of this repository's code.

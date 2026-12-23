@@ -1,0 +1,87 @@
+# Handover (2026-12-23)
+
+## Where things stand
+
+- v1.0.5 shipped the Bluebell aircraft, painted runways and taxiways, and a natural day palette.
+- After it, the realistic map's night was rebuilt (commits `e8dfcf7..dfc79c0`). It is meant to go
+  out as the next release; check the
+  [releases page](https://github.com/felixgoff/RustRadar/releases) to see whether it did.
+- At `dfc79c0`, on Linux with SwiftShader: clippy clean, 3226 tests passed, 0 failed, 29 ignored
+  (the ignored ones include the live network tests).
+- The dark and satellite maps were not meant to change, and their screenshots stayed identical.
+
+## Never verified
+
+- **The OpenStreetMap airport download** (Overpass). The machine that built it could not reach
+  Overpass. The parser is tested on saved data. Try the ignored live test in
+  `crates/backend/src/airport_osm.rs`, then open the app at SFO or Arlanda and wait for the
+  terminals and apron lights.
+- **Real GPUs and phones.** All pictures and timings come from a software renderer. Frame rate,
+  battery use and the OpenGL ES backend (some Android devices) are untested.
+- **FAA runway lights end to end.** No app test fetches NASR; the parts are tested separately.
+
+## The realistic map at night: where it lives
+
+Pure geometry and rules are in `crates/scene/src`, drawing in `crates/map/src` (layers in
+`layers/`, shaders in `shaders/`). Start with each file's header comment.
+
+| Feature | scene | map |
+|---|---|---|
+| Night exposure, colours, sky, stars | `look.rs` | `look.rs`, `layers/sky.rs`, `lib/rlight.wgsl` |
+| Glowing lights and bloom | | `pipelines/glow.rs`, `bloom.rs` |
+| Runway, taxiway and approach lights | `airfield_lights.rs` | `layers/airfield_lights.rs` |
+| Lit windows | `night_windows.rs` | `building.wgsl` |
+| Street lamps and their pools of light | `street_lights.rs` | `layers/street_lights.rs` |
+| Road traffic | `traffic.rs` | `layers/traffic.rs` |
+| Aircraft lights | `aircraft_lights.rs` | `layers/aircraft/lights.rs` |
+| Apron floodlights | `apron_lights.rs` | `layers/apron_lights.rs` |
+| Terminals, jet bridges, towers, car parks | `airport_models/` | `layers/airport_models.rs` |
+
+Data that feeds it:
+
+- Airport features: `crates/backend/src/airport_osm.rs` (fetch and cache),
+  `crates/core/src/airport_osm.rs` (parse), `crates/app/src/state/airport_osm.rs` (what is loaded).
+- US runway lights: `crates/backend/src/nasr.rs`.
+- Wiring into the scene: `crates/app/src/scene_builder/airfields.rs` and `realistic.rs`.
+
+## Things to keep true
+
+- Several shaders have a CPU twin that tests compare against (`scene/night_windows.rs`,
+  `scene/traffic.rs`, the `twin` in `pipelines/glow.rs`, `layers/sky.rs`). Change both together.
+- The device asks only for WebGL2-level limits (`map/src/gpu.rs`): no storage buffers, at most four
+  bind groups, few values passed between shader stages. On OpenGL a texture array needs at least
+  two layers.
+- Lights must not change the day picture or the other two basemaps. Comparing screenshots byte for
+  byte is how that was checked.
+
+## What still looks worse than the target, most visible first
+
+1. No clouds or hill silhouettes on the night horizon.
+2. Terminal roofs are flat black at night and facades are plain.
+3. Aprons look flat and too bright, with blotchy or hard edges; unlit ground is nearly black.
+4. No ground vehicles or equipment at the gates; airport models cast no shadows.
+5. Reflections on water come only from point lights, not from lit windows.
+6. No moon.
+
+## Smaller known issues
+
+- Flashing approach lights keep requesting frames at night even when off screen (battery).
+- Airfield lights are generated on the main thread (about 30 ms per airport in a debug build).
+- The densest night view at San Francisco costs about 20 to 25% more GPU time with the airport
+  models (software renderer). A distance level of detail would cut it.
+- Map labels and icons bloom faintly at night.
+- Traffic does not turn at junctions or queue at signals.
+- The airport night is only as good as OpenStreetMap's mapping of that airport. Outside the US,
+  which approach lights a runway has is guessed.
+- Tail liveries are hard to see on some aircraft; some roofs are salmon pink; the OSM runway
+  outline shows beside the narrower painted runway; Arlanda's grass may look too dry.
+- The Overture building fetch still blocks a worker thread (left over from a code audit).
+- `docs/port/` describes the original port and is out of date in places, as are the aircraft
+  model counts in `README.md`.
+
+## Rebuilding the aircraft
+
+`node scripts/aircraft/build.mjs` needs a clone of <https://github.com/oktal3700/bluebell> (point
+`BLUEBELL` at it). Only its geometry is used (CC0); **do not redistribute its textures**. The rest
+comes from Flightradar24's GPL-2.0 models. If the assets change size, the guards in
+`crates/core/src/assets.rs` and `crates/xtask/src/android_assets.rs` need updating.

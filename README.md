@@ -60,6 +60,8 @@ scripts/         asset pipelines, release version, CI helpers
 docs/port/       architecture and port notes
 ```
 
+Picking up development: `AGENTS.md` (rules and checks) and `docs/HANDOFF.md` (current state).
+
 Build output goes to `./target`. fr24 is ported rather than wrapped with PyO3 so that the app
 stays a single native binary; its `.proto` files are compiled with `protox` (no `protoc` needed).
 

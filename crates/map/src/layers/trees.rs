@@ -1360,42 +1360,43 @@ mod tests {
         }
     }
 
-    /// `treeLayers`' tile runtime: at most four tiles load at once (the rest wait for a later
-    /// frame), each asking for its tile (Streets GL's at 16, OpenFreeMap's at 14), its land cover
+    /// `treeLayers`' tile runtime: at most [`MAX_LOADING`] tiles load at once (the rest wait for a
+    /// later frame), each asking for its tile (Streets GL's at 16, OpenFreeMap's at 14), its land cover
     /// and its canopy, planted once all three have answered (the land cover and the canopy may
     /// have nothing); a tile that can't be had fails and is asked again only after the retry delay.
     #[test]
-    fn four_tiles_load_at_once_each_asking_for_its_ground() {
+    fn only_so_many_tiles_load_at_once_each_asking_for_its_ground() {
         let pool = Pool::new(2);
         let held = Held::default();
         let mut set = TreeTiles::new();
-        let tiles: Vec<TileAround> = (0..10).map(|i| at(TileIndex::new(36050 + i, 19270, 16))).collect();
+        const N: usize = MAX_LOADING;
+        let tiles: Vec<TileAround> = (0..N as u32 + 2).map(|i| at(TileIndex::new(36050 + i, 19270, 16))).collect();
         let around = set.around(&held, &pool, &tiles, true, MIDSUMMER);
         assert!(around.waiting && around.planted.is_empty());
-        assert_eq!((set.len(), set.loading()), (4, 4));
+        assert_eq!((set.len(), set.loading()), (N, N));
         let asked = held.waiting();
-        for t in &tiles[..4] {
+        for t in &tiles[..N] {
             for source in [io::STREETS_GL, CANOPY, LAND_COVER] {
                 assert!(asked.contains(&(source.to_owned(), t.tile)), "{source} {:?}", t.tile);
             }
         }
-        assert_eq!(asked.len(), 12);
+        assert_eq!(asked.len(), 3 * N);
         // the first tile's own is not there: it fails; the others' ground is not there either
         let first = tiles[0].tile;
         held.answer(|source, tile| Ok((source == io::STREETS_GL && tile != first).then(Vec::new)));
-        let around = settle(&held, &pool, &mut set, &tiles[..4], true, MIDSUMMER);
+        let around = settle(&held, &pool, &mut set, &tiles[..N], true, MIDSUMMER);
         assert!(set.failed(first));
-        assert_eq!(around.planted.len(), 3);
+        assert_eq!(around.planted.len(), N - 1);
         assert!(around.planted.iter().all(|(_, p)| p.is_empty()), "an empty tile plants nothing");
         assert_eq!(set.loading(), 0);
-        // the next four start; the failed one is not asked again
+        // the rest start; the failed one is not asked again
         set.around(&held, &pool, &tiles, true, MIDSUMMER);
         let asked = held.waiting();
-        assert!(asked.iter().all(|(_, t)| tiles[4..8].iter().any(|a| a.tile == *t)), "{asked:?}");
-        assert_eq!(set.loading(), 4);
+        assert!(asked.iter().all(|(_, t)| tiles[N..].iter().any(|a| a.tile == *t)), "{asked:?}");
+        assert_eq!(set.loading(), 2);
         // ... until the retry delay has passed: then it is asked again
         held.answer(|_, _| Ok(None));
-        settle(&held, &pool, &mut set, &tiles[4..8], true, MIDSUMMER);
+        settle(&held, &pool, &mut set, &tiles[N..], true, MIDSUMMER);
         set.retry_after = Duration::from_millis(50);
         std::thread::sleep(set.retry_after);
         set.around(&held, &pool, &tiles[..1], true, MIDSUMMER);

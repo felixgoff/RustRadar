@@ -558,7 +558,9 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
             glow = BUILT_GLOW * town;
         }
         let wash = select(rl_linear(night.rgb) * TOWN_WASH, vec3<f32>(0.0), line);
-        lit += (TOWN_GLOW * glow + wash) * ((1.0 - rlight.globe) * dark);
+        // (a close view's far ground is drawn this way too, and its street lamps already light it)
+        let far = smoothstep(15000.0, 30000.0, length(rl.eye));
+        lit += (TOWN_GLOW * glow + wash) * ((1.0 - rlight.globe) * dark * far);
     }
     // from far over the globe, its towns' lights where the sun has set (NASA's Black Marble); not
     // on lines

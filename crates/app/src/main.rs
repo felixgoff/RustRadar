@@ -4,10 +4,17 @@
 // release builds on Windows open no console window (doc 07 §11.7)
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::ExitCode;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rustradar_app::{ArgsError, Options, USAGE, app, crash, headless};
 
+// (the phones' shells start the library themselves)
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn main() {}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some(crash::FLAG) {
         crash::watch();

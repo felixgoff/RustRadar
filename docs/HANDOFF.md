@@ -15,6 +15,7 @@
 ## Never verified
 
 - **The crash dialog on Windows and macOS**, and on Linux with a real `zenity` (a stand-in was used).
+- **What the scanned materials cost on a phone** (up to three more texture reads on airport models).
 - **What the corner shading costs on a phone**: it keeps the multisampled depth buffer after the map
   pass, which phone GPUs would rather throw away.
 
@@ -59,6 +60,15 @@ Data that feeds it:
 - `crates/map/src/occlusion.rs` darkens corners and the feet of walls (screen-space ambient
   occlusion, from the map pass's depth). Off at night, on the globe and through OpenGL.
 
+## Materials
+
+- `scripts/pbr-textures.py` lays Poly Haven's CC0 scans into `textures/realistic/`, keeping each
+  layer's mean colour and roughness (the light is tuned to them); `scripts/compress-textures.mjs`
+  packs them. The ground's normal maps carry roughness in blue.
+- Airport models sample the building arrays (`scan_of` in `airport_model.wgsl`).
+- A roof's texture runs along its own building's walls (`geom::walls_axis`), a pictured flat roof in
+  whole repeats. Pitched roofs take their own roofing; the web app drew them all as plaster.
+
 ## The crash watcher (desktop)
 
 `crates/app/src/crash.rs`: the app starts a second copy of itself that sleeps on a pipe. When the
@@ -86,8 +96,9 @@ filled-in GitHub issue. A new way of ending the app on purpose must call `crash:
 ## What still looks worse than the target, most visible first
 
 1. No clouds or hill silhouettes on the night horizon.
-2. Terminal roofs are flat black at night and facades are plain.
-3. Aprons look flat and too bright, with blotchy or hard edges; unlit ground is nearly black.
+2. Terminal roofs are nearly black at night but for their rooflights, and every facade is the same
+   curtain wall.
+3. Aprons look too bright at night, with blotchy or hard edges; unlit ground is nearly black.
 4. No ground vehicles or equipment at the gates; see
    [airport-models.md](airport-models.md) for where better airports could come from.
 5. Reflections on water come only from point lights, not from lit windows.
@@ -103,7 +114,7 @@ filled-in GitHub issue. A new way of ending the app on purpose must call `crash:
 - Traffic does not turn at junctions or queue at signals.
 - The airport night is only as good as OpenStreetMap's mapping of that airport. Outside the US,
   which approach lights a runway has is guessed.
-- Tail liveries are hard to see on some aircraft; some roofs are salmon pink; the OSM runway
+- Tail liveries are hard to see on some aircraft; the OSM runway
   outline shows beside the narrower painted runway; Arlanda's grass may look too dry.
 - The Overture building fetch still blocks a worker thread (left over from a code audit).
 - `docs/port/` describes the original port and is out of date in places, as are the aircraft

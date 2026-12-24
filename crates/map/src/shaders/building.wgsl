@@ -11,8 +11,6 @@
 // - `vs_roof` + `fs_roof`: pitched roofs' meshes (item R6; `RoofExtension`'s `roofInject`): the
 //   same vertex, its tangent across the slope (`cross(up, n)`) and no foot shading (`rb_z` 10), the
 //   same fragment not clipped to the tile (the roofs' SimpleMeshLayer has no `ClipExtension`).
-//   Today every corner of them arrives as a plain plaster wall (deck drops `rr_info`:
-//   `layers::roofs::AS_DRAWN`), so the roof branch's `ROOF_FACE` and `ROOF_OWN_COLOUR` stay unused.
 //
 // What differs from the GLSL, and why (doc 04 §16.2):
 // - deck's varyings `rb_uv`, `rb_n`, `rb_z` and `rb_info` are worked out on the CPU per vertex
@@ -189,6 +187,8 @@ const SALT_BRIGHT: u32 = 8u;
 const NIGHT_WINDOW: f32 = 0.45;
 // ...and its third, for a roof: the face's own coordinates, and its own mapped colour
 const ROOF_FACE: u32 = 1u;
+// `tess::buildings::ROOF_PLAN_M`: what a pictured flat roof covers
+const ROOF_PLAN_M: f32 = 18.0;
 const ROOF_OWN_COLOUR: u32 = 2u;
 const UP: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
 
@@ -314,9 +314,10 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
         // tar, concrete, metal, tiles, eternit and two of Streets GL's flat roofs, each its metres a
         // tile (whole tiles to the textures' period, so they meet where it repeats)
         layer = 9.0 + roof;
-        var metres = 18.0;
+        var metres = ROOF_PLAN_M;
         if (roof < 0.5) {
-            metres = 4.0;
+            // (a scan of rolls of felt a metre wide)
+            metres = 16.0;
         } else if (roof < 1.5) {
             metres = 10.0;
         } else if (roof < 2.5) {
@@ -326,7 +327,7 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
         } else if (roof < 4.5) {
             metres = 5.0;
         }
-        // a pitched roof's (R6) lie along its own face, in metres
+        // along its building's walls, a pitched roof's (R6) along its own face, in metres
         if (b.style.z >= ROOF_FACE) {
             uv = b.uv / metres;
         } else {
@@ -346,6 +347,12 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
         } else {
             tint = vec3<f32>(0.55);
         }
+        // a pitched roof's sheet metal is painted: black, red-brown, copper's green or grey
+        if (roof > 1.5 && roof < 2.5 && b.normal.z < 0.999) {
+            tint = select(vec3<f32>(0.3, 0.32, 0.34), vec3<f32>(0.14, 0.25, 0.21), which < 0.82);
+            tint = select(tint, vec3<f32>(0.21, 0.085, 0.06), which < 0.7);
+            tint = select(tint, vec3<f32>(0.075, 0.075, 0.08), which < 0.4);
+        }
         // one with its own colour mapped
         if (b.style.z >= ROOF_OWN_COLOUR) {
             tint = rl_linear(b.tint.rgb);
@@ -359,6 +366,9 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
     // (here, where the wall and roof branches have joined: the derivatives hold)
     let du = dpdx(uv);
     let dv = dpdy(uv);
+    let eye_dx = dpdx(b.eye);
+    let eye_dy = dpdy(b.eye);
+    let flat_roof = !wall && b.normal.z > 0.999;
     let cell_px = inverseSqrt(max(abs(du.x * dv.y - du.y * dv.x), 1e-12));
     // windows from 6 px a bay, fading out under that, gone under 3 px: there the plain wall (until
     // the lit-windows rework from 10 and 5 px, so no wall at zoom 16 showed its windows, an airport
@@ -380,12 +390,21 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
         m = mix(textureSampleGrad(building_mask, building_sampler, at, plain, gx, gy).rgb, m, near);
     }
     var albedo = c * mix(vec3<f32>(1.0), tint, m.b);
+    if (!wall && !flat_roof) {
+        // a pitched roof in its own colour, in its roofing's shades
+        albedo = tint * c / max(textureSampleLevel(building_color, building_sampler, vec2<f32>(0.5), index, 16.0).rgb, vec3<f32>(1e-3));
+    }
     if (!wall) {
         albedo = mix(albedo, vec3<f32>(0.8), rlight.snow * 0.92);
     }
     // the texture's u runs along the wall (or east), its v up the wall (or north)
     let n_face = normalize(b.normal);
-    let t_face = normalize(b.tangent - n_face * dot(b.tangent, n_face) + vec3<f32>(1e-6));
+    var tangent = b.tangent;
+    if (flat_roof) {
+        // (which way its texture runs over the ground, from how both run over the screen)
+        tangent = (eye_dy * du.y - eye_dx * dv.y) * sign(du.x * dv.y - du.y * dv.x);
+    }
+    let t_face = normalize(tangent - n_face * dot(tangent, n_face) + vec3<f32>(1e-6));
     var b_face = UP;
     if (!wall) {
         b_face = normalize(cross(n_face, t_face));

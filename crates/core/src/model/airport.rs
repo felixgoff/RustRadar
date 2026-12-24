@@ -193,6 +193,8 @@ pub enum AirportFeatureKind {
     LightMast,
     /// A multi-storey car park (`amenity=parking` with `parking=multi-storey`, `building=parking`).
     ParkingDeck,
+    /// A part of a building with a shape of its own (`building:part`).
+    BuildingPart,
 }
 
 impl AirportFeatureKind {
@@ -222,6 +224,15 @@ pub struct AirportFeature {
     /// Storeys where tagged (`building:levels`, a car park's `levels`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub levels: Option<f64>,
+    /// How far over the ground it starts, metres (`min_height`, `building:min_level`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_height_m: Option<f64>,
+    /// Its roof's shape (`roof:shape`) and the roof's own height in metres (`roof:height`), part of
+    /// `height_m`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roof: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roof_height_m: Option<f64>,
     /// `[lon, lat]` pairs: one for a point, a line's, or an area's ring (first and last the same).
     pub points: Vec<[f64; 2]>,
     /// Whether `points` is an area's ring.

@@ -1,7 +1,9 @@
 //!include lib/rlight.wgsl
 // airport_model.wgsl: the realistic map's airport models (`layers::airport_models`; the geometry
-// is `scene::airport_models`, `ModelVertex`): every face drawn by its material, its detail worked
-// out here from its own coordinates in metres (no textures), lit by `lib/rlight.wgsl`.
+// is `scene::airport_models`, `ModelVertex`): every face drawn by its material, its joints, panes
+// and lights worked out here from its own coordinates in metres, the grain, relief and roughness
+// of its concrete, gravel, felt and sheet metal from the buildings' scanned materials
+// (`scanned`), lit by `lib/rlight.wgsl`.
 //
 // - Curtain-wall glazing (a terminal): a mullion every `MULLION_M` (a heavier one every
 //   `POST_M`), a transom up each storey, a spandrel at each floor, a solid parapet at the top; the
@@ -46,6 +48,7 @@ const MAT_STEEL: u32 = 12u;
 const MAT_DECK: u32 = 13u;
 const MAT_DECK_TOP: u32 = 14u;
 const MAT_CAR: u32 = 15u;
+const MAT_SKYLIGHT: u32 = 16u;
 const FLAG_FLOODLIT: u32 = 1u;
 const FLAG_CABIN: u32 = 2u;
 const FLAG_DECK_LIT: u32 = 4u;
@@ -112,6 +115,11 @@ struct ModelParams {
     pad2: f32,
 }
 @group(3) @binding(0) var<uniform> params: ModelParams;
+// the buildings' texture arrays (`textures::BUILDING_TEXTURES`): colour, normal, and roughness
+@group(3) @binding(1) var scan_color: texture_2d_array<f32>;
+@group(3) @binding(2) var scan_normal: texture_2d_array<f32>;
+@group(3) @binding(3) var scan_mask: texture_2d_array<f32>;
+@group(3) @binding(4) var scan_sampler: sampler;
 // how a face takes the floodlights' light: as high as the masts' heads and fading over them
 // (metres), and how bright against the light on the ground under it
 const FLOOD_HEIGHT_M: vec2<f32> = vec2<f32>(6.0, 30.0);
@@ -219,6 +227,35 @@ struct Surface {
 
 fn surface(albedo: vec3<f32>, rough: f32, metal: f32) -> Surface {
     return Surface(albedo, rough, metal, vec3<f32>(0.0));
+}
+
+// The scanned material of a face: its layer, the metres a repeat covers, how much its colour and
+// its relief tell, and whether its sheets run the other way (`x` under 0: none).
+struct Scan {
+    layer: i32,
+    metres: f32,
+    colour: f32,
+    relief: f32,
+    turned: bool,
+}
+
+fn scan_of(kind: u32, seed: u32, side: bool) -> Scan {
+    switch kind {
+        case MAT_CLADDING: { return Scan(0, 4.0, 0.6, 0.6, false); }
+        // (gravel on some roofs, rolls of felt on the rest)
+        case MAT_ROOF: {
+            if (seed < 128u) { return Scan(16, 4.0, 1.0, 1.0, false); }
+            return Scan(9, 16.0, 0.9, 1.0, false);
+        }
+        // (its louvres)
+        case MAT_PLANT: { return Scan(select(-1, 17, side), 2.0, 1.0, 1.0, false); }
+        case MAT_HANGAR_WALL: { return Scan(11, 4.0, 1.0, 1.0, false); }
+        case MAT_DOOR: { return Scan(17, 4.0, 1.0, 1.0, false); }
+        case MAT_HANGAR_ROOF: { return Scan(11, 4.0, 1.0, 1.0, true); }
+        case MAT_CONCRETE, MAT_DECK, MAT_DECK_TOP: { return Scan(10, 10.0, 1.0, 1.0, false); }
+        case MAT_BRIDGE: { return Scan(11, 4.0, 0.6, 0.6, false); }
+        default: { return Scan(-1, 1.0, 0.0, 0.0, false); }
+    }
 }
 
 // Coated glass: the sky (and the ground below it) mirrored by Fresnel, the sun's glint, and what
@@ -367,6 +404,10 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
     let rl = RlVary(o.eye, o.sun, o.t, o.c);
     // (the derivatives here, where the control flow is uniform)
     let fw = fwidth(o.uv);
+    let duv_dx = dpdx(o.uv);
+    let duv_dy = dpdy(o.uv);
+    let dp_dx = -dpdx(o.eye);
+    let dp_dy = -dpdy(o.eye);
     let v = normalize(rl.eye);
     var n = normalize(o.normal);
     if (!front) {
@@ -381,6 +422,33 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
     let sun = rl_sun_visible(rl);
     let side = abs(n.z) < 0.5;
     let night = lit();
+    // its scanned material: its colour and roughness against their means, its relief
+    let face = n;
+    var grain = vec3<f32>(1.0);
+    var worn = 1.0;
+    let scan = scan_of(kind, seed, side);
+    if (scan.layer >= 0) {
+        // (the images are stored top row first: v runs up them)
+        let across = select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), scan.turned) / scan.metres;
+        let up = select(vec2<f32>(0.0, -1.0), vec2<f32>(-1.0, 0.0), scan.turned) / scan.metres;
+        let at = vec2<f32>(dot(o.uv, across), dot(o.uv, up));
+        let gx = vec2<f32>(dot(duv_dx, across), dot(duv_dx, up));
+        let gy = vec2<f32>(dot(duv_dy, across), dot(duv_dy, up));
+        let mean = textureSampleLevel(scan_color, scan_sampler, vec2<f32>(0.5), scan.layer, 16.0).rgb;
+        let mean_rough = textureSampleLevel(scan_mask, scan_sampler, vec2<f32>(0.5), scan.layer, 16.0).r;
+        grain = mix(vec3<f32>(1.0), textureSampleGrad(scan_color, scan_sampler, at, scan.layer, gx, gy).rgb / max(mean, vec3<f32>(1e-3)), scan.colour);
+        worn = textureSampleGrad(scan_mask, scan_sampler, at, scan.layer, gx, gy).r / max(mean_rough, 1e-3);
+        let nm = textureSampleGrad(scan_normal, scan_sampler, at, scan.layer, gx, gy).xyz * 2.0 - 1.0;
+        // the image's two axes on the face, from how its place and its coordinates run over the
+        // screen (none where the face is edge on)
+        let det = gx.x * gy.y - gy.x * gx.y;
+        let t = (dp_dx * gy.y - dp_dy * gx.y) * sign(det);
+        let b = (dp_dx * gy.x - dp_dy * gx.x) * sign(det);
+        if (dot(t, t) > 0.0 && dot(b, b) > 0.0) {
+            // (`b` up the image: against its rows)
+            n = normalize(face * max(nm.z, 0.3) + (normalize(t) * nm.x + normalize(b) * nm.y) * scan.relief);
+        }
+    }
     var s = surface(vec3<f32>(0.5), 0.6, 0.0);
     var c = vec3<f32>(0.0);
     var done = false;
@@ -422,8 +490,7 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
         }
         case MAT_HANGAR_WALL: {
             let eave = o.extent.x;
-            let ribs = grid_line(u, 0.8, 0.3, fw.x);
-            var albedo = tint * 0.85 * (1.0 - 0.1 * ribs);
+            var albedo = tint * 0.82;
             let plinth = band(h, -1.0, 1.0, fw.y);
             albedo = mix(albedo, vec3<f32>(0.4, 0.4, 0.38), plinth);
             let lights_on = m_hash(u32(seed), 3u, 9u) < 0.7;
@@ -437,8 +504,7 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
             let width = max(o.extent.y, 1.0);
             let leaves = max(round(width / 7.0), 2.0);
             let joint = grid_line(u, width / leaves, 0.12, fw.x);
-            let rib = grid_line(h, 0.9, 0.08, fw.y);
-            var albedo = tint * 0.78 * (1.0 - 0.5 * joint) * (1.0 - 0.08 * rib);
+            var albedo = tint * 0.775 * (1.0 - 0.5 * joint);
             albedo = mix(albedo, vec3<f32>(0.08), band(h, -1.0, 0.3, fw.y));
             s = surface(albedo, 0.4, 0.5);
             // some ajar at night, the lit hall showing between two leaves
@@ -504,7 +570,7 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
             let storey = max(o.extent.y, 2.5);
             let k = floor(h / storey);
             let y = h - k * storey;
-            let concrete = vec3<f32>(0.6, 0.59, 0.56);
+            let concrete = vec3<f32>(0.6, 0.59, 0.56) * grain;
             let slab = max(band(y, -1.0, 1.0, fw.y), band(h, top - PARAPET_M, top + 1.0, fw.y));
             let column = grid_line(u, 8.0, 0.5, fw.x);
             let solid = max(slab, column * select(0.0, 1.0, side));
@@ -523,7 +589,7 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
             let in_bays = band(row, 0.0, 2.0 * BAY_M.y, fw.y);
             let lines = max(grid_line(u, BAY_M.x, 0.12, fw.x) * in_bays, max(one_line(row, 0.0, 0.12, fw.y), max(one_line(row, BAY_M.y, 0.12, fw.y), one_line(row, 2.0 * BAY_M.y, 0.12, fw.y))));
             s = surface(mix(vec3<f32>(0.13, 0.13, 0.135), vec3<f32>(0.62), lines), 0.85, 0.0);
-            s.emit = s.albedo * deck_pools(o.uv) * night;
+            s.emit = s.albedo * grain * deck_pools(o.uv) * night;
         }
         case MAT_CAR: {
             // (on a car park's roof: its lamps' pools; `extent` its place in the deck's frame)
@@ -537,13 +603,23 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
                 s.emit = tint * pools;
             }
         }
+        case MAT_SKYLIGHT: {
+            // glazing bars, a rim round the panes, the hall under them faintly lit at night
+            let bars = max(grid_line(u, 1.5, 0.08, fw.x), 1.0 - band(h, 0.1, max(o.extent.x - 0.1, 0.2), fw.y));
+            let pane = glass(rl, n, v, GLASS_TINT, HALL_NEUTRAL * (0.05 * night) + vec3<f32>(0.04) * rl_irradiance(rl, UP));
+            c = mix(pane, rl_shade(rl, vec3<f32>(0.5, 0.52, 0.54), n, v, 0.35, 0.5, 1.0, sun, 1.0), bars);
+            s.albedo = vec3<f32>(0.0);
+            done = true;
+        }
         default: {}
     }
+    s.albedo *= grain;
+    s.rough = clamp(s.rough * worn, 0.05, 1.0);
     if (!done) {
         c = rl_shade(rl, s.albedo, n, v, s.rough, s.metal, 1.0, sun, 1.0) + s.emit;
     }
     // the floodlights' light on it: the walls and sides facing the apron, none on a roof (the light
     // under it, baked at its corners and spread over its triangles, is not on it)
-    c += s.albedo * o.flood * (flood_share * (1.0 - smoothstep(0.5, 0.9, n.z)));
+    c += s.albedo * o.flood * (flood_share * (1.0 - smoothstep(0.5, 0.9, face.z)));
     return vec4<f32>(rl_display(rl_aerial(rl, c)), 1.0);
 }

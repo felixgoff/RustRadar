@@ -171,7 +171,7 @@ mod tests {
     #[test]
     fn overlapping_bundles_are_joined_once() {
         use rustradar_core::model::AirportFeatureKind as Kind;
-        let f = |kind: Kind, p: [f64; 2]| AirportFeature { kind, r#ref: None, height_m: None, levels: None, points: vec![p], area: false, holes: Vec::new() };
+        let f = |kind: Kind, p: [f64; 2]| AirportFeature { kind, r#ref: None, height_m: None, levels: None, min_height_m: None, roof: None, roof_height_m: None, points: vec![p], area: false, holes: Vec::new() };
         let lfpb = vec![f(Kind::LightMast, [2.44, 48.97]), f(Kind::Stand, [2.45, 48.97])];
         let lfpg = vec![f(Kind::LightMast, [2.44, 48.97]), f(Kind::LightMast, [2.55, 49.0]), f(Kind::Stand, [2.44, 48.97])];
         let joined = join_bundles([lfpb.as_slice(), lfpg.as_slice()]);

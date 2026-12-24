@@ -2,22 +2,23 @@
 // The map's images as GPU textures ready to use: Basis Universal in KTX2
 // files (assets/realistic/*.ktx2, assets/aircraft/*.ktx2), each with its mip
 // levels made, which the app turns into whatever compressed format the GPU
-// takes (BC7 on desktops, ASTC on phones and Apple's) in a worker:
-// src/lib/ktx2.ts. A quarter of the memory of the images' own pixels, and no
+// takes (BC7 on desktops, ASTC on phones and Apple's) on its worker pool:
+// crates/map/src/textures.rs. A quarter of the memory of the images' own pixels, and no
 // mipmaps to make as they load.
 //
-//   node scripts/compress-textures.mjs
+//   node scripts/compress-textures.mjs path/to/@loaders.gl/textures/dist/libs [part of a file's name]
 //
-// From the images in textures/realistic/ (scripts/realistic-textures.py,
+// From the images in textures/realistic/ (scripts/realistic-textures.py, pbr-textures.py,
 // earth-texture.py and night-texture.py make them) and the aircraft's icon
 // atlases in textures/aircraft/ (scripts/aircraft/build.mjs). Each texture
 // array is one file, its layers in the order the shaders index them
-// (src/lib/realistic-textures.ts's lists, read from there). Colours are
+// (BUILDING_TEXTURES and TREE_TEXTURES in crates/map/src/textures.rs, GROUND_TEXTURES in
+// crates/scene/src/ground.rs, read from there). Colours are
 // UASTC (near lossless) in sRGB; normal maps, masks and the icons UASTC, as
 // data; the two pictures of the whole Earth ETC1S (a fifth of the size, as
 // good as their own detail). Uses the Basis Universal encoder loaders.gl
-// ships (node_modules/@loaders.gl/textures/dist/libs), and Pillow (python3)
-// to read the images.
+// ships (`npm pack @loaders.gl/textures@4.5.5`, unpacked anywhere), and Pillow
+// (python3) to read the images.
 
 import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -27,7 +28,8 @@ import { createRequire } from "node:module";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const LIBS = `${ROOT}node_modules/@loaders.gl/textures/dist/libs/`;
+const LIBS = `${process.argv[2]}/`;
+if (!process.argv[2]) throw new Error("usage: compress-textures.mjs path/to/@loaders.gl/textures/dist/libs [part of a file's name]");
 
 /** An image's pixels, RGBA, through Pillow. */
 function pixels(path) {
@@ -61,18 +63,19 @@ function encode(module, images, kind) {
   const o = KINDS[kind];
   const e = new module.BasisEncoder();
   try {
+    e.setStatusOutput(false);
     e.setCreateKTX2File(true);
     if (images.length > 1) e.setTexType(module.basis_texture_type.cBASISTexType2DArray.value);
-    images.forEach((image, i) => e.setSliceSourceImage(i, image.data, image.width, image.height, false));
+    images.forEach((image, i) => e.setSliceSourceImage(i, image.data, image.width, image.height, module.ldr_image_type.cRGBA32.value));
     e.setUASTC(o.uastc);
     if (o.normal) {
-      e.setNormalMap();
+      e.setNormalMapPreset();
       e.setMipRenormalize(true);
     } else {
       e.setPerceptual(Boolean(o.srgb));
       e.setMipSRGB(Boolean(o.srgb));
     }
-    e.setKTX2SRGBTransferFunc(Boolean(o.srgb));
+    e.setKTX2AndBasisSRGBTransferFunc(Boolean(o.srgb));
     e.setMipGen(true);
     e.setMipSmallestDimension(1);
     if (o.uastc) {
@@ -80,7 +83,7 @@ function encode(module, images, kind) {
       e.setKTX2UASTCSupercompression(true);
     } else {
       e.setQualityLevel(255);
-      e.setCompressionLevel(2);
+      e.setETC1SCompressionLevel(2);
     }
     const { width, height } = images[0];
     const out = new Uint8Array(images.length * width * height * 4 * 2 + (1 << 20));
@@ -92,26 +95,27 @@ function encode(module, images, kind) {
   }
 }
 
-/** The names a TypeScript `export const NAME = [...] as const` lists, in order. */
+/** The names a Rust `pub const NAME: [&str; N] = [...]` lists, in order. */
 function listIn(source, name) {
-  const m = source.match(new RegExp(`export const ${name} = \\[([^\\]]*)\\]`));
-  if (!m) throw new Error(`no ${name} in realistic-textures.ts`);
+  const m = source.match(new RegExp(`pub const ${name}: \\[&str; \\d+\\] = \\[([^\\]]*)\\]`));
+  if (!m) throw new Error(`no ${name}`);
   return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
 }
 
 /** Every file to make: its path, its images and their kind. */
 function jobs() {
-  const ts = readFileSync(`${ROOT}src/lib/realistic-textures.ts`, "utf8");
+  const lists = ["map/src/textures.rs", "scene/src/ground.rs"].map((f) => readFileSync(`${ROOT}crates/${f}`, "utf8")).join("\n");
   const src = (name) => `${ROOT}textures/realistic/${name}`;
   const out = (name) => `${ROOT}assets/realistic/${name}.ktx2`;
-  const set = (list, kind, as) => ({ out: out(`${list.toLowerCase().replace("_textures", "")}.${kind}`), images: listIn(ts, list).map((n) => src(`${n}.${kind}.webp`)), kind: as });
+  const set = (list, kind, as) => ({ out: out(`${list.toLowerCase().replace("_textures", "")}.${kind}`), images: listIn(lists, list).map((n) => src(`${n}.${kind}.webp`)), kind: as });
   return [
     set("BUILDING_TEXTURES", "color", "color"),
     set("BUILDING_TEXTURES", "normal", "normal"),
     set("BUILDING_TEXTURES", "mask", "data"),
     set("BUILDING_TEXTURES", "glow", "data"),
     set("GROUND_TEXTURES", "color", "color"),
-    set("GROUND_TEXTURES", "normal", "normal"),
+    // (its blue is the roughness, not the third axis)
+    set("GROUND_TEXTURES", "normal", "data"),
     set("TREE_TEXTURES", "color", "color"),
     set("TREE_TEXTURES", "normal", "normal"),
     set("TREE_TEXTURES", "mask", "data"),
@@ -125,7 +129,7 @@ function jobs() {
 }
 
 if (isMainThread) {
-  const todo = jobs();
+  const todo = jobs().filter((job) => job.out.includes(process.argv[3] ?? ""));
   const threads = Math.max(1, Math.min(todo.length, cpus().length));
   let next = 0;
   let failed = false;
@@ -135,7 +139,7 @@ if (isMainThread) {
         const job = todo[next++];
         const started = performance.now();
         const result = await new Promise((resolve, reject) => {
-          const worker = new Worker(fileURLToPath(import.meta.url), { workerData: job });
+          const worker = new Worker(fileURLToPath(import.meta.url), { workerData: job, argv: process.argv.slice(2) });
           worker.once("message", resolve);
           worker.once("error", reject);
         }).catch((error) => ({ error: String(error) }));

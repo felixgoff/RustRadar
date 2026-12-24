@@ -9,6 +9,8 @@ use super::{
     ModelLight, PARAPET_M, ROOF, STEEL, area, hash,
 };
 use crate::apron_lights::{Local, Ring, segment_distance};
+use crate::geom::walls_axis;
+use crate::roofs::{RoofInput, roof_parts};
 
 /// Rooftop plant on a terminal: a grid of cells this big along the building, each with an air
 /// handler on this share of them and a plant room on that; kept this far in from the roof's edge;
@@ -19,6 +21,14 @@ pub const PLANT_ROOM_SHARE: f64 = 0.05;
 pub const PLANT_EDGE_M: f64 = 3.0;
 pub const MAX_PLANT: usize = 600;
 pub const MIN_PLANT_ROOF_M2: f64 = 1500.0;
+/// A terminal's rooflights: this wide, their upstand and their ridge over it; rows this far apart;
+/// at least and at most this long, found in steps of this; none on a roof smaller than this, m².
+pub const ROOFLIGHT_M: [f64; 3] = [5.0, 0.9, 1.5];
+pub const ROOFLIGHT_ROW_M: f64 = 32.0;
+pub const ROOFLIGHT_SHORT_M: f64 = 12.0;
+pub const ROOFLIGHT_LONG_M: f64 = 48.0;
+const ROOFLIGHT_STEP_M: f64 = 2.0;
+pub const MIN_ROOFLIT_M2: f64 = 4000.0;
 
 /// A hangar is drawn as a box with a barrel roof where its footprint fills this share of the box
 /// round it; its door is at least this wide.
@@ -56,19 +66,9 @@ fn edge_distance(ring: &Ring, q: DVec2) -> f64 {
     ring.edges().map(|(a, b)| segment_distance(q, a, b)).fold(f64::INFINITY, f64::min)
 }
 
-/// The direction a building's walls mostly run (a unit vector, half-turn ambiguous): the mean of
-/// its edges' doubled angles, weighted by their lengths.
+/// [`walls_axis`] of a ring.
 pub fn principal_axis(points: &[DVec2]) -> DVec2 {
-    let mut s = DVec2::ZERO;
-    for i in 0..points.len() {
-        let d = points[(i + 1) % points.len()] - points[i];
-        let len = d.length();
-        if len > 1e-9 {
-            let t = d.y.atan2(d.x);
-            s += DVec2::new((2.0 * t).cos(), (2.0 * t).sin()) * len;
-        }
-    }
-    DVec2::from_angle(0.5 * s.y.atan2(s.x))
+    walls_axis((0..points.len()).map(|i| points[(i + 1) % points.len()] - points[i]))
 }
 
 /// The smallest box round `points` with a side along one of their edges: its middle, its long
@@ -99,23 +99,102 @@ pub fn oriented_box(points: &[DVec2]) -> (DVec2, DVec2, [f64; 2]) {
     best.map_or((DVec2::ZERO, DVec2::X, [0.0, 0.0]), |(_, c, a, h)| (c, a, h))
 }
 
-/// A terminal: its outline and courtyards' walls of curtain-wall glazing `h` high (storeys
-/// `storey` apart), its flat roof [`PARAPET_M`] under their top, and the plant on it.
-pub(crate) fn terminal(mesh: &mut Mesh, ring: &Ring, h: f64, storey: f64, seed: u64) {
+/// A terminal or a part of one: its outline and courtyards' walls of curtain-wall glazing from
+/// `z0` to `h` (storeys `storey` apart), its flat roof [`PARAPET_M`] under their top with the
+/// rooflights and plant on it, or its pitched one (`roof`: its shape and height, part of `h`).
+pub(crate) fn terminal(mesh: &mut Mesh, ring: &Ring, [z0, h]: [f64; 2], storey: f64, roof: Option<(&str, f64)>, seed: u64) {
+    if z0 > 0.0 {
+        mesh.polygon(&ring.points, &ring.holes, z0, false, [0.0; 2], Material::new(CLADDING, 0));
+    }
+    let xy = |r: &[DVec2]| r.iter().map(|p| p.to_array()).collect::<Vec<_>>();
+    if let Some((shape, rise)) = roof {
+        let holes: Vec<Vec<[f64; 2]>> = ring.holes.iter().map(|h| xy(h)).collect();
+        let parts = roof_parts(&RoofInput { ring: &xy(&ring.points), holes: &holes, base: h - rise, height: rise, shape, orientation: None, direction: None });
+        if !parts.walls.is_empty() {
+            let glass = Material::new(GLASS, byte(seed, 1));
+            let mut u = 0.0;
+            for r in std::iter::once(&ring.points).chain(&ring.holes) {
+                u = mesh.ring_walls(r, z0, h - rise, u, [h - rise, storey], glass);
+            }
+            for i in 0..parts.walls.len() {
+                let v3 = |a: &[f64]| glam::DVec3::new(a[3 * i], a[3 * i + 1], a[3 * i + 2]);
+                let kind = if parts.walls[i] { CLADDING } else { super::HANGAR_ROOF };
+                let k = mesh.vertex(v3(&parts.positions), v3(&parts.normals), [parts.uvs[2 * i], parts.uvs[2 * i + 1]], [0.0; 2], Material::new(kind, byte(seed, 2)));
+                mesh.indices.push(k);
+            }
+            return;
+        }
+    }
     let glass = Material::new(GLASS, byte(seed, 1));
     let extent = [h, storey];
-    let mut u = mesh.ring_walls(&ring.points, 0.0, h, 0.0, extent, glass);
+    let mut u = mesh.ring_walls(&ring.points, z0, h, 0.0, extent, glass);
     for hole in &ring.holes {
-        u = mesh.ring_walls(hole, 0.0, h, u, extent, glass);
+        u = mesh.ring_walls(hole, z0, h, u, extent, glass);
     }
     let roof_z = h - PARAPET_M;
     mesh.polygon_on(&ring.points, &ring.holes, roof_z, true, [h, storey], Material::new(ROOF, byte(seed, 2)), (DVec2::ZERO, principal_axis(&ring.points)));
-    plant(mesh, ring, roof_z, seed);
+    let lights = rooflights(mesh, ring, roof_z, seed);
+    plant(mesh, ring, roof_z, seed, &lights);
+}
+
+/// The long glazed rooflights over a terminal's hall on its flat roof at `z`: rows along the
+/// building's axis [`ROOFLIGHT_ROW_M`] apart, each a low pitched house of glass wherever the roof
+/// is wide enough for it; their middle lines.
+fn rooflights(mesh: &mut Mesh, ring: &Ring, z: f64, seed: u64) -> Vec<[DVec2; 2]> {
+    let mut made = Vec::new();
+    if area(ring) < MIN_ROOFLIT_M2 {
+        return made;
+    }
+    let [w, up, ridge] = ROOFLIGHT_M;
+    let axis = principal_axis(&ring.points);
+    let side = axis.perp();
+    let range = |d: DVec2| ring.points.iter().map(|p| p.dot(d)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    let ((x0, x1), (y0, y1)) = (range(axis), range(side));
+    let rows = ((y1 - y0) / ROOFLIGHT_ROW_M).floor().max(1.0);
+    let clear = |q: DVec2| ring.contains(q) && edge_distance(ring, q) > 0.5 * w + PLANT_EDGE_M;
+    let glass = Material::new(super::SKYLIGHT, byte(seed, 3));
+    for j in 0..rows as usize {
+        let y = y0 + (y1 - y0) * (j as f64 + 0.5) / rows;
+        let at = |x: f64| axis * x + side * y;
+        let mut from = None;
+        let mut x = x0;
+        while x <= x1 + ROOFLIGHT_STEP_M {
+            let ok = x <= x1 && clear(at(x));
+            match (ok, from) {
+                (true, None) => from = Some(x),
+                // (broken every so often, as a roof's joints break it)
+                (_, Some(a)) if !ok || x - a >= ROOFLIGHT_LONG_M => {
+                    let b = x - 2.0 * ROOFLIGHT_STEP_M;
+                    if b - a >= ROOFLIGHT_SHORT_M {
+                        let (p, q, s) = (at(a), at(b), side * (0.5 * w));
+                        let foot = [p - s, q - s, q + s, p + s];
+                        mesh.ring_walls(&foot, z, z + up, 0.0, [up, 0.0], Material::new(CLADDING, 0));
+                        let (e, r) = (z + up, z + up + ridge);
+                        let slope = (0.5 * w).hypot(ridge);
+                        for (c, d, out) in [(p - s, q - s, -side), (q + s, p + s, side)] {
+                            let (rc, rd) = (c + if out == side { -s } else { s }, d + if out == side { -s } else { s });
+                            let n = (out * ridge).extend(0.5 * w).normalize();
+                            mesh.quad([c.extend(e), d.extend(e), rd.extend(r), rc.extend(r)], n, [[0.0, 0.0], [b - a, 0.0], [b - a, slope], [0.0, slope]], [slope, 0.0], glass);
+                        }
+                        for (c, d, top, out) in [(p + s, p - s, p, -axis), (q - s, q + s, q, axis)] {
+                            let i = [(c.extend(e), 0.0, 0.0), (d.extend(e), w, 0.0), (top.extend(r), 0.5 * w, ridge)].map(|(v, u, h)| mesh.vertex(v, out.extend(0.0), [u, h], [ridge, 0.0], glass));
+                            mesh.indices.extend(i);
+                        }
+                        made.push([p, q]);
+                    }
+                    from = None;
+                }
+                _ => {}
+            }
+            x += ROOFLIGHT_STEP_M;
+        }
+    }
+    made
 }
 
 /// The plant on a flat roof at `z` over `ring`: air handlers and plant rooms on a grid along the
 /// building's axis, clear of the roof's edge.
-pub(crate) fn plant(mesh: &mut Mesh, ring: &Ring, z: f64, seed: u64) {
+pub(crate) fn plant(mesh: &mut Mesh, ring: &Ring, z: f64, seed: u64, rooflights: &[[DVec2; 2]]) {
     if area(ring) < MIN_PLANT_ROOF_M2 {
         return;
     }
@@ -142,7 +221,7 @@ pub(crate) fn plant(mesh: &mut Mesh, ring: &Ring, z: f64, seed: u64) {
             let q = lo + DVec2::new((i as f64 + 0.2 + 0.6 * h4) * PLANT_CELL_M, (j as f64 + 0.2 + 0.6 * h5) * PLANT_CELL_M);
             let c = axis * q.x + side * q.y;
             let reach = 0.5 * l.hypot(w) + PLANT_EDGE_M;
-            if !ring.contains(c) || edge_distance(ring, c) < reach {
+            if !ring.contains(c) || edge_distance(ring, c) < reach || rooflights.iter().any(|&[a, b]| segment_distance(c, a, b) < reach + 0.5 * ROOFLIGHT_M[0]) {
                 continue;
             }
             mesh.cuboid(c, axis, [0.5 * l, 0.5 * w], z, z + ht, false, Material::new(super::PLANT, byte(cell, 17)));

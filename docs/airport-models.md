@@ -1,12 +1,11 @@
 # Better airport models: what was found (2026-12-24)
 
-Desk research, nothing built. Sizes, counts and terms are as read that day; "unverified" means the
+Desk research; steps 1 and 2 of the plan are built (see there). Sizes, counts and terms are as read that day; "unverified" means the
 source could not be opened. Check a licence again before shipping anything under it.
 
 **Pick:** keep generating airports, but from better shapes. Do not stream photoreal tiles.
 
-**The gap:** each terminal is one outline raised to one height with a flat roof. The Overpass query
-(`crates/backend/src/airport_osm.rs`) does not ask for `building:part`, and roof tags are not read.
+**The gap then:** each terminal was one outline raised to one height with a flat roof, untextured.
 [Inbound](https://inboundair.com/?airport=KSFO) credits Overture and OSM for its geometry and USGS
 or NOAA lidar for roofs, not a model pack.
 
@@ -44,9 +43,10 @@ or NOAA lidar for roofs, not a model pack.
 
 ## Plan
 
-1. `building:part`, `min_height`, `roof:shape` and `roof:height` from OSM, stacked in place of the
-   single block, which stays as the fallback. SFO first; nothing changes at JFK.
-2. Roof, façade and apron textures; roof light at night; a level of detail for the distance.
+1. **Done.** `building:part`, `min_height`, `roof:shape` and `roof:height` from OSM, stacked in place
+   of the single block, which stays as the fallback (JFK has no parts). Big flat roofs get rooflights.
+2. **Done** but for a level of detail for the distance: scanned materials (`scripts/pbr-textures.py`)
+   on roofs, concrete, sheet metal, doors and aprons.
 3. A few low-poly vehicles at the gates.
 4. An `xtask` that bakes lidar or LoD2 into small roof files, downloaded per airport. SFO, Schiphol.
 5. Hand-made landmarks, only if that falls short.

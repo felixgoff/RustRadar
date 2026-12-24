@@ -815,7 +815,7 @@ mod tests {
     }
 
     fn feature(kind: Kind, pts: &[(f64, f64)], area: bool) -> AirportFeature {
-        AirportFeature { kind, r#ref: None, height_m: None, levels: None, points: pts.iter().map(|&(x, y)| at(x, y)).collect(), area, holes: Vec::new() }
+        AirportFeature { kind, r#ref: None, height_m: None, levels: None, min_height_m: None, roof: None, roof_height_m: None, points: pts.iter().map(|&(x, y)| at(x, y)).collect(), area, holes: Vec::new() }
     }
 
     fn rect(kind: Kind, x0: f64, y0: f64, x1: f64, y1: f64) -> AirportFeature {

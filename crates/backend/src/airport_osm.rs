@@ -43,8 +43,14 @@ pub const CACHE_DIR: &str = "airport_osm";
 pub struct Cached {
     /// Unix seconds.
     pub fetched_at: i64,
+    /// What the query asked for then ([`ASKED`]): a copy from before is fetched again.
+    #[serde(default)]
+    pub asked: u32,
     pub features: Vec<Feature>,
 }
+
+/// Counted up when [`query`] asks for more (1: building parts and roofs).
+const ASKED: u32 = 1;
 
 #[derive(Default)]
 struct Cache {
@@ -83,6 +89,7 @@ pub fn query(lat: f64, lon: f64) -> String {
          nwr[\"man_made\"~\"^(mast|tower)$\"][\"tower:type\"~\"^(lighting|aircraft_control)$\"]{around};\
          nwr[\"amenity\"=\"parking\"][\"parking\"=\"multi-storey\"]{around};\
          way[\"building\"=\"parking\"]{around};\
+         nwr[\"building:part\"]{around};\
          );out geom qt;"
     )
 }
@@ -121,6 +128,7 @@ async fn load(lat: f64, lon: f64, cache_file: &Path) -> Result<Vec<Feature>, Str
     let cached = std::fs::read(cache_file).ok().and_then(|bytes| serde_json::from_slice::<Cached>(&bytes).ok());
     if let Some(data) = &cached
         && now_s() - data.fetched_at < MAX_AGE_S
+        && data.asked == ASKED
     {
         return Ok(data.features.clone());
     }
@@ -129,7 +137,7 @@ async fn load(lat: f64, lon: f64, cache_file: &Path) -> Result<Vec<Feature>, Str
             if let Some(dir) = cache_file.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let data = Cached { fetched_at: now_s(), features };
+            let data = Cached { fetched_at: now_s(), asked: ASKED, features };
             if let Ok(bytes) = serde_json::to_vec(&data) {
                 let _ = std::fs::write(cache_file, bytes);
             }
@@ -190,7 +198,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join(CACHE_DIR)).unwrap();
         let mast = r#"{"elements": [{"type": "node", "id": 1, "lat": 37.6, "lon": -122.4, "tags": {"man_made": "mast", "tower:type": "lighting"}}]}"#;
-        let cached = Cached { fetched_at: now_s(), features: parse(mast).unwrap() };
+        let cached = Cached { fetched_at: now_s(), asked: ASKED, features: parse(mast).unwrap() };
         std::fs::write(dir.join(CACHE_DIR).join("ZQAO.json"), serde_json::to_vec(&cached).unwrap()).unwrap();
         let features = airport("zqao", 37.6, -122.4, &dir).await.unwrap();
         assert_eq!(features.len(), 1);

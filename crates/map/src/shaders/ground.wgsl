@@ -491,15 +491,20 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
             rgb = mix(rgb, c3, crops);
             c = vec4<f32>(rgb, c.a);
         }
-        let nm = textureSampleGrad(ground_normal, repeat_sampler, at, i32(layer), at_dx, at_dy).xyz * 2.0 - 1.0;
-        n = select(normalize(vec3<f32>(nm.xy, max(nm.z, 0.3))), normalize(g.wall), dot(g.wall, g.wall) > 0.0);
+        // (two axes, and in blue how rough against the surface's own: 0.5 as rough)
+        let nr = textureSampleGrad(ground_normal, repeat_sampler, at, i32(layer), at_dx, at_dy).xyz;
+        let nm = nr.xy * 2.0 - 1.0;
+        n = select(normalize(vec3<f32>(nm, sqrt(max(1.0 - dot(nm, nm), 0.09)))), normalize(g.wall), dot(g.wall, g.wall) > 0.0);
+        rough = clamp(rough * nr.z * 2.0, 0.05, 1.0);
         // a little unevenness over tens of metres, so the repeats don't show (gone where it would
         // only speckle)
         let grain = 1.0 - smoothstep(0.25, 1.0, 32.0 * cells_t);
         albedo = c.rgb * tint * (1.0 + 0.28 * grain * (rl_noise(g.t, 32.0) - 0.5));
-        // a road or path: its plain colour, flat (the 3D track's steel and concrete: facing their
-        // own way)
-        if (more.y >= 0.0) {
+        // a road or path: its plain colour in its texture's shades (the 3D track's steel and
+        // concrete: plain, facing their own way)
+        if (more.y >= 0.0 && row.y > 0.0) {
+            albedo = more.yzw * tint * c.rgb / max(mean_colour(layer), vec3<f32>(1e-3));
+        } else if (more.y >= 0.0) {
             albedo = more.yzw * tint;
             n = select(UP, normalize(g.wall), dot(g.wall, g.wall) > 0.0);
         }

@@ -197,5 +197,5 @@ links are listed in `THIRD-PARTY-NOTICES.md`; regenerate the crate list with
 `python3 scripts/rust-licenses.py`.
 
 Asset pipelines (rerun only to change the assets): `node scripts/aircraft/build.mjs` (aircraft
-meshes), `node scripts/trains/build.mjs` (train cars), `scripts/realistic-textures.py`,
+meshes), `node scripts/trains/build.mjs` (train cars), `scripts/realistic-textures.py`, `scripts/pbr-textures.py`,
 `scripts/earth-texture.py`, `scripts/night-texture.py`, `scripts/build-rail-overview.py`.

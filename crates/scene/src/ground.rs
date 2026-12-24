@@ -125,12 +125,12 @@ const SURFACES: [(usize, Surface); 31] = [
     (19, Surface { flat: Some([0.11, 0.105, 0.1]), ..ground("gravel", 0.0, 0.3, 0.0) }),
     (20, Surface { flat: Some([0.15, 0.145, 0.135]), ..ground("pavement", 0.0, 0.85, 1.0) }),
     // lines: laid along them
-    // (roads and paths in plain colours, the railways' tracks and the piers' boards in their textures)
-    (32, paved("road", 0.0, 0.8, 0.5, Some(ROAD))),
-    (33, paved("road-unmarked", 0.0, 0.8, 0.5, Some(ROAD))),
-    (34, Surface { flat: Some([0.26, 0.2, 0.13]), ..ground("dirt", 0.0, 0.95, 1.0) }),
+    // (roads and paths in plain colours with their texture's shades, the railways' tracks and the piers' boards in their textures)
+    (32, paved("asphalt", 20.0, 0.8, 0.5, Some(ROAD))),
+    (33, paved("asphalt", 20.0, 0.8, 0.5, Some(ROAD))),
+    (34, Surface { flat: Some([0.26, 0.2, 0.13]), ..ground("gravel", 8.0, 0.95, 1.0) }),
     (35, ground("railway", 0.0, 0.8, 0.5)),
-    (39, paved("tram", 0.0, 0.8, 0.5, Some(ROAD))),
+    (39, paved("asphalt", 20.0, 0.8, 0.5, Some(ROAD))),
     (40, ground("wood", 0.0, 0.8, 1.0)),
     // lines with a texture of the world's
     (36, paved("pavement", 10.0, 0.8, 0.5, Some([0.3, 0.3, 0.29]))),
@@ -773,10 +773,10 @@ mod tests {
         // ids (21 to 31) take id 0's row
         let mut layers = vec![22.0, 1.0, 2.0, 3.0, 0.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, -1.0, 14.0, 16.0, 7.0, 18.0, 20.0, 3.0, 14.0, 14.0, 10.0];
         layers.extend([22.0; 11]);
-        layers.extend([12.0, 13.0, 17.0, 15.0, 10.0, 11.0, 14.0, 21.0, 20.0, 19.0]);
+        layers.extend([11.0, 11.0, 14.0, 15.0, 10.0, 11.0, 14.0, 11.0, 20.0, 19.0]);
         assert_eq!(surface_table(Surface::layer).to_vec(), layers);
         let metres = surface_table(|s| s.metres);
-        assert_eq!((metres[0], metres[11], metres[18], metres[21], metres[32], metres[36], metres[41]), (76.0, 0.0, 2.5, 76.0, 0.0, 10.0, 8.0));
+        assert_eq!((metres[0], metres[11], metres[18], metres[21], metres[32], metres[36], metres[41]), (76.0, 0.0, 2.5, 76.0, 20.0, 10.0, 8.0));
         let paved = surface_table(|s| f64::from(u8::from(s.paved)));
         // pavement, asphalt, cobbles, the roads, footways, shoulders, tram rails, cycleways
         let paved_ids: Vec<usize> = (0..SURFACE_COUNT).filter(|&i| paved[i] == 1.0).collect();

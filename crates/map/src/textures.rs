@@ -432,6 +432,8 @@ pub enum StandIn {
     Color,
     /// Flat: (128, 128, 255). Also the water's and the tree volume's.
     Normal,
+    /// Flat, as rough as its surface: the ground's (its blue is roughness, 128 its own).
+    GroundNormal,
     /// Rough, not metal, tinted all over.
     Mask,
     /// No windows lit.
@@ -449,6 +451,7 @@ impl StandIn {
         match self {
             StandIn::Color => [255, 255, 255, 255],
             StandIn::Normal => [128, 128, 255, 255],
+            StandIn::GroundNormal => [128, 128, 128, 255],
             StandIn::Mask => [235, 0, 255, 255],
             StandIn::Glow => [0, 0, 0, 255],
             StandIn::TreeMask => [0, 0, 0, 0],
@@ -575,9 +578,10 @@ pub const REALISTIC_FILES: [TextureFile; 13] = [
 ];
 
 /// The buildings' layers, in the order the shaders index them (`BUILDING_TEXTURES`, doc 04 §5.2):
-/// wall layer `facade·2 + (has_bays ? 1 : 0)` for façades 0-3, 8 for glass; roof layer `9 + roof`.
+/// wall layer `facade·2 + (has_bays ? 1 : 0)` for façades 0-3, 8 for glass; roof layer `9 + roof`;
+/// the last two the airport models' alone (`airport_model.wgsl`).
 /// The ground's are [`rustradar_scene::ground::GROUND_TEXTURES`].
-pub const BUILDING_TEXTURES: [&str; 16] = [
+pub const BUILDING_TEXTURES: [&str; 18] = [
     "plaster-wall",
     "plaster-window",
     "brick-wall",
@@ -594,6 +598,8 @@ pub const BUILDING_TEXTURES: [&str; 16] = [
     "roof-eternit",
     "roof-generic1",
     "roof-generic3",
+    "roof-gravel",
+    "door-shutter",
 ];
 
 /// The trees' layers, in the order the shaders index them: Streets GL's (`TREE_TEXTURES`).
@@ -691,6 +697,7 @@ pub struct BuildingTextures {
 #[derive(Debug)]
 pub struct GroundTextures {
     pub color: Texture,
+    /// RG the normal's two axes, B how much rougher than its surface (0.5: as rough).
     pub normal: Texture,
 }
 
@@ -735,7 +742,7 @@ impl RealisticTextures {
                 mask: array(StandIn::Mask),
                 glow: array(StandIn::Glow),
             },
-            ground: GroundTextures { color: array(StandIn::Color), normal: array(StandIn::Normal) },
+            ground: GroundTextures { color: array(StandIn::Color), normal: array(StandIn::GroundNormal) },
             // (no tree shows until they load: a mask of none)
             trees: TreeTextures {
                 color: array(StandIn::Color),
@@ -889,10 +896,10 @@ mod tests {
     fn the_files_are_as_doc_04_lists_them() {
         let expect = [
             // path, width, height, layers, levels, etc1s
-            ("realistic/building.color.ktx2", 512, 512, 16, 10, false),
-            ("realistic/building.normal.ktx2", 512, 512, 16, 10, false),
-            ("realistic/building.mask.ktx2", 512, 512, 16, 10, false),
-            ("realistic/building.glow.ktx2", 128, 128, 16, 8, false),
+            ("realistic/building.color.ktx2", 512, 512, 18, 10, false),
+            ("realistic/building.normal.ktx2", 512, 512, 18, 10, false),
+            ("realistic/building.mask.ktx2", 512, 512, 18, 10, false),
+            ("realistic/building.glow.ktx2", 128, 128, 18, 8, false),
             ("realistic/ground.color.ktx2", 512, 512, 23, 10, false),
             ("realistic/ground.normal.ktx2", 512, 512, 23, 10, false),
             ("realistic/tree.color.ktx2", 512, 512, 5, 10, false),

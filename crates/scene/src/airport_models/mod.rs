@@ -104,6 +104,8 @@ pub const DECK: u8 = 13;
 pub const DECK_TOP: u8 = 14;
 /// A parked car's body (its colour the tint).
 pub const CAR: u8 = 15;
+/// A rooflight's glass.
+pub const SKYLIGHT: u8 = 16;
 
 /// [`ModelVertex::material`]'s third byte: a face floodlit at night (a tower's shaft).
 pub const FLOODLIT: u8 = 1;
@@ -231,6 +233,7 @@ pub struct AirportModels {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub terminals: usize,
+    pub parts: usize,
     pub hangars: usize,
     pub decks: usize,
     pub towers: usize,
@@ -261,6 +264,10 @@ pub const PARAPET_M: f64 = 1.1;
 pub const PIER_HEIGHT_M: f64 = 15.0;
 pub const HALL_HEIGHT_M: f64 = 19.0;
 pub const PIER_WIDTH_M: f64 = 45.0;
+/// A building whose mapped parts stand on this share of it is made of them alone.
+pub const PARTS_COVER: f64 = 0.8;
+/// A pitched roof's height when only its shape is mapped.
+pub const ROOF_RISE_M: f64 = 4.0;
 /// A hangar's height when not mapped, at least and at most (`0.18·√area`).
 pub const HANGAR_HEIGHT_M: [f64; 2] = [10.0, 30.0];
 /// A barrel roof's rise over its span.
@@ -374,14 +381,48 @@ pub fn build(features: &[AirportFeature]) -> AirportModels {
     let rings_of = |ring: &Ring| -> Vec<Vec<DVec2>> { std::iter::once(ring.points.clone()).chain(ring.holes.iter().cloned()).collect() };
 
     let terminals: Vec<Ring> = areas(Kind::Terminal).map(|(_, r)| r).collect();
-    for (f, ring) in areas(Kind::Terminal) {
+    // the mapped parts, each with the terminal it is in (not the control tower's: a model of its own)
+    let tower_at: Vec<DVec2> = features.iter().filter(|f| f.kind == Kind::Tower).filter_map(|f| f.points.first().map(|&p| local.to(p))).collect();
+    let parts: Vec<(usize, &AirportFeature, Ring)> = areas(Kind::BuildingPart)
+        .filter(|(f, _)| f.height_m.or(f.levels).is_some())
+        .filter_map(|(f, ring)| {
+            let middle = ring.points.iter().copied().sum::<DVec2>() / ring.points.len() as f64;
+            let inside = |t: &Ring| 2 * ring.points.iter().filter(|&&p| t.near(p, 0.5)).count() > ring.points.len();
+            let of = terminals.iter().position(inside)?;
+            (!tower_at.iter().any(|t| t.distance(middle) < TOWER_SAME_M)).then_some((of, f, ring))
+        })
+        .collect();
+    let mut one = |f: &AirportFeature, ring: &Ring, z0: f64, h: f64, storey: f64| {
+        let roof = f.roof.as_deref().filter(|s| *s != "flat").map(|s| (s, f.roof_height_m.unwrap_or(ROOF_RISE_M).min(0.6 * (h - z0))));
+        buildings::terminal(&mut mesh, ring, [z0, h], storey, roof, seed_of(f));
+        let rings = rings_of(ring);
+        cast(rings.iter().map(Vec::as_slice).collect(), h, z0 <= 0.0);
+        replaced.push((ring.clone(), CUT));
+    };
+    for (i, (f, ring)) in areas(Kind::Terminal).enumerate() {
         let a = area(&ring);
         let (h, storey) = terminal_height(f.height_m, f.levels, a, perimeter(&ring.points));
-        buildings::terminal(&mut mesh, &ring, h, storey, seed_of(f));
         counts.terminals += 1;
-        let rings = rings_of(&ring);
-        cast(rings.iter().map(Vec::as_slice).collect(), h, true);
-        replaced.push((ring, CUT));
+        let mine: Vec<(&AirportFeature, &Ring, f64, f64, f64)> = parts
+            .iter()
+            .filter(|(of, ..)| *of == i)
+            .map(|(_, f, r)| {
+                let (h, storey) = terminal_height(f.height_m, f.levels, area(r), perimeter(&r.points));
+                (*f, r, f.min_height_m.filter(|z| *z < h - 2.0).unwrap_or(0.0), h, storey)
+            })
+            .collect();
+        // where the parts leave some of the building out, the outline stands under them, no higher
+        // than the lowest of them; its courtyards kept
+        let covered: f64 = mine.iter().filter(|(_, _, z0, ..)| *z0 <= 0.0).map(|(_, r, ..)| area(r)).sum();
+        if covered < PARTS_COVER * a {
+            let lowest = mine.iter().filter(|(_, _, z0, ..)| *z0 <= 0.0).map(|(.., h, _)| *h).fold(h, f64::min);
+            let above = mine.iter().map(|(_, _, z0, ..)| *z0).filter(|z| *z > 0.0).fold(h, f64::min);
+            one(f, &ring, f.min_height_m.filter(|z| *z < h - 2.0).unwrap_or(0.0), lowest.min(above.max(TERMINAL_STOREY_M)), storey);
+        }
+        for (f, r, z0, h, storey) in mine {
+            one(f, r, z0, h, storey);
+            counts.parts += 1;
+        }
     }
     for (f, ring) in areas(Kind::Hangar) {
         let h = hangar_height(f.height_m, area(&ring));

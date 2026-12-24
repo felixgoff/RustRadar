@@ -44,6 +44,9 @@ fn kind_of(tags: &Value) -> Option<Kind> {
         "parking" => return Some(Kind::ParkingDeck),
         _ => {}
     }
+    if !matches!(tag("building:part"), "" | "no") {
+        return Some(Kind::BuildingPart);
+    }
     (tag("amenity") == "parking" && tag("parking") == "multi-storey").then_some(Kind::ParkingDeck)
 }
 
@@ -130,7 +133,23 @@ pub fn parse(body: &str) -> Result<Vec<Feature>, String> {
         let r#ref = tag("ref").map(str::to_owned);
         let height_m = tag("height").and_then(metres);
         let levels = tag("building:levels").or_else(|| tag("levels")).and_then(|v| v.parse::<f64>().ok()).filter(|l| l.is_finite() && *l > 0.0 && *l < 200.0);
-        let feature = |points: Vec<[f64; 2]>, area: bool| Feature { kind, r#ref: r#ref.clone(), height_m, levels, points, area, holes: Vec::new() };
+        // (a level counted at its building's own storey height where both are mapped, else 4 m)
+        let storey = height_m.zip(levels).map_or(4.0, |(h, l)| h / l);
+        let min_height_m = tag("min_height").and_then(metres).or_else(|| tag("building:min_level").and_then(|v| v.parse::<f64>().ok()).filter(|l| (1.0..200.0).contains(l)).map(|l| l * storey));
+        let roof = tag("roof:shape").map(str::to_owned);
+        let roof_height_m = tag("roof:height").and_then(metres);
+        let feature = |points: Vec<[f64; 2]>, area: bool| Feature {
+            kind,
+            r#ref: r#ref.clone(),
+            height_m,
+            levels,
+            min_height_m,
+            roof: roof.clone(),
+            roof_height_m,
+            points,
+            area,
+            holes: Vec::new(),
+        };
         match el["type"].as_str() {
             Some("node") => {
                 let (Some(lat), Some(lon)) = (el["lat"].as_f64(), el["lon"].as_f64()) else { continue };
@@ -200,7 +219,9 @@ mod tests {
         {"type": "node", "id": 9, "lat": 37.62, "lon": -122.38, "tags": {"aeroway": "tower", "man_made": "tower", "tower:type": "aircraft_control", "height": "221'"}},
         {"type": "node", "id": 10, "lat": 37.62, "lon": -122.38, "tags": {"man_made": "mast", "tower:type": "communication"}},
         {"type": "node", "id": 11, "lat": 37.62, "lon": -122.38, "tags": {"aeroway": "holding_position"}},
-        {"type": "way", "id": 12, "geometry": [], "tags": {"aeroway": "hangar"}}
+        {"type": "way", "id": 12, "geometry": [], "tags": {"aeroway": "hangar"}},
+        {"type": "way", "id": 13, "geometry": [{"lat": 37.6, "lon": -122.4}, {"lat": 37.6, "lon": -122.39}, {"lat": 37.61, "lon": -122.39}, {"lat": 37.6, "lon": -122.4}],
+         "tags": {"building:part": "yes", "height": "24", "building:levels": "6", "building:min_level": "2", "roof:shape": "gabled", "roof:height": "5"}}
       ]
     }"#;
 
@@ -210,7 +231,7 @@ mod tests {
         let kinds: Vec<Kind> = f.iter().map(|f| f.kind).collect();
         assert_eq!(
             kinds,
-            [Kind::LightMast, Kind::Gate, Kind::Stand, Kind::Terminal, Kind::JetBridge, Kind::Apron, Kind::Terminal, Kind::ParkingDeck, Kind::Tower],
+            [Kind::LightMast, Kind::Gate, Kind::Stand, Kind::Terminal, Kind::JetBridge, Kind::Apron, Kind::Terminal, Kind::ParkingDeck, Kind::Tower, Kind::BuildingPart],
             "communication masts, holding positions and empty ways are left out"
         );
         assert_eq!(f[0].points, [[-122.3901, 37.6151235]]);
@@ -227,6 +248,7 @@ mod tests {
         assert_eq!(f[6].height_m, Some(40.0));
         assert_eq!(f[7].levels, Some(6.0));
         assert!((f[8].height_m.unwrap() - 67.36).abs() < 0.01);
+        assert_eq!((f[9].min_height_m, f[9].roof.as_deref(), f[9].roof_height_m), (Some(8.0), Some("gabled"), Some(5.0)));
     }
 
     #[test]

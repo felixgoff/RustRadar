@@ -34,15 +34,9 @@
 //!   are 0.11 % larger about the tile's corner than the walls they stand on (up to 0.35 m at the
 //!   far corner of a zoom-16 tile), and the port puts each corner where deck does
 //!   ([`deck_meter_offset`]).
-//! - **Shaded as today's are**, which is not as `tileRoofs` means them: deck 9.4's SimpleMeshLayer
-//!   keeps only a mesh's `positions`, `colors`, `normals` and `texCoords`
-//!   (`normalizeGeometryAttributes`), so the `rr_info` attribute never reaches the shader, which
-//!   reads WebGL's value for an attribute with no buffer, `(0, 0, 0, 1)`: every face and gable is a
-//!   wall of code 0 without bays, plain plaster (texture layer 0) in its corners' colour (a face's
-//!   mapped roof colour, else the building's wall colour), its texture repeating once a unit of
-//!   `texCoords` (a face's metres, a gable's bays and storeys), no snow, no lit windows ([`AS_DRAWN`];
-//!   `TileRoofs::info` keeps what `tileRoofs` computes). Checked against today's picture of V5: a
-//!   hipped roof in its mapped dark grey shows light grey, a terracotta one pink, within a few levels.
+//! - **Shaded** in their roofing (tiles, metal, eternit, felt) along each face's own slope, in their
+//!   mapped colour or their material's, the gables as their building's wall. (The web app before
+//!   lost each corner's material on the way to its shader and drew them all as plain plaster.)
 //! - **Drawn** after the tile's buildings with the building shader's roof entry points
 //!   (`vs_roof`, `fs_roof`: `RoofExtension`'s `roofInject`, the tangent across the slope, no shade
 //!   at the foot) and `NO_CULL`, not clipped to the tile (the roofs' SimpleMeshLayer has no
@@ -519,12 +513,6 @@ fn js_number(v: Option<&Value>) -> f64 {
     }
 }
 
-/// How the building shader reads every corner of today's roof meshes: deck 9.4's SimpleMeshLayer
-/// keeps only a mesh's positions, colours, normals and texture coordinates
-/// (`normalizeGeometryAttributes`), so `rr_info` never reaches the shader, which reads WebGL's
-/// default for an attribute with no buffer, `(0, 0, 0, 1)`: code 0 (plaster, tar), no bays, a wall.
-pub const AS_DRAWN: [u8; 4] = [tess::PLASTER, tess::TAR, 0, STYLE_WALL];
-
 /// A tile's pitched roofs as `tileRoofs` hands them to deck: each corner of each triangle (three a
 /// triangle) with the mesh's attributes.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -554,6 +542,14 @@ impl TileRoofs {
         self.info.is_empty()
     }
 
+    /// Corner `k`'s façade, roof, kind and wall bit ([`RealisticVertex::style`]). A flat
+    /// roof's concrete or picture (parapets, plant) is no pitched roof's: tiles.
+    pub fn style(&self, k: usize) -> [u8; 4] {
+        let [code, _, kind, wall] = self.info[k];
+        let roof = code / tess::FACADES;
+        [code % tess::FACADES, if roof == tess::CONCRETE || roof >= tess::FLAT1 { tess::TILES } else { roof }, kind, if wall == 1 { STYLE_WALL } else { 0 }]
+    }
+
     /// As the building shader's vertices in `tile`'s frame: each corner where deck draws it
     /// ([`deck_meter_offset`]), its colour with its building's alpha, its code as façade and roof.
     pub fn vertices(&self, tile: TileIndex) -> Vec<RealisticVertex> {
@@ -567,7 +563,7 @@ impl TileRoofs {
                     normal: self.normals[k].map(|n| n as f32),
                     uv: self.tex_coords[k].map(|t| t as f32),
                     tint: [r, g, b, 255],
-                    style: AS_DRAWN,
+                    style: self.style(k),
                 }
             })
             .collect()
@@ -1230,8 +1226,8 @@ mod tests {
             // edge, each in its colour and as today's shader reads it
             let decoded = decode(tile, &bytes, &Cancel::new(), None).expect("decoded").expect("buildings");
             assert_eq!(decoded.roofs, roofs.vertices(tile));
-            for (v, colour) in decoded.roofs.iter().zip(&roofs.colors) {
-                assert_eq!((v.style, &v.tint[..3]), (AS_DRAWN, &colour[..]));
+            for (k, (v, colour)) in decoded.roofs.iter().zip(&roofs.colors).enumerate() {
+                assert_eq!((v.style, &v.tint[..3]), (roofs.style(k), &colour[..]));
                 assert!((-0.3..1.3).contains(&v.position[0]) && (-0.3..1.3).contains(&v.position[1]), "{:?}", v.position);
             }
             let layer = mvt::layers_named(&bytes, &[SGL_SOURCE_LAYER]).into_iter().next().expect("the buildings");
@@ -1395,8 +1391,8 @@ mod tests {
     }
 
     /// The roof shot: Gamla stan from the fixtures on a summer morning. Each large roof face
-    /// turned to the camera is drawn where it stands, in its corners' colour as today's (a warm one
-    /// warm, a grey one grey: its mapped roof colour, else its walls'); the faces turned most to the
+    /// turned to the camera is drawn where it stands, one with a mapped roof colour in it (a warm one
+    /// warm, a grey one grey); the faces turned most to the
     /// low sun lighter than those turned least.
     #[test]
     fn old_town_roofs_stand_in_their_colours() {
@@ -1442,7 +1438,11 @@ mod tests {
                 // a small patch at its middle)
                 let p = median_pixel(&image, m);
                 seen += 1;
-                // (today's faces in their corners' colour, as plaster walls: `AS_DRAWN`)
+                // (a face in its own mapped colour: the others are their roofing's)
+                if roofs.info[3 * k][2] != ROOF_OWN_COLOUR {
+                    lit_by.push((n.dot(sun), luma(p)));
+                    continue;
+                }
                 let [r, g, b] = [t[0].tint[0], t[0].tint[1], t[0].tint[2]].map(i32::from);
                 let [pr, pg, pb] = [p[0], p[1], p[2]].map(i32::from);
                 if r > b + 40 && r >= g {

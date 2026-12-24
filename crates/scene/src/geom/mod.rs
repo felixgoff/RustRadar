@@ -72,6 +72,22 @@ pub fn js_hypot2(x: f64, y: f64) -> f64 {
     x.hypot(y)
 }
 
+/// The direction a building's walls mostly run, along its longer way (a unit vector, half-turn
+/// ambiguous), from its walls' `edges`: the mean of their angles a quarter turn alike (their
+/// quadrupled angles, weighted by length: a square's walls agree too), then of that and its
+/// quarter turn the one more of their length runs along.
+pub fn walls_axis(edges: impl Iterator<Item = glam::DVec2>) -> glam::DVec2 {
+    use glam::DVec2;
+    let (mut four, mut two) = (DVec2::ZERO, DVec2::ZERO);
+    for d in edges {
+        let (len, t) = (d.length(), d.y.atan2(d.x));
+        four += DVec2::from_angle(4.0 * t) * len;
+        two += DVec2::from_angle(2.0 * t) * len;
+    }
+    let axis = DVec2::from_angle(0.25 * four.y.atan2(four.x));
+    if two.dot(DVec2::from_angle(2.0 * axis.y.atan2(axis.x))) < -1e-9 { axis.perp() } else { axis }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

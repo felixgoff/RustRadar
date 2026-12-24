@@ -10,7 +10,7 @@ fn at(x: f64, y: f64) -> [f64; 2] {
 }
 
 fn feature(kind: Kind, pts: &[(f64, f64)], area: bool) -> AirportFeature {
-    AirportFeature { kind, r#ref: None, height_m: None, levels: None, points: pts.iter().map(|&(x, y)| at(x, y)).collect(), area, holes: Vec::new() }
+    AirportFeature { kind, r#ref: None, height_m: None, levels: None, min_height_m: None, roof: None, roof_height_m: None, points: pts.iter().map(|&(x, y)| at(x, y)).collect(), area, holes: Vec::new() }
 }
 
 fn rect(kind: Kind, x0: f64, y0: f64, x1: f64, y1: f64) -> AirportFeature {
@@ -436,4 +436,56 @@ fn san_francisco_and_arlanda_are_modelled() {
     // SFO's tower (37.6158, -122.3838) stands in a mask, 67 m high
     assert!(sfo.masks.iter().any(|mask| mask.covers([-122.38376, 37.61584])));
     assert!(sfo.lights.iter().any(|l| l.flash[0] > 0.0 && l.height_m > 67.0));
+}
+
+/// A building of mapped parts stands as they do: each at its own height, one held up off the
+/// ground with a floor under it, and the outline only where they leave some of it out.
+#[test]
+fn a_terminal_s_parts_stand_at_their_own_heights() {
+    let part = |x0: f64, x1: f64, z0: Option<f64>, h: f64| AirportFeature { height_m: Some(h), min_height_m: z0, ..rect(Kind::BuildingPart, x0, 0.0, x1, 60.0) };
+    let hall = AirportFeature { height_m: Some(40.0), ..rect(Kind::Terminal, 0.0, 0.0, 200.0, 60.0) };
+    let top = |m: &AirportModels, x0: f64, x1: f64| {
+        places(m).iter().zip(&m.vertices).filter(|(p, v)| p.x > x0 + 1.0 && p.x < x1 - 1.0 && v.material[0] == ROOF).map(|(_, v)| v.position[2]).fold(0.0f32, f32::max)
+    };
+    let whole = build(&[hall.clone(), part(0.0, 100.0, None, 12.0), part(100.0, 200.0, None, 30.0)]);
+    assert_eq!((whole.counts.terminals, whole.counts.parts), (1, 2));
+    assert!(whole.vertices.iter().all(|v| v.position[2] < 34.0), "no block as high as the outline's 40 m");
+    // one part over the ground, the rest unmapped: the outline under it, up to its foot
+    let bridge = build(&[hall.clone(), part(50.0, 150.0, Some(15.0), 40.0)]);
+    let floor = bridge.vertices.iter().filter(|v| v.normal[2] < -0.9 && (v.position[2] - 15.0).abs() < 1e-3).count();
+    assert!(floor >= 4, "a floor under the raised part");
+    assert!(top(&bridge, 0.0, 50.0) <= 15.0, "{}", top(&bridge, 0.0, 50.0));
+    // a part outside every terminal is none of theirs
+    assert_eq!(build(&[hall, part(400.0, 500.0, None, 12.0)]).counts.parts, 0);
+}
+
+/// Rooflights stand on a big flat roof, clear of its edge and of the plant; a pitched roof has none.
+#[test]
+fn halls_have_rooflights_and_pitched_roofs_their_slopes() {
+    let hall = rect(Kind::Terminal, 0.0, 0.0, 200.0, 80.0);
+    let m = build(std::slice::from_ref(&hall));
+    let panes = of_kind(&m, SKYLIGHT);
+    assert!(panes.len() >= 40, "{}", panes.len());
+    let at = places(&m);
+    assert!(panes.iter().all(|&(i, _)| at[i].x > 3.0 && at[i].x < 197.0 && at[i].y > 3.0 && at[i].y < 77.0));
+    assert!(of_kind(&build(&[rect(Kind::Terminal, 0.0, 0.0, 50.0, 30.0)]), SKYLIGHT).is_empty(), "none on a small roof");
+    let gabled = build(&[AirportFeature { height_m: Some(20.0), roof: Some("gabled".into()), roof_height_m: Some(6.0), ..hall }]);
+    let slopes: Vec<_> = of_kind(&gabled, HANGAR_ROOF);
+    assert!(!slopes.is_empty() && slopes.iter().all(|(_, v)| v.normal[2] > 0.5 && v.normal[2] < 0.999));
+    let (lo, hi) = slopes.iter().fold((f32::MAX, f32::MIN), |(lo, hi), (_, v)| (lo.min(v.position[2]), hi.max(v.position[2])));
+    assert!((lo - 14.0).abs() < 0.1 && (hi - 20.0).abs() < 0.1, "{lo} {hi}");
+}
+
+/// A turned building's axis is its walls', a square one's too.
+#[test]
+fn a_building_s_axis_is_its_walls() {
+    for (w, h) in [(80.0, 30.0), (30.0, 80.0), (40.0, 40.0)] {
+        for turn in [0.0, 0.3, 0.7, 1.2] {
+            let r = DVec2::from_angle(turn);
+            let ring: Vec<DVec2> = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)].iter().map(|&(x, y)| r.rotate(DVec2::new(x, y))).collect();
+            let axis = crate::airport_models::buildings::principal_axis(&ring);
+            let (along, across) = (axis.dot(r).abs(), axis.dot(r.perp()).abs());
+            assert!(if w > h { along > 0.9999 } else if h > w { across > 0.9999 } else { along.max(across) > 0.9999 }, "{w} {h} {turn}: {axis:?}");
+        }
+    }
 }

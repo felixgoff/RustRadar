@@ -5,7 +5,8 @@ ESSA.json, KSFO.json: Overpass `out geom` answers, as the app's airport bundle q
 (crates/backend/src/airport_osm.rs) would give them, made from one-off OpenStreetMap API extracts
 of Stockholm Arlanda (bbox 17.875,59.625,17.975,59.680) and San Francisco International
 (bbox -122.400,37.598,-122.355,37.640) fetched 2026-12-20, keeping only the elements the query
-selects and only the tags the app reads.
+selects and only the tags the app reads. Their building parts and the terminals' roof tags were
+added from the same API on 2026-12-24.
 
 These files are third-party data, kept here only so that the tests run without the network. They
 are not covered by the licence of this repository's code.

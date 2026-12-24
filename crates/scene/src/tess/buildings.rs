@@ -61,6 +61,7 @@
 use std::f64::consts::PI;
 
 use bytemuck::{Pod, Zeroable};
+use glam::DVec2;
 use rustradar_core::mvt::{self, Feature, GeomType, Value};
 use rustradar_core::num::{js_round, to_int32};
 use rustradar_core::sun::{SHADOW_MIN_ALPHA, local_sun, sun_direction, sunlight};
@@ -70,6 +71,7 @@ use crate::camera::{Viewport, ViewportBase};
 use crate::clouds::CLOUD_HEIGHT_M;
 use crate::lod::{distance_tile_indices, tile_distance_m};
 use crate::geom::earcut::earcut;
+use crate::geom::walls_axis;
 use crate::lod::Lod;
 use crate::night_windows::{self, WindowKind, window_kind};
 use crate::roofs::pitched;
@@ -798,7 +800,7 @@ impl ShadowSun {
 //   one), `uv = (along · bays, up · storeys)`, `along` from the edge's end to its start as deck's
 //   side of a counter-clockwise ring runs (so the façade reads left to right from outside, and
 //   the same windows are lit at night). Roofs flat at the height, earcut's triangles as the plain
-//   buildings'; their texture lies fixed to the world (the shader's `rl_t`).
+//   buildings'; their texture lies along the building's walls ([`walls_axis`]).
 // - **Far tiles** stand as the near ones (every level is at least [`CITY_CLOSE_ZOOM`]), in the
 //   same look: the seed is the building's place in the world, so its colour, façade and roof stay
 //   as the tiles refine.
@@ -1065,9 +1067,13 @@ fn footprint_area(ring: &[[f32; 2]]) -> f64 {
     0.5 * ring.windows(2).map(|e| f64::from(e[0][0]) * f64::from(e[1][1]) - f64::from(e[1][0]) * f64::from(e[0][1])).sum::<f64>().abs()
 }
 
+/// How much of a flat roof its picture (parapets, plant) covers, metres (`building.wgsl`'s
+/// `ROOF_PLAN_M`).
+pub const ROOF_PLAN_M: f64 = 18.0;
+
 /// [`RealisticVertex::style`]'s third byte for a roof (`rb_info.z`): its texture fixed to the
-/// world (a flat roof), along its own face (a pitched roof's face, R6), along it in its own mapped
-/// colour (R6).
+/// world (a far tile's footprint), in metres along its own face (a flat roof along its building's
+/// walls, a pitched one's face), along it in its own mapped colour (R6).
 pub const ROOF_WORLD: u8 = 0;
 pub const ROOF_FACE: u8 = 1;
 pub const ROOF_OWN_COLOUR: u8 = 2;
@@ -1082,8 +1088,8 @@ pub struct RealisticVertex {
     /// East, north, up (not unit length): a wall's out of its outline, a roof's up.
     pub normal: [f32; 3],
     /// `rb_uv`: a wall's bays along it (going on from the ring's walls before it, whole bays) and
-    /// storeys up it (a part on a roof's from its own foot, under 0 below it); 0 for a flat roof
-    /// (its texture lies on `rl_t`).
+    /// storeys up it (a part on a roof's from its own foot, under 0 below it); a roof's
+    /// metres along its building's walls (a pitched one's face, R6).
     pub uv: [f32; 2],
     /// The building's RGBA as [`building_style`] gives it (deck's `fillColors`): sRGB, alpha
     /// `255 − (façade + 5 · roof)` (a far tile's flat footprint is drawn in it as it is).
@@ -1306,10 +1312,22 @@ impl RealisticBuilder {
             return;
         }
         let base = out.vertices.len() as u32;
-        let style = [facade, roof, ROOF_WORLD, 0];
+        let style = [facade, roof, if out.extruded { ROOF_FACE } else { ROOF_WORLD }, 0];
+        // its texture along the building's own walls, from its corner, in metres
+        let metres = |[u, v]: [f32; 2]| DVec2::new(f64::from(u), -f64::from(v)) * self.metres_per_unit;
+        let outline = &b.rings[0];
+        // (not the straight cuts at a tile's edge)
+        let cut = |a: [f32; 2], b: [f32; 2]| (0..2).any(|k| a[k] == b[k] && !(0.0..1.0).contains(&a[k]));
+        let axis = walls_axis(outline.windows(2).filter(|e| !cut(e[0], e[1])).map(|e| metres(e[1]) - metres(e[0])));
+        let along = |p: [f32; 2]| DVec2::new(metres(p).dot(axis), metres(p).dot(axis.perp()));
+        let (lo, hi) = outline.iter().map(|&p| along(p)).fold((DVec2::INFINITY, DVec2::NEG_INFINITY), |(lo, hi), p| (lo.min(p), hi.max(p)));
+        // (a pictured roof, parapets and plant: whole repeats of it to the building)
+        let size = (hi - lo).max(DVec2::ONE);
+        let fit = if roof >= FLAT1 { (size / ROOF_PLAN_M).round().max(DVec2::ONE) * ROOF_PLAN_M / size } else { DVec2::ONE };
         for ring in b.rings {
             for &[u, v] in ring {
-                out.vertices.push(RealisticVertex { position: [u, v, top], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], tint, style });
+                let uv = if out.extruded { ((along([u, v]) - lo) * fit).as_vec2().to_array() } else { [0.0; 2] };
+                out.vertices.push(RealisticVertex { position: [u, v, top], normal: [0.0, 0.0, 1.0], uv, tint, style });
             }
         }
         out.indices.extend(triangles.into_iter().map(|i| base + i as u32));
@@ -2138,7 +2156,9 @@ mod tests {
         let ring = [SQUARE[0], SQUARE[1]].map(|(x, y)| [x as f32 / 4096.0, y as f32 / 4096.0]);
         assert_eq!([walls[0].position, walls[1].position].map(|p| [p[0], p[1]]), [ring[1], ring[0]]);
         let roof = &out.vertices[16..21];
-        assert!(roof.iter().all(|v| v.position[2] == 20.0 && v.normal == [0.0, 0.0, 1.0] && v.uv == [0.0, 0.0] && v.style[3] == 0 && v.tint == tint));
+        assert!(roof.iter().all(|v| v.position[2] == 20.0 && v.normal == [0.0, 0.0, 1.0] && v.style[2..] == [ROOF_FACE, 0] && v.tint == tint));
+        // its texture from the building's corner, along its walls
+        assert!(roof.iter().all(|v| v.uv.iter().all(|&c| c >= 0.0)) && roof.iter().any(|v| v.uv.iter().all(|&c| c < 1e-3)), "{:?}", roof.iter().map(|v| v.uv).collect::<Vec<_>>());
         // the sliver's short walls: no bay, the plain wall a fraction across
         let sliver_walls: Vec<&RealisticVertex> = out.vertices[21..].iter().filter(|v| v.style[3] & STYLE_WALL != 0).collect();
         let short = sliver_walls.chunks(4).find(|w| w[1].uv[0] - w[0].uv[0] < 1.0).expect("a short wall");

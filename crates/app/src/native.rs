@@ -4,7 +4,8 @@
 //! out what [`Model::document`] says, so all of them and the egui interface say the same words.
 //!
 //! - The platform calls [`rustradar_native_register`] before the app starts (`platform/ios`); the
-//!   Mac's is linked in (`build.rs`). `RUSTRADAR_UI=egui` turns it off.
+//!   Mac's is linked in (`build.rs`), and Windows's is loaded from the `winui` folder beside the
+//!   executable (`platform/windows/native`). `RUSTRADAR_UI=egui` turns it off.
 //!   Once the window exists it is handed the window's view and [`send`]; if it says no (an older
 //!   system), the egui interface is drawn as before.
 //! - After a frame, at most every [`EVERY_MS`], it is handed the document if that has changed.
@@ -62,6 +63,56 @@ unsafe extern "C" {
     safe fn rustradar_native_update(json: *const c_char);
 }
 
+/// The WinUI interface's library, there when the app was packaged with it.
+#[cfg(windows)]
+pub mod windows {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
+
+    use super::{Attach, Update, rustradar_native_register};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(library: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    /// The library's own dependencies come from its folder.
+    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 8;
+
+    static MESSAGE: OnceLock<extern "C" fn(*const c_void) -> bool> = OnceLock::new();
+
+    pub(super) fn load() {
+        let Some(path) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("winui").join("rustradar_native.dll"))) else { return };
+        if !path.exists() {
+            return;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: the path is NUL-terminated; the functions are Host.cpp's, with these signatures,
+        // and the library is never unloaded
+        unsafe {
+            let library = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+            if library.is_null() {
+                log::warn!("native: {} does not load: {}", path.display(), std::io::Error::last_os_error());
+                return;
+            }
+            let find = |name: &CStr| GetProcAddress(library, name.as_ptr());
+            let (attach, update, message) = (find(c"rustradar_native_attach"), find(c"rustradar_native_update"), find(c"rustradar_native_message"));
+            if attach.is_null() || update.is_null() || message.is_null() {
+                log::warn!("native: {} is not the interface's library", path.display());
+                return;
+            }
+            let _ = MESSAGE.set(std::mem::transmute::<*mut c_void, extern "C" fn(*const c_void) -> bool>(message));
+            rustradar_native_register(std::mem::transmute::<*mut c_void, Attach>(attach), std::mem::transmute::<*mut c_void, Update>(update));
+        }
+    }
+
+    /// A window message before winit dispatches it (`with_msg_hook`): whether the interface took it.
+    pub fn message(message: *const c_void) -> bool {
+        MESSAGE.get().is_some_and(|take| take(message))
+    }
+}
+
 /// A command from the platform, as [`Model::action`] reads it: applied before the next frame.
 extern "C" fn send(json: *const c_char) {
     if json.is_null() {
@@ -95,6 +146,8 @@ impl Native {
         }
         #[cfg(target_os = "macos")]
         rustradar_native_register(rustradar_native_attach, rustradar_native_update);
+        #[cfg(windows)]
+        windows::load();
         let &(attach, update) = PLATFORM.get()?;
         let _ = WAKE.set(wake);
         attach(view, send).then(|| Native { update, model: Model::default(), last: String::new(), due_ms: 0.0, covered: false })

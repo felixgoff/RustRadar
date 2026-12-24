@@ -1,5 +1,5 @@
-# Builds the native interfaces (SwiftUI on iPhone and Mac) when they change on dev, and takes
-# pictures of them, since they can only be built and seen on Apple's systems.
+# Builds the native interfaces (SwiftUI on iPhone and Mac, WinUI on Windows) when they change on dev, and takes
+# pictures of them, since they can only be built and seen on those systems.
 name: Native UI
 on:
   push:
@@ -8,12 +8,13 @@ on:
       - "platform/apple/**"
       - "platform/ios/**"
       - "platform/macos/**"
+      - "platform/windows/native/**"
       - "crates/app/src/native.rs"
       - "crates/app/build.rs"
       - ".github/workflows/native-ui.yml"
 concurrency:
   group: native-ui-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 permissions:
   contents: read
 env:
@@ -100,4 +101,44 @@ jobs:
         if: always()
         with:
           name: native-ui-mac
+          path: shots
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: WinUI library first (quick)
+        shell: pwsh
+        run: platform/windows/native/build.ps1 -Out target/debug/winui -Pictures
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
+        with:
+          toolchain: "1.97.0"
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: native-ui-windows
+      - run: cargo build --locked -p rustradar --bin rustradar
+      - name: Pictures
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          foreach ($show in "aircraft", "aircraft-detail", "aircraft-settings", "ships-detail") {
+            $env:RUSTRADAR_SHOW = $show
+            $app = Start-Process target/debug/rustradar.exe -PassThru -RedirectStandardError "shots/windows-$show.log"
+            Start-Sleep 30
+            $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $image = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+            [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+            $image.Save("$PWD/shots/windows-$show.png")
+            "exited: $($app.HasExited) $($app.ExitCode)"
+            if (-not $app.HasExited) { $app.Kill() }
+          }
+          Get-Content shots/*.log | Select-Object -First 60
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-ui-windows
           path: shots

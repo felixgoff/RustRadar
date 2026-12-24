@@ -497,6 +497,9 @@ pub fn run(options: Options) -> Result<(), Error> {
 pub fn run_with(mut builder: EventLoopBuilder<UserEvent>, options: Options) -> Result<(), Error> {
     // the runtime before the event loop, kept for the process's lifetime (plan 2.1)
     let rt = requests::runtime()?;
+    // the keys inside the WinUI interface
+    #[cfg(windows)]
+    winit::platform::windows::EventLoopBuilderExtWindows::with_msg_hook(&mut builder, crate::native::windows::message);
     let event_loop = builder.build()?;
     let latch = WakeLatch::default();
     let proxy = event_loop.create_proxy();

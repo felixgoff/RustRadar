@@ -117,6 +117,7 @@ struct BrowseView: View {
                         .buttonStyle(.plain)
                     }
                 }
+                .listRowBackground(Color.clear)
             }
         }
         .listStyle(.plain)
@@ -165,6 +166,7 @@ struct BrowseView: View {
                     }
                 }
             }
+            .listRowBackground(Color.clear)
         }
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -347,13 +349,14 @@ struct DetailView: View {
 
     private func picture(_ url: URL) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            AsyncImage(url: url) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                Rectangle().fill(.quaternary)
+            // the photo fills a box it cannot widen
+            Color.clear.frame(height: 180).overlay {
+                AsyncImage(url: url) { image in
+                    image.resizable().scaledToFill()
+                } placeholder: {
+                    Rectangle().fill(.quaternary)
+                }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 180)
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .accessibilityLabel("Photo of \(detail.title)")
             if let credit = detail.photoCredit { Text(credit).font(.caption).foregroundStyle(.secondary) }

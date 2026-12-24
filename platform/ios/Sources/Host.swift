@@ -92,7 +92,7 @@ final class Host {
             host.view.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
             host.view.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -12),
             host.view.widthAnchor.constraint(equalToConstant: 340),
-        ])
+        ] + overlays.map { $0.view.leadingAnchor.constraint(greaterThanOrEqualTo: host.view.trailingAnchor, constant: 12) })
         return host
     }
 

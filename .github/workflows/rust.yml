@@ -33,7 +33,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # (a build started by hand waits for no other: its packages are there in minutes)
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -104,12 +105,17 @@ jobs:
 
   # The workspace's tests on a software Vulkan driver, so the GPU tests run instead of printing
   # "skipped", then clippy on the workspace. A release waits for this job.
+  #
+  # Five runners side by side: drawn on a CPU the tests take over two hours, the unit tests (the
+  # map's above all) 100 min of it. Parts 0-3 each run every fourth unit test, `rest` all others.
   native:
-    name: Native port (test & clippy)
+    name: Native port (test & clippy, ${{ matrix.part }})
     runs-on: ubuntu-24.04
-    # the SwiftShader step alone takes about 80 min since stages 8-10 (the map crate's GPU tests an
-    # hour); the limit leaves room for a cold build and for the suite to grow
-    timeout-minutes: 240
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, rest]
     env:
       # line tables only: stack traces with lines, and a target folder that fits the runner's disk
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -140,6 +146,7 @@ jobs:
         with:
           workspaces: ". -> target"
           key: native
+          save-if: ${{ matrix.part == 'rest' }}
 
       # A GPU test with no adapter prints `skipped: …` and passes, so a driver that wgpu
       # cannot open would leave the rendering untested with every test green. One GPU test,
@@ -155,24 +162,38 @@ jobs:
           fi
 
       # --no-fail-fast: every failing test binary in one run, not only the first
-      - name: Rust tests
-        run: cargo test --workspace --locked --no-fail-fast
+      - name: Rust tests (a quarter of the unit tests)
+        if: ${{ matrix.part != 'rest' }}
+        shell: bash
+        run: |
+          cargo test --workspace --locked --lib -- --list --format terse | sed -n 's/: test$//p' | sort -u | awk 'NR % 4 == ${{ matrix.part }}' > part.txt
+          test -s part.txt
+          xargs cargo test --workspace --locked --lib --no-fail-fast -- --exact < part.txt
+
+      - name: Rust tests (all but the unit tests)
+        if: ${{ matrix.part == 'rest' }}
+        run: cargo test --workspace --locked --no-fail-fast --bins --test '*'
+
+      - name: Rust tests (documentation)
+        if: ${{ !cancelled() && matrix.part == 'rest' }}
+        run: cargo test --workspace --locked --no-fail-fast --doc
 
       # The Android app's files read from its APK instead of embedded (risk K14): rustradar-core's
       # feature apk-assets, which only the Android build turns on, installed as android_main does.
       - name: Rust tests (the Android build's assets)
+        if: ${{ matrix.part == 'rest' }}
         run: cargo test -p rustradar-core --locked --features apk-assets --lib assets
 
       # The shots the GPU tests drew (target/shots), to look at.
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
-          name: native-shots
+          name: native-shots-${{ matrix.part }}
           path: target/shots
           if-no-files-found: warn
 
       - name: Clippy
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'rest' }}
         run: cargo clippy --locked --all-targets --workspace -- -D warnings
 
   # A second rasteriser, as every real GPU is one: a failure here is a test that holds on SwiftShader

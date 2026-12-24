@@ -111,9 +111,15 @@ fn link_tiles(_dir: &Path) {}
 fn shots() -> Option<(Image, Image)> {
     let gpu = gpu()?;
     let options = Options { fixture: Some(folder()), ..options(V6.view(), Basemap::Satellite, SIZE, 1.0) };
-    let ships_on = |state: &mut AppState| state.persisted.settings.mode = Mode::Ships;
-    let with = app_shot_with(&gpu, &options, ships_on);
-    let without = app_shot_with(&gpu, &options, |_| {});
+    // no place names: their letters' edges differ a little from one run to the next (a letter's
+    // place in the glyph atlas is by which tile came first)
+    let shot = |mode: Mode| {
+        app_shot_with(&gpu, &options, |state: &mut AppState| {
+            state.persisted.settings.mode = mode;
+            state.persisted.settings.labels = false;
+        })
+    };
+    let (with, without) = (shot(Mode::Ships), shot(Mode::Aircraft));
     save(&with, "h2-v6-ships-1440x900.png");
     save(&without, "h2-v6-1440x900.png");
     Some((with, without))

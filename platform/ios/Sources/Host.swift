@@ -47,21 +47,17 @@ final class Host {
         guard let map, let window = map.window, !window.isHidden, let root = window.rootViewController, root.view.window != nil else { return }
         let traits = window.traitCollection
         let beside = traits.horizontalSizeClass == .regular || traits.verticalSizeClass == .compact
-        // a dialog Rust draws over the map: nothing in its way
-        let dialog = Model.shared.document?.dialog ?? false
-        let wantsSheet = !beside && !dialog, wantsCard = beside && !dialog
-
         if overlays.isEmpty { addOverlays(to: root) }
-        if !wantsCard, let old = card {
+        if !beside, let old = card {
             remove(old)
             card = nil
         }
-        if !wantsSheet, let old = sheet {
+        if beside, let old = sheet {
             sheet = nil
             old.dismiss(animated: true)
         }
-        if wantsCard, card == nil { card = addCard(to: root) }
-        if wantsSheet, sheet == nil, root.presentedViewController == nil { sheet = present(on: root) }
+        if beside, card == nil { card = addCard(to: root) }
+        if !beside, sheet == nil, root.presentedViewController == nil { sheet = present(on: root) }
 
         // something picked on the map: its details come up
         let detail = Model.shared.document?.detail.map { $0.kind + $0.id }
@@ -99,6 +95,15 @@ final class Host {
     }
 
     private func addOverlays(to root: UIViewController) {
+        let over = UIHostingController(rootView: OverMapView(model: Model.shared))
+        _ = add(over, to: root)
+        over.view.isUserInteractionEnabled = false
+        NSLayoutConstraint.activate([
+            over.view.leadingAnchor.constraint(equalTo: root.view.leadingAnchor),
+            over.view.trailingAnchor.constraint(equalTo: root.view.trailingAnchor),
+            over.view.topAnchor.constraint(equalTo: root.view.topAnchor),
+            over.view.bottomAnchor.constraint(equalTo: root.view.bottomAnchor),
+        ])
         let controls = UIHostingController(rootView: ControlsView(model: Model.shared))
         controls.sizingOptions = .intrinsicContentSize
         var safe = add(controls, to: root)

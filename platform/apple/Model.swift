@@ -15,9 +15,47 @@ struct Document: Decodable {
     var settings: [SettingGroup]
     var tilted: Bool
     var bearing: Double
-    var dialog: Bool
     var error: String?
+    var page: Page?
+    var notices: [Notice]
+    var speeds: Speeds?
+    /// How many filters are on.
+    var filters: Int
     var credits: String
+}
+
+/// What opens over the interface: the filters, the API keys or the keyboard shortcuts.
+struct Page: Decodable {
+    var id: String
+    var title: String
+    var subtitle: String?
+    var groups: [SettingGroup]
+    var status: Badge?
+    var primary: Setting?
+    var secondary: Setting?
+}
+
+/// What must be said whatever is on show: an update, a map that stopped.
+struct Notice: Decodable, Identifiable {
+    var id: String
+    var tone: String
+    var title: String
+    var text: String
+    var button: Setting
+    var copy: String?
+    var copyTitle: String
+    var close: String?
+}
+
+/// The colours of the map's speed limits.
+struct Speeds: Decodable {
+    var unit: String
+    var bands: [Band]
+
+    struct Band: Decodable {
+        var text: String
+        var color: String
+    }
 }
 
 struct ModeItem: Decodable, Identifiable {
@@ -31,6 +69,8 @@ struct SearchDoc: Decodable {
     var placeholder: String
     var searching: Bool
     var results: [SearchResult]
+    /// Grows each time the search should take the keyboard.
+    var focus: Int
 }
 
 struct SearchResult: Decodable, Identifiable {
@@ -47,6 +87,7 @@ struct ListDoc: Decodable {
     var phase: String
     var message: String
     var canRetry: Bool?
+    var showAll: String?
     var sort: Setting?
     var rows: [ListRow]
 }
@@ -79,6 +120,14 @@ struct Detail: Decodable {
     var back: String?
     var photo: String?
     var photoCredit: String?
+    var photoLink: String?
+    var photoAt: Int?
+    var photos: Int?
+    var logo: String?
+    var tab: String?
+    var tabs: [Setting.Option]?
+    var chart: AltitudeChart?
+    var canShow: Bool?
     var origin: RouteEnd?
     var destination: RouteEnd?
     var progress: Progress?
@@ -91,9 +140,50 @@ struct Detail: Decodable {
         var text: String
     }
 
-    struct Link: Decodable {
+}
+
+struct Link: Decodable {
+    var title: String
+    var url: String
+}
+
+/// The altitude over the flight's track.
+struct AltitudeChart: Decodable {
+    var empty: String?
+    var points: [Point]
+    var rows: [[String]]
+    var columns: [String]
+    var top: Double
+    var xTicks: [Tick]
+    var yTicks: [Tick]
+    var zone: String
+    var summary: String
+    var export: Export?
+
+    struct Point: Decodable, Identifiable {
+        var t: Double
+        var altitude: Double
+        var text: String
+        var id: Double { t }
+    }
+
+    struct Tick: Decodable {
+        var at: Double
+        var text: String
+    }
+
+    struct Export: Decodable {
         var title: String
-        var url: String
+        var hint: String
+        var enabled: Bool
+        var note: String
+        var formats: [Format]
+
+        struct Format: Decodable, Identifiable {
+            var id: String
+            var title: String
+            var hint: String
+        }
     }
 }
 
@@ -109,6 +199,7 @@ struct RouteEnd: Decodable {
 struct DetailSection: Decodable {
     var title: String
     var rows: [DetailRow]
+    var note: String?
 }
 
 struct DetailRow: Decodable {
@@ -117,6 +208,22 @@ struct DetailRow: Decodable {
     var note: String?
     var tone: String?
     var dim: Bool?
+    /// A row that is a button: the command it sends, with `id`.
+    var then: String?
+    var id: String?
+    var url: String?
+    /// The line on the map that the row explains.
+    var swatch: Swatch?
+
+    struct Swatch: Decodable {
+        var colors: [String]
+        var dashed: Bool
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case label, value, note, tone, dim, id, url, swatch
+        case then = "do"
+    }
 }
 
 struct Board: Decodable {
@@ -143,6 +250,9 @@ struct BoardRow: Decodable {
 struct SettingGroup: Decodable {
     var title: String
     var items: [Setting]
+    var note: String?
+    var link: Link?
+    var badge: Badge?
 }
 
 struct Setting: Decodable, Identifiable {
@@ -156,11 +266,47 @@ struct Setting: Decodable, Identifiable {
     var number: Double?
     var min: Double?
     var max: Double?
+    var low: Double?
+    var high: Double?
+    var step: Double?
+    var enabled: Bool?
+    var placeholder: String?
+    var secure: Bool?
+    /// Grows when the app itself changed a text: only then does the field take `value`.
+    var revision: Int?
+    var picked: [Option]?
+    var keys: String?
 
     struct Option: Decodable, Identifiable {
         var id: String
         var title: String
+        var on: Bool?
+        var count: String?
+        var color: String?
     }
+}
+
+/// What the map shows beside the pointer.
+struct Hover: Decodable {
+    var x: Double
+    var y: Double
+    var title: String
+    var lines: [Badge]
+    var photo: String?
+    var credit: String?
+    var logo: String?
+    var progress: Double?
+}
+
+private struct HoverMessage: Decodable {
+    var hover: Hover?
+}
+
+/// Apart from the model: it changes with every move of the pointer.
+@available(iOS 16.0, macOS 13.0, *)
+final class Pointer: ObservableObject {
+    static let shared = Pointer()
+    @Published var hover: Hover?
 }
 
 @available(iOS 16.0, macOS 13.0, *)
@@ -173,13 +319,29 @@ final class Model: ObservableObject {
 
     func take(_ json: UnsafePointer<CChar>) {
         do {
-            document = try JSONDecoder().decode(Document.self, from: Data(bytes: json, count: strlen(json)))
+            let data = Data(bytes: json, count: strlen(json))
+            if data.starts(with: Data(#"{"hover""#.utf8)) {
+                #if DEBUG
+                if posing { return }
+                #endif
+                Pointer.shared.hover = try JSONDecoder().decode(HoverMessage.self, from: data).hover
+                return
+            }
+            document = try JSONDecoder().decode(Document.self, from: data)
         } catch {
             NSLog("RustRadar: the native interface cannot read its document: \(error)")
         }
         #if DEBUG
         rehearse()
         #endif
+    }
+
+    /// Closes the page and, on a phone, the settings under it.
+    func closeSheet() {
+        #if os(iOS)
+        settingsOpen = false
+        #endif
+        if let page = document?.page { send("closePage", page.id) }
     }
 
     /// Sends a command (`Model::action` in native.rs).
@@ -193,21 +355,39 @@ final class Model: ObservableObject {
 
     #if DEBUG
     /// Opens what RUSTRADAR_SHOW names, for the pictures CI takes: a mode ("trains"), its first
-    /// row's details ("trains-detail") or the settings ("aircraft-settings").
+    /// row's details ("trains-detail") or one of their tabs ("aircraft-route"), the settings, a
+    /// page ("ships-filters"), or what lies over the map ("trains-over").
     private var show = ProcessInfo.processInfo.environment["RUSTRADAR_SHOW"]?.split(separator: "-").map(String.init) ?? []
+    private var posing = false
+    private var picked = false
 
     private func rehearse() {
         guard let document, let mode = show.first else { return }
-        if document.mode != mode {
-            send("mode", mode)
-        } else if show.count == 1 {
-            show = []
-        } else if show[1] == "settings" {
+        if document.mode != mode { return send("mode", mode) }
+        let what = show.count > 1 ? show[1] : ""
+        switch what {
+        case "": show = []
+        case "settings":
             show = []
             settingsOpen = true
-        } else if let first = document.list.rows.first {
+        case "filters", "keys", "help":
             show = []
-            send("pick", first.id)
+            send(what)
+        case "over":
+            show = []
+            posing = true
+            send("set", "railMap", ["on": true])
+            send("set", "railShows", ["value": "speeds"])
+            for _ in 0..<7 { send("zoom", nil, ["value": 1]) }
+            Pointer.shared.hover = Hover(x: 620, y: 300, title: "SAS1423", lines: [Badge(text: "A20N · SE-ROH", tone: ""), Badge(text: "ARN → CPH", tone: ""), Badge(text: "Signal at danger", tone: "warn")], progress: 0.4)
+        default:
+            if !picked, let first = document.list.rows.first {
+                picked = true
+                send("pick", first.id)
+            } else if picked, document.detail != nil {
+                show = []
+                if what != "detail" { send("tab", what) }
+            }
         }
     }
     #endif

@@ -48,7 +48,7 @@ fn main() {
 /// (`/usr/lib/swift`, in macOS since 10.14.4).
 fn swift_interface() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("../../platform");
-    let sources = ["apple/Model.swift", "apple/Views.swift", "macos/Host.swift"].map(|f| root.join(f));
+    let sources = ["apple/Model.swift", "apple/Views.swift", "apple/Pages.swift", "macos/Host.swift"].map(|f| root.join(f));
     for source in &sources {
         println!("cargo:rerun-if-changed={}", source.display());
     }

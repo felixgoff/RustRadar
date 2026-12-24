@@ -8,28 +8,41 @@ struct PanelView: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
             if let document = model.document {
-                if let detail = document.detail {
-                    DetailView(model: model, detail: detail)
+                ForEach(document.notices) { NoticeView(model: model, notice: $0) }
+                #if os(macOS)
+                // the filters keep the map in sight; the other pages are sheets
+                if let page = document.page, page.id == "filters" {
+                    PageView(model: model, page: page)
                 } else {
-                    BrowseView(model: model, document: document)
+                    main(document)
                 }
+                #else
+                main(document)
+                #endif
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        #if os(iOS)
-        .sheet(isPresented: $model.settingsOpen) {
-            NavigationStack {
-                SettingsView(model: model)
-                    .navigationTitle("Map")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar { Button("Done") { model.settingsOpen = false } }
-            }
-            .presentationDetents([.medium, .large])
-        }
+        .sheet(isPresented: Binding(get: { sheetOpen }, set: { if !$0 { model.closeSheet() } })) { SheetView(model: model) }
+    }
+
+    private var sheetOpen: Bool {
+        let page = model.document?.page
+        #if os(macOS)
+        return page != nil && page?.id != "filters"
+        #else
+        return page != nil || model.settingsOpen
         #endif
+    }
+
+    @ViewBuilder private func main(_ document: Document) -> some View {
+        if let detail = document.detail {
+            DetailView(model: model, detail: detail)
+        } else {
+            BrowseView(model: model, document: document)
+        }
     }
 }
 
@@ -69,6 +82,8 @@ struct BrowseView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 9)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(alignment: .trailing) { filters.offset(x: 44) }
+            .padding(.trailing, 44)
             .padding(.horizontal)
 
             Picker("Show", selection: Binding(get: { document.mode }, set: { model.send("mode", $0) })) {
@@ -95,6 +110,20 @@ struct BrowseView: View {
         .onChange(of: document.search.query) { text in
             if !typing { query = text }
         }
+        .onChange(of: document.search.focus) { _ in typing = true }
+    }
+
+    private var filters: some View {
+        Button { model.send("filters") } label: {
+            Image(systemName: document.filters > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                .font(.title2)
+                .foregroundStyle(document.filters > 0 ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                .frame(width: 44, height: 40)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Filters")
+        .accessibilityLabel(document.filters > 0 ? "Filters, \(document.filters) on" : "Filters")
     }
 
     private func pick(_ result: SearchResult) {
@@ -138,11 +167,17 @@ struct BrowseView: View {
                 case "loading":
                     HStack { Spacer(); ProgressView(); Spacer() }
                 case "failed", "empty":
-                    Message(text: document.list.message, retry: document.list.canRetry == true ? { model.send("retry") } : nil)
+                    if let all = document.list.showAll {
+                        Message(text: document.list.message, button: all, retry: { model.send("showAll") })
+                    } else {
+                        Message(text: document.list.message, retry: document.list.canRetry == true ? { model.send("retry") } : nil)
+                    }
                 default:
                     ForEach(document.list.rows) { row in
                         Button { model.send("pick", row.id) } label: { RowView(row: row) }
                             .buttonStyle(.plain)
+                            // highlighted on the map
+                            .onHover { model.send("hover", $0 ? row.id : "") }
                     }
                     if document.list.total > document.list.rows.count {
                         Text("\(document.list.total - document.list.rows.count) more. Search or zoom in to see them.")
@@ -224,12 +259,13 @@ struct BadgeView: View {
 @available(iOS 16.0, macOS 13.0, *)
 struct Message: View {
     let text: String
+    var button = "Try again"
     let retry: (() -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(text).foregroundStyle(.secondary)
-            if let retry { Button("Try again", action: retry) }
+            if let retry { Button(button, action: retry) }
         }
         .padding(.vertical, 6)
     }
@@ -243,6 +279,14 @@ struct DetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(alignment: .top) {
+                if let logo = detail.logo, let url = URL(string: logo) {
+                    AsyncImage(url: url) { $0.resizable().scaledToFit() } placeholder: { Color.clear }
+                        .frame(width: 36, height: 36)
+                        .padding(3)
+                        // logos are drawn for paper
+                        .background(.white, in: RoundedRectangle(cornerRadius: 8))
+                        .accessibilityHidden(true)
+                }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(detail.title).font(.title2.bold()).lineLimit(2)
                     if !detail.subtitle.isEmpty {
@@ -264,17 +308,35 @@ struct DetailView: View {
             .padding(.top, 20)
             .padding(.bottom, 10)
 
-            if detail.following != nil || detail.link != nil { actions }
+            if detail.following != nil || detail.link != nil || detail.canShow == true { actions }
+
+            if let tabs = detail.tabs {
+                Picker("Details", selection: Binding(get: { detail.tab ?? "" }, set: { model.send("tab", $0) })) {
+                    ForEach(tabs) { Text($0.title).tag($0.id) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(.horizontal)
+                .padding(.bottom, 6)
+            }
 
             List {
                 if let note = detail.note { Text(note).font(.footnote).foregroundStyle(.secondary) }
-                if let from = detail.origin, let to = detail.destination { route(from, to) }
-                if let photo = detail.photo, let url = URL(string: photo) { picture(url) }
+                // a flight's other tabs start with what they are about
+                if (detail.tab ?? "").isEmpty {
+                    if let from = detail.origin, let to = detail.destination { route(from, to) }
+                    if let photo = detail.photo, let url = URL(string: photo) { picture(url) }
+                }
+                if let chart = detail.chart { Section("Altitude") { ChartView(model: model, chart: chart) } }
                 ForEach(detail.sections, id: \.title) { section in
-                    if !section.rows.isEmpty {
-                        Section(section.title) {
+                    if !section.rows.isEmpty || !(section.note ?? "").isEmpty {
+                        Section {
                             // ids no other section has: the list is one, and would show a row twice
-                            ForEach(section.rows.enumerated().map { Line(id: "\(section.title) \($0.offset)", row: $0.element) }) { FactRow(row: $0.row) }
+                            ForEach(section.rows.enumerated().map { Line(id: "\(section.title) \($0.offset)", row: $0.element) }) { FactRow(model: model, row: $0.row) }
+                        } header: {
+                            Text(section.title)
+                        } footer: {
+                            if let note = section.note, !note.isEmpty { Text(note) }
                         }
                     }
                 }
@@ -303,6 +365,9 @@ struct DetailView: View {
                     Label("Reload", systemImage: "arrow.clockwise").frame(maxWidth: .infinity)
                 }
                 .disabled(detail.reloading == true)
+            }
+            if detail.canShow == true {
+                Button { model.send("showAirport") } label: { Label("Show on map", systemImage: "scope").frame(maxWidth: .infinity) }
             }
             if let link = detail.link, let url = URL(string: link.url) {
                 SwiftUI.Link(destination: url) {
@@ -359,8 +424,34 @@ struct DetailView: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 10))
             .accessibilityLabel("Photo of \(detail.title)")
-            if let credit = detail.photoCredit { Text(credit).font(.caption).foregroundStyle(.secondary) }
+            HStack {
+                if let credit = detail.photoCredit {
+                    if let page = detail.photoLink, let url = URL(string: page) {
+                        SwiftUI.Link(credit, destination: url)
+                    } else {
+                        Text(credit).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                if let photos = detail.photos, photos > 1 {
+                    step("Previous photo", "chevron.left", -1)
+                    Text("\(detail.photoAt ?? 1) of \(photos)").monospacedDigit().foregroundStyle(.secondary)
+                    step("Next photo", "chevron.right", 1)
+                }
+            }
+            .font(.caption)
         }
+    }
+}
+
+@available(iOS 16.0, macOS 13.0, *)
+extension DetailView {
+    private func step(_ name: String, _ image: String, _ by: Int) -> some View {
+        Button { model.send("photo", nil, ["value": by]) } label: {
+            Image(systemName: image).frame(width: 32, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(name)
     }
 }
 
@@ -371,10 +462,29 @@ private struct Line: Identifiable {
 
 @available(iOS 16.0, macOS 13.0, *)
 struct FactRow: View {
+    let model: Model
     let row: DetailRow
 
     var body: some View {
+        if let then = row.then {
+            Button { model.send(then, row.id) } label: {
+                // alone it is a button's title; with a value it is a row that leads somewhere
+                if row.value.isEmpty { Text(row.label) } else { facts.contentShape(Rectangle()) }
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(row.value.isEmpty ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+        } else if let link = row.url, let url = URL(string: link) {
+            SwiftUI.Link(row.label, destination: url)
+        } else {
+            facts
+        }
+    }
+
+    private var facts: some View {
         HStack(alignment: .firstTextBaseline) {
+            if let swatch = row.swatch {
+                SwatchView(swatch: swatch)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.label)
                 if let note = row.note, !note.isEmpty { Text(note).font(.footnote).foregroundStyle(.secondary) }
@@ -459,9 +569,17 @@ struct SettingsView: View {
                 }
                 Section {
                     Button("API keys and Flightradar24 login") {
+                        #if os(macOS)
                         model.settingsOpen = false
+                        #endif
                         model.send("keys")
                     }
+                    #if os(macOS)
+                    Button("Keyboard shortcuts") {
+                        model.settingsOpen = false
+                        model.send("help")
+                    }
+                    #endif
                 } footer: {
                     Text(document.credits)
                 }

@@ -10,6 +10,7 @@ on:
       - "platform/macos/**"
       - "platform/windows/native/**"
       - "crates/app/src/native.rs"
+      - "crates/app/src/native/**"
       - "crates/app/build.rs"
       - ".github/workflows/native-ui.yml"
 permissions:
@@ -18,6 +19,8 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+  # what the pictures show (RUSTRADAR_SHOW)
+  SHOWS: aircraft aircraft-detail aircraft-route aircraft-aircraft aircraft-history aircraft-settings aircraft-filters aircraft-keys aircraft-help trains-filters trains-detail trains-over ships-filters ships-detail
 
 jobs:
   iphone:
@@ -53,7 +56,7 @@ jobs:
             id=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if x['name'].startswith('$kind')][-1])")
             xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" -b
             xcrun simctl install "$id" "$app"
-            for show in aircraft aircraft-detail aircraft-settings ships-detail; do
+            for show in $SHOWS; do
               SIMCTL_CHILD_RUSTRADAR_SHOW=$show xcrun simctl launch --terminate-running-process \
                 --stderr="$PWD/shots/$kind-$show.log" "$id" com.felix.rustradar
               sleep 30
@@ -89,7 +92,7 @@ jobs:
       - name: Pictures
         run: |
           mkdir -p shots
-          for show in aircraft aircraft-detail aircraft-settings ships-detail; do
+          for show in $SHOWS; do
             RUSTRADAR_SHOW=$show target/debug/rustradar 2> "shots/mac-$show.log" &
             sleep 30
             screencapture -x "shots/mac-$show.png" || true
@@ -126,7 +129,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force shots | Out-Null
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          foreach ($show in "aircraft", "aircraft-detail", "aircraft-settings", "ships-detail") {
+          foreach ($show in $env:SHOWS -split " ") {
             $env:RUSTRADAR_SHOW = $show
             $app = Start-Process target/debug/rustradar.exe -PassThru -RedirectStandardError "shots/windows-$show.log"
             Start-Sleep 30

@@ -19,15 +19,12 @@ func rustradarNativeAttach(_ view: UnsafeMutableRawPointer?, _ send: @escaping S
 func rustradarNativeUpdate(_ json: UnsafePointer<CChar>) {
     guard #available(macOS 13.0, *) else { return }
     Model.shared.take(json)
-    MainActor.assumeIsolated { Host.shared.arrange() }
 }
 
 @available(macOS 13.0, *)
 @MainActor
 final class Host {
     static let shared = Host()
-
-    private var pieces: [NSView] = []
 
     func start(over map: NSView) {
         let panel = Shield(NSHostingView(rootView: PanelView(model: Model.shared).background(Backdrop())), sized: false)
@@ -36,7 +33,9 @@ final class Host {
         let controls = Shield(NSHostingView(rootView: ControlsView(model: Model.shared)), sized: true)
         let credits = NSHostingView(rootView: CreditsView(model: Model.shared))
         credits.sizingOptions = .intrinsicContentSize
-        for piece in [panel, controls, credits] {
+        let over = Unclickable(rootView: OverMapView(model: Model.shared))
+        over.sizingOptions = []
+        for piece in [over, panel, controls, credits] {
             piece.translatesAutoresizingMaskIntoConstraints = false
             piece.wantsLayer = true
             map.addSubview(piece)
@@ -44,6 +43,10 @@ final class Host {
             piece.layer?.zPosition = 1
         }
         NSLayoutConstraint.activate([
+            over.leadingAnchor.constraint(equalTo: map.leadingAnchor),
+            over.trailingAnchor.constraint(equalTo: map.trailingAnchor),
+            over.topAnchor.constraint(equalTo: map.topAnchor),
+            over.bottomAnchor.constraint(equalTo: map.bottomAnchor),
             panel.leadingAnchor.constraint(equalTo: map.leadingAnchor, constant: 12),
             panel.topAnchor.constraint(equalTo: map.topAnchor, constant: 12),
             panel.bottomAnchor.constraint(equalTo: map.bottomAnchor, constant: -12),
@@ -54,14 +57,13 @@ final class Host {
             credits.bottomAnchor.constraint(equalTo: map.bottomAnchor, constant: -8),
             credits.leadingAnchor.constraint(greaterThanOrEqualTo: panel.trailingAnchor, constant: 12),
         ])
-        pieces = [panel, controls]
     }
+}
 
-    func arrange() {
-        // a dialog Rust draws over the map: nothing in its way
-        let dialog = Model.shared.document?.dialog ?? false
-        for piece in pieces where piece.isHidden != dialog { piece.isHidden = dialog }
-    }
+/// What lies over the map without being in the mouse's way.
+@available(macOS 13.0, *)
+private final class Unclickable<Content: View>: NSHostingView<Content> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// The system's translucent sidebar, blended with the map behind it.

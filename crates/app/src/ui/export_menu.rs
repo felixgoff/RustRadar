@@ -219,6 +219,11 @@ impl Menu {
         self.feeds.get_or_insert_with(|| Box::new(NoBackend)).as_mut()
     }
 
+    /// Saves through `state`'s backend from now on, unless it has feeds already.
+    pub fn feeds_of(&mut self, state: &AppState) {
+        self.feeds.get_or_insert_with(|| feeds_for(state));
+    }
+
     /// The trigger's text.
     pub fn label(&self) -> &'static str {
         match &self.status {
@@ -256,7 +261,7 @@ impl Menu {
     /// The saves answered since the last pass, at egui time `now`: each sets the status, ends
     /// `busy`, closes the menu and asks for the trigger to take the keyboard (`finally`). Answers
     /// whether one did.
-    fn poll(&mut self, now: f64) -> bool {
+    pub fn poll(&mut self, now: f64) -> bool {
         let mut answered = Vec::new();
         self.saves.retain(|(ask, name)| match ask.poll() {
             Some(answer) => {
@@ -315,10 +320,7 @@ pub fn install_feeds(ctx: &Context, feeds: Box<dyn ExportFeeds>) {
 /// Gives the menu `state`'s feeds unless it has some.
 pub fn feeds_from(ctx: &Context, state: &AppState) {
     let menu = menu(ctx);
-    let mut m = menu.lock().unwrap_or_else(PoisonError::into_inner);
-    if m.feeds.is_none() {
-        m.feeds = Some(feeds_for(state));
-    }
+    menu.lock().unwrap_or_else(PoisonError::into_inner).feeds_of(state);
 }
 
 /// Escape while the menu is open (its `onkeydown` with `stopPropagation`, before the page's keys:

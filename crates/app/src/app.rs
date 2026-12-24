@@ -302,6 +302,10 @@ impl Engine {
             } else if draw_shell {
                 ui_pass(ui, &self.state, local_ms, &mut actions);
             }
+            // the native interface says all this itself
+            if native {
+                return;
+            }
             // deck's tooltip at the pointer, over the map and under the panels (T8)
             tooltip::ui(ui.ctx(), self.state.pick.tooltip());
             // the hover card by the pointer over an aircraft, over the map and under the panels
@@ -318,11 +322,20 @@ impl Engine {
         if applied {
             self.pacer.force();
         }
+        if self.native.as_mut().is_some_and(|n| std::mem::take(&mut n.retry_map)) && self.map.error().is_some() {
+            retry = Some(self.map.retry());
+        }
         // after a lost device the card's Retry asks the window for a new one (B9)
         if retry == Some(Retry::Rebuild) {
             self.rebuild = true;
         }
-        let native_at = self.native.as_mut().map(|n| n.show(&self.state, local_ms));
+        let native_at = self.native.as_mut().map(|n| {
+            if shell::take_focus_search(&self.egui) {
+                n.focus_search();
+            }
+            let error = self.map.error().map(|e| (e.message.clone(), map_error::details(&e, Some(&adapter))));
+            n.show(&self.state, local_ms, card.as_ref(), error)
+        });
         // what may take the keys as of this pass (B8; the keys dialog and the help turn the map's
         // shortcuts off: U6), and deck's cursor over the map (a pointing hand over anything
         // pickable: A9)
@@ -466,13 +479,9 @@ fn ui_pass(ui: &mut egui::Ui, state: &AppState, local_ms: f64, actions: &mut Vec
     dev_panel::ui(ui.ctx(), state, local_ms, actions);
 }
 
-/// The UI pass under a native interface (`native`): the page's keys, and what has no native twin.
+/// The UI pass under a native interface (`native`): the page's keys, and the developers' panel.
 fn native_pass(ui: &mut egui::Ui, state: &AppState, local_ms: f64, actions: &mut Vec<Action>) {
     shell::keys(ui.ctx(), state, actions);
-    speed_legend::ui(ui.ctx(), state, 0.0);
-    toast::ui(ui.ctx(), state);
-    shortcuts::ui(ui.ctx(), state, actions);
-    keys_dialog::ui(ui.ctx(), state, actions);
     dev_panel::ui(ui.ctx(), state, local_ms, actions);
 }
 
@@ -597,7 +606,7 @@ impl View {
         // the window draws the UI over the map (U6)
         engine.shell = true;
         // or the platform's own interface does, where there is one
-        engine.native = engine.state.requests.as_ref().map(|r| r.wake()).and_then(|wake| Native::attach(native_view(&window), wake));
+        engine.native = engine.state.requests.as_ref().map(|r| r.wake()).and_then(|wake| Native::attach(native_view(&window), wake, toast::toast(&engine.egui)));
         // the map's tiles: the --fixture folder's, else the network through the backend's cache (T1)
         tile_fetcher::connect(&mut engine.map, &engine.state);
         // remote pictures (photos, logos) through the backend's picture cache (U18)

@@ -422,6 +422,11 @@ impl Dialog {
         self.feeds.get_or_insert_with(|| Box::new(MemoryFeeds::default())).as_mut()
     }
 
+    /// Asks `state`'s backend from now on, unless it has feeds already.
+    pub fn feeds_from(&mut self, state: &AppState) {
+        self.feeds.get_or_insert_with(|| feeds_for(state));
+    }
+
     /// `changed`: any field of the form differs from what is saved.
     pub fn changed(&self) -> bool {
         self.form != self.saved
@@ -697,9 +702,7 @@ pub fn ui(ctx: &Context, state: &AppState, actions: &mut Vec<Action>) -> Option<
     let open = state.shortcuts.keys_open();
     let dialog = dialog(ctx);
     let mut d = dialog.lock().unwrap_or_else(PoisonError::into_inner);
-    if d.feeds.is_none() {
-        d.feeds = Some(feeds_for(state));
-    }
+    d.feeds_from(state);
     match Return::track(ctx, dialog_id(), open) {
         Some(true) => {
             if let Some(prompt) = &mut d.prompt {

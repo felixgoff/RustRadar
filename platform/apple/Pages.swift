@@ -273,16 +273,15 @@ private struct RangeItem: View {
             dragged = next
             model.send("set", item.id, ["low": next[0], "high": next[1]])
         })
-        return Slider(value: value, in: (item.min ?? 0)...(item.max ?? 1), step: item.step ?? 1) {
-            Text("\(item.title), \(name.lowercased())")
-        } minimumValueLabel: {
-            Text(name).font(.footnote).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
-        } maximumValueLabel: {
-            Text("")
-        } onEditingChanged: { editing in
-            if !editing { dragged = nil }
+        return HStack {
+            Text(name).font(.footnote).foregroundStyle(.secondary).frame(width: 56, alignment: .leading).accessibilityHidden(true)
+            Slider(value: value, in: (item.min ?? 0)...(item.max ?? 1), step: item.step ?? 1) {
+                Text("\(item.title), \(name.lowercased())")
+            } onEditingChanged: { editing in
+                if !editing { dragged = nil }
+            }
+            .labelsHidden()
         }
-        .labelsHidden()
     }
 }
 

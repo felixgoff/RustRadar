@@ -384,6 +384,7 @@ struct Host {
     }
 
     void show_options(bool on) {
+        Context context;  // a button's click, not Rust's call
         options = on;
         if (last) show(last);
     }

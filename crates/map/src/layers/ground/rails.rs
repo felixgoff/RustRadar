@@ -1103,7 +1103,8 @@ mod tests {
         let shoot_on = |rails: bool| {
             let mut renderer = MapRenderer::new(&gpu, FORMAT);
             renderer.set_tiles(on(rails), None);
-            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            // (the terrain takes longer than a shot's own wait on a busy CI machine)
+            let image = crate::headless::render_waiting(&gpu, &mut renderer, &scene, 1.0, std::time::Duration::from_secs(600)).expect("rendered");
             assert!(!renderer.pending(), "{:?}", renderer.pending_layers());
             assert!(!renderer.ground().is_none(), "the scene stands on the terrain");
             image

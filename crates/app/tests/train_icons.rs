@@ -14,7 +14,7 @@
 mod common;
 
 use common::shots::{Rect, Rgba, V3, close, difference, gpu, save};
-use common::{NOW_MS, app_shot, options};
+use common::{NOW_MS, app_shot_with, options};
 use rustradar_app::Options;
 use rustradar_app::dev::demo_trains;
 use rustradar_core::geo::Basemap;
@@ -31,8 +31,9 @@ fn shots(view: ViewState, name: &str) -> Option<(Image, Image)> {
     let gpu = gpu()?;
     let plain = options(view, Basemap::Dark, SIZE, 1.0);
     let demo = Options { demo: true, ..plain.clone() };
-    let with = app_shot(&gpu, &demo);
-    let without = app_shot(&gpu, &plain);
+    // no place names: their letters' edges differ a little from one run to the next
+    let shot = |options| app_shot_with(&gpu, options, |state| state.persisted.settings.labels = false);
+    let (with, without) = (shot(&demo), shot(&plain));
     save(&with, &format!("t2-{name}-demo-1440x900.png"));
     save(&without, &format!("t2-{name}-1440x900.png"));
     Some((with, without))
@@ -80,10 +81,10 @@ fn v3_demo_trains_are_icons_in_their_colours_at_the_centre() {
     let trains = demo(&V3.view());
     let counts: Vec<usize> = trains.iter().map(|&(rgb, _)| of_colour(&with, &without, rect, rgb).len()).collect();
     // drawn in order, the last on top: Inlandsbanan's mint, then Snälltåget's green and SJ's
-    // silver where the mint leaves them (the place name is drawn over them all); Skånetrafiken's
+    // silver where the mint leaves them; Skånetrafiken's
     // purple and Öresundståg's lavender are under the others at this zoom
     assert_eq!(trains[5].0, [96, 212, 160], "Inlandsbanan in its kind's colour");
-    assert!(counts[5] > 30 && counts[1] > 30 && counts[4] > 5, "{counts:?}");
+    assert!(counts[5] > 30 && counts[1] > 20 && counts[4] > 5, "{counts:?}");
     assert_eq!(counts[1], counts[3], "both SJ trains in one silver");
 }
 

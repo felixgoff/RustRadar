@@ -156,9 +156,14 @@ fn extent(with: &Image, without: &Image, [x0, y0]: [i64; 2], [dx, dy]: [i64; 2])
 fn shots() -> Option<(Image, Image)> {
     let gpu = gpu()?;
     let options = Options { fixture: Some(folder()), ..options(VIEW, Basemap::Satellite, SIZE, SCALE) };
-    let ships_on = |state: &mut AppState| state.persisted.settings.mode = Mode::Ships;
-    let with = app_shot_with(&gpu, &options, ships_on);
-    let without = app_shot_with(&gpu, &options, |_| {});
+    // no place names: their letters' edges differ a little from one run to the next
+    let shot = |mode: Mode| {
+        app_shot_with(&gpu, &options, |state: &mut AppState| {
+            state.persisted.settings.mode = mode;
+            state.persisted.settings.labels = false;
+        })
+    };
+    let (with, without) = (shot(Mode::Ships), shot(Mode::Aircraft));
     save(&with, "h3-v6-z15-ships-1440x900.png");
     save(&without, "h3-v6-z15-1440x900.png");
     Some((with, without))

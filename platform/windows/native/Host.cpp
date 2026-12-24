@@ -33,7 +33,10 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Graphics.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
+#include <winrt/Windows.Web.Http.Headers.h>
+#include <winrt/Windows.Web.Http.h>
 
 using namespace winrt;
 using namespace winrt::Microsoft::UI::Xaml;
@@ -219,6 +222,25 @@ struct Row {
 void paint(TextBlock const& block, hstring const& tone) {
     auto name = tone == L"good" ? L"SystemFillColorSuccessBrush" : tone == L"warn" ? L"SystemFillColorCautionBrush" : tone == L"bad" ? L"SystemFillColorCriticalBrush" : L"TextFillColorSecondaryBrush";
     if (auto brush = Application::Current().Resources().TryLookup(box_value(name))) block.Foreground(brush.as<Media::Brush>());
+}
+
+/// Puts the picture at `url` into `image`. Asked for here because the photos' hosts refuse XAML's
+/// own request, which does not say who asks (crates/backend/src/images.rs).
+fire_and_forget load(Image image, hstring url) {
+    try {
+        winrt::Windows::Web::Http::HttpClient client;
+        client.DefaultRequestHeaders().TryAppendWithoutValidation(L"User-Agent", L"RustRadar (+https://github.com/felixgoff/RustRadar)");
+        auto bytes = co_await client.GetBufferAsync(winrt::Windows::Foundation::Uri(url));
+        winrt::Windows::Storage::Streams::InMemoryRandomAccessStream stream;
+        co_await stream.WriteAsync(bytes);
+        stream.Seek(0);
+        Media::Imaging::BitmapImage source;
+        image.Source(source);
+        co_await source.SetSourceAsync(stream);
+    } catch (hresult_error const& e) {
+        log(("photo: " + to_string(e.message())).c_str());
+        image.Visibility(Visibility::Collapsed);
+    }
 }
 
 TextBlock heading(hstring const& text) {
@@ -557,10 +579,7 @@ struct Host {
             into.Children().Clear();
             if (!photo.empty()) {
                 Image image;
-                Media::Imaging::BitmapImage source;
-                source.ImageFailed([](auto&&, ExceptionRoutedEventArgs const& args) { log(("photo: " + to_string(args.ErrorMessage())).c_str()); });
-                source.UriSource(winrt::Windows::Foundation::Uri(photo));
-                image.Source(source);
+                load(image, photo);
                 image.Stretch(Media::Stretch::UniformToFill);
                 image.Height(180);
                 AutomationProperties::SetName(image, L"Photo of " + str(detail, L"title"));

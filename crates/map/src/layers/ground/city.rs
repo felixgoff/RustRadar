@@ -345,7 +345,7 @@ impl GroundCity {
             }
             if !m.edges.is_empty() || !m.lines.is_empty() {
                 shader.begin(pass, &self.lines, width);
-                shader.draw_lines(pass, cx, slot, &m.edges);
+                shader.draw_edges(pass, cx, slot, &m.edges, width);
                 shader.draw_lines(pass, cx, slot, &m.lines);
             }
             self.structures.draw(pass, cx, slot, m.structures.as_ref());

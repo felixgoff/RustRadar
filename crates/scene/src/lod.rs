@@ -615,6 +615,16 @@ pub fn distance_tile_indices<V: LodViewport>(viewport: &V, lod: &Lod, z_range: O
     out
 }
 
+/// Whether anything between `heights` (metres) over `tile`, or `margin` metres round it, is in view on
+/// the flat map.
+pub fn tile_in_view<V: LodViewport>(viewport: &V, tile: TileIndex, heights: [f64; 2], margin: f64) -> bool {
+    let upm = viewport.units_per_meter();
+    let extent = TILE_SIZE / 2f64.powi(tile.z as i32);
+    let (x, y, m) = (f64::from(tile.x) * extent, TILE_SIZE - (f64::from(tile.y) + 1.0) * extent, margin * upm);
+    let volume = BoundingVolume::Aligned(AxisAlignedBox::new([x - m, y - m, heights[0] * upm], [x + extent + m, y + extent + m, heights[1] * upm]));
+    compute_visibility(&culling_planes(&viewport.frustum_planes()), &volume) != Intersection::Outside
+}
+
 /// How far `tile`'s bounding volume (at sea level) is from the camera, metres: the distance the
 /// selection compares with [`Lod::max_distance`].
 pub fn tile_distance_m<V: LodViewport>(viewport: &V, tile: TileIndex) -> f64 {
@@ -852,6 +862,18 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::{BTreeSet, HashSet};
+
+    /// Of the tiles round the view, those ahead of the camera are in view and those behind it are not,
+    /// unless the margin brings them in.
+    #[test]
+    fn a_tile_behind_the_camera_is_not_in_view() {
+        let view = crate::camera::ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.0, pitch: 60.0, bearing: 0.0, position: None };
+        let viewport = crate::camera::viewport_for(&view, [1000.0, 620.0]);
+        let middle = TileIndex { x: 9014, y: 4818, z: 14 };
+        let seen = |dy: i32, margin| tile_in_view(&viewport, TileIndex { y: middle.y.wrapping_add_signed(dy), ..middle }, [0.0, 100.0], margin);
+        assert!(seen(0, 0.0) && seen(-1, 0.0));
+        assert!(!seen(5, 0.0) && seen(5, 10_000.0));
+    }
 
     // --- a Web Mercator viewport, as deck.gl 9.4's `WebMercatorViewport` makes one ---------
     //

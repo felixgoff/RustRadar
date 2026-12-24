@@ -62,8 +62,9 @@ impl MapTarget {
             1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         );
-        let msaa = (samples > 1)
-            .then(|| texture("map msaa", MAP_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()));
+        // (transient: only its resolve is kept, so a tile-based GPU needs no memory for it)
+        let passing = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+        let msaa = (samples > 1).then(|| texture("map msaa", MAP_FORMAT, samples, passing).create_view(&Default::default()));
         let read = if read_depth { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
         let depth = texture("map depth", DEPTH_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT | read);
         let depth_to_read =

@@ -416,10 +416,13 @@ impl Scratch {
                 view_formats: &[],
             })
         };
-        let colour = texture("terrain cover scratch", MAP_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
-        let depth = texture("terrain cover depth", DEPTH_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        // (transient: what no pass keeps, so a tile-based GPU needs no memory for it)
+        let passing = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
+        let kept = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        let colour = texture("terrain cover scratch", MAP_FORMAT, samples, if samples > 1 { passing } else { kept });
+        let depth = texture("terrain cover depth", DEPTH_FORMAT, samples, passing);
         let resolve = (samples > 1).then(|| {
-            let t = texture("terrain cover resolve", MAP_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+            let t = texture("terrain cover resolve", MAP_FORMAT, 1, kept);
             let v = t.create_view(&Default::default());
             (t, v)
         });

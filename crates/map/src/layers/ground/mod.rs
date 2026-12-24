@@ -51,7 +51,7 @@ use rustradar_core::geo::Basemap;
 use rustradar_scene::ground::{LINE_MIN_PIXELS, SURFACE_COUNT, surface_table};
 pub use rustradar_scene::tess::ground::GroundVertex;
 
-use super::{DrawCx, Init, Layer, PrepareCx};
+use super::{DrawCx, Init, Layer, Pass, PrepareCx};
 use crate::frame::FrameSlot;
 use crate::look::{LightUniform, Look};
 use crate::pipelines::path::{MAX_SAFE_INTEGER, Segment as PathSegment};
@@ -175,6 +175,8 @@ const CORNER_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayou
 pub struct LineMesh {
     buffer: Option<wgpu::Buffer>,
     count: u32,
+    /// Its widest segment, metres.
+    widest: f32,
 }
 
 impl LineMesh {
@@ -186,7 +188,7 @@ impl LineMesh {
                 &wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(segments), usage: wgpu::BufferUsages::VERTEX },
             )
         });
-        LineMesh { buffer, count: segments.len() as u32 }
+        LineMesh { buffer, count: segments.len() as u32, widest: segments.iter().map(|s| s.width).fold(0.0, f32::max) }
     }
 
     pub fn len(&self) -> u32 {
@@ -454,6 +456,16 @@ impl GroundShader {
         }
         cx.bind_frame(pass, frame);
         mesh.draw(pass);
+    }
+
+    /// [`Self::draw_lines`] for the edging under a tile's lines: none far out, where it is as thin
+    /// a hairline as the lines that then cover it.
+    pub fn draw_edges(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, frame: FrameSlot, mesh: &LineMesh, width: LineWidth) {
+        // (`vs_line`'s `width_pixels`; a cover's scale is its own)
+        let pixels = f64::from(mesh.widest * cx.view.globals.centre[2] * cx.view.globals.pixels_per_unit);
+        if cx.pass == Pass::Cover || pixels > width.min_pixels() {
+            self.draw_lines(pass, cx, frame, mesh);
+        }
     }
 
     /// Draws a tile's lines in its frame, after [`Self::begin`] with a lines' pipeline.

@@ -192,9 +192,10 @@ fn rl_display(c: vec3<f32>) -> vec3<f32> {
     }
     let v = max(c * rlight.exposure, vec3<f32>(0.0));
     let room = 1.0 - RL_SHOULDER_FROM;
-    let soft = RL_SHOULDER_FROM + room * (1.0 - exp(-(v - RL_SHOULDER_FROM) / room));
-    let hard = min(v, vec3<f32>(1.0));
-    return pow(select(hard, mix(hard, soft, rlight.tone.x), v > vec3<f32>(RL_SHOULDER_FROM)), vec3<f32>(1.0 / 2.2));
+    // (`v` itself up to the shoulder, without a `select` on it: with one Metal's compiler made every
+    // realistic shader so slow that a city's frame took 26 ms, not 17)
+    let soft = min(v, vec3<f32>(RL_SHOULDER_FROM)) + room * (1.0 - exp(-max(v - RL_SHOULDER_FROM, vec3<f32>(0.0)) / room));
+    return pow(mix(min(v, vec3<f32>(1.0)), soft, rlight.tone.x), vec3<f32>(1.0 / 2.2));
 }
 
 // GLSL's `mod`: `x − y·floor(x/y)` (WGSL's `%` truncates)

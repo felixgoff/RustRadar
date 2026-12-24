@@ -1109,8 +1109,11 @@ pub struct RealisticTile {
     pub sgl: bool,
     pub vertices: Vec<RealisticVertex>,
     /// Three indices into [`Self::vertices`] per triangle, building after building, each one's
-    /// walls then its roof.
+    /// walls then its roof (until [`Self::inside_first`]).
     pub indices: Vec<u32>,
+    /// How many of [`Self::indices`], from the first, are triangles that lie inside the tile
+    /// ([`Self::inside_first`]): the shader need not cut them at its edge.
+    pub inside: u32,
     /// What its shadows and foot shade are cast from (extruded tiles only): each polygon's
     /// [`cast_height`] (OpenFreeMap's: its drawn height).
     pub footprints: Footprints,
@@ -1184,6 +1187,26 @@ impl RealisticTile {
     /// Whether it draws nothing.
     pub fn is_empty(&self) -> bool {
         self.indices.is_empty() && self.roofs.is_empty()
+    }
+
+    /// Puts the triangles that lie inside the tile first ([`Self::inside`]), then those that cross
+    /// its edge, each part in its order; those that lie outside it (the rest of a building on the
+    /// edge, which the next tile draws) go. The west and south edges are this tile's, the other two
+    /// the next ones' (`outside_tile` in `building.wgsl`).
+    pub fn inside_first(&mut self) {
+        let (mut inside, mut crossing) = (Vec::with_capacity(self.indices.len()), Vec::new());
+        for t in self.indices.as_chunks::<3>().0 {
+            let p = t.map(|i| self.vertices[i as usize].position);
+            let beyond: [fn([f32; 3]) -> bool; 4] = [|p| p[0] < 0.0, |p| p[0] >= 1.0, |p| p[1] <= 0.0, |p| p[1] > 1.0];
+            if beyond.iter().any(|b| p.iter().all(|&p| b(p))) {
+                continue;
+            }
+            let crosses = beyond.iter().any(|b| p.iter().any(|&p| b(p)));
+            if crosses { &mut crossing } else { &mut inside }.extend(t);
+        }
+        self.inside = inside.len() as u32;
+        inside.extend(crossing);
+        self.indices = inside;
     }
 
     /// The bytes it holds (for the tile cache's budget).
@@ -1533,6 +1556,20 @@ mod tests {
     fn stockholm(zoom: f64, pitch: f64) -> Viewport {
         let view = crate::camera::ViewState { latitude: 59.3293, longitude: 18.0686, zoom, pitch, bearing: 20.0, position: None };
         crate::camera::viewport_for(&view, [1000.0, 620.0])
+    }
+
+    /// The triangles inside a tile come first, then those over its edge; those outside go. A wall
+    /// along an edge is one tile's alone: the west edge's stays, the east edge's goes.
+    #[test]
+    fn a_tile_s_triangles_inside_it_come_first() {
+        let at = |x: f32, y: f32| RealisticVertex { position: [x, y, 0.0], ..bytemuck::Zeroable::zeroed() };
+        let crossing = [at(0.9, 0.5), at(1.1, 0.5), at(0.9, 0.6)];
+        let outside = [at(1.1, 0.5), at(1.2, 0.5), at(1.1, 0.6)];
+        let inside = [at(0.1, 0.5), at(0.2, 0.5), at(0.1, 0.6)];
+        let along = |x| [at(x, 0.1), at(x, 0.2), at(x, 0.1)];
+        let mut tile = RealisticTile { vertices: [crossing, outside, inside, along(0.0), along(1.0)].concat(), indices: (0..15).collect(), ..Default::default() };
+        tile.inside_first();
+        assert_eq!((tile.inside, tile.indices), (6, vec![6, 7, 8, 9, 10, 11, 0, 1, 2]));
     }
 
     /// Under the clouds the buildings stand in full, whatever the zoom; above them they dissolve

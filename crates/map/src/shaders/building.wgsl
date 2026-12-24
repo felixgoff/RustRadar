@@ -10,7 +10,8 @@
 //   SolidPolygonLayer with `BuildingExtension`);
 // - `vs_roof` + `fs_roof`: pitched roofs' meshes (item R6; `RoofExtension`'s `roofInject`): the
 //   same vertex, its tangent across the slope (`cross(up, n)`) and no foot shading (`rb_z` 10), the
-//   same fragment not clipped to the tile (the roofs' SimpleMeshLayer has no `ClipExtension`).
+//   same fragment not clipped to the tile (the roofs' SimpleMeshLayer has no `ClipExtension`);
+// - `fs_whole`: either, where nothing of it is left out.
 //
 // What differs from the GLSL, and why (doc 04 §16.2):
 // - deck's varyings `rb_uv`, `rb_n`, `rb_z` and `rb_info` are worked out on the CPU per vertex
@@ -29,7 +30,8 @@
 //   `textureSampleLevel` at level 16, clamped to the last level as there;
 // - `mod(code, 5.0)` and `floor(code / 5.0)` are the façade and roof as integers;
 // - the tile's clip (MVTLayer's `ClipExtension` by fragment, `clip_isInBounds` on the tile's
-//   `[0, 1]` square) is a `discard` at the end, after every derivative.
+//   `[0, 1]` square) is a `discard` at the end, after every derivative, for the triangles that
+//   cross its edge.
 
 // `textures::BuildingTextures`: the colour (sRGB), normal, mask (R roughness, G metalness, B how
 // much the building's own colour tints it) and glow (R window light) arrays, 16 layers in
@@ -284,18 +286,38 @@ fn outside_tile(tile: vec3<f32>) -> bool {
 
 @fragment
 fn fs_building(b: BuildingOut) -> @location(0) vec4<f32> {
-    return building_colour(b, true);
+    let colour = building_colour(b);
+    if (outside_tile(b.tile) || left_out(b)) {
+        discard;
+    }
+    return colour;
 }
 
 // A pitched roof's mesh (R6): drawn whole, over the tile's edge too.
 @fragment
 fn fs_roof(b: BuildingOut) -> @location(0) vec4<f32> {
-    return building_colour(b, false);
+    let colour = building_colour(b);
+    if (left_out(b)) {
+        discard;
+    }
+    return colour;
 }
 
-// The building shader's colour (`rbuildInject`'s fragment part), cut at the tile's square where
-// `clipped`.
-fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
+// Walls and roofs that are drawn whole (`TileMeshes::draw`). A shader that can `discard` keeps the
+// GPU from skipping what stands behind other buildings: Manhattan's frame takes 21 ms without this
+// one and 17 with it (Apple M2).
+@fragment
+fn fs_whole(b: BuildingOut) -> @location(0) vec4<f32> {
+    return building_colour(b);
+}
+
+// Whether a fragment is dissolved (the level of detail's fade) or stands in an airport model.
+fn left_out(b: BuildingOut) -> bool {
+    return lod_dissolved(b.clip.xy) || cut_at(local_offset(b.tile.xy));
+}
+
+// The building shader's colour (`rbuildInject`'s fragment part).
+fn building_colour(b: BuildingOut) -> vec4<f32> {
     let rl = RlVary(b.eye, b.sun, b.t, b.c);
     let facade = f32(b.style.x);
     let roof = f32(b.style.y);
@@ -425,9 +447,6 @@ fn building_colour(b: BuildingOut, clipped: bool) -> vec4<f32> {
     if (rlight.night > 0.0 && wall && bays && facing > 0.0 && b.uv.y >= 0.0 && (b.style.w & STYLE_DARK) == 0u && (b.style.z & KIND_BITS) != KIND_DARK && (b.style.z & KIND_BITS) <= KIND_TOWER) {
         let glow = textureSampleGrad(building_glow, building_sampler, at, index, gx, gy).r;
         lit += night_light(b, uv, du, dv, glow, facade > 3.5) * (NIGHT_WINDOW * rlight.night * smoothstep(0.0, 0.15, facing));
-    }
-    if ((clipped && outside_tile(b.tile)) || lod_dissolved(b.clip.xy) || cut_at(local_offset(b.tile.xy))) {
-        discard;
     }
     return vec4<f32>(rl_display(rl_aerial(rl, lit)), 1.0);
 }

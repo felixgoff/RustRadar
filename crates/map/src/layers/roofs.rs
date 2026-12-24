@@ -681,6 +681,7 @@ pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel, overture: Option<&
         decoded.roofs = roofs.vertices(tile);
         decoded.roof_anchors = roofs.anchors;
     }
+    decoded.inside_first();
     Ok((!decoded.is_empty()).then_some(decoded))
 }
 
@@ -748,28 +749,31 @@ pub fn upload(device: &wgpu::Device, roofs: &[RealisticVertex]) -> Option<fill::
 /// shader, after its buildings.
 pub struct Roofs {
     pipeline: wgpu::RenderPipeline,
+    /// ...a tile's of which nothing is left out.
+    whole: wgpu::RenderPipeline,
 }
 
 impl Roofs {
     pub fn new(init: &Init<'_>, shader: &BuildingShader) -> Self {
-        Roofs { pipeline: shader.pipeline(init, "realistic roofs", "vs_roof", "fs_roof", DrawState::NO_CULL) }
+        let pipeline = |fragment_entry| shader.pipeline(init, "realistic roofs", "vs_roof", fragment_entry, DrawState::NO_CULL);
+        Roofs { pipeline: pipeline("fs_roof"), whole: pipeline("fs_whole") }
     }
 
     /// Draws `mesh` in the tile frame `slot`, with `shader`'s light and textures (prepared this
     /// frame by the buildings), standing on the ground `standing` says is under its vertices (Z3),
-    /// each with its building's anchor in `anchors`.
+    /// each with its building's anchor in `anchors`; `whole`: nothing of it is left out.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         cx: &DrawCx<'_>,
         shader: &BuildingShader,
-        slot: FrameSlot,
+        (slot, whole): (FrameSlot, bool),
         mesh: &fill::Mesh<RealisticVertex>,
         standing: &crate::layers::terrain::ground::Standing,
         anchors: &wgpu::Buffer,
     ) {
-        shader.begin(pass, &self.pipeline);
+        shader.begin(pass, if whole { &self.whole } else { &self.pipeline });
         cx.bind_frame(pass, slot);
         standing.bind(pass, 1);
         pass.set_vertex_buffer(2, anchors.slice(..));

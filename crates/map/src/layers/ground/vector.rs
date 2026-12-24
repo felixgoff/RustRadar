@@ -113,7 +113,7 @@ impl GroundGlobe {
             }
             if !meshes.edges.is_empty() || !meshes.lines.is_empty() {
                 shader.begin(pass, lines, LineWidth::Hairline);
-                shader.draw_lines(pass, cx, slot, &meshes.edges);
+                shader.draw_edges(pass, cx, slot, &meshes.edges, LineWidth::Hairline);
                 shader.draw_lines(pass, cx, slot, &meshes.lines);
             }
         }

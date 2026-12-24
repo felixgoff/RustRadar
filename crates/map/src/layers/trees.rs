@@ -73,6 +73,7 @@ use rustradar_scene::building_shadow::shadow_step;
 use rustradar_scene::camera::ViewState;
 use rustradar_scene::canopy::{self as canopy_rules, CanopyGrid};
 use rustradar_scene::landcover::LandGrid;
+use rustradar_scene::lod::tile_in_view;
 use rustradar_scene::street_trees::{RegisteredTree, Town, parse_town, towns_for_tile, trees_in_tile};
 use rustradar_scene::streets_gl::{SGL_FROM_ZOOM, SGL_ZOOM};
 use rustradar_scene::tess::vector::classify_rings;
@@ -115,6 +116,11 @@ pub const CANOPY_FIXTURE: &str = "canopy";
 /// not to be had), the source the land cover ground asks too (`layers::ground::landcover::
 /// LAND_COVER`, `backend::landcover::NAME`): a tile's answer is its classes, `size²` bytes.
 pub const LAND_COVER: &str = "landcover";
+
+/// The lowest and highest ground trees are looked for on, with the trees on it, metres.
+const GROUND_M: [f64; 2] = [-450.0, 9000.0];
+/// No tree is taller or wider than this, metres.
+const TALLEST_M: f64 = 100.0;
 
 /// Trees from this zoom (`TREES_ZOOM`, G:1003).
 pub const TREES_ZOOM: f64 = 14.0;
@@ -1057,6 +1063,10 @@ impl Layer for Trees {
             }
         }
         self.waiting |= budget.left > 0;
+        // those in view alone are drawn (the rest stand ready for a turn of the camera), a shadow
+        // reaching in from beside it with them
+        let reach = TALLEST_M * (1.0 + self.shadow.map_or(0.0, |(_, step)| step[0].hypot(step[1])));
+        self.drawn.retain(|&(_, tile)| tile_in_view(&cx.view.viewport, tile, GROUND_M, reach));
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {

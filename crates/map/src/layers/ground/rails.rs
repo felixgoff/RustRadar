@@ -362,7 +362,7 @@ struct LinePipelines<'a> {
 fn draw_passes(pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, slot: FrameSlot, m: &LineMeshes, p: &LinePipelines<'_>) {
     if !m.edges.is_empty() || !m.lines.is_empty() {
         shader.begin(pass, p.lines, p.width);
-        shader.draw_lines(pass, cx, slot, &m.edges);
+        shader.draw_edges(pass, cx, slot, &m.edges, p.width);
         shader.draw_lines(pass, cx, slot, &m.lines);
     }
     p.structures.draw(pass, cx, slot, m.structures.as_ref());

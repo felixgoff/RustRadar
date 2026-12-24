@@ -66,6 +66,7 @@ use rustradar_scene::night_windows::AIRSIDE_M;
 use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::airport_models::ReplaceMask;
 use rustradar_scene::tess::buildings::{self as tess, Footprints, RealisticTile, RealisticVertex};
+use rustradar_scene::tiles::osm_tile_to_lng_lat;
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -141,6 +142,8 @@ pub struct TileMeshes {
     /// Streets GL's (zoom 16).
     pub sgl: bool,
     pub mesh: fill::Mesh<RealisticVertex>,
+    /// How many of its indices, from the first, lie inside the tile (`RealisticTile::inside`).
+    pub inside: u32,
     /// What the tile's shadows and foot shade are cast from (R5).
     pub footprints: Footprints,
     /// Its pitched roofs (R6), drawn after its buildings.
@@ -155,6 +158,21 @@ pub struct TileMeshes {
     pub anchors: wgpu::Buffer,
     pub roof_anchors: wgpu::Buffer,
     pub anchor_at: Vec<[f32; 2]>,
+}
+
+impl TileMeshes {
+    /// Draws `indices` of its buildings with `pipeline` in the tile frame `slot`.
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &BuildingShader, pipeline: &wgpu::RenderPipeline, slot: FrameSlot, indices: std::ops::Range<u32>) {
+        if indices.is_empty() {
+            return;
+        }
+        shader.begin(pass, pipeline);
+        cx.bind_frame(pass, slot);
+        self.standing.bind(pass, 1);
+        pass.set_vertex_buffer(2, self.anchors.slice(..));
+        self.mesh.bind(pass);
+        pass.draw_indexed(indices, 0, 0..1);
+    }
 }
 
 /// A buffer of `anchors`' per-vertex anchors for a mesh of `vertices` vertices.
@@ -174,6 +192,7 @@ pub fn upload(device: &wgpu::Device, decoded: RealisticTile) -> TileMeshes {
         extruded: decoded.extruded,
         sgl: decoded.sgl,
         mesh: fill::Mesh::new(device, "realistic buildings", &decoded.vertices, &decoded.indices),
+        inside: decoded.inside,
         roofs: roofs::upload(device, &decoded.roofs),
         standing: stands(&decoded.vertices),
         roofs_standing: stands(&decoded.roofs),
@@ -386,7 +405,7 @@ impl BuildingShader {
     }
 
     /// A pipeline of `vertex_entry` (`vs_building`, `vs_roof`) and `fragment_entry`
-    /// (`fs_building`, `fs_roof`) with `state`, for [`RealisticVertex`]'s buffer.
+    /// (`fs_building`, `fs_roof`, `fs_whole`) with `state`, for [`RealisticVertex`]'s buffer.
     pub fn pipeline(&self, init: &Init<'_>, label: &str, vertex_entry: &str, fragment_entry: &str, state: DrawState) -> wgpu::RenderPipeline {
         build(
             init,
@@ -433,6 +452,13 @@ impl BuildingShader {
         self.light.prepare(cx)
     }
 
+    /// Whether an airport model's replace mask reaches `tile`, or what hangs over its edge.
+    fn masked(&self, tile: TileIndex) -> bool {
+        let at = |d: f64| osm_tile_to_lng_lat(f64::from(tile.x) + d, f64::from(tile.y) + d, tile.z);
+        let ([west, north], [east, south]) = (at(-0.5), at(1.5));
+        self.corners.iter().any(|[nw, se]| nw[0] < east && se[0] > west && nw[1] > south && se[1] < north)
+    }
+
     /// The airport models' masks it leaves the tile buildings out by.
     pub fn replaced(&self) -> &Replaced {
         &self.replaced
@@ -454,13 +480,16 @@ pub struct BuildingsRealistic {
     shader: BuildingShader,
     /// Every tile: walls and roofs in the building shader.
     walls: wgpu::RenderPipeline,
+    /// ...and what of them nothing is left out of (`fs_whole`).
+    whole: wgpu::RenderPipeline,
     /// Whether this frame draws, and whether the textures were still loading.
     shown: bool,
     textures_loading: bool,
     /// This frame's light.
     look: Option<Look>,
-    /// This frame's tiles in draw order, each with its frame and its shadows' frame.
-    drawn: Vec<(FrameSlot, FrameSlot, TileIndex)>,
+    /// This frame's tiles in draw order, each with its frame (and whether all of it is drawn) and
+    /// its shadows' frame.
+    drawn: Vec<((FrameSlot, bool), FrameSlot, TileIndex)>,
     /// The airport models' shadows' frame this frame (none: none drawn).
     models_shadow: Option<FrameSlot>,
     /// The near tiles' foot shade and shadows (R5).
@@ -494,13 +523,15 @@ impl BuildingsRealistic {
             move |tile, bytes, cancel| roofs::decode(tile, &bytes, cancel, Some(&overture)),
         );
         let shader = BuildingShader::with_replaced(init, "realistic buildings", replaced);
-        let walls = shader.pipeline(init, "realistic buildings", "vs_building", "fs_building", DrawState::NO_CULL);
+        let pipeline = |fragment_entry| shader.pipeline(init, "realistic buildings", "vs_building", fragment_entry, DrawState::NO_CULL);
+        let (walls, whole) = (pipeline("fs_building"), pipeline("fs_whole"));
         let shadows = BuildingShadows::new(init);
         let roofs = Roofs::new(init, &shader);
         BuildingsRealistic {
             tiles,
             shader,
             walls,
+            whole,
             shown: false,
             textures_loading: false,
             look: None,
@@ -577,7 +608,8 @@ impl Layer for BuildingsRealistic {
         self.unstood = budget.left;
         let tiles = &self.tiles;
         for (tile, band) in self.fade.update(Instant::now(), &visible, |t| tiles.get(t).is_some()) {
-            self.drawn.push((faded_frame(cx, tile, band), shadow_frame(cx, tile), tile));
+            let (slot, whole) = faded_frame(cx, tile, band);
+            self.drawn.push(((slot, whole && !self.shader.masked(tile)), shadow_frame(cx, tile), tile));
         }
     }
 
@@ -590,7 +622,7 @@ impl Layer for BuildingsRealistic {
         if draped && let Some(slot) = self.models_shadow {
             self.shadows.draw_models(pass, cx, slot);
         }
-        for &(slot, shadow_slot, tile) in &self.drawn {
+        for &((slot, whole), shadow_slot, tile) in &self.drawn {
             let Some(meshes) = self.tiles.get(tile) else { continue };
             if meshes.mesh.index_count() == 0 {
                 continue;
@@ -603,16 +635,18 @@ impl Layer for BuildingsRealistic {
             if !standing {
                 continue;
             }
-            self.shader.begin(pass, &self.walls);
-            cx.bind_frame(pass, slot);
-            meshes.standing.bind(pass, 1);
-            pass.set_vertex_buffer(2, meshes.anchors.slice(..));
-            meshes.mesh.draw(pass);
+            if whole {
+                meshes.draw(pass, cx, &self.shader, &self.whole, slot, 0..meshes.inside);
+            }
             // a Streets GL tile's pitched roofs over its buildings (R6)
-            if let Some(roofs) = &meshes.roofs
-                && standing
-            {
-                self.roofs.draw(pass, cx, &self.shader, slot, roofs, &meshes.roofs_standing, &meshes.roof_anchors);
+            if let Some(roofs) = &meshes.roofs {
+                self.roofs.draw(pass, cx, &self.shader, (slot, whole), roofs, &meshes.roofs_standing, &meshes.roof_anchors);
+            }
+        }
+        // what may be left out in part comes last, so the GPU skips it behind the rest
+        for &((slot, whole), _, tile) in self.drawn.iter().filter(|_| standing) {
+            if let Some(meshes) = self.tiles.get(tile) {
+                meshes.draw(pass, cx, &self.shader, &self.walls, slot, if whole { meshes.inside } else { 0 }..meshes.mesh.index_count());
             }
         }
     }
@@ -636,7 +670,6 @@ mod tests {
     use rustradar_scene::camera::ViewState;
     use rustradar_scene::lod::distance_tile_indices;
     use rustradar_scene::tess::buildings::{GLASS, STYLE_BAYS, STYLE_WALL};
-    use rustradar_scene::tiles::osm_tile_to_lng_lat;
 
     use super::*;
     use crate::frame::ViewFrame;

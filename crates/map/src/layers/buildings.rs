@@ -340,11 +340,12 @@ impl LodFade {
 /// It is narrowed to the share of the tile that stands in this view (`tess::tile_presence`: none
 /// high above the clouds, thinning away at the edge of the buildings' reach), so a tile dissolves
 /// away there instead of popping out; the shadows' alpha follows its top (`pad.y`, at most 1).
-pub fn faded_frame(cx: &mut PrepareCx<'_>, tile: TileIndex, band: Band) -> FrameSlot {
+/// With whether all of it is drawn (`lod_dissolved` leaves nothing out).
+pub fn faded_frame(cx: &mut PrepareCx<'_>, tile: TileIndex, band: Band) -> (FrameSlot, bool) {
     let mut frame = cx.view.tile(tile, 0.0);
     let stands = tess::tile_presence(&cx.view.viewport, tile) as f32;
     frame.pad = [band[0], band[1].min(stands)];
-    cx.frames.push(&frame)
+    (cx.frames.push(&frame), frame.pad[0] <= 0.0 && frame.pad[1] >= 1.0)
 }
 
 /// `tile`'s frame for its shadows on the realistic map (`overlay.wgsl` reads their strength,
@@ -605,7 +606,7 @@ impl Layer for Buildings {
         self.pipeline.set_lights(&cx.gpu.queue, cx.lights(), cx.view);
         let tiles = &self.tiles;
         for (tile, band) in self.fade.update(Instant::now(), &visible, |t| tiles.get(t).is_some()) {
-            self.drawn.push((faded_frame(cx, tile, band), tile));
+            self.drawn.push((faded_frame(cx, tile, band).0, tile));
         }
     }
 

@@ -31,6 +31,9 @@
 //   both).
 
 const SURFACE_COUNT: u32 = 42u;
+// Out of view, for an area with no surface: a `discard` in `fs_area` would have the GPU colour every
+// area under the one seen.
+const NOWHERE: vec4<f32> = vec4<f32>(2.0, 2.0, 2.0, 1.0);
 const FARMLAND: u32 = 3u;
 const FIELD: u32 = 17u;
 const ICE: u32 = 14u;
@@ -114,6 +117,9 @@ fn vs_area(@location(0) position: vec3<f32>, @location(1) paint: vec4<u32>) -> G
     out.uv = vec2<f32>(0.0);
     out.corner_offset = vec2<f32>(0.0);
     out.path_length = 0.0;
+    if (paint.w >= SURFACE_COUNT) {
+        out.clip = NOWHERE;
+    }
     return out;
 }
 
@@ -140,6 +146,9 @@ fn vs_platform(@location(0) position: vec3<f32>, @location(1) paint: vec4<u32>, 
     out.uv = vec2<f32>(0.0);
     out.corner_offset = vec2<f32>(0.0);
     out.path_length = 0.0;
+    if (paint.w >= SURFACE_COUNT) {
+        out.clip = NOWHERE;
+    }
     return out;
 }
 
@@ -563,11 +572,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
 
 @fragment
 fn fs_area(g: GroundOut) -> @location(0) vec4<f32> {
-    let colour = ground_colour(g, false);
-    if (colour.a == 0.0) {
-        discard;
-    }
-    return colour;
+    return ground_colour(g, false);
 }
 
 // path-layer-fragment.glsl (no antialiasing): round joints and caps cut to their circles, then the

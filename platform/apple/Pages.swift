@@ -183,7 +183,8 @@ private struct TextItem: View {
     @State private var text = ""
 
     var body: some View {
-        LabeledContent(item.title) {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(item.title)
             Group {
                 if item.secure == true {
                     SecureField(item.title, text: $text, prompt: Text(item.placeholder ?? ""))
@@ -192,7 +193,7 @@ private struct TextItem: View {
                 }
             }
             .labelsHidden()
-            .multilineTextAlignment(.trailing)
+            .textFieldStyle(.roundedBorder)
             .plainTyping()
         }
         .onAppear { text = item.value ?? "" }

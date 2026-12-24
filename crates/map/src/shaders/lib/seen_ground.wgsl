@@ -16,14 +16,21 @@ const WATER_DAY_TINT: vec3<f32> = vec3<f32>(0.38, 0.74, 0.82);
 // less the dim grey it has its land in (linear: the picture is sRGB, so sampling decodes it), dim
 // towns lifted by CITY_LIGHTS_LIFT so they outlast the picture's smaller mips far out. Lamps shine
 // through haze: the air takes at most the rest of CITY_LIGHTS_THROUGH. The picture's texels are
-// some 10 km, so closer than CITY_LIGHTS_FULL_M its wash fades (to CITY_LIGHTS_NEAR at the least),
-// leaving the towns to their roads' glow and lamps.
+// some 10 km, so its wash fades closer than CITY_LIGHTS_FULL_M and is gone by CITY_LIGHTS_GONE_M,
+// leaving the towns to the points of light in their built land (`town_points`), their roads' glow
+// and lamps; before that, where its texels would show as blobs, it too breaks up into points.
 const CITY_LIGHTS: vec3<f32> = vec3<f32>(0.65, 0.5, 0.32);
 const CITY_LIGHTS_LIFT: f32 = 0.7;
 const CITY_LIGHTS_FULL_M: f32 = 1.2e6;
-const CITY_LIGHTS_NEAR: f32 = 0.1;
+const CITY_LIGHTS_GONE_M: vec2<f32> = vec2<f32>(1.2e5, 7.0e5);
 const NIGHT_PICTURE_LAND: f32 = 0.015;
 const CITY_LIGHTS_THROUGH: f32 = 0.6;
+// The points of light of a town seen from afar: how far apart (screen pixels) and how large, and
+// their colours, from sodium to white.
+const POINT_SPACING: f32 = 3.2;
+const POINT_SIGMA: f32 = 0.6;
+const POINT_WARM: vec3<f32> = vec3<f32>(1.0, 0.56, 0.22);
+const POINT_WHITE: vec3<f32> = vec3<f32>(1.0, 0.86, 0.66);
 
 struct Waves {
     normal: vec3<f32>,
@@ -65,11 +72,11 @@ fn water_night(rl: RlVary, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
     return mirrored * glance * WATER_NIGHT_MIRROR * rlight.night * (1.0 - 0.75 * rlight.twilight);
 }
 
-// How much the far ground's lamps are lit here: none close by (a close view's near ground has its
-// own street lamps) nor where the sun is up.
+// How much the far ground's lamps are lit here: none close by on the flat map (its near ground has
+// its own street lamps; the globe's has none) nor where the sun is up.
 fn far_lamps(rl: RlVary) -> f32 {
     let dark = 1.0 - smoothstep(-0.12, 0.03, rl.sun.z);
-    return max(rlight.globe, smoothstep(15000.0, 30000.0, length(rl.eye))) * dark;
+    return select(smoothstep(15000.0, 30000.0, length(rl.eye)), 1.0, globals.mode != MODE_FLAT) * dark;
 }
 
 // The Black Marble's colour at `place` (`earth_place`; its derivatives `dx`, `dy`), smooth (a cubic
@@ -101,12 +108,64 @@ fn night_picture(earth_night: texture_2d<f32>, globe_sampler: sampler, place: ve
     return mix(smooth_night, seen, far);
 }
 
-// The towns' glow from up high, `night` the Black Marble's colour here (`night_picture`), over
-// `water` (0 to 1) only from far out: closer in its wide texels would light the sea off a town.
-fn city_glow(rl: RlVary, night: vec3<f32>, water: f32) -> vec3<f32> {
-    let wash = clamp(pow(length(rl.eye) / CITY_LIGHTS_FULL_M, 0.6), CITY_LIGHTS_NEAR, 1.0);
+// Four numbers from 0 to 1 for a cell (pcg4d).
+fn cell_hash(cell: vec2<i32>, level: i32) -> vec4<f32> {
+    var v = vec4<u32>(vec2<u32>(cell), u32(level + 64), 7u) * 1664525u + 1013904223u;
+    v += v.yzxy * v.wxyz;
+    v ^= v >> vec4<u32>(16u);
+    v += v.yzxy * v.wxyz;
+    return vec4<f32>(v >> vec4<u32>(8u)) / 16777216.0;
+}
+
+// One size of `town_points`: a point in each cell of a lattice fixed to the Earth, 2^`level` of
+// its half turn (pole to pole) wide, `share` of them lit. `a` and `b`: a pixel's step right and
+// down, in half turns east and south.
+fn points_at(place: vec2<f32>, a: vec2<f32>, b: vec2<f32>, level: i32, share: f32) -> vec3<f32> {
+    let rows = exp2(f32(-level));
+    let row = floor(place.y * rows);
+    let columns = max(round(2.0 * rows * sin(3.14159265 * (row + 0.5) / rows)), 1.0);
+    let at = vec2<f32>(place.x * columns, place.y * rows);
+    let cell = vec2<f32>(floor(at.x), row);
+    let h = cell_hash(vec2<i32>(cell), level);
+    let off = (cell + 0.15 + 0.7 * h.xy - at) / rows;
+    // (as pixels on the screen, so a point is round and as crisp at any distance or tilt)
+    let det = a.x * b.y - b.x * a.y;
+    let px = vec2<f32>(b.y * off.x - b.x * off.y, a.x * off.y - a.y * off.x) / select(det, 1e-20, abs(det) < 1e-20);
+    let size = POINT_SIGMA * globals.viewport.z;
+    let lit = step(h.z, share) * exp(-0.5 * dot(px, px) / (size * size));
+    // (a few bright ones among many dim)
+    let bright = 0.3 + 1.7 * h.w * h.w * h.w;
+    return mix(POINT_WARM, POINT_WHITE, fract(h.w * 13.7)) * (lit * bright);
+}
+
+// A town's lights from afar at `place` (`earth_place`; its derivatives `dx`, `dy`), as points that
+// stay where they are on the ground, `share` of them lit: the lattice whose cells look
+// POINT_SPACING wide, each size fading into the next as the camera nears.
+fn town_points(place: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, share: f32) -> vec3<f32> {
+    let east = 2.0 * sin(3.14159265 * place.y);
+    let a = vec2<f32>(dx.x * east, dx.y);
+    let b = vec2<f32>(dy.x * east, dy.y);
+    let level = log2(max(max(length(a), length(b)) * POINT_SPACING * globals.viewport.z, 1e-7));
+    let k = i32(floor(level));
+    return mix(points_at(place, a, b, k, share), points_at(place, a, b, k + 1, share), fract(level));
+}
+
+// The towns' glow from up high at `place` (its derivatives `dx`, `dy`), `night` the Black Marble's
+// colour there (`night_picture`), over `water` (0 to 1) only from far out: closer in its wide
+// texels would light the sea off a town.
+fn city_glow(rl: RlVary, night: vec3<f32>, place: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, water: f32) -> vec3<f32> {
+    let eye = length(rl.eye);
+    let wash = min(pow(eye / CITY_LIGHTS_FULL_M, 0.6), 1.0) * smoothstep(CITY_LIGHTS_GONE_M.x, CITY_LIGHTS_GONE_M.y, eye);
+    if (wash <= 0.0) {
+        return vec3<f32>(0.0);
+    }
     let lights = pow(max(night - NIGHT_PICTURE_LAND, vec3<f32>(0.0)), vec3<f32>(CITY_LIGHTS_LIFT)) * CITY_LIGHTS;
-    return lights * wash * mix(1.0, smoothstep(0.3, 0.8, wash), water);
+    // where a pixel is much smaller than its texels: points, more of them the brighter it is
+    let texels = max(abs(dx.x) + abs(dy.x), 2.0 * (abs(dx.y) + abs(dy.y))) * 4096.0;
+    let l = max(lights.r, max(lights.g, lights.b));
+    let points = town_points(place, dx, dy, smoothstep(0.0, 0.3, l)) * (0.35 + 2.5 * l);
+    let seen = mix(lights * 0.08 + points, lights, smoothstep(0.25, 0.9, texels));
+    return seen * wash * mix(1.0, smoothstep(0.3, 0.8, wash), water);
 }
 
 // How much of the lamps' light gets through the air to the camera (down to the haze's own share at
@@ -129,14 +188,10 @@ fn seen_ground(rl: RlVary, lit: vec3<f32>, lamps: vec3<f32>, on_terrain: bool) -
 }
 
 // `rg_e` for a point `d` (world Mercator offset from the view centre): its longitude and latitude
-// on the globe (`geometry.worldPosition`), the view's centre on the flat map (`rlight.anchor`), as
-// equirectangular coordinates into the whole-Earth pictures.
+// (`geometry.worldPosition`) as equirectangular coordinates into the whole-Earth pictures.
 fn earth_place(d: vec2<f32>) -> vec2<f32> {
-    var ll = rlight.anchor;
-    if (globals.mode != MODE_FLAT) {
-        let dx = d.x - 512.0 * round(d.x / 512.0);
-        let centre_lat = atan2(globals.centre.y, globals.centre.x);
-        ll = vec2<f32>(rlight.anchor.x + degrees(dx * RADIANS_PER_UNIT), degrees(centre_lat + delta_latitude(d.y * RADIANS_PER_UNIT)));
-    }
-    return vec2<f32>((ll.x + 180.0) / 360.0, (90.0 - ll.y) / 180.0);
+    let dx = d.x - 512.0 * round(d.x / 512.0);
+    let centre_lat = atan2(globals.centre.y, globals.centre.x);
+    let lat = degrees(centre_lat + delta_latitude(d.y * RADIANS_PER_UNIT));
+    return vec2<f32>((rlight.anchor.x + degrees(dx * RADIANS_PER_UNIT) + 180.0) / 360.0, (90.0 - lat) / 180.0);
 }

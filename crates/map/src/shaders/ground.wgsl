@@ -46,6 +46,10 @@ const PAVED_NIGHT_FLOOR: f32 = 0.14;
 const TOWN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.6, 0.25);
 const ROAD_GLOW: f32 = 0.3;
 const BUILT_GLOW: f32 = 0.022;
+// the built land's points of light (`town_points`): how bright, and how many of them are lit in a
+// village and in a city
+const BUILT_POINTS: vec2<f32> = vec2<f32>(0.7, 1.5);
+const BUILT_SHARE: vec2<f32> = vec2<f32>(0.35, 0.95);
 
 // `layers::ground::GroundUniform`.
 struct Ground {
@@ -536,20 +540,23 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     }
     var lamps = vec3<f32>(0.0);
     // (only the zoomed-out ground draws its lines no thinner than a hairline)
-    if (ground.line.x > 0.0) {
+    if (ground.line.x > 0.0 && rlight.night > 0.0) {
         let town = smoothstep(0.1, 0.55, max(night.r, night.g));
-        var glow = 0.0;
         if (line && (id == 32u || id == 33u)) {
-            glow = ROAD_GLOW * (0.25 + 0.75 * town);
+            lamps = TOWN_GLOW * ROAD_GLOW * (0.15 + 0.85 * town);
         } else if (!line && (id == 5u || id == 9u || id == 10u)) {
-            glow = BUILT_GLOW * town;
+            lamps = TOWN_GLOW * BUILT_GLOW * (0.3 + 0.7 * town)
+                + town_points(g.e, dedx, dedy, mix(BUILT_SHARE.x, BUILT_SHARE.y, town)) * mix(BUILT_POINTS.x, BUILT_POINTS.y, town);
+        } else if (id == 0u && town > 0.5) {
+            // (in the middle of a city the map often doesn't say the land is built)
+            lamps = town_points(g.e, dedx, dedy, 0.7 * smoothstep(0.5, 1.0, town)) * BUILT_POINTS.x;
         }
-        lamps = TOWN_GLOW * glow * (1.0 - rlight.globe);
+        lamps *= 1.0 - rlight.globe;
     }
     // on lines only from far out, where they have no glow of their own (and not in a cover: the
     // surface adds it)
     if (!draped) {
-        lamps += city_glow(rl, night_picture(earth_night, globe_sampler, g.e, dedx, dedy), select(0.0, 1.0, layer < 0.0)) * select(1.0, rlight.globe, line);
+        lamps += city_glow(rl, night_picture(earth_night, globe_sampler, g.e, dedx, dedy), g.e, dedx, dedy, select(0.0, 1.0, layer < 0.0)) * select(1.0, rlight.globe, line);
     }
     return vec4<f32>(seen_ground(rl, lit, lamps * far_lamps(rl) * lamps_through(rl, v), rlight.cover > 0.5), 1.0);
 }

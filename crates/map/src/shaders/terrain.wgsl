@@ -122,7 +122,9 @@ fn relief(in: Varyings, normal: vec3<f32>) -> f32 {
 @fragment
 fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
     let pixel = textureSample(cover, cover_sampler, in.uv);
-    let night = night_picture(earth_night, globe_sampler, in.place, dpdx(in.place), dpdy(in.place));
+    let dpdx_place = dpdx(in.place);
+    let dpdy_place = dpdy(in.place);
+    let night = night_picture(earth_night, globe_sampler, in.place, dpdx_place, dpdy_place);
     let dtdx = dpdx(in.t);
     let dtdy = dpdy(in.t);
     let rl = RlVary(in.eye, in.sun, in.t, in.c);
@@ -136,6 +138,6 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
         let waves = water_waves(water_normal, repeat_sampler, in.t, dtdx, dtdy);
         lit += water * (water_light(rl, vec3<f32>(0.0), waves, v, WATER_ROUGH) + water_night(rl, waves.normal, v));
     }
-    let lamps = city_glow(rl, night, water) * far_lamps(rl) * lamps_through(rl, v);
+    let lamps = city_glow(rl, night, in.place, dpdx_place, dpdy_place, water) * far_lamps(rl) * lamps_through(rl, v);
     return vec4<f32>(seen_ground(rl, lit, lamps, true), 1.0);
 }

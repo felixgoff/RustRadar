@@ -307,6 +307,24 @@ mod tests {
         let (road, beside) = (median(&mut road), median(&mut beside));
         eprintln!("night: a road {road:?}, beside it {beside:?}");
         assert!(road[0] > beside[0].saturating_add(20) && road[0] > road[2].saturating_add(15), "{road:?} {beside:?}");
+        // the towns are points of light, dark between them, and the woods and fields have none
+        let mut classes: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let near_road = map.road_distance[y as usize * 1440 + x as usize] < 3.0;
+                if let Some(s) = map.inner(x as usize, y as usize).filter(|_| !near_road) {
+                    classes.entry(s).or_default().push(image.pixel(x, y)[0]);
+                }
+            }
+        }
+        let mut share = |surface: u8, of: f64| {
+            let reds = classes.get_mut(&surface).expect("the surface shows");
+            reds.sort_unstable();
+            reds[(of * (reds.len() - 1) as f64) as usize]
+        };
+        let (town, between, wood, field) = (share(5, 0.97), share(5, 0.2), share(2, 0.97), share(3, 0.97));
+        eprintln!("a town's lights {town}, between them {between}; woods {wood}, fields {field}");
+        assert!(town > 90 && between < 60 && wood < 45 && field < 45, "{town} {between} {wood} {field}");
     }
 
     /// R2's acceptance (V3 realistic, midsummer noon and a sunny sky): the globe's ground from the

@@ -664,11 +664,14 @@ pub mod twin {
         n = n.lerp(DVec3::Z, wet * 0.6).normalize();
         let mut lit = light::shade(look, rl, albedo, n, v, rough, 0.0, 1.0, 1.0, LAND_GLINT + (1.0 - LAND_GLINT) * wet * paved);
         lit += albedo.max(DVec3::splat(PAVED_NIGHT_FLOOR)) * DVec3::from_array(PAVED_NIGHT_LIGHT) * (paved * look.night);
-        // (`CITY_LIGHTS`, `NIGHT_PICTURE_LAND`, `CITY_LIGHTS_THROUGH`)
+        // (`CITY_LIGHTS`, `NIGHT_PICTURE_LAND`, `CITY_LIGHTS_THROUGH`; `far_lamps` on the flat map and
+        // from far out: on the globe close in they are all lit)
         let dark = 1.0 - smoothstep(-0.12, 0.03, rl.sun.z);
         let far_lit = look.globe.max(smoothstep(15000.0, 30000.0, rl.eye.length()));
-        // (`CITY_LIGHTS_LIFT`, `CITY_LIGHTS_FULL_M`, `CITY_LIGHTS_NEAR`)
-        let wash = (rl.eye.length() / 1.2e6).powf(0.6).clamp(0.1, 1.0);
+        // (`CITY_LIGHTS_LIFT`, `CITY_LIGHTS_FULL_M`, `CITY_LIGHTS_GONE_M`; not the points it breaks
+        // up into where its texels would show)
+        let eye = rl.eye.length();
+        let wash = (eye / 1.2e6).powf(0.6).min(1.0) * smoothstep(1.2e5, 7.0e5, eye);
         let picture = (f.night - DVec3::splat(0.015)).max(DVec3::ZERO);
         let share = if f.line { look.globe } else { 1.0 };
         let lamps = DVec3::new(picture.x.powf(0.7), picture.y.powf(0.7), picture.z.powf(0.7)) * DVec3::new(0.65, 0.5, 0.32) * wash * far_lit * dark * share;

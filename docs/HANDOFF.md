@@ -3,9 +3,9 @@
 ## Where things stand
 
 - v1.0.5 shipped the Bluebell aircraft, painted runways and taxiways, and a natural day palette.
-- After it, the realistic map's night was rebuilt (commits `e8dfcf7..dfc79c0`). It is meant to go
-  out as the next release; check the
-  [releases page](https://github.com/felixgoff/RustRadar/releases) to see whether it did.
+- After it, the realistic map's night was rebuilt (commits `e8dfcf7..dfc79c0`), released since.
+- v1.0.7 (`199e999`) is out. `dev` adds city lights seen from any distance and the new app icon; the
+  [releases page](https://github.com/felixgoff/RustRadar/releases) shows whether they went out.
 - At `dfc79c0`, on Linux with SwiftShader: clippy clean, 3226 tests passed, 0 failed, 29 ignored
   (the ignored ones include the live network tests).
 - The dark and satellite maps were not meant to change, and their screenshots stayed identical.
@@ -53,6 +53,9 @@ Data that feeds it:
   two layers.
 - Lights must not change the day picture or the other two basemaps. Comparing screenshots byte for
   byte is how that was checked.
+- The app icon is drawn in `platform/icons/icon.svg`; every other icon file is made from it. Desktop:
+  the rounded tile (macOS: at 824/1024 of the canvas). iOS: square, no alpha. Android: the globe and
+  plane at 72/108 of the canvas, over the gradient in `drawable/ic_launcher_background.xml`.
 
 ## What still looks worse than the target, most visible first
 

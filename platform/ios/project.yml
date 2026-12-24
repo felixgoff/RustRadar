@@ -5,7 +5,7 @@
 # Today's identity (the project `tauri ios init` generated from tauri.conf.json, Tauri CLI 2.12.1):
 # bundle id com.felix.rustradar, product RustRadar (RustRadar.app, executable RustRadar), iOS 15.0
 # (the CLI's default minimumSystemVersion), its LaunchScreen.storyboard and 18 app icons
-# (src-tauri/icons/ios, flattened onto white), ITSAppUsesNonExemptEncryption = false, the same
+# (platform/icons/icon.svg, edge to edge), ITSAppUsesNonExemptEncryption = false, the same
 # orientations and device capabilities. The version comes from the build's command line:
 # MARKETING_VERSION is CFBundleShortVersionString, CURRENT_PROJECT_VERSION CFBundleVersion.
 #

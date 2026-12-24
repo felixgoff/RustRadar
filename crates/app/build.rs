@@ -78,6 +78,8 @@ fn swift_interface() {
         println!("cargo:rustc-link-search=native={}", toolchain.join("lib/swift/macosx").display());
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    // `if #available` asks clang's runtime, which rustc's link leaves out
+    println!("cargo:rustc-link-arg={}/lib/darwin/libclang_rt.osx.a", xcrun(&["--sdk", "macosx", "clang", "-print-resource-dir"]));
 }
 
 /// tauri-build 2.7.1's `static_vcruntime::build` (from ChrisDenton's static_vcruntime): the static

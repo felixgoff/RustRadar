@@ -83,6 +83,8 @@ pub struct Look {
     pub night_sky: f64,
     /// Brightening before the screen's gamma: under cloud a little, at night more.
     pub exposure: f64,
+    /// How far bright colours roll off softly ([`shoulder`]) rather than clip: 1 by day, 0 at night.
+    pub shoulder: f64,
     /// 0 close in to 1 from far out over the globe, where each place has its own day: its sky's
     /// light only where the sun is up there, its towns' lights where it isn't.
     pub globe: f64,
@@ -96,9 +98,9 @@ pub struct Look {
 pub const SUN: f64 = 3.2;
 /// Optical depth of a clear atmosphere straight up (Rayleigh and aerosol), red, green, blue.
 const TAU: Rgb = [0.13, 0.19, 0.33];
-const DAY_ZENITH: Rgb = [0.12, 0.24, 0.52];
+const DAY_ZENITH: Rgb = [0.06, 0.19, 0.55];
 /// A pale blue: the far land fades into it, and the sky meets it at the horizon.
-const DAY_HORIZON: Rgb = [0.44, 0.57, 0.76];
+const DAY_HORIZON: Rgb = [0.4, 0.59, 0.84];
 const DUSK_HORIZON: Rgb = [0.75, 0.38, 0.16];
 /// A clear night's sky: deep navy overhead, a lighter blue towards the horizon, where the far land
 /// fades into it (dark, so a night scene is lit by its lights, not by a grey haze).
@@ -142,6 +144,8 @@ fn luminance(c: Rgb) -> f64 {
 const CLEAR_DAYLIGHT: f64 = 1.84;
 /// The clear air's own haze, per metre: Streets GL's atmosphere at the ground (about 2 % a kilometre).
 const CLEAR_AIR: f64 = 2.2e-5;
+/// ...and with the sun up (see [`AERIAL_CENTRE_DAY`]).
+const CLEAR_AIR_DAY: f64 = 1e-5;
 /// How thick falling rain's veil is, against the camera's distance (fog's is up to 0.86).
 const RAIN_MIST: f64 = 0.2;
 
@@ -157,6 +161,8 @@ const EXPOSURE: f64 = 0.88;
 /// three times as far, more than four fifths ten times as far; close in, as for a camera
 /// [`AERIAL_NEAREST_M`] out (the air is clear over a few hundred metres).
 const AERIAL_CENTRE: f64 = 0.09;
+/// ...and with the sun up, when the air is bright and even a little of it greys the land.
+const AERIAL_CENTRE_DAY: f64 = 0.06;
 const AERIAL_NEAREST_M: f64 = 2000.0;
 /// How much of the air's depth counts in a straight line besides its square (see [`Look::haze_aerial`]).
 pub const AERIAL_RAMP: f64 = 0.4;
@@ -181,14 +187,19 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
     let alt_deg = real_alt + (js_max(real_alt, 35.0) - real_alt) * globe;
     // daylight from 6° below the horizon (civil twilight) to full from 15° up
     let day = smooth(-6.0, 15.0, alt_deg);
-    let sun_color = scale(transmittance(alt_deg, c.haze), SUN * c.sun * smooth(-0.8, 3.0, alt_deg));
+    // the sun up where the camera is: what is the day's alone, so the night stays as it is
+    let up = smooth(-1.0, 4.0, real_alt);
+    // (a low sun is gold, not orange: the eye takes some of its red for white)
+    let sun_through = transmittance(alt_deg, c.haze);
+    let sun_through = mix(sun_through, [luminance(sun_through); 3], 0.25 * up * (1.0 - smooth(10.0, 35.0, alt_deg)));
+    let sun_color = scale(sun_through, SUN * c.sun * smooth(-0.8, 3.0, alt_deg));
     // the clear sky, warming at its horizon around sunset
     let dusk = clamp01(1.0 - (alt_deg - 1.0).abs() / 9.0) * (1.0 - c.cloud);
     // the blue hour: the sun 0.5° to 10° below the horizon, most at 4°
     let blue = smooth(-10.0, -4.0, alt_deg) * (1.0 - smooth(-4.0, 0.5, alt_deg));
     let twilight = blue * (1.0 - 0.7 * c.cloud);
     let clear_zenith = mix(mix(NIGHT_ZENITH, DAY_ZENITH, day), TWILIGHT_ZENITH, blue * 0.85);
-    let warm_horizon = mix(mix(NIGHT_HORIZON, DAY_HORIZON, day), scale(DUSK_HORIZON, js_max(day, 0.15)), dusk * 0.75);
+    let warm_horizon = mix(mix(NIGHT_HORIZON, DAY_HORIZON, day), scale(DUSK_HORIZON, js_max(day, 0.15)), dusk * (0.75 - 0.6 * up));
     // (the sunset's warmth gives way to the blue hour's cool once the sun is 2° down)
     let clear_horizon = mix(warm_horizon, TWILIGHT_HORIZON, blue * smooth(-1.0, -3.5, alt_deg) * 0.85);
     // an overcast sky: grey, darker in rain, as bright as the day; at night lit a little by the towns below
@@ -204,6 +215,12 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
     };
     let sky_zenith = mix(clear_zenith, grey_zenith, c.cloud);
     let sky_horizon = mix(clear_horizon, grey_horizon, c.cloud);
+    // a dim scene is taken brighter ([`Look::exposure`]), the clear sky over it not: it dims with
+    // the sun, so it keeps its blue instead of whitening
+    let direct = luminance(sun_color) * js_max(sun_up, 0.0);
+    let adapt_to = |ambient: f64, most: f64| js_min(most, js_max(1.0, (CLEAR_DAYLIGHT / js_max(direct + ambient, 1e-3)).powf(0.5 + 0.15 * up * (1.0 - c.cloud))));
+    let dimmed = 1.0 - (1.0 - 1.0 / adapt_to(SKY_LIGHT * day, 1.8 + 0.5 * up)) * up * (1.0 - c.cloud) * (1.0 - globe);
+    let [sky_zenith, sky_horizon] = [scale(sky_zenith, dimmed), scale(sky_horizon, dimmed)];
     let sky_light = mix(sky_horizon, sky_zenith, 0.5);
     let night = 1.0 - smooth(-7.0, 1.0, alt_deg);
     // Streets GL's light from the sky: grey and the same from every side, a little over a fifth of
@@ -226,8 +243,7 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
     // falling rain: a grey veil from some way out, thickening with the distance (lighter than fog)
     let rain_mist = c.rain * (1.0 - fog);
     // a clear day as Streets GL shows it; a grey one taken a little brighter, as a camera would (more so at night)
-    let daylight = luminance(sun_color) * js_max(sun_up, 0.0) + ambient;
-    let adapt = js_min(1.8, js_max(1.0, (CLEAR_DAYLIGHT / js_max(daylight, 1e-3)).sqrt()));
+    let adapt = adapt_to(ambient, 1.8 + 0.5 * up * (1.0 - c.cloud));
     Look {
         sun_dir: [sun[0], sun[1], sun_up],
         sun_up,
@@ -238,11 +254,11 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
         ambient,
         haze_color,
         haze_density: js_max(
-            js_min(js_min(c.haze, CLEAR_AIR) * (1.0 - fog) + c.haze * fog, (0.22 + 0.64 * fog) / camera),
+            js_min(js_min(c.haze, CLEAR_AIR + (CLEAR_AIR_DAY - CLEAR_AIR) * up) * (1.0 - fog) + c.haze * fog, (0.22 - 0.12 * up * (1.0 - fog) + 0.64 * fog) / camera),
             (rain_mist * RAIN_MIST) / camera,
         ),
         haze_start: js_max(fog * 0.5, rain_mist * 0.3) * camera,
-        haze_aerial: AERIAL_CENTRE * (1.0 - globe) / js_max(camera, AERIAL_NEAREST_M),
+        haze_aerial: (AERIAL_CENTRE + (AERIAL_CENTRE_DAY - AERIAL_CENTRE) * up) * (1.0 - globe) / js_max(camera, AERIAL_NEAREST_M),
         wet: c.wet,
         snow: c.snow,
         cloud_shadow: c.cloud_shadows * 0.85,
@@ -253,6 +269,7 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
         night_sky: smooth(-6.0, -14.0, alt_deg) * (1.0 - c.cloud),
         // dim scenes are taken brighter, through the evening more, but less again into the night
         exposure: EXPOSURE * adapt * (1.0 + 2.2 * (1.0 - day) * (1.0 - (1.0 - NIGHT_BRIGHTENING) * night)),
+        shoulder: up * (1.0 - globe),
         globe,
         rooms_lit: crate::night_windows::rooms_lit(crate::night_windows::EVENING_HOUR),
     }
@@ -280,6 +297,17 @@ impl Default for Look {
 /// is the caller's to pass. (A NaN channel comes out 0.)
 pub fn display_rgb(linear: Rgb, exposure: f64) -> [u8; 3] {
     linear.map(|v| js_round(255.0 * clamp01(v * exposure).powf(1.0 / 2.2)) as u8)
+}
+
+/// Where the day's highlights start to roll off, of the brightest the screen has.
+pub const SHOULDER_FROM: f64 = 0.45;
+
+/// A bright colour (linear, exposed) rolled off softly towards white by `k` ([`Look::shoulder`]), so
+/// pale roofs and paving in the sun keep their shape instead of clipping (`rl_shoulder`).
+pub fn shoulder(v: f64, k: f64) -> f64 {
+    let room = 1.0 - SHOULDER_FROM;
+    let soft = SHOULDER_FROM + room * (1.0 - (-(v - SHOULDER_FROM) / room).exp());
+    if v > SHOULDER_FROM { clamp01(v) + (soft - clamp01(v)) * k } else { v }
 }
 
 // --------------------------------------------------------------- the sky behind the map
@@ -327,6 +355,7 @@ fn bytes(c: [u8; 3]) -> Rgb {
 /// screen, `horizon` where the horizon is down it (0 top, 1 bottom), the sun's glow round
 /// `sun_at` (pixels) when it is in view; far out, `space`, the globe hangs in space instead.
 pub fn sky_gradient(l: &Look, top: f64, horizon: f64, sun_at: Option<[f64; 2]>, space: f64) -> SkyGradient {
+    let display_rgb = |c: Rgb, exposure: f64| display_rgb(c.map(|v| shoulder(v * exposure, l.shoulder)), 1.0);
     let elevation_colour = |deg: f64| mix(l.sky_horizon, l.sky_zenith, clamp01((deg * DEG).sin()).sqrt());
     let at_top = mix(bytes(display_rgb(elevation_colour(js_max(top, 0.0)), l.exposure)), SPACE_TOP, space).map(|v| js_round(v) as u8);
     let at_horizon = mix(bytes(display_rgb(l.haze_color, l.exposure)), SPACE_HORIZON, space).map(|v| js_round(v) as u8);
@@ -380,7 +409,11 @@ pub fn night_sky(l: &Look, space: f64) -> NightSky {
 /// from far over the globe (the haze and the sky's reflections take it as the sky does: the map's
 /// `RLight::afterglow`; the sky has less of it where it hangs in space, [`night_sky`]).
 pub fn afterglow(l: &Look) -> f64 {
-    l.twilight * (1.0 - l.globe)
+    // a low sun up lights the air round it as it does once it has set
+    let clear = js_min(1.0, max3(l.sun_color) / 0.4);
+    let alt = l.sun_dir[2].clamp(-1.0, 1.0).asin() / DEG;
+    let low = clear * smooth(-0.8, 2.0, alt) * (1.0 - smooth(4.0, 14.0, alt));
+    js_max(l.twilight, low * 0.45) * (1.0 - l.globe)
 }
 
 /// What the sky is drawn for (`Globe.svelte`'s `updateLook`, doc 04 §3.6): [`sky_gradient`]'s
@@ -529,7 +562,7 @@ mod tests {
             last = seen;
         }
         assert!(clear.clear_at(9000.0) > 0.5);
-        assert!(clear.clear_at(30_000.0) < 0.25);
+        assert!(clear.clear_at(30_000.0) < 0.45);
         // none from far over the globe
         assert_eq!(look_for(&PRESETS.sunny, sun_at_south(40.0), 1e6).haze_aerial, 0.0);
         // fog
@@ -604,6 +637,18 @@ mod tests {
         assert!(bright > dim);
         // (`<= 255` holds for a u8 by its type)
         assert_eq!(bright, 255);
+    }
+
+    /// By day bright colours roll off instead of clipping, never past white and never out of order;
+    /// the dark ones, and all of the night's, are as they were.
+    #[test]
+    fn the_day_s_highlights_roll_off_softly() {
+        assert_eq!(shoulder(0.3, 1.0), 0.3);
+        assert_eq!(shoulder(1.7, 0.0), 1.0);
+        let steps: Vec<f64> = [0.45, 0.6, 0.9, 1.2, 2.0, 4.0].map(|v| shoulder(v, 1.0)).to_vec();
+        assert!(steps.windows(2).all(|w| w[0] < w[1]) && steps[5] < 1.0, "{steps:?}");
+        assert_eq!(look(PRESETS.sunny, sun_at_south(-1.5)).shoulder, 0.0);
+        assert_eq!(look(PRESETS.sunny, sun_at_south(40.0)).shoulder, 1.0);
     }
 
     #[test]
@@ -727,16 +772,16 @@ mod tests {
     fn look_for_matches_the_typescript_but_for_the_port_s_own_light() {
         // fog, the sun just up, 1.5 km out
         let l = look_for(&PRESETS.fog, [0.0, 0.99, 0.01], 1500.0);
-        assert!(near3(l.sun_color, [3.4702391476799775e-09, 7.045250161641003e-10, 1.7066695927801367e-11]));
+        assert!(near3(l.sun_color, [3.3395839439647353e-9, 7.361046108345555e-10, 8.897210038141619e-11]));
         assert!(near3(l.sky_zenith, [0.03609296711002639, 0.03667717136215271, 0.038919972906748784]));
         assert!(near3(l.sky_horizon, [0.04650500502499198, 0.045645971750687214, 0.0467525052089503]));
-        assert!(near3(l.ground_color, [0.008259797220442316, 0.008232314312693043, 0.008567247811604043]));
+        assert!(near3(l.ground_color, [0.008259797220181006, 0.008232314312756202, 0.008567247811747853]));
         // (the night's haze glow, `NIGHT_HAZE_GLOW`, a hair of it with the sun just up)
         assert!(near3(l.haze_color, [0.10206442301237947, 0.10316107089269792, 0.10516870605345481]));
         assert!(near(l.ambient, 0.19517347778271896));
         assert!(near(l.haze_density, 0.0005733333333333334));
         assert!(near(l.haze_start, 750.0));
-        assert!(near(l.haze_aerial, 0.09 / 2000.0));
+        assert!(near(l.haze_aerial, 4.148044322722297e-5));
         assert!(near(l.exposure, 4.238916829091104));
         assert!(near(l.night, 0.00824379029842004));
         // the sun just up: no blue hour yet
@@ -772,15 +817,15 @@ mod tests {
         assert_eq!(
             css(&sky_gradient(&sunny, -5.0, 0.7, Some([400.4, 120.5]), 0.0)),
             "radial-gradient(circle at 400px 121px, rgb(255 252 240 / 0.85) 0px, rgb(255 250 235 / 0.85) 14px, \
-             rgb(255 255 255 / 0.47) 40px, rgb(255 255 255 / 0) 320px), \
-             linear-gradient(to bottom, rgb(167 187 212) 0%, rgb(167 187 212) 70%, rgb(167 187 212) 100%)"
+             rgb(248 250 251 / 0.47) 40px, rgb(248 250 251 / 0) 320px), \
+             linear-gradient(to bottom, rgb(161 189 213) 0%, rgb(161 189 213) 70%, rgb(161 189 213) 100%)"
         );
         let dusk = look(PRESETS.sunny, [0.1, 0.9, 0.05]);
         assert_eq!(
             css(&sky_gradient(&dusk, 20.0, 1.3, Some([-30.5, 2.5]), 0.3)),
-            "radial-gradient(circle at -30px 3px, rgb(255 252 240 / 0.10) 0px, rgb(255 250 235 / 0.10) 14px, \
-             rgb(255 255 214 / 0.05) 40px, rgb(255 255 214 / 0) 320px), \
-             linear-gradient(to bottom, rgb(127 130 156) 0%, rgb(170 153 154) 100%, rgb(170 153 154) 100%)"
+            "radial-gradient(circle at -30px 3px, rgb(255 252 240 / 0.09) 0px, rgb(255 250 235 / 0.09) 14px, \
+             rgb(244 234 226 / 0.05) 40px, rgb(244 234 226 / 0) 320px), \
+             linear-gradient(to bottom, rgb(91 110 145) 0%, rgb(126 138 158) 100%, rgb(126 138 158) 100%)"
         );
         let night = look(PRESETS.snow, [0.0, 0.0, -1.0]);
         assert_eq!(

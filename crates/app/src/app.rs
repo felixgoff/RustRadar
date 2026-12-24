@@ -785,6 +785,11 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // the window closed or the system ends the app: the settings not yet written go now (U5)
         self.flush_settings();
+        // (some systems end the app here, without coming back to `main`)
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.error.is_none() {
+            crate::crash::finished();
+        }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {

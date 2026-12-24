@@ -362,7 +362,7 @@ impl GpuParts {
         GpuParts {
             frames,
             // sized by the first `prepare`
-            target: MapTarget::new(device, [1, 1], samples),
+            target: MapTarget::new(device, [1, 1], samples, gpu.reads_depth()),
             composite: Composite::new(device, surface_format),
             layers,
             bindings,
@@ -766,7 +766,7 @@ impl MapRenderer {
             None => {}
         }
         {
-            let mut pass = self.target.begin_pass(encoder, CLEAR);
+            let mut pass = self.target.begin_pass(encoder, CLEAR, self.post.occlusion().is_some());
             pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);
             pass.set_bind_group(GLOBALS_GROUP, self.bindings.globals_group(), &[]);
             self.frames.bind(&mut pass, FrameArena::DEFAULT);

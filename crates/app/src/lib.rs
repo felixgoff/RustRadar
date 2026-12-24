@@ -7,6 +7,7 @@
 //!   map's [`rustradar_map::SceneInput`] at each scene refresh.
 //! - [`requests`]: the runtime, the wake, [`requests::Pending`]. [`input`]: events between egui
 //!   and the map. [`platform`]: folders and other platform glue.
+//! - [`crash`]: the desktop's crash watcher.
 //! - `--screenshot` is drawn by [`headless`].
 //! - The command line is [`Options`] (its `--help` is [`USAGE`]); `--set KEY=VALUE`, a setting for
 //!   the run only (the window's or a shot's: the sky, a weather preset, the tilt-shift, the
@@ -18,6 +19,8 @@
 pub mod app;
 pub mod assets;
 pub mod cli;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod crash;
 pub mod dev;
 pub mod headless;
 pub mod images;

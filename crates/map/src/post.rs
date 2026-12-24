@@ -58,6 +58,7 @@ use crate::frame::ViewFrame;
 use crate::gpu::Gpu;
 use crate::layers::sky;
 use crate::look::{Look, camera_altitude, frame_look, weather_here};
+use crate::occlusion::{self, Occlusion};
 use crate::renderer::SceneInput;
 use crate::shaders;
 use crate::target::{Composite, MAP_FORMAT, MapTarget};
@@ -77,6 +78,9 @@ pub struct Input {
     /// The bloom ([`crate::bloom`]): drawn on the realistic basemap only, as the light falls. The
     /// app's scene always asks for it; the map's own shots, which pin the night's colours, do not.
     pub bloom: bool,
+    /// Darker corners by day ([`crate::occlusion`]), on the realistic basemap only; asked for as
+    /// the bloom is.
+    pub occlusion: bool,
 }
 
 /// The tilt-shift's layers, in order: each blur's standard deviation (CSS pixels) and how far its
@@ -442,6 +446,9 @@ pub struct Post {
     /// renderers never make them).
     bloom_look: Option<BloomLook>,
     bloom: Option<Bloom>,
+    /// The corners' shade, likewise.
+    occlusion_look: Option<occlusion::Uniform>,
+    occlusion: Option<Occlusion>,
     /// This frame's: the tilt-shift on, and the canvas in CSS pixels.
     tilt_shift: bool,
     css_size: [f64; 2],
@@ -600,6 +607,8 @@ impl Post {
             rain: Rain::new(),
             bloom_look: None,
             bloom: None,
+            occlusion_look: None,
+            occlusion: None,
             tilt_shift: false,
             css_size: [0.0, 0.0],
         }
@@ -622,6 +631,7 @@ impl Post {
             // its textures go
             bloom.set(None);
         }
+        self.occlusion_look = if realistic && scene.post.occlusion { occlusion::Uniform::new(view, look.shoulder) } else { None };
         self.tilt_shift = realistic && scene.post.tilt_shift;
         if !self.tilt_shift {
             // its two map-sized textures go with it
@@ -653,6 +663,11 @@ impl Post {
         self.bloom_look
     }
 
+    /// The corners' shade drawn this frame, if any: it reads the depth the map pass keeps.
+    pub fn occlusion(&self) -> Option<&occlusion::Uniform> {
+        self.occlusion_look.as_ref()
+    }
+
     /// Records the composite of `map` onto `surface` (`surface_size` pixels), with its bloom while
     /// there is one, through the tilt-shift when it is on, then the rain over it.
     pub fn draw(
@@ -664,6 +679,9 @@ impl Post {
         surface: &wgpu::TextureView,
         surface_size: [u32; 2],
     ) {
+        if let Some(look) = &self.occlusion_look {
+            self.occlusion.get_or_insert_with(|| Occlusion::new(&gpu.device, map.samples())).draw(gpu, encoder, map, look);
+        }
         let format = self.format;
         let bloom = self.bloom_look.map(|look| {
             let bloom = self.bloom.get_or_insert_with(|| Bloom::new(&gpu.device, format));
@@ -1001,7 +1019,7 @@ mod tests {
         let mut renderer = MapRenderer::new(&gpu, crate::headless::FORMAT);
         let mut scene = SceneInput::new(view(59.6519, 17.9186, 13.5, 45.0), [1100.0, 720.0], 1.0, Basemap::Realistic);
         scene.sky = sky::Input { shown: true, weather: Some(PRESETS.rain), daylight: true };
-        scene.post = Input { tilt_shift: true, rain: true, bloom: false };
+        scene.post = Input { tilt_shift: true, rain: true, ..Input::default() };
         renderer.update(scene.clone());
         renderer.prepare(&gpu, MORNING);
         assert!(renderer.animating());
@@ -1043,7 +1061,7 @@ mod tests {
             scene.local_now_ms = NIGHT;
             scene.feed_now_ms = NIGHT;
             scene.sky = sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
-            scene.post = Input { tilt_shift, rain: false, bloom };
+            scene.post = Input { tilt_shift, bloom, ..Input::default() };
             scene.markers.place = Some(PlaceMark { lon: plon, lat: plat, name: "Arlanda".into() });
             let mut renderer = MapRenderer::new(&gpu, crate::headless::FORMAT);
             let init = renderer.init(&gpu);

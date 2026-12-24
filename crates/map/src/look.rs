@@ -30,7 +30,7 @@
 //!   sun in common space, as deck's (unused there).
 //! - `time` is the renderer's clock (seconds since its first frame), modulo 100 000 s as today's
 //!   `performance.now()` is.
-//! - `eye` is unused (deck's terrain cover passes): 0. `cover` says the 3D terrain is on, for the flat
+//! - `tone` is the port's own, where deck had `eye` for its terrain cover passes. `cover` says the 3D terrain is on, for the flat
 //!   ground's air ([`LightUniform::prepare`]).
 
 use std::f64::consts::PI;
@@ -163,7 +163,8 @@ pub struct RLight {
     pub haze_aerial: f32,
     /// The blue hour (`Look::twilight`; doc 04's block had a spare slot here).
     pub twilight: f32,
-    pub eye: [f32; 3],
+    /// The day's soft highlights (`Look::shoulder`), and two spare.
+    pub tone: [f32; 3],
     /// The blue hour's afterglow, 0 to 1 (`scene::look::afterglow`; the port's own, in the
     /// padding after `eye`).
     pub afterglow: f32,
@@ -223,7 +224,7 @@ impl RLight {
             cover: 0.0,
             haze_aerial: look.haze_aerial as f32,
             twilight: look.twilight as f32,
-            eye: [0.0; 3],
+            tone: [look.shoulder as f32, 0.0, 0.0],
             afterglow: rustradar_scene::look::afterglow(look) as f32,
             rooms: look.rooms_lit.map(|r| r as f32),
         }
@@ -344,7 +345,7 @@ pub mod twin {
 
     /// `rl_display`, 0–255 unrounded.
     pub fn display(look: &Look, c: DVec3) -> [f64; 3] {
-        ((c * look.exposure).clamp(DVec3::ZERO, DVec3::ONE).powf(1.0 / 2.2) * 255.0).to_array()
+        (c * look.exposure).max(DVec3::ZERO).to_array().map(|v| rustradar_scene::look::shoulder(v, look.shoulder).min(1.0).powf(1.0 / 2.2) * 255.0)
     }
 
     /// `rl_sunLight`.
@@ -400,7 +401,7 @@ pub mod twin {
 
     /// `rl_irradiance`.
     pub fn irradiance(look: &Look, rl: &Vary, n: DVec3) -> DVec3 {
-        let sunny = (v3(look.sun_color).dot(DVec3::new(0.2126, 0.7152, 0.0722)) / 1.5).clamp(0.0, 1.0);
+        let sunny = (v3(look.sun_color).dot(DVec3::new(0.2126, 0.7152, 0.0722)) / 0.6).clamp(0.0, 1.0);
         let tint = DVec3::ONE.lerp(SHADE_TINT, sunny).lerp(NIGHT_TINT, look.night.max(look.twilight));
         DVec3::splat(look.ambient * day_here(look, rl)) * mix(0.6, 1.0, (0.5 + 0.5 * n.z).clamp(0.0, 1.0)) * tint
     }
@@ -486,6 +487,7 @@ mod tests {
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SHADE_TINT"), twin::SHADE_TINT.to_array());
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SKY_LIGHT"), [twin::SKY_LIGHT]);
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_AERIAL_GREY"), [twin::AERIAL_GREY]);
+        assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SHOULDER_FROM"), [rustradar_scene::look::SHOULDER_FROM]);
         // the afterglow the sky's (sky.wgsl's `AFTERGLOW*`)
         use crate::layers::sky::{AFTERGLOW, AFTERGLOW_DEG, AFTERGLOW_MIX, AFTERGLOW_POWER};
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_AFTERGLOW"), AFTERGLOW);
@@ -504,7 +506,7 @@ mod tests {
         assert_eq!(size, 208);
         assert_eq!(size_of::<RLight>(), 208);
         let offset = |name: &str| members.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
-        assert_eq!((offset("globe"), offset("cover"), offset("twilight"), offset("eye"), offset("rooms")), (160, 164, 172, 176, 192));
+        assert_eq!((offset("globe"), offset("cover"), offset("twilight"), offset("tone"), offset("rooms")), (160, 164, 172, 176, 192));
         macro_rules! same {
             ($($f:ident),*) => {
                 let rust = vec![$((stringify!($f).to_string(), std::mem::offset_of!(RLight, $f) as u32)),*];
@@ -513,7 +515,7 @@ mod tests {
         }
         same!(sun_dir, sun_up, sun_color, ambient, sky_zenith, exposure, sky_horizon, haze_density, haze_color, wet,
             ground_color, snow, sun_globe, haze_start, origin, period, period_metres, cloud_origin, cloud_period,
-            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, eye, afterglow, rooms);
+            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, tone, afterglow, rooms);
     }
 
     /// The weather gives way to a fine day between 3 and 10 km up (G:3656), and `None` (no sky yet,

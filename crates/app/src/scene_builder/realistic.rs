@@ -43,7 +43,7 @@ impl Realistic {
         // the tilt-shift (R11; `tiltShift && basemap === "realistic"`: the map checks the basemap),
         // the rain overlay, which falls as the map's light says it rains, and the bloom, which
         // comes with the night
-        scene.post = post::Input { tilt_shift: settings.tilt_shift, rain: true, bloom: true };
+        scene.post = post::Input { tilt_shift: settings.tilt_shift, rain: true, bloom: true, occlusion: true };
         // the ground's tiles and textures (R2; drawn on the realistic basemap only)
         scene.ground = ground::Input::SHOWN;
         // the latest cloud picture (R10; `cloudPicture`'s, the bytes shared): the map draws it on

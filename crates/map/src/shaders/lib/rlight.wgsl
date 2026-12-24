@@ -56,7 +56,7 @@ const RL_AFTERGLOW_DEG: f32 = 7.0;
 const RL_AFTERGLOW_POWER: f32 = 2.0;
 
 // `look::RLight`: doc 04 §4.1's block, member for member (208 bytes; `globe` at 160, `cover` at 164,
-// `haze_aerial` at 168, `twilight` at 172, `eye` at 176, `rooms` at 192).
+// `haze_aerial` at 168, `twilight` at 172, `tone` at 176, `rooms` at 192).
 struct RLight {
     sun_dir: vec3<f32>,
     sun_up: f32,
@@ -89,7 +89,8 @@ struct RLight {
     haze_aerial: f32,
     // the blue hour, 0 to 1 (`scene::look::Look::twilight`; in doc 04's block a spare slot)
     twilight: f32,
-    eye: vec3<f32>,
+    // x: the day's soft highlights, 0 to 1 (`scene::look::Look::shoulder`)
+    tone: vec3<f32>,
     // the blue hour's afterglow, 0 to 1 (`scene::look::afterglow`; the sky's `top.a`)
     afterglow: f32,
     // the share of rooms lit at the place's hour by kind of building: homes, offices, shops, halls
@@ -175,9 +176,25 @@ fn rl_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
-// the screen's gamma, as Streets GL shows its colours: no tone curve to dull them
-fn rl_display(c: vec3<f32>) -> vec3<f32> {
+// the screen's gamma alone: what is worked on further before it is shown (`rl_display`)
+fn rl_plain(c: vec3<f32>) -> vec3<f32> {
     return pow(clamp(c * rlight.exposure, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+}
+
+// `scene::look::SHOULDER_FROM`
+const RL_SHOULDER_FROM: f32 = 0.45;
+
+// a colour as the screen shows it: by day its highlights roll off softly (`scene::look::shoulder`),
+// the rest as it is (in a terrain cover, which the surface shows later, `rl_plain`)
+fn rl_display(c: vec3<f32>) -> vec3<f32> {
+    if (rlight.tone.x <= 0.0 || globals.mercator.y > 0.5) {
+        return rl_plain(c);
+    }
+    let v = max(c * rlight.exposure, vec3<f32>(0.0));
+    let room = 1.0 - RL_SHOULDER_FROM;
+    let soft = RL_SHOULDER_FROM + room * (1.0 - exp(-(v - RL_SHOULDER_FROM) / room));
+    let hard = min(v, vec3<f32>(1.0));
+    return pow(select(hard, mix(hard, soft, rlight.tone.x), v > vec3<f32>(RL_SHOULDER_FROM)), vec3<f32>(1.0 / 2.2));
 }
 
 // GLSL's `mod`: `x − y·floor(x/y)` (WGSL's `%` truncates)
@@ -273,7 +290,7 @@ fn rl_sky(rl: RlVary, dir: vec3<f32>) -> vec3<f32> {
 // all the light a surface facing `n` gets from the sky (a little less facing down): blue while the
 // sun is strong, grey under cloud, a navy blue at night and through the blue hour
 fn rl_irradiance(rl: RlVary, n: vec3<f32>) -> vec3<f32> {
-    let sunny = clamp(dot(rlight.sun_color, vec3<f32>(0.2126, 0.7152, 0.0722)) / 1.5, 0.0, 1.0);
+    let sunny = clamp(dot(rlight.sun_color, vec3<f32>(0.2126, 0.7152, 0.0722)) / 0.6, 0.0, 1.0);
     let tint = mix(mix(vec3<f32>(1.0), RL_SHADE_TINT, sunny), RL_NIGHT_TINT, max(rlight.night, rlight.twilight));
     return vec3<f32>(rlight.ambient * rl_day_here(rl)) * mix(0.6, 1.0, clamp(0.5 + 0.5 * n.z, 0.0, 1.0)) * tint;
 }

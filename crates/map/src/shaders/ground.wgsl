@@ -357,14 +357,20 @@ fn mean_colour(layer: f32) -> vec3<f32> {
     return textureSampleLevel(ground_color, repeat_sampler, vec2<f32>(0.5, 0.5), i32(layer), 16.0).rgb;
 }
 
+// How much of a low sun's sheen the land shows: blades and grit shade each other, so far less than
+// a smooth sheet as rough (`layers::ground::twin::LAND_GLINT`).
+const LAND_GLINT: f32 = 0.2;
+
 // The land's colours as they look from up high: everything a little greyer, and the greens
 // (Streets GL's grass and leaves are a spring green) muted towards olive and dry grass, at the
 // same brightness (`layers::ground::twin::natural`).
 fn natural(c: vec3<f32>) -> vec3<f32> {
     let l = dot(c, LUM);
-    let muted = mix(vec3<f32>(l), c, 0.85);
+    // (by day alone, a little greyer and without the yellow)
+    let day = rlight.tone.x;
+    let muted = mix(vec3<f32>(l), c, mix(0.85, 0.72, day));
     let green = smoothstep(0.0, 0.5, (muted.g - max(muted.r, muted.b)) / max(l, 1e-4));
-    return muted * mix(vec3<f32>(1.0), vec3<f32>(1.15, 0.97, 0.8), green);
+    return muted * mix(vec3<f32>(1.0), mix(vec3<f32>(1.15, 0.97, 0.8), vec3<f32>(0.92, 1.0, 0.95), day), green);
 }
 
 // `fs:DECKGL_FILTER_COLOR`: the colour of the ground of `g`, an area's or a line's (`line`, GLSL's
@@ -520,7 +526,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         albedo *= 1.0 - 0.45 * wet;
         rough = mix(rough, 0.12, wet * more.x * (1.0 - rlight.snow));
         n = normalize(mix(n, UP, wet * 0.6));
-        lit = rl_shade(rl, albedo, n, v, rough, 0.0, 1.0, rl_sun_visible(rl), 1.0);
+        lit = rl_shade(rl, albedo, n, v, rough, 0.0, 1.0, rl_sun_visible(rl), mix(LAND_GLINT, 1.0, wet * more.x));
         lit += max(albedo, vec3<f32>(PAVED_NIGHT_FLOOR)) * PAVED_NIGHT_LIGHT * (more.x * rlight.night);
     }
     var lamps = vec3<f32>(0.0);

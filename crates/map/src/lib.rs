@@ -18,6 +18,7 @@ pub mod io;
 pub mod jobs;
 pub mod layers;
 pub mod look;
+pub mod occlusion;
 pub mod pipelines;
 pub mod post;
 pub mod renderer;

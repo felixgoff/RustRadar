@@ -89,6 +89,12 @@ impl Gpu {
         if ok(color_format) && ok(DEPTH_FORMAT) { 4 } else { 1 }
     }
 
+    /// Whether a shader may read the map's depth buffer: not through OpenGL, whose older devices
+    /// have no multisampled textures.
+    pub fn reads_depth(&self) -> bool {
+        self.adapter.get_info().backend != wgpu::Backend::Gl
+    }
+
     /// "Adapter name (backend, device type)", for logs.
     pub fn describe(&self) -> String {
         let info = self.adapter.get_info();

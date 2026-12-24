@@ -620,12 +620,15 @@ pub mod twin {
         }
     }
 
+    /// `LAND_GLINT`.
+    pub const LAND_GLINT: f64 = 0.2;
+
     /// `natural`: the land's colours greyer, its greens muted towards olive, as bright.
-    pub fn natural(c: DVec3) -> DVec3 {
+    pub fn natural(c: DVec3, day: f64) -> DVec3 {
         let l = c.dot(LUM);
-        let muted = DVec3::splat(l).lerp(c, 0.85);
+        let muted = DVec3::splat(l).lerp(c, 0.85 + (0.72 - 0.85) * day);
         let green = smoothstep(0.0, 0.5, (muted.y - muted.x.max(muted.z)) / l.max(1e-4));
-        muted * DVec3::ONE.lerp(DVec3::new(1.15, 0.97, 0.8), green)
+        muted * DVec3::ONE.lerp(DVec3::new(1.15, 0.97, 0.8).lerp(DVec3::new(0.92, 1.0, 0.95), day), green)
     }
 
     /// The colour (0–255, unrounded) of `f` where the light's varyings are `rl`, under `look`
@@ -648,7 +651,7 @@ pub mod twin {
             let dry = f.earth.w * smoothstep(0.03, 0.15, (earth.x - earth.y) / (earth.x + earth.y + 1e-4));
             albedo = albedo.lerp(earth * albedo.dot(LUM) / mean.dot(LUM).max(1e-4), dry);
         }
-        albedo = natural(albedo);
+        albedo = natural(albedo, look.shoulder);
         if f.id != usize::from(ICE) {
             albedo = albedo.lerp(earth, far);
         }
@@ -659,7 +662,7 @@ pub mod twin {
         albedo *= 1.0 - 0.45 * wet;
         let rough = s.rough + (0.12 - s.rough) * (wet * paved * (1.0 - look.snow));
         n = n.lerp(DVec3::Z, wet * 0.6).normalize();
-        let mut lit = light::shade(look, rl, albedo, n, v, rough, 0.0, 1.0, 1.0, 1.0);
+        let mut lit = light::shade(look, rl, albedo, n, v, rough, 0.0, 1.0, 1.0, LAND_GLINT + (1.0 - LAND_GLINT) * wet * paved);
         lit += albedo.max(DVec3::splat(PAVED_NIGHT_FLOOR)) * DVec3::from_array(PAVED_NIGHT_LIGHT) * (paved * look.night);
         // (`CITY_LIGHTS`, `NIGHT_PICTURE_LAND`, `CITY_LIGHTS_THROUGH`)
         let dark = 1.0 - smoothstep(-0.12, 0.03, rl.sun.z);

@@ -600,20 +600,22 @@ mod tests {
         eprintln!("{sky:?}");
         assert!(glow.at[1] > 40.0 && glow.at[1] < 300.0 && glow.at[0] > 300.0 && glow.at[0] < 800.0, "{glow:?}");
         assert!(glow.stops[0].alpha > 0.3, "{glow:?}");
-        assert_eq!(night, NightSky::default(), "the sun is up");
+        assert_eq!((night.stars, night.glow), (0.0, 0.0), "the sun is up");
+        assert!(night.afterglow > 0.1, "a low sun warms the sky round it: {night:?}");
         assert_twin(&image, &sky, &night, &stockholm(85.0, 305.0), 1.0);
         // brighter than the gradient alone at its centre, the same past 320 px
         let plain = SkyGradient { glow: None, ..sky };
         let [x, y] = glow.at;
         let centre = image.pixel(x as u32, y as u32);
-        let under = twin(&plain, SIZE[1], [x + 0.5, y + 0.5]);
+        let evening = stockholm(85.0, 305.0);
+        let under = full_twin(&plain, &night, &evening, [x + 0.5, y + 0.5]);
         // (a warm white over a pale blue sky: warmer, its red less short of its blue)
         let warmth = |c: [f64; 3]| c[0] - c[2];
         assert!(warmth(centre.map(f64::from)[..3].try_into().unwrap()) > warmth(under) + 10.0, "{centre:?} over {under:?}");
         let far = [if x > 550.0 { 10.0 } else { 1090.0 }, 710.0];
         assert!(((x - far[0]).hypot(y - far[1])) > 320.0);
         let got = image.pixel(far[0] as u32, far[1] as u32);
-        let expected = twin(&plain, SIZE[1], [far[0] + 0.5, far[1] + 0.5]);
+        let expected = full_twin(&plain, &night, &evening, [far[0] + 0.5, far[1] + 0.5]);
         assert!((0..3).all(|i| (f64::from(got[i]) - expected[i]).abs() <= 1.0), "{got:?} vs {expected:?}");
     }
 

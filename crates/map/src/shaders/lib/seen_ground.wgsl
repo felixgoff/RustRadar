@@ -124,7 +124,7 @@ fn seen_ground(rl: RlVary, lit: vec3<f32>, lamps: vec3<f32>, on_terrain: bool) -
     }
     let t = rl_clear(rl);
     let air = rl_aerial(rl, vec3<f32>(0.0)) / max(1.0 - t, 1e-4);
-    let seen = rl_display(lit) * t + rl_display(air) * (1.0 - t);
+    let seen = rl_plain(lit) * t + rl_plain(air) * (1.0 - t);
     return rl_display(rl_linear(seen) / max(rlight.exposure, 1e-6) + lamps);
 }
 

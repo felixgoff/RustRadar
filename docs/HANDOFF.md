@@ -14,6 +14,10 @@
 
 ## Never verified
 
+- **The crash dialog on Windows and macOS**, and on Linux with a real `zenity` (a stand-in was used).
+- **What the corner shading costs on a phone**: it keeps the multisampled depth buffer after the map
+  pass, which phone GPUs would rather throw away.
+
 - **The OpenStreetMap airport download** (Overpass). The machine that built it could not reach
   Overpass. The parser is tested on saved data. Try the ignored live test in
   `crates/backend/src/airport_osm.rs`, then open the app at SFO or Arlanda and wait for the
@@ -46,6 +50,21 @@ Data that feeds it:
 - US runway lights: `crates/backend/src/nasr.rs`.
 - Wiring into the scene: `crates/app/src/scene_builder/airfields.rs` and `realistic.rs`.
 
+## The realistic map by day: where it lives
+
+- `crates/scene/src/look.rs` decides the light. What belongs to the day alone is scaled by `up` (the
+  sun a few degrees up), which is 0 at night: clearer air, softer highlights (`shoulder`), a clear
+  sky that stays blue while the scene is taken brighter, a low sun that is gold rather than orange.
+- `lib/rlight.wgsl` and its CPU copy in `crates/map/src/look.rs` must change together.
+- `crates/map/src/occlusion.rs` darkens corners and the feet of walls (screen-space ambient
+  occlusion, from the map pass's depth). Off at night, on the globe and through OpenGL.
+
+## The crash watcher (desktop)
+
+`crates/app/src/crash.rs`: the app starts a second copy of itself that sleeps on a pipe. When the
+pipe closes without a goodbye it shows the error and the log in the system's own dialog and offers a
+filled-in GitHub issue. A new way of ending the app on purpose must call `crash::finished()`.
+
 ## Things to keep true
 
 - Several shaders have a CPU twin that tests compare against (`scene/night_windows.rs`,
@@ -69,7 +88,8 @@ Data that feeds it:
 1. No clouds or hill silhouettes on the night horizon.
 2. Terminal roofs are flat black at night and facades are plain.
 3. Aprons look flat and too bright, with blotchy or hard edges; unlit ground is nearly black.
-4. No ground vehicles or equipment at the gates; airport models cast no shadows.
+4. No ground vehicles or equipment at the gates; see
+   [airport-models.md](airport-models.md) for where better airports could come from.
 5. Reflections on water come only from point lights, not from lit windows.
 6. No moon.
 

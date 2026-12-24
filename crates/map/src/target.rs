@@ -31,6 +31,8 @@ pub struct MapTarget {
     /// `None` without MSAA: the map pass then draws straight into `resolved`.
     msaa: Option<wgpu::TextureView>,
     depth: wgpu::TextureView,
+    /// The depth alone, for a shader to read ([`crate::occlusion`]); `None` where it can't.
+    depth_to_read: Option<wgpu::TextureView>,
     resolved: wgpu::Texture,
     resolved_view: wgpu::TextureView,
     /// Unique to these textures, so bind groups made on them know when to follow.
@@ -38,8 +40,9 @@ pub struct MapTarget {
 }
 
 impl MapTarget {
-    /// Attachments of `size` map pixels with `samples` (4 or 1) samples.
-    pub fn new(device: &wgpu::Device, size: [u32; 2], samples: u32) -> Self {
+    /// Attachments of `size` map pixels with `samples` (4 or 1) samples; with `read_depth` a
+    /// shader may read the depth a pass kept.
+    pub fn new(device: &wgpu::Device, size: [u32; 2], samples: u32, read_depth: bool) -> Self {
         let size = [size[0].max(1), size[1].max(1)];
         let texture = |label, format, sample_count, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -61,18 +64,22 @@ impl MapTarget {
         );
         let msaa = (samples > 1)
             .then(|| texture("map msaa", MAP_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()));
-        let depth = texture("map depth", DEPTH_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default());
+        let read = if read_depth { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
+        let depth = texture("map depth", DEPTH_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT | read);
+        let depth_to_read =
+            read_depth.then(|| depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() }));
+        let depth = depth.create_view(&Default::default());
         let resolved_view = resolved.create_view(&Default::default());
         static GENERATIONS: AtomicU64 = AtomicU64::new(1);
         let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
-        MapTarget { size, samples, msaa, depth, resolved, resolved_view, generation }
+        MapTarget { size, samples, msaa, depth, depth_to_read, resolved, resolved_view, generation }
     }
 
     /// Remakes the attachments if `size` changed.
     pub fn ensure_size(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         let size = [size[0].max(1), size[1].max(1)];
         if size != self.size {
-            *self = Self::new(device, size, self.samples);
+            *self = Self::new(device, size, self.samples, self.depth_to_read.is_some());
         }
     }
 
@@ -95,13 +102,18 @@ impl MapTarget {
         &self.resolved_view
     }
 
+    /// The depth of the last pass that kept it.
+    pub fn depth_to_read(&self) -> Option<&wgpu::TextureView> {
+        self.depth_to_read.as_ref()
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Begins the map pass: colour cleared to `clear`, depth to 1, stencil to 0 (once per frame,
-    /// for the shadows' rule). Only the resolved picture is kept.
-    pub fn begin_pass<'e>(&self, encoder: &'e mut wgpu::CommandEncoder, clear: wgpu::Color) -> wgpu::RenderPass<'e> {
+    /// for the shadows' rule). Only the resolved picture is kept, and with `keep_depth` the depth.
+    pub fn begin_pass<'e>(&self, encoder: &'e mut wgpu::CommandEncoder, clear: wgpu::Color, keep_depth: bool) -> wgpu::RenderPass<'e> {
         let (view, resolve_target) = match &self.msaa {
             Some(msaa) => (msaa, Some(&self.resolved_view)),
             None => (&self.resolved_view, None),
@@ -119,7 +131,7 @@ impl MapTarget {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &self.depth,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: if keep_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
                 stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
             }),
             ..Default::default()

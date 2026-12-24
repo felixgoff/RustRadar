@@ -6,10 +6,16 @@
 
 use std::process::ExitCode;
 
-use rustradar_app::{ArgsError, Options, USAGE, app, headless};
+use rustradar_app::{ArgsError, Options, USAGE, app, crash, headless};
 
 fn main() -> ExitCode {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,rustradar_app=info")).init();
+    if std::env::args().nth(1).as_deref() == Some(crash::FLAG) {
+        crash::watch();
+        return ExitCode::SUCCESS;
+    }
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,rustradar_app=info"))
+        .target(env_logger::Target::Pipe(Box::new(crash::Tee)))
+        .init();
     let options = match Options::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(ArgsError::Help) => {
@@ -26,7 +32,15 @@ fn main() -> ExitCode {
             let backend = if shot.backend { "backend started" } else { "without the backend" };
             println!("wrote {} ({}x{}) with {}, {backend}", path.display(), shot.image.width, shot.image.height, shot.adapter);
         }),
-        None => app::run(options),
+        None => {
+            crash::start();
+            let ran = app::run(options);
+            match &ran {
+                Ok(()) => crash::finished(),
+                Err(e) => crash::failed(e),
+            }
+            ran
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

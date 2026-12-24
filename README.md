@@ -31,6 +31,8 @@ winit + wgpu + egui app in 2026 (the plan and notes are in `docs/port/`).
 - **Three basemaps**: a dark vector map (OpenFreeMap), satellite imagery (Esri), and a realistic
   3D map after Streets GL with textured ground, buildings with façades and roofs, trees, terrain,
   sky, sun shadows, clouds and live or chosen weather.
+- **Crash reports** (desktop): if the app crashes, a window shows the error and the end of the log
+  and offers to open a filled-in GitHub issue. Nothing is sent by itself.
 - **Day and night** shading with the three twilights, and 3D buildings from zoom 13.
 
 Keyboard (`?` lists them): `P` / `I` / `S` aircraft, trains or ships (with `Shift`, also show

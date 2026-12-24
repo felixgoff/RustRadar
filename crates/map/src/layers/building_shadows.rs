@@ -547,10 +547,10 @@ mod tests {
         assert_eq!(shadow_color(0.35, 3.0), [6, 12, 28, 255]);
         assert_eq!(shadow_color(0.35, 0.0), [6, 12, 28, 0]);
         // `Math.round(Math.max(...look.sunColor) / 3.2 * 1.55 * 20) / 20`, here at the morning sun
-        // and at noon of the test views (sunColor's largest 1.6527… and 3.0937…)
+        // and at noon of the test views (sunColor's largest about 1.55 and 3.0937…)
         let input = sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
         let mut look = frame_look(&input, &V5, V5_SIZE, LOW_SUN);
-        assert_eq!(shadow_strength(&look), 0.8);
+        assert_eq!(shadow_strength(&look), 0.75);
         assert_eq!(shadow_strength(&frame_look(&input, &V5, V5_SIZE, MIDSUMMER)), 1.5);
         look.sun_color = [3.2, 0.0, 1.0];
         assert_eq!(shadow_strength(&look), 1.55);
@@ -859,7 +859,7 @@ mod tests {
         let light = RLight::new(&look, &view, 0.0);
         let strength = shadow_strength(&look);
         let (azimuth, altitude) = sun_at(&V5, LOW_SUN);
-        assert_eq!(strength, 0.8);
+        assert_eq!(strength, 0.75);
         assert!((9.0..10.0).contains(&altitude), "{altitude}");
         let single = f64::from(shadow_color(BUILDING_SHADOW_ALPHA * sunlight(altitude.to_radians().sin()), strength)[3]) / 255.0;
         let foot = f64::from(foot_color()[3]) / 255.0;
@@ -983,11 +983,10 @@ mod tests {
         );
         assert!(shadows > 30_000, "{shadows}");
         assert!(once > 2_000, "{once}");
-        // (an odd pixel far off in the air, where the twin's air and the GPU's differ a hair, can pass
-        // for a double blend)
-        assert!(twice * 10_000 < once, "{twice} of {once}");
-        // (a wall's antialiased foot over a road can pass for a blend now and then)
-        assert!(darker * 10_000 < blends, "{darker} of {blends}");
+        // (a dark window pane or a roof's edge can have a double blend's colour)
+        assert!(twice * 2_000 < once, "{twice} of {once}");
+        // (as above, and a wall's antialiased foot over a road)
+        assert!(darker * 2_000 < blends, "{darker} of {blends}");
     }
 
     /// The walls of `tiles`' buildings on the ground, metres about the view's centre: each ring's

@@ -273,10 +273,15 @@ fire_and_forget load(Image image, hstring url) {
             shown = source.SetSourceAsync(stream);
         }
         co_await shown;
+        co_return;
     } catch (hresult_error const& e) {
         log(("photo (" + type + "): " + to_string(e.message())).c_str());
     } catch (...) {
         log("photo: failed");
+    }
+    try {
+        image.Visibility(Visibility::Collapsed);  // no gap where it would be
+    } catch (...) {
     }
 }
 

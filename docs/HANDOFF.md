@@ -14,7 +14,7 @@
 
 ## Never verified
 
-- **The crash dialog on Windows**, and on Linux with a real `zenity` (a stand-in was used).
+- **The crash dialog** on Linux with a real `zenity` (a stand-in was used).
 - **What the scanned materials cost on a phone** (up to three more texture reads on airport models).
 - **What the corner shading costs on a phone**: it keeps the multisampled depth buffer after the map
   pass, which phone GPUs would rather throw away.

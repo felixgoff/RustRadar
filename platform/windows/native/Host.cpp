@@ -827,7 +827,9 @@ struct Host {
         put(find<TextBlock>(pane, L"Subtitle"), str(detail, L"subtitle"));
         hstring badges;
         for (auto const& badge : arr(detail, L"badges")) badges = badges + (badges.empty() ? L"" : L" · ") + str(badge, L"text");
-        put(find<TextBlock>(pane, L"Badges"), badges);
+        auto said = find<TextBlock>(pane, L"Badges");
+        put(said, badges);
+        if (auto all = arr(detail, L"badges"); !all.empty()) paint(said, str(all.back(), L"tone"));  // the last is the gravest
         auto follow = find<Primitives::ToggleButton>(pane, L"Follow");
         follow.Visibility(detail.HasKey(L"following") ? Visibility::Visible : Visibility::Collapsed);
         follow.IsChecked(flag(detail, L"following"));
@@ -858,7 +860,7 @@ struct Host {
                 auto time = str(o, L"time");
                 route.push_back({str(o, L"code"), str(o, L"city"), time.empty() ? hstring{} : str(o, L"label") + L" " + time, str(o, L"note"), str(o, L"tone"), hstring(end), {}});
             }
-        auto progress = obj(detail, L"progress");
+        auto progress = tab.empty() ? obj(detail, L"progress") : JsonObject{nullptr};
         if (!route.empty()) sections.push_back({L"Route", route});
         for (auto const& section : arr(detail, L"sections")) {
             std::vector<Fact> lines;

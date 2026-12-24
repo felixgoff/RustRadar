@@ -354,9 +354,9 @@ final class Model: ObservableObject {
     }
 
     #if DEBUG
-    /// Opens what RUSTRADAR_SHOW names, for the pictures CI takes: a mode ("trains"), its first
-    /// row's details ("trains-detail") or one of their tabs ("aircraft-route"), the settings, a
-    /// page ("ships-filters"), or what lies over the map ("trains-over").
+    /// Opens what RUSTRADAR_SHOW names, for the pictures CI takes: a mode ("ships"), its first
+    /// row's details ("ships-detail") or one of their tabs ("aircraft-route"), the settings, a
+    /// page ("ships-filters"), or what lies over the map ("aircraft-over").
     private var show = ProcessInfo.processInfo.environment["RUSTRADAR_SHOW"]?.split(separator: "-").map(String.init) ?? []
     private var posing = false
     private var picked = false

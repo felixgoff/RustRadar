@@ -20,7 +20,7 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_OPT_LEVEL: "1"
   # what the pictures show (RUSTRADAR_SHOW)
-  SHOWS: aircraft aircraft-detail aircraft-route aircraft-aircraft aircraft-history aircraft-settings aircraft-filters aircraft-keys aircraft-help trains-filters trains-detail trains-over ships-filters ships-detail
+  SHOWS: aircraft aircraft-detail aircraft-route aircraft-aircraft aircraft-history aircraft-settings aircraft-filters aircraft-keys aircraft-help aircraft-over ships-filters ships-detail
 
 jobs:
   iphone:

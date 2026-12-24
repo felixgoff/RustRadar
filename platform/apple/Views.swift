@@ -296,7 +296,7 @@ struct DetailView: View {
                     Label(following ? "Following" : "Follow", systemImage: following ? "location.fill" : "location")
                         .frame(maxWidth: .infinity)
                 }
-                .tint(following ? .accentColor : .secondary)
+                .tint(following ? .accentColor : .primary)
             }
             if detail.canReload == true {
                 Button { model.send("reload") } label: {

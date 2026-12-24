@@ -47,7 +47,7 @@ cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && $compile"
 Remove-Item "$Out\*.exp" -ErrorAction Ignore
 
 # What it runs on, without the parts the app does not use and the other languages' texts
-$unused = "DeploymentAgent.exe", "RestartAgent.exe", "PushNotificationsLongRunningTask.ProxyStub.dll", "Microsoft.UI.Designer.dll", "MRM.dll"
+$unused = "DeploymentAgent.exe", "RestartAgent.exe", "PushNotificationsLongRunningTask.ProxyStub.dll", "Microsoft.UI.Designer.dll"
 foreach ($part in $parts) {
     $native = "$part\runtimes-framework\win-x64\native"
     Get-ChildItem $native -Recurse -File | Where-Object { $_.Name -notin $unused -and $_.Extension -ne ".pri" -and ($_.Extension -ne ".mui" -or $_.Directory.Name -eq "en-us") } | ForEach-Object {

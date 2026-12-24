@@ -254,12 +254,16 @@ void paint(TextBlock const& block, hstring const& tone) {
 /// Puts the picture at `url` into `image`. Asked for here because the photos' hosts refuse XAML's
 /// own request, which does not say who asks (crates/backend/src/images.rs).
 fire_and_forget load(Image image, hstring url) {
+    std::string type;
     try {
         Media::Imaging::BitmapImage source;
         image.Source(source);
         winrt::Windows::Web::Http::HttpClient client;
         client.DefaultRequestHeaders().TryAppendWithoutValidation(L"User-Agent", L"RustRadar (+https://github.com/felixgoff/RustRadar)");
-        auto bytes = co_await client.GetBufferAsync(winrt::Windows::Foundation::Uri(url));
+        auto answer = co_await client.GetAsync(winrt::Windows::Foundation::Uri(url));
+        answer.EnsureSuccessStatusCode();
+        if (auto media = answer.Content().Headers().ContentType()) type = to_string(media.MediaType());
+        auto bytes = co_await answer.Content().ReadAsBufferAsync();
         winrt::Windows::Storage::Streams::InMemoryRandomAccessStream stream;
         co_await stream.WriteAsync(bytes);
         stream.Seek(0);
@@ -270,7 +274,7 @@ fire_and_forget load(Image image, hstring url) {
         }
         co_await shown;
     } catch (hresult_error const& e) {
-        log(("photo: " + to_string(e.message())).c_str());
+        log(("photo (" + type + "): " + to_string(e.message())).c_str());
     } catch (...) {
         log("photo: failed");
     }
@@ -797,7 +801,7 @@ struct Host {
         if (then == L"detail") {
             auto listed = arr(obj(doc, L"list"), L"rows");
             if (listed.empty()) return;
-            send(L"pick", str(listed[0], L"id"));
+            send(L"pick", str(listed[listed.size() > 1 ? 1 : 0], L"id"));
         }
         rehearsed = true;
         if (then == L"settings") show_options(true);

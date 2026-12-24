@@ -104,7 +104,7 @@ std::vector<JsonObject> arr(JsonObject const& o, std::wstring_view key) {
 
 // ---- pieces -------------------------------------------------------------------------------------
 
-constexpr wchar_t PANE_XAML[] = LR"(
+constexpr wchar_t PANE_XAML[] = LR"xaml(
 <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
   <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -151,9 +151,9 @@ constexpr wchar_t PANE_XAML[] = LR"(
     <ScrollViewer Grid.Row="1"><StackPanel x:Name="Items" Margin="16,0,16,16" Spacing="8"/></ScrollViewer>
   </Grid>
   <TextBlock x:Name="Credits" Grid.Row="1" Margin="16,6,16,8" FontSize="10" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
-</Grid>)";
+</Grid>)xaml";
 
-constexpr wchar_t BUTTONS_XAML[] = LR"(
+constexpr wchar_t BUTTONS_XAML[] = LR"xaml(
 <StackPanel xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
       Background="{ThemeResource ApplicationPageBackgroundThemeBrush}" Padding="4" Spacing="4">
   <Button x:Name="Layers" Width="40" Height="40" Padding="0" ToolTipService.ToolTip="Map layers and settings" AutomationProperties.Name="Map layers and settings"><FontIcon Glyph="&#xE81E;" FontSize="18"/></Button>
@@ -164,10 +164,10 @@ constexpr wchar_t BUTTONS_XAML[] = LR"(
   <Button x:Name="In" Width="40" Height="40" Padding="0" ToolTipService.ToolTip="Zoom in (+)" AutomationProperties.Name="Zoom in"><SymbolIcon Symbol="Add"/></Button>
   <Button x:Name="Out" Width="40" Height="40" Padding="0" ToolTipService.ToolTip="Zoom out (-)" AutomationProperties.Name="Zoom out"><SymbolIcon Symbol="Remove"/></Button>
   <Button x:Name="Help" Width="40" Height="40" Padding="0" ToolTipService.ToolTip="Keyboard shortcuts (?)" AutomationProperties.Name="Keyboard shortcuts"><SymbolIcon Symbol="Help"/></Button>
-</StackPanel>)";
+</StackPanel>)xaml";
 
 /// One row of the lists: two lines at the left, a value and a badge at the right.
-constexpr wchar_t ROW_XAML[] = LR"(
+constexpr wchar_t ROW_XAML[] = LR"xaml(
 <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Padding="0,6" ColumnSpacing="8">
   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
   <StackPanel>
@@ -178,7 +178,7 @@ constexpr wchar_t ROW_XAML[] = LR"(
     <TextBlock x:Name="C" HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap" MaxWidth="200" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
     <TextBlock x:Name="D" HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap" MaxWidth="140" Style="{StaticResource CaptionTextBlockStyle}"/>
   </StackPanel>
-</Grid>)";
+</Grid>)xaml";
 
 template <class T>
 T find(FrameworkElement const& root, std::wstring_view name) {

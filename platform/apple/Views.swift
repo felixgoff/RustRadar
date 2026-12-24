@@ -280,12 +280,7 @@ struct DetailView: View {
         VStack(spacing: 0) {
             HStack(alignment: .top) {
                 if let logo = detail.logo, let url = URL(string: logo) {
-                    AsyncImage(url: url) { $0.resizable().scaledToFit() } placeholder: { Color.clear }
-                        .frame(width: 36, height: 36)
-                        .padding(3)
-                        // logos are drawn for paper
-                        .background(.white, in: RoundedRectangle(cornerRadius: 8))
-                        .accessibilityHidden(true)
+                    LogoView(url: url, size: 36)
                 }
                 VStack(alignment: .leading, spacing: 3) {
                     Text(detail.title).font(.title2.bold()).lineLimit(2)
@@ -333,10 +328,12 @@ struct DetailView: View {
                         Section {
                             // ids no other section has: the list is one, and would show a row twice
                             ForEach(section.rows.enumerated().map { Line(id: "\(section.title) \($0.offset)", row: $0.element) }) { FactRow(model: model, row: $0.row) }
+                            // a row: a Mac's list cuts a footer to one line
+                            if let note = section.note, !note.isEmpty {
+                                Text(note).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
                         } header: {
                             Text(section.title)
-                        } footer: {
-                            if let note = section.note, !note.isEmpty { Text(note) }
                         }
                     }
                 }
@@ -452,6 +449,25 @@ extension DetailView {
         }
         .buttonStyle(.borderless)
         .accessibilityLabel(name)
+    }
+}
+
+/// An airline's or operator's logo, on white: they are drawn for paper. Nothing where there is none.
+@available(iOS 16.0, macOS 13.0, *)
+struct LogoView: View {
+    let url: URL
+    let size: CGFloat
+
+    var body: some View {
+        AsyncImage(url: url) { image in
+            image.resizable().scaledToFit()
+                .frame(width: size, height: size)
+                .padding(size / 12)
+                .background(.white, in: RoundedRectangle(cornerRadius: size / 4.5))
+        } placeholder: {
+            EmptyView()
+        }
+        .accessibilityHidden(true)
     }
 }
 

@@ -81,13 +81,14 @@ struct PageForm: View {
                         }
                     }
                 } footer: {
-                    VStack(alignment: .leading, spacing: 4) {
-                        if let note = group.note { Text(note) }
-                        if let link = group.link, let url = URL(string: link.url) { SwiftUI.Link(link.title, destination: url) }
+                    if let note = group.note {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(note).foregroundStyle(.secondary)
+                            if let link = group.link, let url = URL(string: link.url) { SwiftUI.Link(link.title, destination: url).foregroundStyle(.tint) }
+                        }
+                        .font(.footnote)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             if page.primary != nil || page.status != nil {
@@ -481,8 +482,7 @@ private struct HoverView: View {
                 Text(hover.title).font(.headline)
                 if let logo = hover.logo, let url = URL(string: logo) {
                     Spacer()
-                    AsyncImage(url: url) { $0.resizable().scaledToFit() } placeholder: { Color.clear }
-                        .frame(width: 22, height: 22).padding(2).background(.white, in: RoundedRectangle(cornerRadius: 5))
+                    LogoView(url: url, size: 22)
                 }
             }
             ForEach(Array(hover.lines.enumerated()), id: \.offset) { line in

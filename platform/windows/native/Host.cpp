@@ -52,7 +52,7 @@ using Send = void (*)(const char*);
 
 constexpr int PANE = 360;     // the pane's width
 constexpr int BUTTONS = 48;   // the buttons' column
-constexpr int BUTTONS_H = 296;
+constexpr int BUTTONS_H = 268;
 
 std::wstring g_folder;  // this library's, with WinUI's own beside it
 
@@ -75,6 +75,11 @@ private:
     }
     XamlTypeInfo::XamlControlsXamlMetaDataProvider m_provider{nullptr};
 };
+
+void log(const char* what) {
+    OutputDebugStringA(what);
+    fprintf(stderr, "native interface: %s\n", what);
+}
 
 // ---- the document -------------------------------------------------------------------------------
 
@@ -552,12 +557,19 @@ struct Host {
             into.Children().Clear();
             if (!photo.empty()) {
                 Image image;
-                image.Source(Media::Imaging::BitmapImage(winrt::Windows::Foundation::Uri(photo)));
+                Media::Imaging::BitmapImage source;
+                source.ImageFailed([](auto&&, ExceptionRoutedEventArgs const& args) { log(("photo: " + to_string(args.ErrorMessage())).c_str()); });
+                source.UriSource(winrt::Windows::Foundation::Uri(photo));
+                image.Source(source);
                 image.Stretch(Media::Stretch::UniformToFill);
-                image.MaxHeight(200);
+                image.Height(180);
                 AutomationProperties::SetName(image, L"Photo of " + str(detail, L"title"));
                 into.Children().Append(image);
-                into.Children().Append(heading(str(detail, L"photoCredit")));
+                TextBlock credit;
+                credit.Text(str(detail, L"photoCredit"));
+                credit.FontSize(12);
+                paint(credit, {});
+                into.Children().Append(credit);
             }
             if (board) {
                 RadioButtons which;
@@ -670,6 +682,7 @@ struct Host {
         Grid grid;
         auto label = labelled(item);
         label.Margin({0, 0, 60, 0});
+        label.VerticalAlignment(VerticalAlignment::Center);
         ToggleSwitch box;
         box.OnContent(nullptr);
         box.OffContent(nullptr);
@@ -740,11 +753,6 @@ struct Host {
 };
 
 Host* g_host = nullptr;  // for the life of the process, as XAML's own thread state is
-
-void log(const char* what) {
-    OutputDebugStringA(what);
-    fprintf(stderr, "native interface: %s\n", what);
-}
 
 template <class F>
 bool guarded(F&& run) {

@@ -250,9 +250,9 @@ mod tests {
     const VIEW: ViewState = ViewState { longitude: 11.93, latitude: 57.70, zoom: 11.0, bearing: 0.0, pitch: 0.0, position: None };
 
     /// A ship of `kind` and `size` heading `heading`, standing at `xy` on the canvas of `view`.
-    fn ship(mmsi: u32, kind: u8, size: u8, heading: Option<f32>, xy: [f64; 2], view: &ViewState) -> Ship {
+    fn ship(id: u64, kind: u8, size: u8, heading: Option<f32>, xy: [f64; 2], view: &ViewState) -> Ship {
         let [lon, lat] = viewport_for(view, SIZE).unproject(xy, 0.0);
-        Ship { mmsi, lat, lon, name: format!("SHIP {mmsi}"), kind, size, heading, ..Ship::default() }
+        Ship { id, lat, lon, name: format!("SHIP {id}"), kind, size, heading, ..Ship::default() }
     }
 
     /// A row of ships across the canvas: a large cargo ship north, a medium tanker east, a small
@@ -267,7 +267,7 @@ mod tests {
         ]
     }
 
-    fn ships_scene(view: &ViewState, ships: &[Ship], hovered: Option<u32>) -> ShipsScene {
+    fn ships_scene(view: &ViewState, ships: &[Ship], hovered: Option<u64>) -> ShipsScene {
         ShipBuilder::new().build(ships, true, view, SIZE, hovered, NOW)
     }
 

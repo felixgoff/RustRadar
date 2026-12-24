@@ -511,13 +511,13 @@ impl AppState {
     }
 
     /// The ship a pick of the ship layers stands for (`pickedShip`, item H4): its row of the list
-    /// the map draws, found by its place there and checked by its MMSI (else found by its MMSI,
+    /// the map draws, found by its place there and checked by its id (else found by its id,
     /// the list having changed since the scene was drawn).
     pub fn picked_ship(&self, pick: &ShipPick) -> Option<Ship> {
         let on_map = self.ships.on_map();
         match on_map.get(pick.ship) {
-            Some(ship) if ship.mmsi == pick.mmsi => Some(ship.clone()),
-            _ => on_map.iter().find(|s| s.mmsi == pick.mmsi).cloned(),
+            Some(ship) if ship.id == pick.id => Some(ship.clone()),
+            _ => on_map.iter().find(|s| s.id == pick.id).cloned(),
         }
     }
 
@@ -551,7 +551,7 @@ impl AppState {
     /// `onClick` with what the press picked (`None`: nothing pickable). Returns whether the
     /// selection or the marks on the map changed.
     pub fn click_map(&mut self, target: Option<Target>, local_ms: f64) -> bool {
-        let before = (self.flight.selected_id(), self.airport.code().map(str::to_owned), self.flight.place().is_some(), self.trains.selected_id().map(str::to_owned), self.ships.selected_mmsi());
+        let before = (self.flight.selected_id(), self.airport.code().map(str::to_owned), self.flight.place().is_some(), self.trains.selected_id().map(str::to_owned), self.ships.selected_ship_id());
         match target {
             // onselect(flight): `place = null; select(f.id)`
             Some(Target::Aircraft(id)) => {
@@ -586,7 +586,7 @@ impl AppState {
                 self.select_flight(None, SelectOptions::default(), local_ms);
             }
         }
-        before != (self.flight.selected_id(), self.airport.code().map(str::to_owned), self.flight.place().is_some(), self.trains.selected_id().map(str::to_owned), self.ships.selected_mmsi())
+        before != (self.flight.selected_id(), self.airport.code().map(str::to_owned), self.flight.place().is_some(), self.trains.selected_id().map(str::to_owned), self.ships.selected_ship_id())
     }
 
     /// The hover card's data now (`hoverCard`), or `None` when no flight is hovered.

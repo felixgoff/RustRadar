@@ -92,7 +92,7 @@ pub struct SceneBuilder {
     pub realistic: realistic::Realistic,
     pub airfields: airfields::Airfields,
     /// The ship hovered in the ships list as last handed to [`ships::Ships::hovered`] (U15).
-    ship_list_hover: Option<u32>,
+    ship_list_hover: Option<u64>,
 }
 
 impl SceneBuilder {
@@ -163,7 +163,7 @@ impl SceneBuilder {
         }
         if let Some(ship) = state.ships.selected().filter(|_| state.ships.following()) {
             let drawn = self.ships.builder().drawn();
-            return Some(drawn.index_of(ship.mmsi).map_or([ship.lon, ship.lat], |i| [drawn.positions[i][0], drawn.positions[i][1]]));
+            return Some(drawn.index_of(ship.id).map_or([ship.lon, ship.lat], |i| [drawn.positions[i][0], drawn.positions[i][1]]));
         }
         None
     }

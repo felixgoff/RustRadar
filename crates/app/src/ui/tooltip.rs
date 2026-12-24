@@ -8,7 +8,7 @@
 //!
 //! | Picked | Head | Sub rows |
 //! |---|---|---|
-//! | a ship ([`Tip::ship`]) | its name | its kind, ` · {bow + stern} m` with its dimensions; `MMSI {mmsi}`, ` · old position` when old |
+//! | a ship ([`Tip::ship`]) | its name | its kind, ` · {bow + stern} m` with its dimensions; `Old position` when old |
 //! | a train ([`Tip::train`]) | its name | its kind and operator joined by ` · `; `to {destination}` and its delay joined by ` · `, when either is there; the position's age |
 //! | a signal ([`Tip::signal`]) | `Signal {name}` or `Main signal`, ` · Stop`, `Caution` or `Clear` | who is in the block after it or the next ones; `From where the trains are, not the signal itself` |
 //! | an airport's code ([`Tip::airport`]) | the airport's name | `Open departures and arrivals` |
@@ -104,15 +104,15 @@ impl Tip {
     }
 
     /// A ship's (G:3383-3389): its name; its kind, with its length when its dimensions are known
-    /// (bow plus stern); its MMSI, and ` · old position` when the position is old.
+    /// (bow plus stern); `Old position` when it is.
     pub fn ship(ship: &Ship) -> Tip {
         let length = ship.dims.map(|d| format!(" · {} m", u32::from(d[0]) + u32::from(d[1]))).unwrap_or_default();
-        let old = if ship.old { " · old position" } else { "" };
-        Tip::new([
-            (Class::Head, ship.name.clone()),
-            (Class::Sub, format!("{}{length}", ship_kind_label(ship.kind))),
-            (Class::Sub, format!("MMSI {}{old}", ship.mmsi)),
-        ])
+        let kind = format!("{}{length}", ship_kind_label(ship.kind));
+        let old = ship.old.then(|| (Class::Sub, "Old position".to_owned()));
+        if ship.name.is_empty() {
+            return Tip::new([(Class::Head, kind)].into_iter().chain(old));
+        }
+        Tip::new([(Class::Head, ship.name.clone()), (Class::Sub, kind)].into_iter().chain(old))
     }
 
     /// A train's at local time `now_ms` (`Date.now()`, G:3391-3399): its name; its kind and
@@ -250,7 +250,7 @@ mod tests {
     const NOW: i64 = 1_782_036_000_000;
 
     fn ship() -> Ship {
-        Ship { mmsi: 265_547_250, lat: 57.7, lon: 11.93, name: "STENA DANICA".into(), kind: 3, size: 2, heading: Some(10.0), old: false, dims: None, frames: Vec::new() }
+        Ship { id: 265_547_250, lat: 57.7, lon: 11.93, name: "STENA DANICA".into(), kind: 3, size: 2, heading: Some(10.0), old: false, dims: None, frames: Vec::new() }
     }
 
     fn train() -> Train {
@@ -284,21 +284,21 @@ mod tests {
     }
 
     #[test]
-    fn a_ships_tooltip_names_it_its_kind_length_and_mmsi() {
+    fn a_ships_tooltip_names_it_its_kind_and_length() {
         let mut s = ship();
-        assert_eq!(rows(&Tip::ship(&s)), [(Class::Head, "STENA DANICA"), (Class::Sub, "Passenger"), (Class::Sub, "MMSI 265547250")]);
+        assert_eq!(rows(&Tip::ship(&s)), [(Class::Head, "STENA DANICA"), (Class::Sub, "Passenger")]);
         s.dims = Some([180, 60, 14, 14]);
         s.old = true;
         s.kind = 9;
-        assert_eq!(rows(&Tip::ship(&s)), [(Class::Head, "STENA DANICA"), (Class::Sub, "Other · 240 m"), (Class::Sub, "MMSI 265547250 · old position")]);
+        assert_eq!(rows(&Tip::ship(&s)), [(Class::Head, "STENA DANICA"), (Class::Sub, "Other · 240 m"), (Class::Sub, "Old position")]);
         // the sum of bow and stern past what a u16 holds; dimensions all 0 still count
         s.dims = Some([65_535, 2, 0, 0]);
         assert_eq!(Tip::ship(&s).rows[1].text, "Other · 65537 m");
         s.dims = Some([0; 4]);
         assert_eq!(Tip::ship(&s).rows[1].text, "Other · 0 m");
-        // a ship that broadcast no name goes by its MMSI as its name
-        s.name = "265547250".into();
-        assert_eq!(Tip::ship(&s).rows[0].text, "265547250");
+        // a ship whose name isn't known goes by its type
+        s.name.clear();
+        assert_eq!(rows(&Tip::ship(&s)), [(Class::Head, "Other · 0 m"), (Class::Sub, "Old position")]);
     }
 
     #[test]

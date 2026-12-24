@@ -23,8 +23,8 @@
 //! - **Rows** (at most [`LIMIT`]; buttons: a `minmax(0, 1fr) auto` grid, gaps `2px 8px`, padding 8,
 //!   radius 4, items centred):
 //!   - line 1: the 8 px round swatch in the ship's map colour and 8 px on the name (Mono 13 px at
-//!     650, cut with `…`, tooltip the name; `--amber` when selected), or for a ship that never
-//!     broadcast one `MMSI ` and the number in Mono (weight 500, `--text-2`); on the right the
+//!     650, cut with `…`, tooltip the name; `--amber` when selected), or for a ship whose name isn't
+//!     known its type (weight 500, `--text-2`); on the right the
 //!     measure (Mono 12 px `--text-2`, right-aligned, [`measure_text`]): the distance when sorted
 //!     by distance, else the length (`{bow + stern} m`) or, where the feed tells sizes apart, the
 //!     size class;
@@ -51,7 +51,7 @@
 
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Response, Sense, Ui, Vec2};
 use rustradar_core::model::Ship;
-use rustradar_core::ship_list::{DEFAULT_SHIP_FILTERS, SHIP_COVERAGE, SHIP_SIZES, ShipFilters, ShipSort, ship_kind_short, ship_length, ship_name};
+use rustradar_core::ship_list::{DEFAULT_SHIP_FILTERS, SHIP_COVERAGE, SHIP_SIZES, ShipFilters, ShipSort, ship_kind_short, ship_length, ship_title};
 use rustradar_core::ships::ship_color;
 use rustradar_core::text::group_thousands;
 use rustradar_core::train_list::{distance_km, distance_label};
@@ -65,7 +65,6 @@ use super::{
 use crate::state::search::Ask;
 use crate::state::ships::sizes_known;
 use crate::state::{Action, AppState};
-use crate::ui::panel;
 use crate::ui::shell::Pass;
 use crate::ui::text::{self, Style};
 use crate::ui::widgets::badge::{Badge, Tone};
@@ -85,8 +84,11 @@ pub const NONE_IN_VIEW: &str = "No ships in view.";
 /// What it says when the search and the filters leave none, and the button that clears them.
 pub const NO_MATCH: &str = "No ships in view match the search and filters.";
 pub const SHOW_ALL: &str = "Show all ships";
-/// An unnamed ship's prefix before its MMSI.
-pub const MMSI_PREFIX: &str = "MMSI ";
+/// The type on the second line; none where the first line already gives it for want of a name.
+pub fn kind_text(ship: &Ship) -> &'static str {
+    if ship.name.is_empty() { "" } else { ship_kind_short(ship.kind) }
+}
+
 /// The ship's motion on the second line.
 pub const UNDER_WAY: &str = "Under way";
 pub const MOORED: &str = "Moored";
@@ -104,7 +106,7 @@ pub const fn name_style(selected: bool) -> Style {
     Style::data(theme::TEXT_MD, theme::WEIGHT_BADGE, if selected { theme::AMBER } else { theme::TEXT_1 })
 }
 
-/// An unnamed ship's `MMSI ` (`.unnamed`: weight 500, `--text-2`), `--amber` when selected (the
+/// An unnamed ship's type (`.unnamed`: weight 500, `--text-2`), `--amber` when selected (the
 /// selected row's `.text` rule wins).
 pub const fn unnamed_style(selected: bool) -> Style {
     Style::ui(theme::TEXT_MD, 500, if selected { theme::AMBER } else { theme::TEXT_2 })
@@ -203,14 +205,14 @@ pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) {
             let sort = state.persisted.ship_filters.sort;
             let centre = list_centre(&state.controller.view());
             let known = sizes_known(state.controller.view().zoom);
-            let selected = ships.selected_mmsi();
+            let selected = ships.selected_ship_id();
             for s in rows.iter().take(LIMIT) {
-                let response = row(ui, s, &measure_text(s, sort, centre, known), selected == Some(s.mmsi));
+                let response = row(ui, s, &measure_text(s, sort, centre, known), selected == Some(s.id));
                 if response.hovered() || response.has_focus() {
-                    hovered = Some(s.mmsi);
+                    hovered = Some(s.id);
                 }
                 if response.clicked() {
-                    pass.actions.push(Action::PickShip(s.mmsi));
+                    pass.actions.push(Action::PickShip(s.id));
                 }
             }
             notes(ui, rows.len(), SHIP_COVERAGE);
@@ -229,7 +231,7 @@ pub fn show(ui: &mut Ui, pass: &mut Pass<'_>) {
 fn row(ui: &mut Ui, s: &Ship, measure: &str, selected: bool) -> Response {
     let ctx = ui.ctx().clone();
     let width = ui.available_width();
-    let id = Id::unique(("rustradar::lists::ships::row", s.mmsi));
+    let id = Id::unique(("rustradar::lists::ships::row", s.id));
     let badge = s.old.then(old_badge);
     let badge_size = badge.as_ref().map(|b| b.measure(&ctx));
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, row_height(badge_size.map(|b| b.y))), Sense::hover());
@@ -262,17 +264,10 @@ fn row(ui: &mut Ui, s: &Ship, measure: &str, selected: bool) -> Response {
     let middle = content.top() + line1 / 2.0;
     painter.circle_filled(Pos2::new(content.left() + SWATCH / 2.0, middle), SWATCH / 2.0, color(ship_color(s.kind)));
     let name_x = content.left() + SWATCH + NAME_GAP;
-    let name = ship_name(s);
+    let name = s.name.as_str();
     let room = (left_right - name_x).max(0.0);
-    let job = if name.is_empty() {
-        let mut job = egui::text::LayoutJob::default();
-        text::append(&mut job, MMSI_PREFIX, &unnamed_style(selected));
-        text::append(&mut job, &s.mmsi.to_string(), &panel::data(&unnamed_style(selected)));
-        text::truncate(&mut job, room);
-        job
-    } else {
-        text::truncated(name, &name_style(selected), room)
-    };
+    let style = if name.is_empty() { unnamed_style(selected) } else { name_style(selected) };
+    let job = text::truncated(ship_title(s), &style, room);
     let galley = painter.layout_job(job);
     let name_rect = Rect::from_min_size(Pos2::new(name_x, middle - line1 / 2.0), Vec2::new(galley.size().x, line1));
     painter.galley(Pos2::new(name_x, middle - galley.size().y / 2.0), galley, Color32::PLACEHOLDER);
@@ -287,8 +282,8 @@ fn row(ui: &mut Ui, s: &Ship, measure: &str, selected: bool) -> Response {
     let x = content.left() + SUB_INDENT;
     let motion = painter.layout_job(text::job(motion_text(s), &sub_style(true)));
     let kind_room = (left_right - x - SUB_GAP - motion.size().x).max(0.0);
-    let kind = painter.layout_job(text::truncated(ship_kind_short(s.kind), &sub_style(false), kind_room));
-    let motion_x = x + kind.size().x + SUB_GAP;
+    let kind = painter.layout_job(text::truncated(kind_text(s), &sub_style(false), kind_room));
+    let motion_x = if kind.is_empty() { x } else { x + kind.size().x + SUB_GAP };
     painter.galley(Pos2::new(x, mid2 - kind.size().y / 2.0), kind, Color32::PLACEHOLDER);
     painter.galley(Pos2::new(motion_x, mid2 - motion.size().y / 2.0), motion, Color32::PLACEHOLDER);
     let mut badge_rect = None;
@@ -319,7 +314,7 @@ mod tests {
     use super::*;
 
     fn ship(over: impl FnOnce(&mut Ship)) -> Ship {
-        let mut s = Ship { mmsi: 265_177_000, lat: 57.7072, lon: 11.9441, name: "KATTEGAT EXPRESS".into(), kind: 3, size: 2, heading: Some(271.0), ..Ship::default() };
+        let mut s = Ship { id: 265_177_000, lat: 57.7072, lon: 11.9441, name: "KATTEGAT EXPRESS".into(), kind: 3, size: 2, heading: Some(271.0), ..Ship::default() };
         over(&mut s);
         s
     }
@@ -351,6 +346,7 @@ mod tests {
     fn rows_motion_placeholders_notes_and_show_all() {
         assert_eq!(motion_text(&ship(|_| {})), "Under way");
         assert_eq!(motion_text(&ship(|s| s.heading = None)), "Moored");
+        assert_eq!((kind_text(&ship(|_| {})), kind_text(&ship(|s| s.name.clear()))), ("Passenger", ""));
         assert_eq!(skeleton_widths(0), (80.0, 100.0));
         assert_eq!(skeleton_widths(3), (89.0, 123.0));
         assert_eq!(skeleton_widths(5), (135.0, 115.0));

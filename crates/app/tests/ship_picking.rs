@@ -3,7 +3,7 @@
 //! from a `--fixture` folder at V6 (Gothenburg harbour, zoom 13) on the satellite map:
 //!
 //! - the pointer over a ship's icon shows its tooltip at the pointer (its name, its kind and
-//!   length, its MMSI) with the pointing hand; a click selects the ship, which then has the halo
+//!   length) with the pointing hand; a click selects the ship, which then has the halo
 //!   under it and the ring over it round its report, sized to clear its icon by 5 px; a click on
 //!   empty map lets it go and both go;
 //! - close in, the model under the pointer is highlighted (bluer) in the next frame and the
@@ -61,7 +61,7 @@ fn ships() -> Vec<Ship> {
             let [lon, lat] = viewport.unproject(xy, 0.0);
             let (half, side) = (length / 2, (length / 10).max(1));
             Ship {
-                mmsi: 265_100_000 + i as u32,
+                id: 265_100_000 + i as u64,
                 lat,
                 lon,
                 name: format!("VESSEL {i}"),
@@ -234,7 +234,7 @@ fn the_pointer_over_a_ship_says_what_it_is_and_a_click_rings_it() {
     let ship = window.engine.state.ships.on_map()[0].clone();
     let at = window.screen([ship.lon, ship.lat]).map(f64::round);
     let Some(Target::Ship(pick)) = window.pick(at) else { panic!("a ship under {at:?}: {:?}", window.pick(at)) };
-    assert_eq!((pick.ship, pick.mmsi, pick.model), (0, ship.mmsi, None), "its icon");
+    assert_eq!((pick.ship, pick.id, pick.model), (0, ship.id, None), "its icon");
 
     // the tooltip at the pointer, the pointing hand
     window.move_to(at, NOW_MS + 100.0);
@@ -244,14 +244,14 @@ fn the_pointer_over_a_ship_says_what_it_is_and_a_click_rings_it() {
     let shown = window.engine.state.pick.tooltip().cloned().expect("a tooltip");
     assert_eq!(shown.at, at, "at the pointer");
     assert_eq!(shown.tip, Tip::ship(&ship));
-    assert_eq!(shown.tip.text(), format!("VESSEL 0\nCargo · 60 m\nMMSI {}", ship.mmsi));
+    assert_eq!(shown.tip.text(), "VESSEL 0\nCargo · 60 m");
     let [w, h] = tooltip_box(&shot, at.map(|v| v as u32));
     assert!(h > 40 && w > 80 && w < 300, "a box for three lines: {w} x {h}");
 
     // a click selects it; with the pointer gone off the ships the tooltip goes, the halo and the
     // ring stay round its report
     window.click(gpu, at, NOW_MS + 200.0);
-    assert_eq!(window.engine.state.ships.selected_mmsi(), Some(ship.mmsi));
+    assert_eq!(window.engine.state.ships.selected_ship_id(), Some(ship.id));
     let empty = [at[0] - 260.0, at[1] - 300.0];
     assert_eq!(window.pick(empty), None);
     window.move_to(empty, NOW_MS + 700.0);
@@ -282,7 +282,7 @@ fn the_pointer_over_a_ship_says_what_it_is_and_a_click_rings_it() {
 
     // a click on empty map lets it go: no halo, no ring
     window.click(gpu, empty, NOW_MS + 1000.0);
-    assert_eq!(window.engine.state.ships.selected_mmsi(), None, "a click on empty map lets it go");
+    assert_eq!(window.engine.state.ships.selected_ship_id(), None, "a click on empty map lets it go");
     let (_, after) = window.frame(gpu, NOW_MS + 1500.0);
     assert!(window.scene().ships.ring.is_none());
     let left = middle.iter().filter(|&&(x, y)| after.pixel(x, y) != before.pixel(x, y)).count();
@@ -302,7 +302,7 @@ fn close_in_the_model_under_the_pointer_is_highlighted_and_named() {
     let at = window.screen([tanker.lon, tanker.lat]).map(f64::round);
     let Some(Target::Ship(pick)) = window.pick(at) else { panic!("a ship under {at:?}: {:?}", window.pick(at)) };
     let model = pick.model.expect("its model");
-    assert_eq!((pick.ship, pick.mmsi, model.index), (3, tanker.mmsi, 0));
+    assert_eq!((pick.ship, pick.id, model.index), (3, tanker.id, 0));
 
     window.move_to(at, NOW_MS + 100.0);
     let (_, lit) = window.frame(gpu, NOW_MS + 100.0);

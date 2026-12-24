@@ -2,7 +2,7 @@
 
 use rustradar_core::airac::airac_cycle;
 use rustradar_core::export::{EXPORT_FORMATS, ExportFormat};
-use rustradar_core::model::{ADSB_LOL_URL, BoardMode, airline_logo_url, ship_page_url, ship_photo_url};
+use rustradar_core::model::{ADSB_LOL_URL, BoardMode, airline_logo_url, ship_photo_url};
 use rustradar_core::readings::{Reading, aircraft_readings, degrees, listing};
 use rustradar_core::routes::RouteKind;
 use rustradar_core::ship_details::{lat_lon, nav_tone};
@@ -419,10 +419,10 @@ fn ship(state: &AppState, now_ms: f64) -> Value {
     sections.push(explained("Voyage", voyage, &view.crew_note().unwrap_or_default()));
     sections.push(explained("Ship", facts, if view.details.is_some() { ship_panel::DATA_CREDIT } else { "" }));
     json!({
-        "kind": "ship", "id": ship.mmsi.to_string(), "title": view.name(), "subtitle": view.subtitle(), "badges": badges,
+        "kind": "ship", "id": ship.id.to_string(), "title": view.name(), "subtitle": view.subtitle(), "badges": badges,
         "following": view.following, "loading": view.loading(),
-        "photo": view.photo_id().map(|id| ship_photo_url(id, false)), "photoCredit": view.photo_id().map(|_| ship_panel::PHOTO_CREDIT), "photoLink": ship_page_url(ship.mmsi),
-        "link": { "title": ship_panel::VESSELFINDER, "url": ship_page_url(ship.mmsi) },
+        "photo": view.photo_id().map(|id| ship_photo_url(id, false)), "photoCredit": view.photo_id().map(|_| ship_panel::PHOTO_CREDIT), "photoLink": view.page_url(),
+        "link": view.page_url().map(|url| json!({ "title": ship_panel::VESSELFINDER, "url": url })),
         "sections": sections,
     })
 }

@@ -78,7 +78,7 @@ fn ships() -> Vec<Ship> {
         .map(|(i, s)| {
             let [lon, lat] = viewport.unproject(s.xy, 0.0);
             let mut ship = Ship {
-                mmsi: 265_100_000 + i as u32,
+                id: 265_100_000 + i as u64,
                 lat,
                 lon,
                 name: format!("SHIP {i}"),

@@ -6,7 +6,7 @@
 //! (the ship state's `on_map`, item H1) is taken in once: each ship at its reported position, in
 //! its type colour at [`SHIP_ALPHA`] ([`SHIP_OLD_ALPHA`] for an old position), with its icon
 //! ([`ship_icon`]: a pointed hull, or a dot without a heading), eased from where the list before
-//! drew a ship of the same MMSI ([`ease_from`], shared with the trains: glide over 2 s, never back,
+//! drew a ship of the same id ([`ease_from`], shared with the trains: glide over 2 s, never back,
 //! no easing over a jump). A ship with a heading also gets a [`ShipModel`] entry in its class's
 //! group ([`ship_placement`]): its mesh scale, its hull's centre from the reported position as east
 //! and north, and [`ShipModel::min_zoom`], the zoom at which its hull is [`SHIP_MESH_MIN_PX`] long.
@@ -47,8 +47,8 @@
 //!
 //! **Pick records** (item H4; doc 02 §11, doc 03 §10.1; `pickedShip`, G:3364-3376).
 //! [`ShipsScene::picks`] lists what deck's picking pass would draw of rows 9–11, in draw order,
-//! each keyed by a [`ShipPick`] (the ship's place in the list drawn and its MMSI,
-//! [`ShipsScene::mmsis`]; for a model, its layer and its place there, [`ModelPick`]): close in
+//! each keyed by a [`ShipPick`] (the ship's place in the list drawn and its id,
+//! [`ShipsScene::ids`]; for a model, its layer and its place there, [`ModelPick`]): close in
 //! every model as the box its class's mesh fills under the instance the map draws
 //! ([`model_matrix`]), depth tested and written (`NO_CULL`); then every icon with a cell, depth
 //! tested and not written (`SHIP_PARAMETERS`): a hull as the rectangle its glyph's ink covers
@@ -167,8 +167,8 @@ pub struct Drawn {
     models: Vec<ModelGroup>,
     /// The last split worked out for this list.
     split: Option<Split>,
-    /// Index by MMSI (the last of a repeated MMSI).
-    by_mmsi: HashMap<u32, usize>,
+    /// Index by id (the last of a repeated id).
+    by_id: HashMap<u64, usize>,
     /// The ships under way, or easing onto a new report: stepped at every refresh.
     moving: Vec<usize>,
     /// Ships easing from where they were drawn onto their new report.
@@ -184,9 +184,9 @@ impl Drawn {
         self.positions.is_empty()
     }
 
-    /// Where the ship with `mmsi` is in the list (`byMmsi`).
-    pub fn index_of(&self, mmsi: u32) -> Option<usize> {
-        self.by_mmsi.get(&mmsi).copied()
+    /// Where the ship with `id` is in the list (by its id).
+    pub fn index_of(&self, id: u64) -> Option<usize> {
+        self.by_id.get(&id).copied()
     }
 
     /// The easing of the ship at `i`, if it has one.
@@ -216,9 +216,9 @@ pub fn split_step(zoom: f64) -> f64 {
 /// One ship icon (an instance of `ship-icons`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShipIcon {
-    /// The ship's index in the list, and its MMSI (for the pick records).
+    /// The ship's index in the list, and its id (for the pick records).
     pub index: usize,
-    pub mmsi: u32,
+    pub id: u64,
     /// Where the ship is drawn, `[lon, lat, 0]`.
     pub position: [f64; 3],
     /// Its cell in the atlas: `hull-<key>` with a heading, `dot-<key>` without.
@@ -244,9 +244,9 @@ pub struct ShipsScene {
     /// The index in the list of the ship hovered in the sidebar's list (`hoveredShipIndex`), if
     /// it is on the map: its icon or its model is highlighted.
     pub hovered: Option<usize>,
-    /// The MMSIs of the ships drawn, in the list's order (item H4): a pick names the ship it lands
-    /// on by its place in this list and its MMSI ([`ShipPick`]).
-    pub mmsis: Vec<u32>,
+    /// The ids of the ships drawn, in the list's order (item H4): a pick names the ship it lands
+    /// on by its place in this list and its id ([`ShipPick`]).
+    pub ids: Vec<u64>,
 }
 
 impl ShipsScene {
@@ -278,7 +278,7 @@ impl ShipBuilder {
     }
 
     /// Takes in a new list of ships at `now_ms` (`shipsFor` for a new list object): each at its
-    /// reported position, eased from where the list before drew a ship of the same MMSI, with its
+    /// reported position, eased from where the list before drew a ship of the same id, with its
     /// icon, colour and model entry.
     pub fn set_list(&mut self, list: &[Ship], now_ms: i64) {
         let old = std::mem::take(&mut self.drawn);
@@ -287,9 +287,9 @@ impl ShipBuilder {
             let [r, g, b] = ship_color(ship.kind);
             let color = [r, g, b, if ship.old { SHIP_OLD_ALPHA } else { SHIP_ALPHA }];
             // a new report moves the ship on from where it is drawn, not with a jump
-            let was = old.index_of(ship.mmsi).map(|w| [old.positions[w][0], old.positions[w][1]]);
+            let was = old.index_of(ship.id).map(|w| [old.positions[w][0], old.positions[w][1]]);
             let blend = ease_from(was, way(ship), now_ms);
-            data.by_mmsi.insert(ship.mmsi, i);
+            data.by_id.insert(ship.id, i);
             if ship.frames.len() > 1 || blend.is_some() {
                 data.moving.push(i);
             }
@@ -385,8 +385,8 @@ impl ShipBuilder {
     /// The ships of `list` at `now_ms` (local whole Unix ms) in `view` on a canvas of `size` CSS
     /// px (`shipLayers`): `new_list` when the list is not the one of the last refresh (it is taken
     /// in with [`Self::set_list`]); then the moving ships stepped on, the models close in and the
-    /// icons, the ship with MMSI `hovered` (in the sidebar's list) highlighted.
-    pub fn build(&mut self, list: &[Ship], new_list: bool, view: &ViewState, size: [f64; 2], hovered: Option<u32>, now_ms: i64) -> ShipsScene {
+    /// icons, the ship with id `hovered` (in the sidebar's list) highlighted.
+    pub fn build(&mut self, list: &[Ship], new_list: bool, view: &ViewState, size: [f64; 2], hovered: Option<u64>, now_ms: i64) -> ShipsScene {
         if new_list {
             self.set_list(list, now_ms);
         }
@@ -395,8 +395,8 @@ impl ShipBuilder {
         }
         self.step(list, now_ms);
         let zoom = view.zoom;
-        // `hoveredShipIndex`: the first ship of that MMSI
-        let hovered = hovered.and_then(|mmsi| list.iter().position(|s| s.mmsi == mmsi));
+        // `hoveredShipIndex`: the first ship of that id
+        let hovered = hovered.and_then(|id| list.iter().position(|s| s.id == id));
         let (models, icon_data) = if zoom >= SHIP_MESH_ZOOM {
             let split = self.split(zoom).clone();
             let data = &self.drawn;
@@ -421,7 +421,7 @@ impl ShipBuilder {
             .filter(|&i| i < list.len())
             .map(|i| ShipIcon {
                 index: i,
-                mmsi: list[i].mmsi,
+                id: list[i].id,
                 position: data.positions[i],
                 name: data.icons[i].clone(),
                 size_px: ship_icon_size(&list[i], zoom),
@@ -430,7 +430,7 @@ impl ShipBuilder {
                 highlighted: hovered == Some(i),
             })
             .collect();
-        ShipsScene { icons, models, hovered, mmsis: list.iter().map(|s| s.mmsi).collect() }
+        ShipsScene { icons, models, hovered, ids: list.iter().map(|s| s.id).collect() }
     }
 
     /// Where the ships are drawn (for the models, the ring and the camera's lock).
@@ -463,12 +463,12 @@ pub struct ModelPick {
 }
 
 /// What a pick of the ship layers lands on (`pickedShip`, G:3365-3376): the ship's place in the
-/// list drawn (`ship-icons`' object, or the picked model's [`ShipModel::index`]) with its MMSI
-/// ([`ShipsScene::mmsis`]), and for a model, which one.
+/// list drawn (`ship-icons`' object, or the picked model's [`ShipModel::index`]) with its id
+/// ([`ShipsScene::ids`]), and for a model, which one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ShipPick {
     pub ship: usize,
-    pub mmsi: u32,
+    pub id: u64,
     pub model: Option<ModelPick>,
 }
 
@@ -482,17 +482,17 @@ impl ShipsScene {
     ///   (`SHIP_PARAMETERS`).
     pub fn picks(&self, viewport: &Viewport) -> PickList<ShipPick> {
         let mut list = PickList::new();
-        let mmsi = |i: usize| self.mmsis.get(i).copied().unwrap_or_default();
+        let id = |i: usize| self.ids.get(i).copied().unwrap_or_default();
         for group in &self.models {
             let Some([min, max]) = model_bounds(group.cls) else { continue };
             for (index, m) in group.models.iter().enumerate() {
-                let key = ShipPick { ship: m.index, mmsi: mmsi(m.index), model: Some(ModelPick { cls: group.cls, index }) };
+                let key = ShipPick { ship: m.index, id: id(m.index), model: Some(ModelPick { cls: group.cls, index }) };
                 list.oriented_box(key, OrientedBox::from_matrix(&model_matrix(viewport, m), min, max), DepthTest::LessEqualWrite);
             }
         }
         for icon in &self.icons {
             if let Some(shape) = icon_shape(viewport, icon) {
-                list.push(ShipPick { ship: icon.index, mmsi: icon.mmsi, model: None }, shape, DepthTest::LessEqual);
+                list.push(ShipPick { ship: icon.index, id: icon.id, model: None }, shape, DepthTest::LessEqual);
             }
         }
         list
@@ -620,14 +620,14 @@ mod tests {
         (lat + h.cos() * m / M_PER_DEG, lon + h.sin() * m / (M_PER_DEG * k))
     }
 
-    fn ship(mmsi: u32, at: (f64, f64), kind: u8, heading: Option<f32>) -> Ship {
-        Ship { mmsi, lat: at.0, lon: at.1, name: format!("SHIP {mmsi}"), kind, size: 1, heading, ..Ship::default() }
+    fn ship(id: u64, at: (f64, f64), kind: u8, heading: Option<f32>) -> Ship {
+        Ship { id, lat: at.0, lon: at.1, name: format!("SHIP {id}"), kind, size: 1, heading, ..Ship::default() }
     }
 
     /// A ship at `from` going `heading` at `speed` m/s, with frames every 10 s from `t0` for two
     /// minutes.
-    fn under_way(mmsi: u32, from: (f64, f64), heading: f32, speed: f64, t0: i64) -> Ship {
-        let mut s = ship(mmsi, from, 4, Some(heading));
+    fn under_way(id: u64, from: (f64, f64), heading: f32, speed: f64, t0: i64) -> Ship {
+        let mut s = ship(id, from, 4, Some(heading));
         s.frames = (0..=12)
             .map(|k| {
                 let (lat, lon) = ahead(from, f64::from(heading), speed * 10.0 * f64::from(k));
@@ -884,13 +884,13 @@ mod tests {
         let scene = b.build(&list, true, &view(10.0), SIZE, Some(3), NOW);
         assert_eq!(scene.icons.iter().map(|i| i.highlighted).collect::<Vec<_>>(), [false, false, true]);
         assert_eq!(scene.hovered, Some(2));
-        assert_eq!(scene.icons.iter().map(|i| i.mmsi).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(scene.icons.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 3]);
         // close in the hovered big ship is a model: no icon is highlighted, H3 lights its model
         let scene = b.build(&list, false, &view(14.0), SIZE, Some(2), NOW);
         assert_eq!(scene.hovered, Some(1));
         assert!(scene.icons.iter().all(|i| !i.highlighted));
         assert!(scene.models.iter().any(|g| g.models.iter().any(|m| m.index == 1)));
-        // an MMSI not on the map highlights nothing
+        // an id not on the map highlights nothing
         let scene = b.build(&list, false, &view(10.0), SIZE, Some(99), NOW);
         assert_eq!(scene.hovered, None);
         assert!(scene.icons.iter().all(|i| !i.highlighted));
@@ -915,8 +915,8 @@ mod tests {
     /// ship hovered in the list, or under the pointer, highlighted; nothing else.
     #[test]
     fn models_are_white_faded_when_old_and_highlighted_when_hovered() {
-        let big = |mmsi, kind, old| {
-            let mut s = ship(mmsi, ahead(HARBOUR, 90.0, 300.0 * f64::from(mmsi)), kind, Some(45.0));
+        let big = |id, kind, old| {
+            let mut s = ship(id, ahead(HARBOUR, 90.0, 300.0 * id as f64), kind, Some(45.0));
             s.dims = Some([60, 60, 8, 8]);
             s.old = old;
             s
@@ -1015,7 +1015,7 @@ mod tests {
             let viewport = viewport_for(&view, SIZE);
             let picks = scene.picks(&viewport);
             assert_eq!(picks.len(), 1);
-            assert_eq!(picks.items()[0].key, ShipPick { ship: 0, mmsi: 7, model: None });
+            assert_eq!(picks.items()[0].key, ShipPick { ship: 0, id: 7, model: None });
             assert_eq!(picks.items()[0].depth_test, DepthTest::LessEqual, "SHIP_PARAMETERS: tested, not written");
             let [x, y, _] = viewport.project([HARBOUR.1, HARBOUR.0, 0.0]);
             let size = scene.icons[0].size_px;
@@ -1023,7 +1023,7 @@ mod tests {
             // along the heading as the screen shows it, and square to it
             let dir = screen_dir(&view, HARBOUR, f64::from(heading));
             let side = [-dir[1], dir[0]];
-            let hit = Some((ShipPick { ship: 0, mmsi: 7, model: None }, 0.0));
+            let hit = Some((ShipPick { ship: 0, id: 7, model: None }, 0.0));
             assert_eq!(picked(&scene, &view, [x, y]), hit, "{about}: on the anchor");
             for d in [-1.0, 1.0] {
                 assert_eq!(picked(&scene, &view, step([x, y], dir, d * (long - 1.5))), hit, "{about}: {d} along");
@@ -1045,7 +1045,7 @@ mod tests {
         let scene = ShipBuilder::new().build(std::slice::from_ref(&s), true, &view, SIZE, None, NOW);
         let [x, y, _] = viewport_for(&view, SIZE).project([HARBOUR.1, HARBOUR.0, 0.0]);
         let r = DOT_ICON_RADIUS / 64.0 * scene.icons[0].size_px;
-        let hit = Some((ShipPick { ship: 0, mmsi: 8, model: None }, 0.0));
+        let hit = Some((ShipPick { ship: 0, id: 8, model: None }, 0.0));
         for angle in [0.0_f64, 1.0, 2.5, 4.0] {
             let (sin, cos) = angle.sin_cos();
             assert_eq!(picked(&scene, &view, [x + cos * (r - 1.5), y + sin * (r - 1.5)]), hit, "{angle}");
@@ -1071,9 +1071,9 @@ mod tests {
         let [_, y2, _] = viewport.project([list[1].lon, list[1].lat, 0.0]);
         assert!(y - y2 > 1.0 && y - y2 < 10.0, "a few px apart: {}", y - y2);
         let long = HULL_ICON_HALF[1] / 64.0 * scene.icons[0].size_px;
-        assert_eq!(picked(&scene, &view, [x, (y + y2) / 2.0]).map(|p| p.0.mmsi), Some(2), "the later one on top");
-        assert_eq!(picked(&scene, &view, [x, y + long - 1.0]).map(|p| p.0.mmsi), Some(1), "the first one's stern, off the second");
-        assert_eq!(scene.mmsis, [1, 2]);
+        assert_eq!(picked(&scene, &view, [x, (y + y2) / 2.0]).map(|p| p.0.id), Some(2), "the later one on top");
+        assert_eq!(picked(&scene, &view, [x, y + long - 1.0]).map(|p| p.0.id), Some(1), "the first one's stern, off the second");
+        assert_eq!(scene.ids, [1, 2]);
     }
 
     #[test]
@@ -1089,8 +1089,8 @@ mod tests {
         let viewport = viewport_for(&view, SIZE);
         let picks = scene.picks(&viewport);
         let keys: Vec<(ShipPick, DepthTest)> = picks.items().iter().map(|i| (i.key, i.depth_test)).collect();
-        let model = ShipPick { ship: 0, mmsi: 1, model: Some(ModelPick { cls: ShipClass::Cargo, index: 0 }) };
-        assert_eq!(keys, [(model, DepthTest::LessEqualWrite), (ShipPick { ship: 1, mmsi: 2, model: None }, DepthTest::LessEqual)]);
+        let model = ShipPick { ship: 0, id: 1, model: Some(ModelPick { cls: ShipClass::Cargo, index: 0 }) };
+        assert_eq!(keys, [(model, DepthTest::LessEqualWrite), (ShipPick { ship: 1, id: 2, model: None }, DepthTest::LessEqual)]);
         // over the hull from near its bow to near its stern, the hull's centre 30 m ahead of the
         // report; nothing 8 px past either end
         let mpp = viewport.meters_per_pixel();
@@ -1117,8 +1117,8 @@ mod tests {
     #[test]
     fn the_model_under_the_pointer_is_highlighted_unless_one_is_hovered_in_the_list() {
         let view = view(15.0);
-        let big = |mmsi: u32, kind| {
-            let mut s = ship(mmsi, ahead(HARBOUR, 90.0, 300.0 * f64::from(mmsi)), kind, Some(45.0));
+        let big = |id: u64, kind| {
+            let mut s = ship(id, ahead(HARBOUR, 90.0, 300.0 * id as f64), kind, Some(45.0));
             s.dims = Some([60, 60, 8, 8]);
             s
         };
@@ -1135,7 +1135,7 @@ mod tests {
         scene.highlight(&ModelPick { cls: ShipClass::Cargo, index: 0 });
         let lit: Vec<usize> = scene.models.iter().flat_map(|g| &g.models).filter(|m| m.highlighted).map(|m| m.index).collect();
         assert_eq!(lit, [2]);
-        // a hovered MMSI not on the map leaves the pointer's highlight on
+        // a hovered id not on the map leaves the pointer's highlight on
         let mut scene = b.build(&list, false, &view, SIZE, Some(99), NOW);
         scene.highlight(&ModelPick { cls: ShipClass::Cargo, index: 0 });
         let lit: Vec<usize> = scene.models.iter().flat_map(|g| &g.models).filter(|m| m.highlighted).map(|m| m.index).collect();

@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Ship {
-    pub mmsi: u32,
+    /// VesselFinder's own number for it (not its MMSI, which only its card gives).
+    pub id: u64,
     pub lat: f64,
     pub lon: f64,
-    /// Its name, or its MMSI when it hasn't broadcast one.
+    /// Its name; empty when it isn't known (the feed gives names close in only).
     pub name: String,
     /// VesselFinder's type colour: 2 tug/special, 3 passenger, 4 cargo, 5 fishing, 6 tanker,
     /// 7 SAR/law enforcement, 8 pleasure/sailing, 0 unknown; anything else is "other".
@@ -117,14 +118,14 @@ mod tests {
     #[test]
     fn ship_round_trips() {
         let ship: Ship = round_trip(json!({
-            "mmsi": 244_660_000, "lat": 52.4, "lon": 4.85, "name": "STENA HOLLANDICA", "kind": 3, "size": 2,
+            "id": 244_660_000, "lat": 52.4, "lon": 4.85, "name": "STENA HOLLANDICA", "kind": 3, "size": 2,
             "heading": 271.5, "old": false, "dims": [180, 60, 16, 16],
             "frames": [[52.4, 4.85, 1_700_000_000_000i64], [52.4001, 4.8491, 1_700_000_010_000i64]],
         }));
         assert_eq!(ship.frames[1], (52.4001, 4.8491, 1_700_000_010_000));
         assert_eq!(ship.dims, Some([180, 60, 16, 16]));
         let moored: Ship = round_trip(json!({
-            "mmsi": 1, "lat": 0.0, "lon": 0.0, "name": "1", "kind": 0, "size": 1, "heading": null,
+            "id": 1, "lat": 0.0, "lon": 0.0, "name": "", "kind": 0, "size": 1, "heading": null,
             "old": true, "dims": null, "frames": [],
         }));
         assert_eq!((moored.heading, moored.dims), (None, None));

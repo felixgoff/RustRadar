@@ -225,8 +225,8 @@ fn search_dropdown() {
     assert!(!is(theme::SURFACE_RAISED)(pixel(&image, 330, 200)));
 }
 
-fn ship(mmsi: u32, name: &str, kind: u8, lat: f64) -> Ship {
-    Ship { mmsi, lat, lon: 18.07, name: name.into(), kind, size: 2, ..Default::default() }
+fn ship(id: u64, name: &str, kind: u8, lat: f64) -> Ship {
+    Ship { id, lat, lon: 18.07, name: name.into(), kind, size: 2, ..Default::default() }
 }
 
 #[test]

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::CmdResult;
 
-const URL: &str = "https://www.vesselfinder.com/api/pub/mp2";
+const URL: &str = "https://www.vesselfinder.com/api/pub/mp3";
 /// The feed answers browsers; a plain client is turned away.
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
 const REFERER: &str = "https://www.vesselfinder.com/";
@@ -34,7 +34,7 @@ const MIN_ZOOM: u8 = 2;
 const MAX_ZOOM: u8 = 16;
 /// At and below this zoom the site asks for the whole width of the world.
 const WORLD_ZOOM: u8 = 3;
-/// Above this zoom each ship carries its dimensions and true heading.
+/// Above this zoom each ship carries its name, dimensions and true heading.
 const DIMS_ZOOM: u8 = 13;
 /// The map's own latitude limits.
 const SOUTH_LIMIT: f64 = -85.0;
@@ -80,6 +80,12 @@ impl Reader<'_> {
     fn i32(&mut self) -> Option<i32> {
         self.take::<4>().map(i32::from_be_bytes)
     }
+    /// A ship's id: the low four bytes, then the high one.
+    fn id(&mut self) -> Option<u64> {
+        let low = self.take::<4>().map(u32::from_be_bytes)?;
+        let [high] = self.take::<1>()?;
+        Some(u64::from(high) << 32 | u64::from(low))
+    }
     fn skip(&mut self, n: usize) -> Option<()> {
         let end = self.at.checked_add(n)?;
         (end <= self.buf.len()).then(|| self.at = end)
@@ -90,17 +96,17 @@ impl Reader<'_> {
 }
 
 /// One record; `None` when the buffer ends inside it.
-fn record(r: &mut Reader, zoom: u8, selected: i32) -> Option<Option<Ship>> {
+fn record(r: &mut Reader, zoom: u8, selected: u64) -> Option<Option<Ship>> {
     let w = r.u16()?;
-    let mmsi = r.i32()?;
+    let id = r.id()?;
     let lat = f64::from(r.i32()?) / SCALE;
     let lon = f64::from(r.i32()?) / SCALE;
-    let is_selected = selected != 0 && mmsi == selected;
+    let is_selected = selected != 0 && id == selected;
     if is_selected {
         r.skip(6)?; // course, speed and a spare
     }
     r.skip(1)?; // td
-    let name_len = usize::try_from(r.i8()?).ok()?;
+    let name_len = if zoom > DIMS_ZOOM { usize::try_from(r.i8()?).ok()? } else { 0 };
     let end = r.at.checked_add(name_len)?;
     let name_bytes = r.buf.get(r.at..end)?;
     r.at = end;
@@ -124,16 +130,15 @@ fn record(r: &mut Reader, zoom: u8, selected: i32) -> Option<Option<Ship>> {
     } else if sar {
         r.skip(2)?; // altitude
     }
-    if !(lat.abs() <= 90.0 && lon.abs() <= 180.0) || mmsi <= 0 {
+    if !(lat.abs() <= 90.0 && lon.abs() <= 180.0) || id == 0 {
         return Some(None);
     }
     let name: String = name_bytes.iter().map(|&b| b as char).collect();
-    let name = name.trim();
     Some(Some(Ship {
-        mmsi: mmsi as u32,
+        id,
         lat,
         lon,
-        name: if name.is_empty() { mmsi.to_string() } else { name.to_owned() },
+        name: name.trim().to_owned(),
         kind,
         size: if zoom > 6 {
             match w & 0xC000 {
@@ -160,11 +165,8 @@ pub fn parse(buf: &[u8], zoom: u8) -> Vec<Ship> {
     } else {
         0
     };
-    let start = 4 + extra;
-    let Some(selected) = buf.get(start - 4..start).map(|b| i32::from_be_bytes(b.try_into().unwrap_or_default())) else {
-        return Vec::new();
-    };
-    let mut r = Reader { buf, at: start };
+    let mut r = Reader { buf, at: extra };
+    let Some(selected) = r.id() else { return Vec::new() };
     let mut ships = Vec::new();
     while !r.done() {
         match record(&mut r, zoom, selected) {
@@ -389,6 +391,26 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, (String, Option<Duration>)> {
     Ok(body.to_vec())
 }
 
+// ------------------------------------------------------------- names
+
+/// Names seen so far by ship: the feed sends them close in only, the ship cards always.
+fn names() -> &'static std::sync::Mutex<HashMap<u64, String>> {
+    static N: OnceLock<std::sync::Mutex<HashMap<u64, String>>> = OnceLock::new();
+    N.get_or_init(Default::default)
+}
+
+/// Remembers the names `ships` came with, and gives the ones without theirs where it is known.
+fn name(ships: &mut [Ship]) {
+    let mut names = names().lock().unwrap_or_else(|e| e.into_inner());
+    for ship in ships {
+        if !ship.name.is_empty() {
+            names.insert(ship.id, ship.name.clone());
+        } else if let Some(known) = names.get(&ship.id) {
+            ship.name.clone_from(known);
+        }
+    }
+}
+
 // ------------------------------------------------------------ motion
 
 /// The feed gives no speed or course, only where each ship is: they are
@@ -411,8 +433,8 @@ const MAX_TRACK_GAP_MS: i64 = 20 * 60_000;
 /// Ships out of sight this long are forgotten.
 const FORGET_MS: i64 = 30 * 60_000;
 
-fn tracks() -> &'static std::sync::Mutex<HashMap<u32, Track>> {
-    static T: OnceLock<std::sync::Mutex<HashMap<u32, Track>>> = OnceLock::new();
+fn tracks() -> &'static std::sync::Mutex<HashMap<u64, Track>> {
+    static T: OnceLock<std::sync::Mutex<HashMap<u64, Track>>> = OnceLock::new();
     T.get_or_init(Default::default)
 }
 
@@ -425,7 +447,7 @@ fn track(ships: &mut [Ship], now: i64) {
     let mut tracks = tracks().lock().unwrap_or_else(|e| e.into_inner());
     for ship in ships.iter_mut() {
         let here = (ship.lat, ship.lon);
-        let t = tracks.entry(ship.mmsi).or_insert(Track { lat: ship.lat, lon: ship.lon, since: now, seen: now, velocity: None });
+        let t = tracks.entry(ship.id).or_insert(Track { lat: ship.lat, lon: ship.lon, since: now, seen: now, velocity: None });
         t.seen = now;
         let moved = crate::rail_motion::distance((t.lat, t.lon), here);
         if moved > 3.0 {
@@ -483,8 +505,9 @@ pub async fn in_view(west: f64, south: f64, east: f64, north: f64, zoom: f64) ->
     // two halves of a view across the antimeridian can both carry a ship on it
     if areas.len() > 1 {
         let mut seen = std::collections::HashSet::new();
-        ships.retain(|s| seen.insert(s.mmsi));
+        ships.retain(|s| seen.insert(s.id));
     }
+    name(&mut ships);
     track(&mut ships, unix_ms());
     let mut cache = state().lock().await;
     cache.succeeded();
@@ -494,7 +517,7 @@ pub async fn in_view(west: f64, south: f64, east: f64, north: f64, zoom: f64) ->
 
 // One ship's particulars, from the card VesselFinder's map opens on a click.
 
-const CLICK_URL: &str = "https://www.vesselfinder.com/api/pub/click";
+const CLICK_URL: &str = "https://www.vesselfinder.com/api/pub/click3";
 /// A ship's card is answered from memory for this long.
 const DETAILS_REUSE: Duration = Duration::from_secs(60);
 
@@ -539,13 +562,14 @@ fn text(v: &serde_json::Value, key: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-/// Reads VesselFinder's ship card for `mmsi`.
-pub fn parse_details(body: &[u8], mmsi: u32) -> Result<ShipDetails, String> {
+/// Reads VesselFinder's ship card.
+pub fn parse_details(body: &[u8]) -> Result<ShipDetails, String> {
     let v: serde_json::Value =
         serde_json::from_slice(body).map_err(|e| format!("VesselFinder sent an unreadable ship card: {e}"))?;
     if !v.is_object() {
         return Err("VesselFinder sent an unreadable ship card".into());
     }
+    let mmsi = positive(&v, "mmsi").map_or(0, |n| n as u32);
     let satellite = v.get("sl").and_then(serde_json::Value::as_bool).unwrap_or(false);
     let reported = positive(&v, "ts").map(|t| t as i64);
     let by_satellite = positive(&v, "slts").map(|t| t as i64);
@@ -579,22 +603,22 @@ pub fn parse_details(body: &[u8], mmsi: u32) -> Result<ShipDetails, String> {
     })
 }
 
-fn details_cache() -> &'static tokio::sync::Mutex<std::collections::HashMap<u32, (Instant, ShipDetails)>> {
-    static CACHE: OnceLock<tokio::sync::Mutex<std::collections::HashMap<u32, (Instant, ShipDetails)>>> = OnceLock::new();
+fn details_cache() -> &'static tokio::sync::Mutex<HashMap<u64, (Instant, ShipDetails)>> {
+    static CACHE: OnceLock<tokio::sync::Mutex<HashMap<u64, (Instant, ShipDetails)>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
 }
 
 /// One ship's particulars, voyage and last report. Shares the map feed's
 /// spacing and backoff (it is the same host); a ship asked for within a minute
 /// is answered from memory.
-pub async fn details(mmsi: u32) -> CmdResult<ShipDetails> {
-    if mmsi == 0 {
+pub async fn details(id: u64) -> CmdResult<ShipDetails> {
+    if id == 0 {
         return Err("not a ship".into());
     }
     {
         let mut cache = details_cache().lock().await;
         cache.retain(|_, (at, _)| at.elapsed() < DETAILS_REUSE);
-        if let Some((_, hit)) = cache.get(&mmsi) {
+        if let Some((_, hit)) = cache.get(&id) {
             return Ok(hit.clone());
         }
     }
@@ -611,7 +635,7 @@ pub async fn details(mmsi: u32) -> CmdResult<ShipDetails> {
     if !wait.is_zero() {
         tokio::time::sleep(wait).await;
     }
-    let body = match request(&format!("{CLICK_URL}/{mmsi}")).await {
+    let body = match request(&format!("{CLICK_URL}/{id}")).await {
         Ok(body) => body,
         Err((e, retry_after)) => {
             state().lock().await.failed(retry_after);
@@ -619,8 +643,11 @@ pub async fn details(mmsi: u32) -> CmdResult<ShipDetails> {
         }
     };
     state().lock().await.succeeded();
-    let details = parse_details(&body, mmsi)?;
-    details_cache().lock().await.insert(mmsi, (Instant::now(), details.clone()));
+    let details = parse_details(&body)?;
+    if let Some(name) = &details.name {
+        names().lock().unwrap_or_else(|e| e.into_inner()).insert(id, name.clone());
+    }
+    details_cache().lock().await.insert(id, (Instant::now(), details.clone()));
     Ok(details)
 }
 
@@ -637,7 +664,7 @@ mod tests {
 
     /// Parses like `parse` but also says where it stopped.
     fn parse_to_end(buf: &[u8], zoom: u8) -> (usize, usize) {
-        let start = 4 + usize::from(u16::from_be_bytes([buf[1], buf[2]]));
+        let start = 5 + usize::from(u16::from_be_bytes([buf[1], buf[2]]));
         let mut r = Reader { buf, at: start };
         let mut n = 0;
         while !r.done() {
@@ -649,18 +676,31 @@ mod tests {
 
     #[test]
     fn decodes_the_samples_to_the_end() {
-        for (buf, zoom, count) in [(Z2, 2, 1295), (Z3, 3, 2139), (Z5, 5, 979), (Z8, 8, 491), (Z9, 9, 347), (Z14, 14, 190)] {
+        for (buf, zoom, count) in [(Z2, 2, 1223), (Z3, 3, 1968), (Z5, 5, 782), (Z8, 8, 980), (Z9, 9, 746), (Z14, 14, 332)] {
             let (n, end) = parse_to_end(buf, zoom);
             assert_eq!((n, end), (count, buf.len()), "zoom {zoom}");
             let ships = parse(buf, zoom);
             assert!(ships.len() <= count && ships.len() > count * 9 / 10, "zoom {zoom}: {}", ships.len());
             for s in &ships {
                 assert!(s.lat.abs() <= 90.0 && s.lon.abs() <= 180.0);
-                assert!(!s.name.is_empty());
                 assert!(s.heading.is_none_or(|h| (0.0..360.0).contains(&h)));
                 assert!(s.size <= 2 && s.kind < 16);
             }
         }
+    }
+
+    #[test]
+    fn names_come_close_in_and_are_kept_further_out() {
+        let mut close = parse(Z14, 14);
+        assert!(close.iter().filter(|s| !s.name.is_empty()).count() > 300);
+        let mut wide = parse(Z9, 9);
+        assert!(wide.iter().all(|s| s.name.is_empty()));
+        name(&mut close);
+        name(&mut wide);
+        // the same ship has the same id at every zoom
+        let named: Vec<_> = wide.iter().filter(|s| !s.name.is_empty()).collect();
+        assert!(named.len() > 40, "{}", named.len());
+        assert!(named.iter().all(|s| close.iter().any(|c| c.id == s.id && c.name == s.name)));
     }
 
     #[test]
@@ -697,7 +737,7 @@ mod tests {
     fn survives_truncation_and_junk() {
         for cut in [0, 1, 3, 4, 11, 12, 16, 17, 30, Z14.len() / 2, Z14.len() - 1] {
             let ships = parse(&Z14[..cut], 14);
-            assert!(ships.len() <= 190);
+            assert!(ships.len() <= 332);
         }
         // the zoom decides the record layout: the wrong one must not panic
         let _ = parse(Z2, 14);
@@ -768,12 +808,12 @@ mod tests {
         assert!(cache.blocked_until.is_none());
     }
 
-    const COSCO: &str = r#"{"ss":4.7,"country":"Singapore","imo":9472189,"al":366,"pic":"9472189-477135600-299be9811ce3bed383f282988903c896","dest":"UKSOU","type":"Container Ship","m9":0,"gt":141823,"a2":"sg","r":2,"cu":88.5,"dw":140146,".ns":0,"etaTS":1793300400,"draught":93,"aw":48,"slp":false,"name":"COSCO EXCELLENCE","y":2012,"sl":false,"drm":"15.5","scn":0,"ts":1791837457}"#;
-    const MARAN: &str = r#"{"country":"Bahamas","imo":9438858,"pic":"9438858-311027700-a3b9df2ac00f8c75f52175a724744580","dest":"CAPTAIN OF","type":"Crude Oil Tanker","dw":109290,"etaTS":1791808200,"sl":true,"drm":"15.0","scn":0,"ss":0.3,"al":249,"m9":0,"gt":66563,"slts":1791837386,"a2":"bs","r":2,"cu":146.5,".ns":0,"draught":92,"aw":44,"slp":false,"name":"MARAN AMUNDSEN","y":2010,"ts":1791835274}"#;
+    const COSCO: &str = r#"{"mmsi":477135600,"ss":4.7,"country":"Singapore","imo":9472189,"al":366,"pic":"9472189-477135600-299be9811ce3bed383f282988903c896","dest":"UKSOU","type":"Container Ship","m9":0,"gt":141823,"a2":"sg","r":2,"cu":88.5,"dw":140146,".ns":0,"etaTS":1793300400,"draught":93,"aw":48,"slp":false,"name":"COSCO EXCELLENCE","y":2012,"sl":false,"drm":"15.5","scn":0,"ts":1791837457}"#;
+    const MARAN: &str = r#"{"mmsi":311027700,"country":"Bahamas","imo":9438858,"pic":"9438858-311027700-a3b9df2ac00f8c75f52175a724744580","dest":"CAPTAIN OF","type":"Crude Oil Tanker","dw":109290,"etaTS":1791808200,"sl":true,"drm":"15.0","scn":0,"ss":0.3,"al":249,"m9":0,"gt":66563,"slts":1791837386,"a2":"bs","r":2,"cu":146.5,".ns":0,"draught":92,"aw":44,"slp":false,"name":"MARAN AMUNDSEN","y":2010,"ts":1791835274}"#;
 
     #[test]
     fn reads_ship_cards() {
-        let cosco = parse_details(COSCO.as_bytes(), 477_135_600).unwrap();
+        let cosco = parse_details(COSCO.as_bytes()).unwrap();
         assert_eq!(
             cosco,
             ShipDetails {
@@ -807,7 +847,7 @@ mod tests {
         }
 
         // a satellite fix carries its own, newer time
-        let maran = parse_details(MARAN.as_bytes(), 311_027_700).unwrap();
+        let maran = parse_details(MARAN.as_bytes()).unwrap();
         assert!(maran.satellite);
         assert_eq!(maran.position_unix, Some(1_791_837_386));
         assert_eq!(maran.destination.as_deref(), Some("CAPTAIN OF"));
@@ -818,7 +858,7 @@ mod tests {
 
     #[test]
     fn unknowns_are_none() {
-        let bare = parse_details(br#"{"ss":102.3,"cu":360,"imo":0,"al":0,"aw":0,"draught":0,"drm":"","gt":0,"dw":0,"y":0,"pic":"","dest":" ","etaTS":0,".ns":15,"m9":1,"name":"","sl":true,"ts":1791837457}"#, 111_232_506).unwrap();
+        let bare = parse_details(br#"{"mmsi":111232506,"ss":102.3,"cu":360,"imo":0,"al":0,"aw":0,"draught":0,"drm":"","gt":0,"dw":0,"y":0,"pic":"","dest":" ","etaTS":0,".ns":15,"m9":1,"name":"","sl":true,"ts":1791837457}"#).unwrap();
         assert_eq!(bare.name, None);
         assert_eq!((bare.speed_kn, bare.course_deg, bare.imo, bare.length_m, bare.draught_m, bare.max_draught_m), (None, None, None, None, None, None));
         assert_eq!((bare.gross_tonnage, bare.deadweight, bare.year_built, bare.photo_id, bare.destination, bare.eta_unix), (None, None, None, None, None, None));
@@ -827,23 +867,23 @@ mod tests {
         assert_eq!(bare.position_unix, Some(1_791_837_457));
         assert!(bare.sar);
         // a ship VesselFinder knows nothing about, as it answers live
-        let unknown = parse_details(br#"{"ss":-1,"country":"Hong Kong","imo":0,"al":0,"pic":"","dest":"","type":"unknown type","m9":0,"gt":0,"d2":0,"a2":"hk","cu":-1,"r":0,"dw":0,"etaTS":0,"draught":0,"aw":0,"lc.":0,"name":"477135600","y":0,"drm":0,"sc.":0,"ts":-1}"#, 477_135_600).unwrap();
+        let unknown = parse_details(br#"{"mmsi":477135600,"ss":-1,"country":"Hong Kong","imo":0,"al":0,"pic":"","dest":"","type":"unknown type","m9":0,"gt":0,"d2":0,"a2":"hk","cu":-1,"r":0,"dw":0,"etaTS":0,"draught":0,"aw":0,"lc.":0,"name":"477135600","y":0,"drm":0,"sc.":0,"ts":-1}"#).unwrap();
         assert_eq!((unknown.name, unknown.type_label, unknown.speed_kn, unknown.course_deg, unknown.position_unix), (None, None, None, None, None));
         assert_eq!((unknown.flag.as_deref(), unknown.flag_code.as_deref(), unknown.nav_status), (Some("Hong Kong"), Some("HK"), None));
         // a ship at rest has a speed of 0, which is known
-        assert_eq!(parse_details(br#"{"ss":0,"cu":0}"#, 1).unwrap().speed_kn, Some(0.0));
+        assert_eq!(parse_details(br#"{"ss":0,"cu":0}"#).unwrap().speed_kn, Some(0.0));
         assert_eq!(nav_status(5).unwrap().label, "Moored");
-        assert!(parse_details(b"[]", 1).is_err());
-        assert!(parse_details(b"<html>", 1).is_err());
+        assert!(parse_details(b"[]").is_err());
+        assert!(parse_details(b"<html>").is_err());
     }
 
     /// One live ship card; run by hand with `cargo test live_ship_details -- --ignored`.
     #[tokio::test]
     #[ignore]
     async fn live_ship_details() {
-        let ship = details(477_135_600).await.unwrap();
+        let ship = details(629_382_304_621).await.unwrap();
         eprintln!("{ship:#?}");
-        assert_eq!(ship.mmsi, 477_135_600);
+        assert_eq!(ship.mmsi, 244_806_000);
         assert!(ship.flag.is_some());
     }
 
@@ -883,7 +923,7 @@ mod tests {
     #[test]
     fn a_ship_seen_to_move_glides_on_at_its_speed() {
         let ship = |lat: f64, lon: f64| Ship {
-            mmsi: 999_000_001,
+            id: 999_000_001,
             lat,
             lon,
             name: "TEST".into(),

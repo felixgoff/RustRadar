@@ -391,7 +391,7 @@ mod tests {
         let view = ViewState { latitude: lat, longitude: lon, zoom: 15.0, pitch: 45.0, bearing: 0.0, position: None };
         let mut scene = SceneInput::new(view, [400.0, 300.0], 1.0, Basemap::Dark);
         scene.terrain = terrain::Input { shown: true };
-        let icon = ShipIcon { index: 0, mmsi: 7, position: [lon, lat, 0.0], name: "dot-cargo".into(), size_px: 12.0, angle: 0.0, color: [255; 4], highlighted: false };
+        let icon = ShipIcon { index: 0, id: 7, position: [lon, lat, 0.0], name: "dot-cargo".into(), size_px: 12.0, angle: 0.0, color: [255; 4], highlighted: false };
         scene.ships.scene.icons.push(icon);
         let model = ShipModel { index: 0, position: [lon, lat, 0.0], scale: [1.0; 3], heading: 0.0, east: 0.0, north: 0.0, min_zoom: 12.5, color: [255; 4], highlighted: false };
         scene.ships.scene.models.push(ModelGroup { cls: ShipClass::Cargo, models: vec![model] });

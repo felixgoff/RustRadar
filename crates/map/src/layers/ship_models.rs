@@ -181,14 +181,14 @@ mod tests {
 
     /// A ship of `kind` heading `heading` standing at `xy` on the canvas of `view`, `dims` from its
     /// AIS reference point (bow, stern, port, starboard).
-    fn ship(mmsi: u32, kind: u8, heading: f32, dims: [u16; 4], xy: [f64; 2], view: &ViewState) -> Ship {
+    fn ship(id: u64, kind: u8, heading: f32, dims: [u16; 4], xy: [f64; 2], view: &ViewState) -> Ship {
         let [lon, lat] = viewport_for(view, SIZE).unproject(xy, 0.0);
-        Ship { mmsi, lat, lon, name: format!("SHIP {mmsi}"), kind, size: 1, heading: Some(heading), dims: Some(dims), ..Ship::default() }
+        Ship { id, lat, lon, name: format!("SHIP {id}"), kind, size: 1, heading: Some(heading), dims: Some(dims), ..Ship::default() }
     }
 
-    /// The ships as the scene builder hands them over at `NOW` in `view`, the one with MMSI
+    /// The ships as the scene builder hands them over at `NOW` in `view`, the one with id
     /// `hovered` hovered in the list.
-    fn ships_scene(view: &ViewState, ships: &[Ship], hovered: Option<u32>) -> ShipsScene {
+    fn ships_scene(view: &ViewState, ships: &[Ship], hovered: Option<u64>) -> ShipsScene {
         ShipBuilder::new().build(ships, true, view, SIZE, hovered, NOW)
     }
 
@@ -319,8 +319,8 @@ mod tests {
     #[test]
     fn one_draw_per_class_in_the_order_they_come() {
         let Some(gpu) = gpu() else { return };
-        // kind and length for each class, the cargo ships' class by MMSI
-        let fleet: [(u32, u8, u16, ShipClass); 11] = [
+        // kind and length for each class, the cargo ships' class by id
+        let fleet: [(u64, u8, u16, ShipClass); 11] = [
             (1, 2, 30, ShipClass::Tug),
             (2, 4, 200, ShipClass::Container),
             (3, 6, 120, ShipClass::Tanker),
@@ -337,10 +337,10 @@ mod tests {
         let ships: Vec<Ship> = fleet
             .iter()
             .enumerate()
-            .map(|(k, &(mmsi, kind, length, _))| ship(mmsi, kind, 0.0, [length / 2, length / 2, 2, 2], [60.0 + 120.0 * k as f64, 450.0], &view))
+            .map(|(k, &(id, kind, length, _))| ship(id, kind, 0.0, [length / 2, length / 2, 2, 2], [60.0 + 120.0 * k as f64, 450.0], &view))
             .collect();
         for (s, f) in ships.iter().zip(&fleet) {
-            assert_eq!(ship_class_of(s), f.3, "{}", s.mmsi);
+            assert_eq!(ship_class_of(s), f.3, "{}", s.id);
         }
         let scene = ships_scene(&view, &ships, None);
         let want: Vec<(String, u32)> = fleet[..10].iter().map(|f| (layer_id(f.3), if f.3 == ShipClass::Tanker { 2 } else { 1 })).collect();
@@ -369,13 +369,13 @@ mod tests {
         let Some(gpu) = gpu() else { return };
         let mpp = meters_per_pixel(VIEW.zoom, VIEW.latitude);
         let middle = [SIZE[0] / 2.0 + 0.5, SIZE[1] / 2.0 + 0.5];
-        for (mmsi, kind, heading, dims, name) in [
+        for (id, kind, heading, dims, name) in [
             (1, 4, 90.0, [60, 40, 7, 9], "h3-v6-z15-cargo.png"),
             (2, 3, 0.0, [40, 40, 7, 7], "h3-v6-z15-passenger.png"),
             (3, 2, 270.0, [12, 18, 5, 5], "h3-v6-z15-tug.png"),
         ] {
             // the reported position: back from the hull's middle by the hull's offset
-            let mut s = ship(mmsi, kind, heading, dims, middle, &VIEW);
+            let mut s = ship(id, kind, heading, dims, middle, &VIEW);
             let place = ship_placement(&s);
             let (lat, lon) = ahead((s.lat, s.lon), f64::from(heading), -place.ahead);
             (s.lat, s.lon) = ahead((lat, lon), f64::from(heading) + 90.0, -place.right);

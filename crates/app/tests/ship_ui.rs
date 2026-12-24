@@ -5,7 +5,7 @@
 //! two of them, answered by canned feeds as the `--fixture` folder's files would be.
 //!
 //! - `u15-list.png`: the list sorted by size with a ship selected (and its panel), the lengths,
-//!   the size classes, the old position's badge, the unnamed ship's MMSI;
+//!   the size classes, the old position's badge, the unnamed ship's type;
 //! - `u15-list-distance.png`, `u15-list-name.png`: sorted by distance; by name zoomed out, where
 //!   the feed does not tell sizes apart;
 //! - `u15-list-loading.png`, `u15-list-failed.png`, `u15-list-nomatch.png`: the placeholders,
@@ -60,11 +60,11 @@ const V6: ViewState = ViewState { longitude: 11.93, latitude: 57.70, zoom: 13.0,
 /// The shots' clock in Unix seconds.
 const S: i64 = (NOW_MS / 1000.0) as i64;
 /// The ships with cards, and the one whose card failed.
-const KATTEGAT: u32 = 265_177_000;
-const TERN: u32 = 219_018_273;
-const TRADER: u32 = 636_019_825;
-const VINGA: u32 = 265_700_456;
-const UNNAMED: u32 = 265_600_123;
+const KATTEGAT: u64 = 265_177_000;
+const TERN: u64 = 219_018_273;
+const TRADER: u64 = 636_019_825;
+const VINGA: u64 = 265_700_456;
+const UNNAMED: u64 = 265_600_123;
 /// The card's failure.
 const FAILURE: &str = "VesselFinder answered 503 Service Unavailable";
 /// The fixture's photo id.
@@ -74,8 +74,8 @@ const PHOTO: &str = "kattegat-express";
 // fixtures
 
 #[allow(clippy::too_many_arguments)]
-fn ship(mmsi: u32, lat: f64, lon: f64, name: &str, kind: u8, size: u8, heading: Option<f32>, old: bool, dims: Option<[u16; 4]>) -> Ship {
-    Ship { mmsi, lat, lon, name: name.into(), kind, size, heading, old, dims, frames: Vec::new() }
+fn ship(id: u64, lat: f64, lon: f64, name: &str, kind: u8, size: u8, heading: Option<f32>, old: bool, dims: Option<[u16; 4]>) -> Ship {
+    Ship { id, lat, lon, name: name.into(), kind, size, heading, old, dims, frames: Vec::new() }
 }
 
 /// The fixture's ships, in the feed's order.
@@ -86,7 +86,7 @@ fn ships() -> Vec<Ship> {
         ship(TRADER, 57.689, 11.865, "NORDIC TRADER", 4, 2, Some(62.0), false, Some([200, 96, 19, 19])),
         ship(TERN, 57.6985, 11.882, "BALTIC TERN", 6, 1, Some(118.0), false, Some([84, 60, 11, 11])),
         ship(265_547_220, 57.701, 11.921, "HARBOUR TUG 7", 2, 0, Some(300.0), false, Some([16, 16, 5, 5])),
-        ship(UNNAMED, 57.704, 11.95, "265600123", 0, 0, None, false, None),
+        ship(UNNAMED, 57.704, 11.95, "", 0, 0, None, false, None),
         ship(265_066_000, 57.695, 11.9, "RESCUE ELSA ANDERSSON", 7, 0, Some(20.0), false, Some([10, 8, 2, 2])),
         ship(VINGA, 57.68, 11.84, "VINGA", 5, 0, Some(200.0), true, None),
         ship(265_800_789, 57.71, 11.97, "MARIANNE", 8, 0, None, false, None),
@@ -95,11 +95,11 @@ fn ships() -> Vec<Ship> {
 }
 
 /// VesselFinder's cards: the ferry's whole card, the tanker's sparse one.
-fn cards() -> HashMap<u32, Result<ShipDetails, String>> {
+fn cards() -> HashMap<u64, Result<ShipDetails, String>> {
     let kattegat = ShipDetails {
         name: Some("KATTEGAT EXPRESS".into()),
         imo: Some(9_235_517),
-        mmsi: KATTEGAT,
+        mmsi: 265_177_000,
         type_label: Some("Passenger/Ro-Ro Cargo Ship".into()),
         flag: Some("Sweden".into()),
         flag_code: Some("SE".into()),
@@ -122,7 +122,7 @@ fn cards() -> HashMap<u32, Result<ShipDetails, String>> {
     };
     let tern = ShipDetails {
         name: Some("BALTIC TERN".into()),
-        mmsi: TERN,
+        mmsi: 219_018_273,
         flag: Some("Denmark".into()),
         flag_code: Some("DK".into()),
         length_m: Some(144.0),
@@ -144,9 +144,9 @@ fn cards() -> HashMap<u32, Result<ShipDetails, String>> {
 #[derive(Clone)]
 struct Canned {
     ships: Result<Vec<Ship>, String>,
-    cards: HashMap<u32, Result<ShipDetails, String>>,
+    cards: HashMap<u64, Result<ShipDetails, String>>,
     /// The cards asked for, in order.
-    asked: Arc<Mutex<Vec<u32>>>,
+    asked: Arc<Mutex<Vec<u64>>>,
 }
 
 impl ShipFeeds for Canned {
@@ -154,9 +154,9 @@ impl ShipFeeds for Canned {
         Answer::ready(self.ships.clone())
     }
 
-    fn ship_details(&mut self, mmsi: u32) -> Answer<Result<ShipDetails, String>> {
-        self.asked.lock().unwrap().push(mmsi);
-        match self.cards.get(&mmsi) {
+    fn ship_details(&mut self, id: u64) -> Answer<Result<ShipDetails, String>> {
+        self.asked.lock().unwrap().push(id);
+        match self.cards.get(&id) {
             Some(card) => Answer::ready(card.clone()),
             // never answered: the panel loads
             None => std::sync::mpsc::channel().1.into(),
@@ -189,9 +189,9 @@ fn state() -> AppState {
     s
 }
 
-/// `state` with the ship `mmsi` selected and its card as the feeds answer it.
-fn select(mut s: AppState, mmsi: u32) -> AppState {
-    let ship = s.ships.ships().iter().find(|x| x.mmsi == mmsi).cloned().expect("a fixture ship");
+/// `state` with the ship `id` selected and its card as the feeds answer it.
+fn select(mut s: AppState, id: u64) -> AppState {
+    let ship = s.ships.ships().iter().find(|x| x.id == id).cloned().expect("a fixture ship");
     s.select_ship(Some(ship), NOW_MS);
     s.poll(NOW_MS + 10.0);
     s
@@ -407,24 +407,24 @@ fn rules(image: &Image, x: u32, y0: u32, y1: u32) -> Vec<u32> {
     (y0..y1).filter(|&y| close(pixel(image, x, y), theme::LINE, 2)).collect()
 }
 
-/// The list's row of the ship `mmsi`, as egui last placed it in `ctx`.
-fn row_of(ctx: &egui::Context, mmsi: u32) -> egui::Rect {
-    ctx.read_response(egui::Id::unique(("rustradar::lists::ships::row", mmsi))).unwrap_or_else(|| panic!("the row of {mmsi}")).rect
+/// The list's row of the ship `id`, as egui last placed it in `ctx`.
+fn row_of(ctx: &egui::Context, id: u64) -> egui::Rect {
+    ctx.read_response(egui::Id::unique(("rustradar::lists::ships::row", id))).unwrap_or_else(|| panic!("the row of {id}")).rect
 }
 
 /// The ships' rows top to bottom are `order`, each with its ship's colour at its left.
 #[track_caller]
-fn rows_in_order(ctx: &egui::Context, image: &Image, order: &[u32]) {
+fn rows_in_order(ctx: &egui::Context, image: &Image, order: &[u64]) {
     let ships = ships();
     let rows: Vec<egui::Rect> = order.iter().map(|&m| row_of(ctx, m)).collect();
-    for (pair, mmsis) in rows.windows(2).zip(order.windows(2)) {
-        assert!(pair[0].top() < pair[1].top(), "{} above {}: {pair:?}", mmsis[0], mmsis[1]);
+    for (pair, ids) in rows.windows(2).zip(order.windows(2)) {
+        assert!(pair[0].top() < pair[1].top(), "{} above {}: {pair:?}", ids[0], ids[1]);
     }
-    for (row, mmsi) in rows.iter().zip(order) {
-        let kind = ships.iter().find(|s| s.mmsi == *mmsi).unwrap().kind;
+    for (row, id) in rows.iter().zip(order) {
+        let kind = ships.iter().find(|s| s.id == *id).unwrap().kind;
         let c = rustradar_core::ships::ship_color(kind);
         let swatch = area(row.min.x as u32, row.min.y as u32, row.min.x as u32 + 30, row.max.y as u32);
-        assert!(painted(image, swatch, Color32::from_rgb(c[0], c[1], c[2]), 12).is_some(), "{mmsi}'s swatch in its colour");
+        assert!(painted(image, swatch, Color32::from_rgb(c[0], c[1], c[2]), 12).is_some(), "{id}'s swatch in its colour");
     }
 }
 
@@ -432,7 +432,7 @@ fn rows_in_order(ctx: &egui::Context, image: &Image, order: &[u32]) {
 // the list
 
 /// The fixture's ships largest first.
-const BY_SIZE: [u32; 10] = [TRADER, KATTEGAT, 265_410_000, TERN, 244_123_000, 265_547_220, 265_066_000, 265_800_789, VINGA, UNNAMED];
+const BY_SIZE: [u64; 10] = [TRADER, KATTEGAT, 265_410_000, TERN, 244_123_000, 265_547_220, 265_066_000, 265_800_789, VINGA, UNNAMED];
 
 #[test]
 fn the_list_sorted_by_size_with_a_ship_selected() {
@@ -468,8 +468,8 @@ fn the_list_by_distance_and_by_name_zoomed_out() {
     s.persisted.ship_filters.sort = ShipSort::Name;
     let (_, image, ctx) = shot(&gpu, &s, "u15-list-name.png");
     rows_in_order(&ctx, &image, &[TERN, 244_123_000, 265_547_220, KATTEGAT, 265_800_789, TRADER, 265_066_000, 265_410_000, VINGA, UNNAMED]);
-    let measure = |mmsi: u32| {
-        let r = row_of(&ctx, mmsi);
+    let measure = |id: u64| {
+        let r = row_of(&ctx, id);
         ink(&image, area(r.center().x as u32 + 60, r.min.y as u32, r.max.x as u32, r.center().y as u32), theme::SURFACE)
     };
     assert!(measure(TERN).is_some(), "BALTIC TERN's 144 m");
@@ -662,7 +662,7 @@ fn a_row_picks_its_ship_and_its_hover_reaches_the_map() {
     let (actions, _) = click_at(&ctx, SIZE, &s, |_| tern);
     assert!(actions.contains(&Action::PickShip(TERN)), "{actions:?}");
     assert!(s.apply(Action::PickShip(TERN), NOW_MS));
-    assert_eq!(s.ships.selected_mmsi(), Some(TERN));
+    assert_eq!(s.ships.selected_ship_id(), Some(TERN));
     assert!(s.controller.in_transition(), "flying to the ship");
     assert!(!s.apply(Action::PickShip(1), NOW_MS), "no such ship");
 }
@@ -747,7 +747,7 @@ fn the_panel_s_close_follow_links_and_try_again() {
     assert!(s.apply(Action::ToggleFollow, NOW_MS));
     assert!(s.ships.following());
     // the photo and VesselFinder open the ship's page
-    let page = rustradar_core::model::ship_page_url(KATTEGAT);
+    let page = rustradar_core::model::ship_page_url(KATTEGAT as u32);
     let (actions, opened) = click_at(&ctx, SIZE, &s, |p| in_panel(p, 1240.0, 66.0 + 90.0));
     assert!(actions.is_empty(), "{actions:?}");
     assert_eq!(opened, std::slice::from_ref(&page));
@@ -757,16 +757,16 @@ fn the_panel_s_close_follow_links_and_try_again() {
     let (actions, _) = click_at(&ctx, SIZE, &s, |p| in_panel(p, 1424.0 - 1.0 - 20.0, 1.0 + 33.0));
     assert_eq!(actions, [Action::CloseShip]);
     assert!(s.apply(Action::CloseShip, NOW_MS));
-    assert_eq!(s.ships.selected_mmsi(), None);
+    assert_eq!(s.ships.selected_ship_id(), None);
     assert!(!s.apply(Action::CloseShip, NOW_MS), "nothing more to close");
 
-    // the card failed: Try again (1079–1182.03, 668.03–700.03) asks for it again, the skeletons
+    // the card failed: Try again (1079–1182, 717–749) asks for it again, the skeletons
     // back until it answers
     let feeds = canned();
     let asked = feeds.asked.clone();
     let mut s = select(state_on(V6, Some(feeds), true), VINGA);
     assert_eq!(s.ships.card_error(), Some(FAILURE));
-    let (actions, _) = click_at(&ctx, SIZE, &s, |_| Pos2::new(1130.0, 684.0));
+    let (actions, _) = click_at(&ctx, SIZE, &s, |_| Pos2::new(1130.0, 733.0));
     assert_eq!(actions, [Action::RetryShipCard]);
     assert!(s.apply(Action::RetryShipCard, NOW_MS + 20.0));
     assert_eq!(asked.lock().unwrap().iter().filter(|m| **m == VINGA).count(), 2);
@@ -807,7 +807,7 @@ fn the_ships_through_the_window() {
     let Some(gpu) = gpu() else { return };
     let mut state = state_on(V6, Some(canned()), true);
     state.set_basemap(Basemap::Satellite, NOW_MS);
-    let tern = state.ships.ships().iter().find(|x| x.mmsi == TERN).cloned().unwrap();
+    let tern = state.ships.ships().iter().find(|x| x.id == TERN).cloned().unwrap();
     state.select_ship(Some(tern), NOW_MS);
     let mut engine = Engine::new(&gpu, FORMAT, state);
     engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
@@ -825,17 +825,17 @@ fn the_ships_through_the_window() {
     for _ in 0..6 {
         w.frame(&gpu, Vec::new(), NOW_MS);
     }
-    assert_eq!(w.engine.state.ships.card_details().map(|d| d.mmsi), Some(TERN), "the tanker's card");
+    assert_eq!(w.engine.state.ships.card_details().map(|d| d.mmsi), Some(219_018_273), "the tanker's card");
     // the pointer on NORDIC TRADER's row: its ship highlighted on the map at the next scene
     let egui = w.engine.egui.clone();
-    let row = |mmsi: u32| egui.read_response(egui::Id::unique(("rustradar::lists::ships::row", mmsi))).expect("the row").rect;
+    let row = |id: u64| egui.read_response(egui::Id::unique(("rustradar::lists::ships::row", id))).expect("the row").rect;
     let at = row(TRADER).center();
     w.frame(&gpu, vec![Event::PointerMoved(at)], NOW_MS + 16.0);
     assert_eq!(w.engine.state.hovered_ship, Some(TRADER));
     w.engine.draw = true;
     w.frame(&gpu, Vec::new(), NOW_MS + 32.0);
     let latest = &w.engine.scene.ships.latest;
-    assert_eq!(latest.hovered.map(|i| latest.mmsis[i]), Some(TRADER), "the hovered ship on the map");
+    assert_eq!(latest.hovered.map(|i| latest.ids[i]), Some(TRADER), "the hovered ship on the map");
     let image = w.target.read(&gpu).expect("read back");
     save(&image, "u15-window-v6.png");
     // the list card's left border and the panel's right one over the map

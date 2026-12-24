@@ -336,7 +336,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{FollowEvent, adsblol, board, geocode, radar, runways, ships};
+    use crate::{FollowEvent, adsblol, board, geocode, radar, runways};
 
     /// `tests/data/wire.json`: what the backend sent before S1.4, written from its own structs.
     fn fixture() -> Value {
@@ -433,13 +433,6 @@ mod tests {
             let places = geocode::parse(&body).unwrap();
             assert!(!places.is_empty(), "{name}");
             assert_eq!(wire(&places), parsed[format!("photon-{name}.json")]["value"], "{name}");
-        }
-        for zoom in [3u8, 8, 14] {
-            let buf =
-                std::fs::read(format!("{}/tests/data/vesselfinder-z{zoom}.bin", env!("CARGO_MANIFEST_DIR"))).unwrap();
-            let ships: Vec<ships::Ship> = ships::parse(&buf, zoom).into_iter().take(30).collect();
-            assert_eq!(ships.len(), 30);
-            assert_eq!(wire(&ships), parsed[format!("vesselfinder-z{zoom}.bin")]["value"], "zoom {zoom}");
         }
     }
 

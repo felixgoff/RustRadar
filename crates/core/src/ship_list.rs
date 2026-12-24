@@ -78,7 +78,7 @@ pub fn ship_kind_short(kind: u8) -> &'static str {
 }
 
 /// What the coverage note says: the feed thins ships by zoom.
-pub const SHIP_COVERAGE: &str = "Ships in view from VesselFinder; zoom in to see more.";
+pub const SHIP_COVERAGE: &str = "Ships in view from VesselFinder; zoom in for more ships and their names.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -153,23 +153,18 @@ pub fn ship_filter_count(f: &ShipFilters) -> usize {
         .count()
 }
 
-/// A name worth showing: VesselFinder sends the MMSI as the name when the ship never broadcast
-/// one, and then this is "".
-pub fn ship_name(s: &Ship) -> &str {
-    if !s.name.is_empty() && s.name != s.mmsi.to_string() { &s.name } else { "" }
+/// What to call a ship: its name, or its type where that isn't known (the feed gives names close in only).
+pub fn ship_title(s: &Ship) -> &str {
+    if s.name.is_empty() { ship_kind_short(s.kind) } else { &s.name }
 }
 
-/// Whether a ship matches the search: its name (every word), or its MMSI from the start.
+/// Whether a ship matches the search: every word is in its name.
 pub fn ship_matches(ship: &Ship, query: &str) -> bool {
     let q = query.trim_matches(is_js_space);
     if q.is_empty() {
         return true;
     }
-    // `/^\d+$/`: ASCII digits
-    if q.bytes().all(|b| b.is_ascii_digit()) {
-        return ship.mmsi.to_string().starts_with(q) || fold(&ship.name).contains(q);
-    }
-    let hay = fold(ship_name(ship));
+    let hay = fold(&ship.name);
     // `split(/\s+/)`: the empty words a run of spaces leaves here are in every name
     fold(q).split(is_js_space).all(|w| hay.contains(w))
 }
@@ -203,12 +198,12 @@ pub fn ship_length(s: &Ship) -> Option<u32> {
 
 /// The list in the chosen order (references into it; the list is left as it was). Size: the
 /// size class first, then the measured length within it (known lengths before unknown), largest
-/// first. Unnamed ships sort after named ones by name; ties fall back to the MMSI.
+/// first. Unnamed ships sort after named ones by name; ties fall back to the id.
 pub fn sort_ships<'a>(list: impl IntoIterator<Item = &'a Ship>, sort: ShipSort, centre: LatLon) -> Vec<&'a Ship> {
     let name = |a: &Ship, b: &Ship| {
-        let (na, nb) = (ship_name(a), ship_name(b));
-        // `Number(!na) - Number(!nb) || byName.compare(na, nb) || a.mmsi - b.mmsi`
-        na.is_empty().cmp(&nb.is_empty()).then_with(|| natural_cmp(na, nb)).then(a.mmsi.cmp(&b.mmsi))
+        let (na, nb) = (a.name.as_str(), b.name.as_str());
+        // `Number(!na) - Number(!nb) || byName.compare(na, nb) || a.id - b.id`
+        na.is_empty().cmp(&nb.is_empty()).then_with(|| natural_cmp(na, nb)).then(a.id.cmp(&b.id))
     };
     if sort == ShipSort::Distance {
         // nearest first: the larger the cosine of the angle, the closer
@@ -243,7 +238,7 @@ mod tests {
     /// `ship-list.test.ts`'s `ship(over)`: the Viking Grace at Helsinki, changed by `over`.
     fn ship(over: impl FnOnce(&mut Ship)) -> Ship {
         let mut s = Ship {
-            mmsi: 230_000_001,
+            id: 230_000_001,
             lat: 60.1,
             lon: 24.9,
             name: "VIKING GRACE".into(),
@@ -265,7 +260,7 @@ mod tests {
     fn serenade() -> Ship {
         ship(|s| {
             s.name = "SILJA SERENADE".into();
-            s.mmsi = 230_180_000;
+            s.id = 230_180_000;
         })
     }
 
@@ -278,24 +273,6 @@ mod tests {
     }
 
     #[test]
-    fn by_mmsi_from_its_start() {
-        let s = serenade();
-        assert!(ship_matches(&s, "230180"));
-        assert!(!ship_matches(&s, "180000"));
-    }
-
-    #[test]
-    fn a_ship_with_no_name_of_its_own_is_found_by_mmsi_not_by_its_mmsi_as_name_in_a_word_search() {
-        let unnamed = ship(|s| {
-            s.name = "273456789".into();
-            s.mmsi = 273_456_789;
-        });
-        assert_eq!(ship_name(&unnamed), "");
-        assert!(ship_matches(&unnamed, "2734"));
-        assert!(!ship_matches(&unnamed, "grace"));
-    }
-
-    #[test]
     fn an_empty_search_matches_everything() {
         assert!(ship_matches(&serenade(), ""));
     }
@@ -303,9 +280,9 @@ mod tests {
     // --- shipFilter
 
     fn filter_list() -> Vec<Ship> {
-        let at = |mmsi: u32, name: &str, kind: u8, size: u8, heading: Option<f32>, old: bool| {
+        let at = |id: u64, name: &str, kind: u8, size: u8, heading: Option<f32>, old: bool| {
             ship(|s| {
-                (s.mmsi, s.name, s.kind, s.size, s.heading, s.old) = (mmsi, name.into(), kind, size, heading, old);
+                (s.id, s.name, s.kind, s.size, s.heading, s.old) = (id, name.into(), kind, size, heading, old);
             })
         };
         vec![
@@ -354,22 +331,22 @@ mod tests {
     // --- sortShips
 
     fn sort_list() -> Vec<Ship> {
-        let at = |mmsi: u32, name: &str, size: u8, dims: Option<[u16; 4]>, lat: f64| {
+        let at = |id: u64, name: &str, size: u8, dims: Option<[u16; 4]>, lat: f64| {
             ship(|s| {
-                (s.mmsi, s.name, s.size, s.dims, s.lat) = (mmsi, name.into(), size, dims, lat);
+                (s.id, s.name, s.size, s.dims, s.lat) = (id, name.into(), size, dims, lat);
             })
         };
         vec![
             at(1, "BRAVO", 1, Some([80, 20, 8, 8]), 60.5),
             at(2, "ALPHA", 2, None, 59.0),
             at(3, "CHARLIE", 2, Some([200, 94, 16, 16]), 60.11),
-            at(4, "4", 0, None, 60.2),
+            at(4, "", 0, None, 60.2),
             at(5, "DELTA", 1, None, 61.0),
         ]
     }
 
-    fn order(sort: ShipSort) -> Vec<u32> {
-        sort_ships(&sort_list(), sort, CENTRE).into_iter().map(|s| s.mmsi).collect()
+    fn order(sort: ShipSort) -> Vec<u64> {
+        sort_ships(&sort_list(), sort, CENTRE).into_iter().map(|s| s.id).collect()
     }
 
     #[test]
@@ -452,38 +429,39 @@ mod tests {
         assert_eq!(ship_kind_short(0), "Unknown type");
         assert_eq!(ship_kind_short(13), "Other");
         assert_eq!(SHIP_SIZES.map(|(_, label)| label), ["Small", "Medium", "Large"]);
-        assert_eq!(SHIP_COVERAGE, "Ships in view from VesselFinder; zoom in to see more.");
+        assert_eq!(SHIP_COVERAGE, "Ships in view from VesselFinder; zoom in for more ships and their names.");
     }
 
     #[test]
     fn digit_searches_also_look_in_the_name_and_words_fold() {
         let tug = ship(|s| {
             s.name = "BUGSER 12 ÅLESUND".into();
-            s.mmsi = 257_000_123;
+            s.id = 257_000_123;
         });
-        assert!(ship_matches(&tug, "12")); // in the name, not the MMSI's start
-        assert!(ship_matches(&tug, " 2570 "));
+        assert!(ship_matches(&tug, " 12 "));
+        assert!(!ship_matches(&tug, "2570"), "its id is VesselFinder's own");
         assert!(ship_matches(&tug, "alesund  bugser"));
         assert!(ship_matches(&tug, "Ålesund"));
         assert!(!ship_matches(&tug, "12 oslo"));
-        assert_eq!(ship_name(&ship(|s| s.name = String::new())), "");
+        assert_eq!(ship_title(&tug), "BUGSER 12 ÅLESUND");
+        assert_eq!(ship_title(&ship(|s| (s.name, s.kind) = (String::new(), 6))), "Tanker");
     }
 
     #[test]
-    fn sorts_leave_the_list_as_it_was_and_tie_on_the_mmsi() {
+    fn sorts_leave_the_list_as_it_was_and_tie_on_the_id() {
         let list = [
-            ship(|s| (s.mmsi, s.name) = (9, "Ferry 10".into())),
-            ship(|s| (s.mmsi, s.name) = (7, "FERRY 2".into())),
-            ship(|s| (s.mmsi, s.name) = (8, "ferry 2".into())),
-            ship(|s| (s.mmsi, s.name) = (6, "6".into())),
-            ship(|s| (s.mmsi, s.name) = (5, String::new())),
+            ship(|s| (s.id, s.name) = (9, "Ferry 10".into())),
+            ship(|s| (s.id, s.name) = (7, "FERRY 2".into())),
+            ship(|s| (s.id, s.name) = (8, "ferry 2".into())),
+            ship(|s| (s.id, s.name) = (6, String::new())),
+            ship(|s| (s.id, s.name) = (5, String::new())),
         ];
-        let order = |sort| sort_ships(&list, sort, CENTRE).into_iter().map(|s| s.mmsi).collect::<Vec<_>>();
-        // numbers in natural order, case ignored, then the MMSI; unnamed last by MMSI
+        let order = |sort| sort_ships(&list, sort, CENTRE).into_iter().map(|s| s.id).collect::<Vec<_>>();
+        // numbers in natural order, case ignored, then the id; unnamed last by id
         assert_eq!(order(ShipSort::Name), [7, 8, 9, 5, 6]);
         // the same place and size: down to the name
         assert_eq!(order(ShipSort::Distance), [7, 8, 9, 5, 6]);
         assert_eq!(order(ShipSort::Size), [7, 8, 9, 5, 6]);
-        assert_eq!(list[0].mmsi, 9);
+        assert_eq!(list[0].id, 9);
     }
 }

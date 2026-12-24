@@ -288,7 +288,7 @@ impl AppState {
             self.flight.set_place(None);
         } else if self.flight.selected_id().is_some() {
             self.select_flight(None, SelectOptions::default(), now_ms);
-        } else if self.ships.selected_mmsi().is_some() {
+        } else if self.ships.selected_ship_id().is_some() {
             self.select_ship(None, now_ms);
         } else if self.trains.selected_id().is_some() {
             self.select_train(None, now_ms);
@@ -313,7 +313,7 @@ impl AppState {
             || s.menu.is_some()
             || self.flight.place().is_some()
             || self.flight.selected_id().is_some()
-            || self.ships.selected_mmsi().is_some()
+            || self.ships.selected_ship_id().is_some()
             || self.trains.selected_id().is_some()
             || self.airport.code().is_some()
             || s.filters_open
@@ -403,8 +403,8 @@ mod tests {
         LiveFlight { id, lat: 59.65, lon: 17.92, callsign: "SAS123".into(), timestamp_ms: (T0 - 1000.0) as u64, ..Default::default() }
     }
 
-    fn ship(mmsi: u32) -> Ship {
-        Ship { mmsi, name: "STENA DANICA".into(), lat: 57.7, lon: 11.9, ..Default::default() }
+    fn ship(id: u64) -> Ship {
+        Ship { id, name: "STENA DANICA".into(), lat: 57.7, lon: 11.9, ..Default::default() }
     }
 
     fn train(id: &str) -> Train {
@@ -669,7 +669,7 @@ mod tests {
         let mut s = state();
         s.select_ship(Some(ship(1)), T0);
         assert!(s.close_top(T0));
-        assert_eq!(s.ships.selected_mmsi(), None);
+        assert_eq!(s.ships.selected_ship_id(), None);
         offer_trains(&mut s);
         s.select_train(Some(train("trafikverket:1")), T0);
         assert!(s.close_top(T0));

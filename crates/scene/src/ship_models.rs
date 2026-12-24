@@ -740,7 +740,7 @@ pub fn ship_class_of(ship: &Ship) -> ShipClass {
             // carriers (fixed per ship), smaller ones general cargo
             if !long(150.0) {
                 ShipClass::Cargo
-            } else if ship.mmsi.is_multiple_of(3) {
+            } else if ship.id.is_multiple_of(3) {
                 ShipClass::Bulk
             } else {
                 ShipClass::Container
@@ -937,8 +937,8 @@ mod tests {
         assert!(up > 0);
     }
 
-    fn ship(kind: u8, length: Option<u16>, mmsi: u32, size: u8) -> Ship {
-        Ship { kind, size, mmsi, dims: length.map(|l| [l / 2, l / 2, 5, 5]), ..Ship::default() }
+    fn ship(kind: u8, length: Option<u16>, id: u64, size: u8) -> Ship {
+        Ship { kind, size, id, dims: length.map(|l| [l / 2, l / 2, 5, 5]), ..Ship::default() }
     }
 
     #[test]
@@ -961,7 +961,7 @@ mod tests {
     }
 
     fn dims(kind: u8, size: u8, dims: Option<[u16; 4]>) -> Ship {
-        Ship { kind, size, mmsi: 1, dims, ..Ship::default() }
+        Ship { kind, size, id: 1, dims, ..Ship::default() }
     }
 
     #[test]

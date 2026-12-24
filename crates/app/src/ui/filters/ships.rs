@@ -167,8 +167,8 @@ fn body(ui: &mut Ui, state: &AppState, filters: &mut ShipFilters) {
 mod tests {
     use super::*;
 
-    fn ship(mmsi: u32, kind: u8, size: u8) -> Ship {
-        Ship { mmsi, kind, size, ..Ship::default() }
+    fn ship(id: u64, kind: u8, size: u8) -> Ship {
+        Ship { id, kind, size, ..Ship::default() }
     }
 
     #[test]

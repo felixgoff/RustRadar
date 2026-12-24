@@ -34,7 +34,7 @@
 //! [`SHIP_DETAILS_REFRESH_MS`] while it stays selected (`loadShipCard`, with its own request
 //! counter, `shipCardRequest`, bumped by every selection too). A refresh keeps the card on show;
 //! only a new ship, or a retry after an error ([`Ships::retry_card`]), shows the skeletons; a
-//! failed refresh keeps the card it had. The selected ship is the list's row for its MMSI as each
+//! failed refresh keeps the card it had. The selected ship is the list's row for its id as each
 //! answer comes, and stays where it was last seen when the list drops it. [`AppState::pick_ship`]
 //! is a pick from the list or the search: the place marker goes, the aircraft lock lets go, the
 //! ship is selected and the camera flies to it at zoom 11 or closer.
@@ -47,7 +47,7 @@
 //! (`shipSizesKnown`), [`Ships::following`].
 //!
 //! **Sources**: the `--fixture` folder ([`FIXTURE_SHIPS`]: the `Ship` list `ships_in_view`
-//! answers, read again at each request; [`FIXTURE_SHIP_DETAILS`]: `ship_details/{mmsi}.json`, the
+//! answers, read again at each request; [`FIXTURE_SHIP_DETAILS`]: `ship_details/{id}.json`, the
 //! card `ship_details` answers; a missing file answers as a failed request), else the backend
 //! (`ships::in_view`, `ships::details`), else none (the page without Tauri: nothing is asked, the
 //! list says it failed). [`Ships::with_feeds`] sets them instead (tests).
@@ -106,7 +106,7 @@ pub const SHIP_DETAILS_REFRESH_MS: f64 = 60_000.0;
 
 /// The `--fixture` folder's ships: a `Ship` list as `ships_in_view` sends it.
 pub const FIXTURE_SHIPS: &str = "ships_in_view.json";
-/// The `--fixture` folder's ship cards: `ship_details/{mmsi}.json`, a `ShipDetails` as
+/// The `--fixture` folder's ship cards: `ship_details/{id}.json`, a `ShipDetails` as
 /// `ship_details` sends it.
 pub const FIXTURE_SHIP_DETAILS: &str = "ship_details";
 
@@ -128,8 +128,8 @@ pub fn sizes_known(zoom: f64) -> bool {
 pub trait ShipFeeds: Send {
     /// `shipsInView(area, zoom)`.
     fn ships_in_view(&mut self, area: Area, zoom: f64) -> Answer<Result<Vec<Ship>, String>>;
-    /// `shipDetails(mmsi)`.
-    fn ship_details(&mut self, mmsi: u32) -> Answer<Result<ShipDetails, String>>;
+    /// `shipDetails(id)`.
+    fn ship_details(&mut self, id: u64) -> Answer<Result<ShipDetails, String>>;
 }
 
 /// The backend's requests, on its runtime.
@@ -142,8 +142,8 @@ impl ShipFeeds for BackendFeeds {
         self.requests.request(backend_ships::in_view(area.west, area.south, area.east, area.north, zoom)).into()
     }
 
-    fn ship_details(&mut self, mmsi: u32) -> Answer<Result<ShipDetails, String>> {
-        self.requests.request(backend_ships::details(mmsi)).into()
+    fn ship_details(&mut self, id: u64) -> Answer<Result<ShipDetails, String>> {
+        self.requests.request(backend_ships::details(id)).into()
     }
 }
 
@@ -168,8 +168,8 @@ impl ShipFeeds for FixtureFeeds {
         Answer::ready(read_json!(Vec<Ship>, self.dir, FIXTURE_SHIPS))
     }
 
-    fn ship_details(&mut self, mmsi: u32) -> Answer<Result<ShipDetails, String>> {
-        Answer::ready(read_json!(ShipDetails, self.dir, format!("{FIXTURE_SHIP_DETAILS}/{mmsi}.json")))
+    fn ship_details(&mut self, id: u64) -> Answer<Result<ShipDetails, String>> {
+        Answer::ready(read_json!(ShipDetails, self.dir, format!("{FIXTURE_SHIP_DETAILS}/{id}.json")))
     }
 }
 
@@ -194,15 +194,15 @@ struct InFlight {
 #[derive(Debug)]
 struct CardInFlight {
     request: u64,
-    mmsi: u32,
+    id: u64,
     answer: Answer<Result<ShipDetails, String>>,
 }
 
-/// The selected ship's card as last asked for (`shipCard`): the ship's MMSI, its details once
+/// The selected ship's card as last asked for (`shipCard`): the ship's id, its details once
 /// they have come, or why they could not be had.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShipCard {
-    pub mmsi: u32,
+    pub id: u64,
     pub details: Option<ShipDetails>,
     pub error: Option<String>,
 }
@@ -295,8 +295,8 @@ impl std::fmt::Debug for Ships {
             .field("ships_at", &self.ships_at)
             .field("failed", &self.failed)
             .field("loading", &self.request.is_some())
-            .field("selected", &self.selected_mmsi())
-            .field("card", &self.card.as_ref().map(|c| (c.mmsi, c.details.is_some(), c.error.is_some())))
+            .field("selected", &self.selected_ship_id())
+            .field("card", &self.card.as_ref().map(|c| (c.id, c.details.is_some(), c.error.is_some())))
             .finish_non_exhaustive()
     }
 }
@@ -421,9 +421,9 @@ impl Ships {
         self.picked.as_ref()
     }
 
-    /// The selected ship's MMSI (`selectedMmsi`).
-    pub fn selected_mmsi(&self) -> Option<u32> {
-        self.picked.as_ref().map(|s| s.mmsi)
+    /// The selected ship's id (`selectedMmsi`).
+    pub fn selected_ship_id(&self) -> Option<u64> {
+        self.picked.as_ref().map(|s| s.id)
     }
 
     /// The card as last asked for (`shipCard`).
@@ -431,7 +431,7 @@ impl Ships {
         self.card.as_ref()
     }
 
-    /// The selected ship's details for its panel (`shipCard?.mmsi === selectedShip.mmsi ?
+    /// The selected ship's details for its panel (`shipCard?.id === selectedShip.id ?
     /// shipCard.details : null`): `None` while they load or when they could not be had.
     pub fn card_details(&self) -> Option<&ShipDetails> {
         self.selected_card().and_then(|c| c.details.as_ref())
@@ -443,8 +443,8 @@ impl Ships {
     }
 
     fn selected_card(&self) -> Option<&ShipCard> {
-        let mmsi = self.selected_mmsi()?;
-        self.card.as_ref().filter(|c| c.mmsi == mmsi)
+        let id = self.selected_ship_id()?;
+        self.card.as_ref().filter(|c| c.id == id)
     }
 
     /// Whether the camera follows the selected ship (`followingVehicle`).
@@ -454,11 +454,11 @@ impl Ships {
 
     // ---------------------------------------------------------------- what the others ask
 
-    /// The panel's Retry (`loadShipCard(selectedShip.mmsi)`): the card is asked for again now,
+    /// The panel's Retry (`loadShipCard(selectedShip.id)`): the card is asked for again now,
     /// with the skeletons back if the last one failed; the 60 s refresh keeps its time.
     pub fn retry_card(&mut self) {
-        if let Some(mmsi) = self.selected_mmsi() {
-            self.load_card(mmsi);
+        if let Some(id) = self.selected_ship_id() {
+            self.load_card(id);
         }
     }
 
@@ -572,35 +572,35 @@ impl Ships {
         self.ships_generation += 1;
     }
 
-    /// `loadShipCard(mmsi)`: a new number; the skeletons unless the card on show is this ship's
+    /// `loadShipCard(id)`: a new number; the skeletons unless the card on show is this ship's
     /// and did not fail.
-    fn load_card(&mut self, mmsi: u32) {
+    fn load_card(&mut self, id: u64) {
         let Source::On(feeds) = &mut self.source else { return };
         self.card_counter += 1;
-        let keep = self.card.as_ref().is_some_and(|c| c.mmsi == mmsi && c.error.is_none());
+        let keep = self.card.as_ref().is_some_and(|c| c.id == id && c.error.is_none());
         if !keep {
-            self.card = Some(ShipCard { mmsi, details: None, error: None });
+            self.card = Some(ShipCard { id, details: None, error: None });
         }
-        let answer = feeds.ship_details(mmsi);
-        self.card_request = Some(CardInFlight { request: self.card_counter, mmsi, answer });
+        let answer = feeds.ship_details(id);
+        self.card_request = Some(CardInFlight { request: self.card_counter, id, answer });
     }
 
     /// The card's answer, if it has arrived: taken when it is the latest request's; a failure
     /// keeps a card of the same ship that has details.
     fn take_card(&mut self) {
         let Some(answer) = self.card_request.as_ref().and_then(|r| r.answer.poll()) else { return };
-        let Some(CardInFlight { request, mmsi, .. }) = self.card_request.take() else { return };
+        let Some(CardInFlight { request, id, .. }) = self.card_request.take() else { return };
         if request != self.card_counter {
             return;
         }
         match answer {
-            Ok(details) => self.card = Some(ShipCard { mmsi, details: Some(details), error: None }),
+            Ok(details) => self.card = Some(ShipCard { id, details: Some(details), error: None }),
             // a failed refresh keeps the card it had
             Err(e) => {
-                log::debug!("ship {mmsi}'s card: {e}");
-                let had = self.card.as_ref().is_some_and(|c| c.mmsi == mmsi && c.details.is_some());
+                log::debug!("ship {id}'s card: {e}");
+                let had = self.card.as_ref().is_some_and(|c| c.id == id && c.details.is_some());
                 if !had {
-                    self.card = Some(ShipCard { mmsi, details: None, error: Some(e) });
+                    self.card = Some(ShipCard { id, details: None, error: Some(e) });
                 }
             }
         }
@@ -609,25 +609,25 @@ impl Ships {
     /// The card's `setInterval`: asked again every [`SHIP_DETAILS_REFRESH_MS`] while the ship is
     /// selected.
     fn card_tick(&mut self, now: f64) {
-        let (Some(due), Some(mmsi)) = (self.card_due, self.selected_mmsi()) else { return };
+        let (Some(due), Some(id)) = (self.card_due, self.selected_ship_id()) else { return };
         if now < due {
             return;
         }
         let next = due + SHIP_DETAILS_REFRESH_MS;
         self.card_due = Some(if next > now { next } else { now + SHIP_DETAILS_REFRESH_MS });
-        self.load_card(mmsi);
+        self.load_card(id);
     }
 
     /// `selectShip(ship)`'s own part: the same ship again does nothing; otherwise the selection,
-    /// the card cleared and its counter bumped, and the effects of a new MMSI (the camera lets go;
+    /// the card cleared and its counter bumped, and the effects of a new id (the camera lets go;
     /// the card asked for now and every minute). Returns whether the selection changed.
     fn pick(&mut self, ship: Option<Ship>, now: f64) -> bool {
         if let Some(s) = &ship
-            && self.selected_mmsi() == Some(s.mmsi)
+            && self.selected_ship_id() == Some(s.id)
         {
             return false;
         }
-        let before = self.selected_mmsi();
+        let before = self.selected_ship_id();
         let changed = self.picked.is_some() || ship.is_some();
         self.picked = ship;
         if changed {
@@ -636,21 +636,21 @@ impl Ships {
         self.card_counter += 1;
         self.card_request = None;
         self.card = None;
-        let mmsi = self.selected_mmsi();
-        if mmsi != before {
+        let id = self.selected_ship_id();
+        if id != before {
             // another ship (or none): the camera lets go
             self.following = false;
             // the card's effect: the old interval cleared, the new ship's card asked for
             self.card_due = None;
-            if let (Some(mmsi), Source::On(_)) = (mmsi, &self.source) {
-                self.load_card(mmsi);
+            if let (Some(id), Source::On(_)) = (id, &self.source) {
+                self.load_card(id);
                 self.card_due = Some(now + SHIP_DETAILS_REFRESH_MS);
             }
         }
         changed
     }
 
-    /// `selectedShip`, and the effect that keeps `pickedShip` at it: the list's row for its MMSI,
+    /// `selectedShip`, and the effect that keeps `pickedShip` at it: the list's row for its id,
     /// else the last seen.
     fn refresh_selected(&mut self) -> bool {
         let key = (self.ships_generation, self.picked_generation);
@@ -659,7 +659,7 @@ impl Ships {
         }
         self.selected_for = key;
         let Some(picked) = &self.picked else { return false };
-        let Some(listed) = self.ships.iter().find(|s| s.mmsi == picked.mmsi) else { return false };
+        let Some(listed) = self.ships.iter().find(|s| s.id == picked.id) else { return false };
         if listed == picked {
             return false;
         }
@@ -687,7 +687,7 @@ impl Ships {
         }
         self.on_map_for = OnMapKey { ships: self.ships_generation, picked: self.picked_generation, filters: Some(filters) };
         let appended =
-            self.picked.as_ref().is_some_and(|p| !self.filtered.iter().any(|&i| self.ships[i].mmsi == p.mmsi));
+            self.picked.as_ref().is_some_and(|p| !self.filtered.iter().any(|&i| self.ships[i].id == p.id));
         let new_list = filtered_new || appended || self.appended;
         self.appended = appended;
         // no ships before and none now: nothing for the map to take in
@@ -828,7 +828,7 @@ mod tests {
     #[derive(Default)]
     struct Log {
         asked: Vec<(Area, f64, Sender<Listed>)>,
-        cards: Vec<(u32, Sender<Carded>)>,
+        cards: Vec<(u64, Sender<Carded>)>,
     }
 
     /// Canned feeds: every request waits until the test answers it.
@@ -842,9 +842,9 @@ mod tests {
             rx.into()
         }
 
-        fn ship_details(&mut self, mmsi: u32) -> Answer<Carded> {
+        fn ship_details(&mut self, id: u64) -> Answer<Carded> {
             let (tx, rx) = mpsc::channel();
-            self.0.lock().unwrap().cards.push((mmsi, tx));
+            self.0.lock().unwrap().cards.push((id, tx));
             rx.into()
         }
     }
@@ -863,8 +863,8 @@ mod tests {
             self.log().asked.last().expect("a request").2.send(list).unwrap();
         }
 
-        fn cards(&self) -> Vec<u32> {
-            self.log().cards.iter().map(|(mmsi, _)| *mmsi).collect()
+        fn cards(&self) -> Vec<u64> {
+            self.log().cards.iter().map(|(id, _)| *id).collect()
         }
 
         /// Answers the latest card request.
@@ -903,12 +903,12 @@ mod tests {
     }
 
     /// A ship in Gothenburg's harbour.
-    fn ship(mmsi: u32, kind: u8) -> Ship {
+    fn ship(id: u64, kind: u8) -> Ship {
         Ship {
-            mmsi,
-            lat: 57.70 + f64::from(mmsi % 100) * 0.001,
+            id,
+            lat: 57.70 + (id % 100) as f64 * 0.001,
             lon: 11.93,
-            name: format!("SHIP {mmsi}"),
+            name: format!("SHIP {id}"),
             kind,
             size: 1,
             heading: Some(90.0),
@@ -918,10 +918,10 @@ mod tests {
         }
     }
 
-    fn details(mmsi: u32, name: &str) -> ShipDetails {
+    fn details(id: u64, name: &str) -> ShipDetails {
         ShipDetails {
             name: Some(name.into()),
-            mmsi,
+            mmsi: id as u32,
             nav_status: Some(NavStatus { code: 0, label: "Under way using engine".into() }),
             ..Default::default()
         }
@@ -1124,7 +1124,7 @@ mod tests {
         let list = vec![ship(1, 4), ship(2, 3)];
         let mut s = loaded(&canned, &list);
         s.select_ship(Some(list[0].clone()), T0 + 800.0);
-        assert_eq!(s.ships.selected_mmsi(), Some(1));
+        assert_eq!(s.ships.selected_ship_id(), Some(1));
         // a request out when they go off
         s.poll(T0 + 600.0 + SHIPS_REFRESH_MS);
         assert_eq!(canned.requests(), 2);
@@ -1162,7 +1162,7 @@ mod tests {
         s.select_ship(Some(list[0].clone()), t);
         assert_eq!(canned.cards(), [1], "asked at once");
         // the skeletons: the card is this ship's, with nothing in it yet
-        assert_eq!(s.ships.card(), Some(&ShipCard { mmsi: 1, details: None, error: None }));
+        assert_eq!(s.ships.card(), Some(&ShipCard { id: 1, details: None, error: None }));
         assert_eq!(s.ships.card_details(), None);
         assert_eq!(s.ships.card_error(), None);
         canned.answer_card(Ok(details(1, "STENA DANICA")));
@@ -1193,14 +1193,14 @@ mod tests {
         // another ship: the skeletons, then a failure, which the panel shows
         let t = t + 150_000.0;
         s.select_ship(Some(list[1].clone()), t);
-        assert_eq!(s.ships.card(), Some(&ShipCard { mmsi: 2, details: None, error: None }));
+        assert_eq!(s.ships.card(), Some(&ShipCard { id: 2, details: None, error: None }));
         canned.answer_card(Err("VesselFinder is resting".into()));
         s.poll(t + 100.0);
         assert_eq!(s.ships.card_error(), Some("VesselFinder is resting"));
         assert_eq!(s.ships.card_details(), None);
         // Retry: the skeletons again, at once; the minute keeps its time
         s.ships.retry_card();
-        assert_eq!(s.ships.card(), Some(&ShipCard { mmsi: 2, details: None, error: None }));
+        assert_eq!(s.ships.card(), Some(&ShipCard { id: 2, details: None, error: None }));
         assert_eq!(*canned.cards().last().unwrap(), 2);
         let asked = canned.cards().len();
         s.poll(t + 5000.0);
@@ -1230,7 +1230,7 @@ mod tests {
         // the first ship's card finds nobody waiting
         assert!(canned.log().cards[0].1.send(Ok(details(1, "A"))).is_err());
         s.poll(T0 + 1200.0);
-        assert_eq!(s.ships.card(), Some(&ShipCard { mmsi: 2, details: None, error: None }));
+        assert_eq!(s.ships.card(), Some(&ShipCard { id: 2, details: None, error: None }));
         // a retry while the second is out: only the retry's answer counts
         s.ships.retry_card();
         assert_eq!(canned.cards(), [1, 2, 2]);
@@ -1279,7 +1279,7 @@ mod tests {
         s.persisted.ship_filters.hidden_kinds = vec![3];
         assert!(s.poll(T0 + 800.0).scene);
         assert_eq!(s.ships.on_map(), &[ship(1, 4), ship(3, 6)][..]);
-        assert_eq!(s.ships.filtered().map(|s| s.mmsi).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(s.ships.filtered().map(|s| s.id).collect::<Vec<_>>(), [1, 3]);
         assert!(s.ships.on_map_generation() > generation);
         // the order of the list is not the map's business
         let generation = s.ships.on_map_generation();
@@ -1319,23 +1319,23 @@ mod tests {
         big.size = 2;
         big.name = "ÄLVSBORG".into();
         let mut unnamed = ship(7, 4);
-        unnamed.name = "7".into();
+        unnamed.name.clear();
         let list = vec![ship(1, 4), ship(2, 3), big.clone(), unnamed.clone()];
         let s = loaded(&canned, &list);
-        let mmsis = |ships: Vec<&Ship>| ships.iter().map(|s| s.mmsi).collect::<Vec<_>>();
+        let ids = |ships: Vec<&Ship>| ships.iter().map(|s| s.id).collect::<Vec<_>>();
         let mut filters = DEFAULT_SHIP_FILTERS;
         let here = LatLon { lat: 57.70, lon: 11.93 };
         // by size: the large one first, then by name, the unnamed one last
-        assert_eq!(mmsis(s.ships.listed(&filters, "", here)), [5, 1, 2, 7]);
-        assert_eq!(mmsis(s.ships.listed(&filters, "  ", here)), [5, 1, 2, 7]);
-        assert_eq!(mmsis(s.ships.listed(&filters, "alvs", here)), [5], "folded");
-        assert_eq!(mmsis(s.ships.listed(&filters, "7", here)), [7], "an MMSI from the start");
+        assert_eq!(ids(s.ships.listed(&filters, "", here)), [5, 1, 2, 7]);
+        assert_eq!(ids(s.ships.listed(&filters, "  ", here)), [5, 1, 2, 7]);
+        assert_eq!(ids(s.ships.listed(&filters, "alvs", here)), [5], "folded");
+        assert_eq!(ids(s.ships.listed(&filters, "ship 2", here)), [2], "a number in the name");
         filters.hidden_kinds = vec![3];
-        assert_eq!(mmsis(s.ships.listed(&filters, "", here)), [5, 1, 7]);
+        assert_eq!(ids(s.ships.listed(&filters, "", here)), [5, 1, 7]);
         // nearest first from the list's centre (ship n lies n·0.001° north of the harbour)
         filters.sort = ShipSort::Distance;
-        assert_eq!(mmsis(s.ships.listed(&filters, "", here)), [1, 5, 7]);
-        assert_eq!(mmsis(s.ships.listed(&filters, "", LatLon { lat: 57.71, lon: 11.93 })), [7, 5, 1]);
+        assert_eq!(ids(s.ships.listed(&filters, "", here)), [1, 5, 7]);
+        assert_eq!(ids(s.ships.listed(&filters, "", LatLon { lat: 57.71, lon: 11.93 })), [7, 5, 1]);
     }
 
     #[test]
@@ -1354,7 +1354,7 @@ mod tests {
         assert_eq!(s.trains.selected(), None);
         assert_eq!(s.airport.code(), None);
         s.poll(T0 + 300.0);
-        assert_eq!(s.ships.selected_mmsi(), Some(1), "nothing else is open");
+        assert_eq!(s.ships.selected_ship_id(), Some(1), "nothing else is open");
         // a flight selected afterwards closes the ship at the next poll
         s.select_flight(Some(43), SelectOptions::default(), T0 + 400.0);
         let wants = s.poll(T0 + 500.0);
@@ -1373,7 +1373,7 @@ mod tests {
         s.select_ship(Some(ship(1, 4)), T0 + 900.0);
         assert_eq!(s.trains.selected(), None);
         s.poll(T0 + 950.0);
-        assert_eq!(s.ships.selected_mmsi(), Some(1));
+        assert_eq!(s.ships.selected_ship_id(), Some(1));
         s.airport.open("GOT", T0 + 1000.0);
         s.poll(T0 + 1000.0);
         assert_eq!(s.ships.selected(), None);
@@ -1457,7 +1457,7 @@ mod tests {
         assert_eq!(s.poll(T0 + 700.0).wake_at, None, "no refresh without a source");
         // a ship can still be selected (from nowhere), but no card is asked
         s.select_ship(Some(ship(1, 4)), T0 + 800.0);
-        assert_eq!(s.ships.selected_mmsi(), Some(1));
+        assert_eq!(s.ships.selected_ship_id(), Some(1));
         assert_eq!(s.ships.card(), None);
         s.ships.retry_card();
         assert_eq!(s.ships.card(), None);
@@ -1465,7 +1465,7 @@ mod tests {
     }
 
     #[test]
-    fn the_backends_card_refuses_mmsi_0_without_the_network() {
+    fn the_backends_card_refuses_id_0_without_the_network() {
         let rt = crate::requests::runtime().expect("runtime");
         rustradar_backend::set_rt(rt.handle().clone());
         let mut feeds = BackendFeeds { requests: Requests::new(rt.handle().clone(), crate::requests::no_wake()) };

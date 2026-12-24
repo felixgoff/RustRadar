@@ -72,7 +72,7 @@ use rustradar_core::model::{FindDetail, FindEntry, LiveFlight, Place};
 use rustradar_core::num::js_round;
 use rustradar_core::places::{place_language, place_view};
 use rustradar_core::settings::Mode;
-use rustradar_core::ship_list::ship_name;
+use rustradar_core::ship_list::ship_title;
 use rustradar_core::ships::{ship_color, ship_kind_label};
 use rustradar_core::trains::{LatLon, delay_text, train_color_of, train_label};
 use rustradar_core::geo::Rgb;
@@ -155,7 +155,7 @@ pub enum Row {
 /// A row of the local search: a train or a ship loaded on the map (`LocalItem`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocalRow {
-    /// The train's id, or the ship's MMSI as text.
+    /// The train's id, or the ship's id as text.
     pub key: String,
     pub label: String,
     pub detail: String,
@@ -410,7 +410,7 @@ pub fn placeholder(mode: Mode, phone: bool) -> &'static str {
         (Mode::Aircraft, _) => "Flight, airport or address",
         (Mode::Trains, false) => "Train, destination or address",
         (Mode::Trains, true) => "Train or address",
-        (Mode::Ships, false) => "Ship name, MMSI or address",
+        (Mode::Ships, false) => "Ship name or address",
         (Mode::Ships, true) => "Ship or address",
     }
 }
@@ -462,9 +462,7 @@ pub fn local_rows(state: &AppState, query: &str, now_ms: f64) -> Vec<LocalRow> {
             .into_iter()
             .take(LOCAL_MAX)
             .map(|s| {
-                let name = ship_name(s);
-                let label = if name.is_empty() { format!("MMSI {}", s.mmsi) } else { name.to_owned() };
-                LocalRow { key: s.mmsi.to_string(), label, detail: format!("{} · MMSI {}", ship_kind_label(s.kind), s.mmsi), color: ship_color(s.kind) }
+                LocalRow { key: s.id.to_string(), label: ship_title(s).to_owned(), detail: ship_kind_label(s.kind).to_owned(), color: ship_color(s.kind) }
             })
             .collect(),
     }
@@ -730,7 +728,7 @@ impl AppState {
                 }
             }
             Mode::Ships => {
-                if let Some(ship) = self.ships.ships().iter().find(|s| s.mmsi.to_string() == key).cloned() {
+                if let Some(ship) = self.ships.ships().iter().find(|s| s.id.to_string() == key).cloned() {
                     self.pick_ship(ship, now_ms);
                 }
             }
@@ -1176,21 +1174,19 @@ mod tests {
     }
 
     #[test]
-    fn ships_rows_name_the_kind_and_the_mmsi() {
+    fn ships_rows_name_the_kind() {
         let fake = Fake::default();
-        let ship = |mmsi: u32, name: &str, kind: u8| Ship { mmsi, lat: 59.33, lon: 18.07, name: name.into(), kind, ..Default::default() };
+        let ship = |id: u64, name: &str, kind: u8| Ship { id, lat: 59.33, lon: 18.07, name: name.into(), kind, ..Default::default() };
         let dir = crate::persist::tests::TempDir::new("search-ships");
-        let mut s = canned(&dir, Mode::Ships, &[], &[ship(265_123_456, "STENA DANICA", 3), ship(265_000_001, "265000001", 7)], &fake);
+        let mut s = canned(&dir, Mode::Ships, &[], &[ship(265_123_456, "STENA DANICA", 3), ship(265_000_001, "SVITZER 7", 7)], &fake);
         assert_eq!(s.ships.ships().len(), 2, "the ships came");
         let rows = local_rows(&s, "stena", T0);
         assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].label.as_str(), rows[0].detail.as_str()), ("STENA DANICA", "Passenger · MMSI 265123456"));
+        assert_eq!((rows[0].label.as_str(), rows[0].detail.as_str()), ("STENA DANICA", "Passenger"));
         assert_eq!(rows[0].color, ship_color(3));
-        let rows = local_rows(&s, "265000", T0);
-        assert_eq!(rows[0].label, "MMSI 265000001", "a name that is its MMSI is no name");
-        type_(&mut s, "265000", T0);
+        type_(&mut s, "svitzer", T0);
         assert!(s.apply(Action::Search(Ask::Pick(Row::Local(0))), T0 + 100.0));
-        assert_eq!(s.ships.selected_mmsi(), Some(265_000_001));
+        assert_eq!(s.ships.selected_ship_id(), Some(265_000_001));
     }
 
     #[test]
@@ -1237,7 +1233,7 @@ mod tests {
         assert_eq!(placeholder(Mode::Aircraft, false), "Flight, airport or address");
         assert_eq!(placeholder(Mode::Trains, false), "Train, destination or address");
         assert_eq!(placeholder(Mode::Trains, true), "Train or address");
-        assert_eq!(placeholder(Mode::Ships, false), "Ship name, MMSI or address");
+        assert_eq!(placeholder(Mode::Ships, false), "Ship name or address");
         assert_eq!(placeholder(Mode::Ships, true), "Ship or address");
         assert_eq!(local_words(Mode::Trains), Some(("Trains in view", "trains")));
         assert_eq!(local_words(Mode::Ships), Some(("Ships in view", "ships")));

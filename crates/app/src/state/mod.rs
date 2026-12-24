@@ -239,14 +239,14 @@ pub enum Action {
     /// positions and Reset: the filters handed over in [`AppState::ship_filters_handed`] replace
     /// `persisted.ship_filters` (U15).
     SetShipFilters,
-    /// A row of the ships list: `pickShip(ship)` with the loaded ship of this MMSI (U15).
-    PickShip(u32),
-    /// The pointer or the keyboard on a row of the ships list (its MMSI), or off the rows
+    /// A row of the ships list: `pickShip(ship)` with the loaded ship of this id (U15).
+    PickShip(u64),
+    /// The pointer or the keyboard on a row of the ships list (its id), or off the rows
     /// (`hoveredShipMmsi`): that ship is drawn highlighted (U15).
-    HoverShip(Option<u32>),
+    HoverShip(Option<u64>),
     /// The ship panel's close button: `selectShip(null)` (U15).
     CloseShip,
-    /// The ship panel's Try again: `loadShipCard(selectedShip.mmsi)` (U15).
+    /// The ship panel's Try again: `loadShipCard(selectedShip.id)` (U15).
     RetryShipCard,
     /// A choice of the map controls' menus that no key makes (U16): [`AppState::set_setting`].
     Set(Setting),
@@ -317,9 +317,9 @@ pub struct AppState {
     /// The ship filters the ships list or the ship filter panel handed over, for the
     /// [`Action::SetShipFilters`] pushed with them (U15).
     pub ship_filters_handed: Cell<Option<ShipFilters>>,
-    /// The MMSI of the ship hovered in the ships list (`hoveredShipMmsi`; U15): the ships' scene
+    /// The id of the ship hovered in the ships list (`hoveredShipMmsi`; U15): the ships' scene
     /// builder draws it highlighted while ships are the focus.
-    pub hovered_ship: Option<u32>,
+    pub hovered_ship: Option<u64>,
     /// The phone's bottom sheet: how far up it is (`sheetDetent`, U19).
     pub sheet: crate::ui::sheet::Sheet,
     /// The viewer's clocks: a time without a zone reads in the viewer's own (the browser's in
@@ -583,16 +583,16 @@ impl AppState {
                 }
                 _ => false,
             },
-            Action::PickShip(mmsi) => match self.ships.ships().iter().find(|s| s.mmsi == mmsi).cloned() {
+            Action::PickShip(id) => match self.ships.ships().iter().find(|s| s.id == id).cloned() {
                 Some(ship) => {
                     self.pick_ship(ship, local_ms);
                     true
                 }
                 None => false,
             },
-            Action::HoverShip(mmsi) => {
-                let changed = mmsi != self.hovered_ship;
-                self.hovered_ship = mmsi;
+            Action::HoverShip(id) => {
+                let changed = id != self.hovered_ship;
+                self.hovered_ship = id;
                 changed
             }
             Action::CloseShip => {

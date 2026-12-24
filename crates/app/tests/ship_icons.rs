@@ -71,7 +71,7 @@ fn ships() -> Vec<Ship> {
             // it is not a usable size: the ship would be drawn at its class's typical length)
             let (half, side) = (s.length / 2, (s.length / 10).max(1));
             Ship {
-                mmsi: 265_000_000 + i as u32,
+                id: 265_000_000 + i as u64,
                 lat,
                 lon,
                 name: format!("SHIP {i}"),

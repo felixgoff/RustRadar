@@ -37,8 +37,8 @@ pub struct Ships {
     builder: ShipBuilder,
     /// The state's list generation the list was last taken in for.
     list_key: Option<u64>,
-    /// The MMSI of the ship hovered in the sidebar's list (`hoveredShipMmsi`), drawn highlighted.
-    pub hovered: Option<u32>,
+    /// The id of the ship hovered in the sidebar's list (`hoveredShipMmsi`), drawn highlighted.
+    pub hovered: Option<u64>,
     /// The ships of the latest scene refresh.
     pub latest: ShipsScene,
 }
@@ -83,8 +83,8 @@ mod tests {
     /// V6, Gothenburg harbour.
     const V6: ViewState = ViewState { longitude: 11.93, latitude: 57.70, zoom: 13.0, bearing: 0.0, pitch: 0.0, position: None };
 
-    fn ship(mmsi: u32, lat: f64, lon: f64, kind: u8, size: u8, heading: Option<f32>) -> Ship {
-        Ship { mmsi, lat, lon, name: format!("SHIP {mmsi}"), kind, size, heading, ..Ship::default() }
+    fn ship(id: u64, lat: f64, lon: f64, kind: u8, size: u8, heading: Option<f32>) -> Ship {
+        Ship { id, lat, lon, name: format!("SHIP {id}"), kind, size, heading, ..Ship::default() }
     }
 
     /// Three ships in the harbour: a small tug heading north-east (an icon at V6), a large tanker
@@ -127,7 +127,7 @@ mod tests {
         let ships = &scene.ships.scene;
         // the 190 m tanker is long enough on screen at zoom 13 to be a model; the others are icons
         assert_eq!(ships.icons.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["hull-2", "dot-8"]);
-        assert_eq!(ships.icons.iter().map(|i| i.mmsi).collect::<Vec<_>>(), [265_000_001, 265_000_003]);
+        assert_eq!(ships.icons.iter().map(|i| i.id).collect::<Vec<_>>(), [265_000_001, 265_000_003]);
         assert_eq!(ships.icons.iter().map(|i| i.color).collect::<Vec<_>>(), [[72, 198, 194, 235], [192, 136, 236, 235]]);
         assert_eq!(ships.icons.iter().map(|i| i.size_px).collect::<Vec<_>>(), [15.0, 15.0 * 0.62]);
         assert!((ships.icons[0].angle + 45.0).abs() < 0.01, "{}", ships.icons[0].angle);

@@ -10,7 +10,7 @@
 //! Top to bottom, as today's markup has it:
 //! 1. **Strip** (`minmax(0,1fr) auto 40px`; `.bare`, without the middle cell, while the ship
 //!    neither moves nor loads): the name ([`View::name`]: the card's, else the feed's unless it is
-//!    the MMSI, else `Unnamed ship`; Overpass Mono 22 px at 700, line height 1.1, cut with `…`;
+//!    the type while the card loads, else `Unnamed ship`; Overpass Mono 22 px at 700, line height 1.1, cut with `…`;
 //!    longer than 13 characters 17 px at line height 1.3; tooltip the name) over the subtitle
 //!    ([`View::subtitle`]: VesselFinder's type or the map's colour class, and the flag, joined by
 //!    ` · `; 12 px `--text-2`, cut, tooltip itself) or while loading a 140 × 12 skeleton; then
@@ -40,7 +40,7 @@
 //!      4 px over `44 + (i·23 mod 40)` × 12); else `IMO`, `MMSI`, `Flag` (tooltip its code),
 //!      `Length × beam`, `Draught / max` or `Draught` (tooltip `The current draught as entered by
 //!      the crew, and the ship's maximum`), `Built`, `Gross tonnage`, `Deadweight`, each only
-//!      when known (the MMSI always), and `Position` across the row (tooltip `As the map last
+//!      when known, and `Position` across the row (tooltip `As the map last
 //!      showed it`); all but the flag in Mono;
 //!    - once the card is in, the notes (11 px `--text-3`, 2 apart): which of the status,
 //!      destination and ETA shown the crew entered ([`crew_entered`]), and `Data: VesselFinder`.
@@ -69,7 +69,7 @@ use rustradar_core::model::{NavStatus, Ship, ShipDetails, ship_page_url, ship_ph
 use rustradar_core::num::to_fixed;
 use rustradar_core::readings::degrees;
 use rustradar_core::ship_details::{dimensions, draught, is_locode, lat_lon, nav_tone, position_age};
-use rustradar_core::ship_list::ship_name;
+use rustradar_core::ship_list::ship_title;
 use rustradar_core::ships::ship_kind_label;
 use rustradar_core::text::group_thousands;
 use rustradar_core::time::Clocks;
@@ -240,9 +240,20 @@ impl View<'_> {
         self.details.is_none() && self.error.is_none()
     }
 
-    /// `details?.name || (ship.name !== String(ship.mmsi) ? ship.name : "") || "Unnamed ship"`.
+    /// The card's name, else the map's; without either its type until the card comes, then
+    /// `Unnamed ship`.
     pub fn name(&self) -> &str {
-        non_empty(self.details.and_then(|d| d.name.as_deref())).or(non_empty(Some(ship_name(self.ship)))).unwrap_or(UNNAMED)
+        non_empty(self.details.and_then(|d| d.name.as_deref())).or(non_empty(Some(&self.ship.name))).unwrap_or(if self.loading() { ship_title(self.ship) } else { UNNAMED })
+    }
+
+    /// Its MMSI, which only the card gives.
+    fn mmsi(&self) -> Option<u32> {
+        self.details.map(|d| d.mmsi).filter(|n| *n != 0)
+    }
+
+    /// Its page on VesselFinder, once the card has said which ship it is.
+    pub fn page_url(&self) -> Option<String> {
+        self.mmsi().map(ship_page_url)
     }
 
     /// VesselFinder's own wording, else the map's colour class (none for "unknown", kind 0).
@@ -314,7 +325,7 @@ impl View<'_> {
         format!("Reported at {}", self.clocks.clock_with_zone(self.details.and_then(|d| d.position_unix), None))
     }
 
-    /// The facts, in order (`facts`): each only when known, the MMSI and the position always.
+    /// The facts, in order (`facts`): each only when known, the position always.
     pub fn facts(&self) -> Vec<FactRow> {
         let d = self.details;
         let fact = |label, value: String, data| FactRow { label, value, data, tooltip: None, wide: false };
@@ -323,7 +334,9 @@ impl View<'_> {
         if let Some(imo) = d.and_then(|d| d.imo).filter(|n| *n != 0) {
             list.push(fact("IMO", imo.to_string(), true));
         }
-        list.push(fact("MMSI", self.ship.mmsi.to_string(), true));
+        if let Some(mmsi) = self.mmsi() {
+            list.push(fact("MMSI", mmsi.to_string(), true));
+        }
         if let Some(flag) = non_empty(d.and_then(|d| d.flag.as_deref())) {
             list.push(FactRow { tooltip: d.and_then(|d| d.flag_code.clone()), ..fact("Flag", flag.to_owned(), false) });
         }
@@ -463,8 +476,10 @@ fn photo(ui: &mut Ui, view: &View<'_>) {
         return;
     }
     let shown = Photo { uri: &uri, credit: Some(PHOTO_CREDIT.to_owned()), tooltip: PHOTO_TOOLTIP, count: None };
-    if panel::photo(ui, Id::unique("rustradar::ship_panel::photo"), panel::PHOTO_ASPECT, shown).opened {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(ship_page_url(view.ship.mmsi)));
+    if panel::photo(ui, Id::unique("rustradar::ship_panel::photo"), panel::PHOTO_ASPECT, shown).opened
+        && let Some(url) = view.page_url()
+    {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
     }
 }
 
@@ -687,8 +702,8 @@ fn report(view: &View<'_>) -> Option<(Report, bool, Option<String>)> {
 
 /// The footer's buttons: Follow, and the ship's page.
 fn buttons(view: &View<'_>) -> Vec<Button> {
-    let page = Button::new().text(VESSELFINDER).icon(Icon::ExternalLink.at(14.0, icons::STROKE_THIN));
-    vec![panel::follow_button(view.following, false), page]
+    let page = view.page_url().map(|_| Button::new().text(VESSELFINDER).icon(Icon::ExternalLink.at(14.0, icons::STROKE_THIN)));
+    [Some(panel::follow_button(view.following, false)), page].into_iter().flatten().collect()
 }
 
 /// The report's width: what the buttons leave in a footer `width` px wide (`flex: 1`).
@@ -781,7 +796,7 @@ fn footer(ui: &mut Ui, rect: Rect, view: &View<'_>, actions: &mut Vec<Action>) {
         if panel::put(ui, ("rustradar::ship_panel::button", n), r, button).clicked() {
             match n {
                 0 => actions.push(Action::ToggleFollow),
-                _ => ctx.open_url(egui::OpenUrl::new_tab(ship_page_url(view.ship.mmsi))),
+                _ => ctx.open_url(egui::OpenUrl::new_tab(view.page_url().unwrap_or_default())),
             }
         }
         x += size.x + panel::FOOTER_GAP;
@@ -798,7 +813,7 @@ mod tests {
     const NOW: f64 = 1_782_036_000_000.0;
 
     fn ship() -> Ship {
-        Ship { mmsi: 265_177_000, lat: 57.7072, lon: 11.9441, name: "KATTEGAT EXPRESS".into(), kind: 3, size: 2, heading: Some(271.0), ..Ship::default() }
+        Ship { id: 265_177_000, lat: 57.7072, lon: 11.9441, name: "KATTEGAT EXPRESS".into(), kind: 3, size: 2, heading: Some(271.0), ..Ship::default() }
     }
 
     fn details() -> ShipDetails {
@@ -857,8 +872,13 @@ mod tests {
         let loading = view(&s, None, None);
         assert!(loading.loading() && !loading.moving());
         assert_eq!((loading.name(), loading.subtitle().as_str()), ("KATTEGAT EXPRESS", "Passenger"));
-        // the MMSI as the name, an unknown type: unnamed, no subtitle
-        let unnamed = Ship { name: "265177000".into(), kind: 0, ..ship() };
+        // no name on the map: its type while the card loads
+        let nameless = Ship { name: String::new(), ..ship() };
+        assert_eq!(view(&nameless, None, None).name(), "Passenger");
+        // the card failed, an unknown type: unnamed, no subtitle, no page to open
+        assert_eq!(full.page_url().as_deref(), Some("https://www.vesselfinder.com/vessels/details/265177000"));
+        assert_eq!(view(&s, None, Some("503")).page_url(), None);
+        let unnamed = Ship { name: String::new(), kind: 0, ..ship() };
         let v = view(&unnamed, None, Some("503"));
         assert_eq!((v.name(), v.subtitle().as_str()), (UNNAMED, ""));
         // a card without a name or type: the feed's, and an empty name in the card is no name
@@ -903,8 +923,8 @@ mod tests {
                 ("Position", "57.7072° N, 11.9441° E".to_owned()),
             ]
         );
-        // after a failure: the MMSI and the position
-        assert_eq!(view(&s, None, Some("503")).facts().len(), 2);
+        // after a failure: the position
+        assert_eq!(view(&s, None, Some("503")).facts().len(), 1);
     }
 
     #[test]

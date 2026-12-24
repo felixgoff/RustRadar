@@ -385,7 +385,7 @@ fn gallery(ui: &mut egui::Ui, v: &mut Values, p: &mut Parts) {
 /// The search box's field (doc 06 §5.1) as U8 builds it on the text field: 38 px, 14 px text, the
 /// `Search` icon, and the `/` key cap in the room kept at the right.
 fn search_box(ui: &mut egui::Ui, query: &mut String) -> egui::Rect {
-    let field = TextField::new("search", query).height(text_field::SEARCH_HEIGHT).size(theme::TEXT_BASE).icon(Icon::Search.at(16.0, STROKE_THIN)).trailing(20.0).native_padding().placeholder("Ship name, MMSI or address").show(ui);
+    let field = TextField::new("search", query).height(text_field::SEARCH_HEIGHT).size(theme::TEXT_BASE).icon(Icon::Search.at(16.0, STROKE_THIN)).trailing(20.0).native_padding().placeholder("Ship name or address").show(ui);
     let cap = egui::Rect::from_center_size(field.trailing.center(), Vec2::splat(20.0));
     ui.painter().rect_stroke(cap, CornerRadius::same(theme::RADIUS), Stroke::new(theme::BORDER, theme::LINE_CONTROL), StrokeKind::Inside);
     let slash = ui.painter().layout_job(text::job("/", &Style::data(theme::TEXT_XS, 600, theme::TEXT_3).letter_spacing(0.0)));

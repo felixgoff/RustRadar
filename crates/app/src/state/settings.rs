@@ -732,8 +732,8 @@ mod tests {
         }
     }
 
-    fn ship(mmsi: u32) -> Ship {
-        Ship { mmsi, lat: 59.33, lon: 18.07, name: format!("SHIP {mmsi}"), kind: 3, size: 1, ..Default::default() }
+    fn ship(id: u64) -> Ship {
+        Ship { id, lat: 59.33, lon: 18.07, name: format!("SHIP {id}"), kind: 3, size: 1, ..Default::default() }
     }
 
     fn train(n: u32) -> Train {
@@ -840,16 +840,16 @@ mod tests {
         // the ships off (the focus back on the aircraft, the ships not listed): their answers and
         // the selected ship go
         s.select_ship(Some(ship(1)), t);
-        assert_eq!(s.ships.selected_mmsi(), Some(1));
+        assert_eq!(s.ships.selected_ship_id(), Some(1));
         t += 1000.0;
         assert!(s.apply(Action::SetMode(Mode::Aircraft), t));
         s.poll(t);
-        assert_eq!(s.ships.selected_mmsi(), Some(1), "still listed: still on the map");
+        assert_eq!(s.ships.selected_ship_id(), Some(1), "still listed: still on the map");
         assert!(s.apply(Action::ToggleShown(Mode::Ships), t));
         assert_eq!(s.persisted.settings.also_show, [Mode::Trains, Mode::Aircraft]);
         s.poll(t);
         assert!(!shown_kinds(s.persisted.settings.mode, &s.persisted.settings.also_show).ships);
-        assert_eq!(s.ships.selected_mmsi(), None);
+        assert_eq!(s.ships.selected_ship_id(), None);
         assert!(s.ships.ships().is_empty());
 
         // the trains off: theirs too

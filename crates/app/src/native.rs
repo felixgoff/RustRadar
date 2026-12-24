@@ -25,8 +25,7 @@ use rustradar_core::geo::Basemap;
 use rustradar_core::model::{BoardMode, airline_logo_url};
 use rustradar_core::places::place_detail;
 use rustradar_core::settings::{EXAGGERATION_RANGE, MODES, Mode};
-use rustradar_core::ship_list::{ShipSort, ship_name};
-use rustradar_core::ships::ship_kind_label;
+use rustradar_core::ship_list::{ShipSort, ship_title};
 use rustradar_scene::rail::{SPEED_LEGEND_UNIT, next_shown_zoom, rail_speeds, speed_legend, speed_legend_shown};
 use serde_json::{Value, json};
 
@@ -289,7 +288,7 @@ pub struct Model {
 /// What the details are about.
 fn picked(state: &AppState) -> Option<String> {
     let flight = state.flight.selected_id().map(|id| id.to_string());
-    flight.or_else(|| state.airport.code().map(str::to_owned)).or_else(|| state.ships.selected().map(|s| s.mmsi.to_string())).or_else(|| state.trains.selected_id().map(str::to_owned))
+    flight.or_else(|| state.airport.code().map(str::to_owned)).or_else(|| state.ships.selected().map(|s| s.id.to_string())).or_else(|| state.trains.selected_id().map(str::to_owned))
 }
 
 fn toggle(id: &str, title: &str, hint: &str, on: bool) -> Value {
@@ -547,12 +546,11 @@ fn list_of(state: &AppState, now_ms: f64) -> Value {
                 .iter()
                 .take(LIST_MAX)
                 .map(|ship| {
-                    let name = ship_name(ship);
-                    let title = if name.is_empty() { format!("{}{}", ship_list::MMSI_PREFIX, ship.mmsi) } else { name.to_owned() };
+                    let subtitle = [ship_list::kind_text(ship), ship_list::motion_text(ship)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
                     json!({
-                        "id": ship.mmsi.to_string(), "title": title,
-                        "subtitle": format!("{} · {}", ship_kind_label(ship.kind), ship_list::motion_text(ship)),
-                        "value": ship_list::measure_text(ship, sort, centre, sizes), "selected": state.ships.selected_mmsi() == Some(ship.mmsi),
+                        "id": ship.id.to_string(), "title": ship_title(ship),
+                        "subtitle": subtitle,
+                        "value": ship_list::measure_text(ship, sort, centre, sizes), "selected": state.ships.selected_ship_id() == Some(ship.id),
                     })
                 })
                 .collect();

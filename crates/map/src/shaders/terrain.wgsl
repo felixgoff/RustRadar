@@ -1,4 +1,4 @@
-//!include lib/rlight.wgsl
+//!include lib/seen_ground.wgsl
 //!include lib/mesh_light.wgsl
 // terrain.wgsl: the 3D surface with what is draped over it (item Z2, `layers/terrain/cover.rs`;
 // doc 04 §12, §14.3; plan 1.4.12). deck.gl's TerrainLayer (a SimpleMeshLayer per height tile)
@@ -16,18 +16,30 @@
 //   `terrain_surface.wgsl` lights the bare mesh (deck's `material: false` is the default Phong
 //   material, which lights the draped colour too). `fs_air`, the realistic map's, does not light it
 //   again (its cover is lit already, and the rig's highlight made the ground a mirror): the rig
-//   only shades the relief, as a share of what flat ground would get. It adds `TERRAIN_AIR` at the end
-//   (`realistic.ts:979-983`): `rgb = rgb · t + display(air) · (1 − t) · a`, with `t = rl_clear()`
-//   and `air = rl_aerial(0) / max(1 − t, 1e-4)`, in display space over the draped colour.
+//   only shades the relief, as a share of what flat ground would get. Then, in linear light as the
+//   flat ground has them, what its cover leaves out because it changes with the view
+//   (lib/seen_ground.wgsl): the sky in its water, the towns' glow, and the air (`TERRAIN_AIR`).
+//   So flat terrain looks as the flat ground under it, and squares drawn at different moments match.
+// - `rise` (`terrain::rise`): how much of its relief the surface has, 0 (flat, the draped colours
+//   as they are) from far out, where the flat map takes over, to 1 close in.
 //
 // Bind groups: 0 globals, 1 frame (lib/project.wgsl), 2 the light (`look::RLight`, binding 0, as
-// lib/rlight.wgsl has it), the rig (binding 1) and the style (binding 2), 3 the tile's cover.
+// lib/rlight.wgsl has it), the rig (binding 1), the style (binding 2), the rise (3) and the pictures
+// and samplers of lib/seen_ground.wgsl (4 to 7), 3 the tile's cover.
 
 @group(2) @binding(1) var<uniform> lights: Lights;
 @group(2) @binding(2) var<uniform> style: Style;
+@group(2) @binding(3) var<uniform> rise: vec4<f32>;
+@group(2) @binding(4) var water_normal: texture_2d<f32>;
+@group(2) @binding(5) var earth_night: texture_2d<f32>;
+@group(2) @binding(6) var repeat_sampler: sampler;
+@group(2) @binding(7) var globe_sampler: sampler;
 // the tile's cover (a transparent texel where it has none), premultiplied RGBA, row 0 north
 @group(3) @binding(0) var cover: texture_2d<f32>;
 @group(3) @binding(1) var cover_sampler: sampler;
+
+// The water's roughness (`scene::ground`'s surface table has the same).
+const WATER_ROUGH: f32 = 0.05;
 
 struct Varyings {
     @builtin(position) clip: vec4<f32>,
@@ -35,9 +47,13 @@ struct Varyings {
     @location(0) rel: vec3<f32>,
     // where it is in its tile, tile units (`u` east, `v` south)
     @location(1) uv: vec2<f32>,
-    // `rl_vertex`'s `eye` and `sun` (what the air needs)
+    // `rl_vertex`'s
     @location(2) eye: vec3<f32>,
     @location(3) sun: vec3<f32>,
+    @location(6) t: vec2<f32>,
+    @location(7) c: vec2<f32>,
+    // where it is on the pictures of the Earth (`earth_place`)
+    @location(8) place: vec2<f32>,
     // its smooth normal in the render frame, and flat ground's there
     @location(4) normal: vec3<f32>,
     @location(5) up: vec3<f32>,
@@ -59,16 +75,20 @@ fn surface_normal(local: vec3<f32>, slope: vec2<f32>) -> vec3<f32> {
 @vertex
 fn vs(@location(0) position: vec3<f32>, @location(1) slope: vec2<f32>) -> Varyings {
     // no lower than the sea, where the surface is flat
-    let local = vec3<f32>(position.xy, max(position.z, 0.0));
+    let local = vec3<f32>(position.xy, max(position.z, 0.0) * rise.x);
     let p = project_local(local);
-    let rl = rl_vertex(p.rel, rl_mercator(local_offset(local.xy)));
+    let d = local_offset(local.xy);
+    let rl = rl_vertex(p.rel, rl_mercator(d));
     var out: Varyings;
     out.clip = p.clip;
     out.rel = p.rel;
     out.uv = position.xy;
     out.eye = rl.eye;
     out.sun = rl.sun;
-    out.normal = surface_normal(local, select(slope, vec2<f32>(0.0), position.z <= 0.0));
+    out.t = rl.t;
+    out.c = rl.c;
+    out.place = earth_place(d);
+    out.normal = surface_normal(local, select(slope * rise.x, vec2<f32>(0.0), position.z <= 0.0));
     out.up = surface_normal(local, vec2<f32>(0.0));
     return out;
 }
@@ -84,7 +104,7 @@ fn draped(in: Varyings) -> vec4<f32> {
 fn fs(in: Varyings) -> @location(0) vec4<f32> {
     let color = draped(in);
     let rgb = shade(lights, style, color.rgb, globals.camera_render, in.rel, unit(in.normal), lights.key_render);
-    return vec4<f32>(rgb, color.a * style.opacity);
+    return vec4<f32>(mix(color.rgb, rgb, rise.x), color.a * style.opacity);
 }
 
 // How the rig shades ground facing `normal` against flat ground here, without its highlight.
@@ -97,13 +117,25 @@ fn relief(in: Varyings, normal: vec3<f32>) -> f32 {
     return here.g / max(flat_ground.g, 1e-3);
 }
 
-// The realistic map's: with the air between the surface and the camera (`TERRAIN_AIR`).
+// The realistic map's: with what its cover leaves out and the air between the surface and the
+// camera.
 @fragment
 fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
-    let color = draped(in);
-    let lit = vec4<f32>(color.rgb * relief(in, unit(in.normal)), color.a * style.opacity);
-    let rl = RlVary(in.eye, in.sun, vec2<f32>(0.0), vec2<f32>(0.0));
-    let t = rl_clear(rl);
-    let air = rl_aerial(rl, vec3<f32>(0.0)) / max(1.0 - t, 1e-4);
-    return vec4<f32>(lit.rgb * t + rl_display(air) * (1.0 - t) * lit.a, lit.a);
+    let pixel = textureSample(cover, cover_sampler, in.uv);
+    let night = night_picture(earth_night, globe_sampler, in.place, dpdx(in.place), dpdy(in.place));
+    let dtdx = dpdx(in.t);
+    let dtdy = dpdy(in.t);
+    let rl = RlVary(in.eye, in.sun, in.t, in.c);
+    let v = normalize(rl.eye);
+    // (a cover's alpha: 1 on land, WATER_COVER on water, 0 where nothing is draped)
+    let bare = max(1.0 - pixel.a / WATER_COVER, 0.0);
+    let water = min((1.0 - pixel.a) / (1.0 - WATER_COVER), 1.0) * (1.0 - bare);
+    let shown = (pixel.rgb + style.color.rgb * bare) * relief(in, unit(in.normal));
+    var lit = rl_linear(shown) / max(rlight.exposure, 1e-6);
+    if (water > 0.0) {
+        let waves = water_waves(water_normal, repeat_sampler, in.t, dtdx, dtdy);
+        lit += water * (water_light(rl, vec3<f32>(0.0), waves, v, WATER_ROUGH) + water_night(rl, waves.normal, v));
+    }
+    let lamps = city_glow(rl, night, water) * far_lamps(rl) * lamps_through(rl, v);
+    return vec4<f32>(seen_ground(rl, lit, lamps, true), 1.0);
 }

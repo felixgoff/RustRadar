@@ -40,6 +40,8 @@
 
 use glam::{DVec2, DVec3};
 use rustradar_core::geo::Basemap;
+use rustradar_core::num::smoothstep;
+use rustradar_core::sun::sun_direction;
 use rustradar_scene::camera::{GLOBE_EARTH_RADIUS_M, GLOBE_RADIUS, WORLD_SIZE, lng_lat_to_world};
 use rustradar_scene::geom::densify::GLOBE_RESOLUTION_DEG;
 use rustradar_scene::geom::earcut::earcut;
@@ -184,6 +186,13 @@ pub fn earth_instance(view: &ViewFrame, basemap: Basemap) -> Instance {
     }
 }
 
+/// How light the pole on `latitude`'s side is under `sun` ([`sun_direction`]): 1 by day, as dark as
+/// the land beside it at night.
+fn pole_light(sun: [f64; 3], latitude: f64) -> f64 {
+    let up = if latitude < 0.0 { -sun[2] } else { sun[2] };
+    0.15 + 0.85 * smoothstep((up + 0.12) / 0.22)
+}
+
 /// The CPU twin of the earth's colour (0–1) at pixel `xy` (CSS pixels, the pixel's centre) of the
 /// globe `view` on `basemap`, lit by `rig`: the pixel's ray against the 6.3e6 m sphere, the
 /// sphere's normal there, the camera's position, and luma's Phong with
@@ -240,7 +249,15 @@ impl Layer for Earth {
         // (the scene's rig as it is: the sphere stands for the whole Earth, not for the night of
         // the view's centre)
         self.pipeline.set_lights(&cx.gpu.queue, cx.lights(), cx.view);
-        self.instances.write(&cx.gpu.device, &cx.gpu.queue, &[earth_instance(cx.view, cx.scene.basemap)]);
+        let mut earth = earth_instance(cx.view, cx.scene.basemap);
+        // on the realistic map the polar cap (all that shows of it) has the pole's own day and night
+        if cx.scene.basemap == Basemap::Realistic && cx.scene.sky.daylight {
+            let light = pole_light(sun_direction(cx.scene.local_now_ms), cx.view.view.latitude);
+            for c in &mut earth.color[..3] {
+                *c = (f64::from(*c) * light).round() as u8;
+            }
+        }
+        self.instances.write(&cx.gpu.device, &cx.gpu.queue, &[earth]);
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -406,6 +423,9 @@ mod tests {
         let centre = DVec3::from_array(instance.offset.map(f64::from)) + view.common_centre;
         assert!(centre.length() < 1e-4, "the Earth's centre lands at {centre:?}");
         assert_eq!(earth_instance(&view, Basemap::Dark).color, [37, 38, 40, 255]);
+        // midsummer: day at the north pole, night at the south
+        let sun = sun_direction(1_782_043_200_000.0);
+        assert_eq!((pole_light(sun, 50.0), pole_light(sun, -50.0)), (1.0, 0.15));
     }
 
     /// deck cuts the rectangle into 72 × 36 parts (two rows of 0.06°), each into two triangles, all

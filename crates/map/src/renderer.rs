@@ -706,12 +706,15 @@ impl MapRenderer {
     /// globals and the map pass's stencil reference), submitted now.
     fn draw_covers(&mut self, gpu: &Gpu, changed: &[TileIndex], areas: &[cover::DrawnArea], arrived: bool) {
         let look = cover::cover_look(&self.scene, &self.view, &self.look, !self.textures.ready);
+        // (only the realistic map loads textures, and only it finishes loading them)
+        let loading = self.scene.basemap == Basemap::Realistic && self.textures.pending();
         let Some(covers) = self.layers.iter_mut().find_map(|l| l.covers()) else { return };
         covers.set_look(look);
         covers.invalidate(changed);
         covers.invalidate_areas(areas);
-        // (the covers are out of date by the look, and drawn from the next frame)
-        if arrived {
+        // (the covers are out of date by the look, and drawn from the next frame; before the textures
+        // are in, the flat ground shows, not squares of their white stand-ins)
+        if arrived || loading {
             return;
         }
         let jobs = covers.jobs(gpu, &self.view, cover::COVERS_PER_FRAME);
@@ -773,11 +776,18 @@ impl MapRenderer {
                 frames: &self.frames,
                 globals: self.bindings.globals_group(),
                 pass: Pass::Map,
-                water: self.water,
+                water: self.water && !self.scene.terrain.shown,
             };
-            // (while the 3D terrain is drawn the cover layers are drawn into its covers instead)
+            // while the 3D terrain is drawn the cover layers are drawn into its covers instead, and
+            // flat under it where its squares are still to come (what they drape: `Pass::Cover`)
             let draping = self.scene.terrain.shown;
             for layer in self.layers.iter().filter(|l| !(draping && l.drape() == Drape::Cover)) {
+                if layer.gaps() {
+                    let flat = DrawCx { pass: Pass::Cover, ..cx };
+                    for layer in self.layers.iter().filter(|l| l.drape().into_covers()) {
+                        layer.draw(&mut pass, &flat);
+                    }
+                }
                 layer.draw(&mut pass, &cx);
             }
         }

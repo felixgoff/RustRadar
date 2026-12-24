@@ -502,10 +502,17 @@ mod tests {
     fn a_picture_loads_as_a_texture_and_wakes_the_loop() {
         let cache = TempCache::new("loads");
         let body = png(64, 36, [10, 20, 30, 255]);
-        let server = Server::start(move |_| (200, body.clone()));
+        // (answers once `asked` is dropped, so the first pass is sure to come before it)
+        let (asked, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let server = Server::start(move |_| {
+            let _ = wait.lock().unwrap().recv();
+            (200, body.clone())
+        });
         let ui = Ui::new(&cache, TEXTURE_CAP, FORGET_FAILED);
         let uri = server.url("/photo.png");
         assert_eq!(ui.pass(&[&uri]), [Remote::Loading], "pending at first");
+        drop(asked);
         let Remote::Ready(texture) = ui.settled(&uri) else { panic!("not loaded") };
         assert_eq!(texture.size, Vec2::new(64.0, 36.0), "its size in texels");
         assert!(ui.woken.load(Ordering::SeqCst) >= 1, "the loop was woken");

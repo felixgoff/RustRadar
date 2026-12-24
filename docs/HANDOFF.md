@@ -1,11 +1,13 @@
-# Handover (2026-12-23)
+# Handover (2026-12-24)
 
 ## Where things stand
 
 - v1.0.5 shipped the Bluebell aircraft, painted runways and taxiways, and a natural day palette.
 - After it, the realistic map's night was rebuilt (commits `e8dfcf7..dfc79c0`), released since.
-- v1.0.7 (`199e999`) is out. `dev` adds city lights seen from any distance and the new app icon; the
-  [releases page](https://github.com/felixgoff/RustRadar/releases) shows whether they went out.
+- City lights seen from any distance and the new app icon (`bbc552b`) went to `main` after v1.0.7.
+  `dev` then fixes what glitched while the camera moves (pale squares, squares that did not match,
+  names and cards popping) and shrinks aircraft with the globe; the
+  [releases page](https://github.com/felixgoff/RustRadar/releases) shows what is out.
 - At `dfc79c0`, on Linux with SwiftShader: clippy clean, 3226 tests passed, 0 failed, 29 ignored
   (the ignored ones include the live network tests).
 - The dark and satellite maps were not meant to change, and their screenshots stayed identical.
@@ -51,6 +53,11 @@ Data that feeds it:
 - The device asks only for WebGL2-level limits (`map/src/gpu.rs`): no storage buffers, at most four
   bind groups, few values passed between shader stages. On OpenGL a texture array needs at least
   two layers.
+- With the 3D terrain on, the flat ground is drawn into a picture per terrain square
+  (`layers/terrain/cover.rs`) that outlasts the camera's move. Nothing in it may depend on where the
+  camera is, or neighbouring squares stop matching; that goes in `lib/seen_ground.wgsl`, which the
+  terrain's surface adds each frame. Squares still loading show the flat ground (`Layer::gaps`), and
+  from 150 km up the terrain is off (`terrain::rise`).
 - Lights must not change the day picture or the other two basemaps. Comparing screenshots byte for
   byte is how that was checked.
 - The app icon is drawn in `platform/icons/icon.svg`; every other icon file is made from it. Desktop:

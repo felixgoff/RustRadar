@@ -55,7 +55,7 @@ use super::{DrawCx, Init, Layer, PrepareCx};
 use crate::frame::FrameSlot;
 use crate::look::{LightUniform, Look};
 use crate::pipelines::path::{MAX_SAFE_INTEGER, Segment as PathSegment};
-use crate::pipelines::{Desc, build, build_blended};
+use crate::pipelines::{Desc, build_blended};
 use crate::shaders;
 use crate::state::DrawState;
 use crate::textures::{Bytes, LoadOptions, Sampling};
@@ -386,7 +386,7 @@ impl GroundShader {
         buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
         state: DrawState,
     ) -> wgpu::RenderPipeline {
-        build(
+        build_blended(
             init,
             &Desc {
                 label,
@@ -398,6 +398,9 @@ impl GroundShader {
                 state,
                 groups: &[self.light.layout(), &self.layout],
             },
+            // (the ground is opaque, so nothing blends: in a terrain cover its alpha says what is
+            // water, `lib/seen_ground.wgsl`'s WATER_COVER)
+            wgpu::ColorTargetState { format: init.color_format, blend: None, write_mask: wgpu::ColorWrites::ALL },
         )
     }
 
@@ -594,7 +597,7 @@ pub mod twin {
         pub mean: DVec3,
         /// How many metres one pixel spans there (`rl_cells(rl_t) · periodMetres`).
         pub metres_per_pixel: f64,
-        /// A line's (no town lights).
+        /// A line's (town lights only from far out).
         pub line: bool,
     }
 
@@ -664,7 +667,8 @@ pub mod twin {
         // (`CITY_LIGHTS_LIFT`, `CITY_LIGHTS_FULL_M`, `CITY_LIGHTS_NEAR`)
         let wash = (rl.eye.length() / 1.2e6).powf(0.6).clamp(0.1, 1.0);
         let picture = (f.night - DVec3::splat(0.015)).max(DVec3::ZERO);
-        let lamps = if f.line { DVec3::ZERO } else { DVec3::new(picture.x.powf(0.7), picture.y.powf(0.7), picture.z.powf(0.7)) * DVec3::new(0.65, 0.5, 0.32) * wash * far_lit * dark };
+        let share = if f.line { look.globe } else { 1.0 };
+        let lamps = DVec3::new(picture.x.powf(0.7), picture.y.powf(0.7), picture.z.powf(0.7)) * DVec3::new(0.65, 0.5, 0.32) * wash * far_lit * dark * share;
         light::display(look, light::aerial(look, rl, lit) + lamps * light::clear(look, rl).max(0.6 * smoothstep(0.02, 0.15, v.z)))
     }
 

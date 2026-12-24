@@ -439,6 +439,16 @@ impl AppState {
             wants.scene |= self.click_map(target, local_ms);
         }
 
+        let view = (self.controller.view(), self.controller.size());
+        let last = self.pick.last_view.replace(view).unwrap_or(view);
+        // no card pops up while the map zooms or turns, only when the pointer moves once it rests
+        // (following an aircraft only carries the map along; a drag north changes the zoom too)
+        let turned = |v: ViewState| (v.zoom, v.bearing, v.pitch);
+        if turned(last.0) != turned(view.0) && !buttons_down && !self.controller.locked() {
+            self.pick.seen = pointer;
+            wants.scene |= self.hover(None, [-1.0, -1.0], local_ms);
+        }
+
         // a hover pick when the pointer moved with no button held, or left
         if pointer != self.pick.seen {
             self.pick.seen = pointer;
@@ -456,11 +466,9 @@ impl AppState {
         }
         // `onViewportChange`: the camera moved since the last frame, so the tooltip goes (it comes
         // back at the next hover pick)
-        let view = (self.controller.view(), self.controller.size());
-        if self.pick.last_view.is_some_and(|last| last != view) {
+        if last != view {
             self.pick.tooltip = None;
         }
-        self.pick.last_view = Some(view);
         // a dwell timer the hover just set: the frame that asks for the details comes on time
         if let Some(due) = self.pick.loader.deadline() {
             wants.wake_at(due as f64);
@@ -882,6 +890,19 @@ mod tests {
         assert_eq!(state.pick.hovered_id(), None);
         state.pick_frame(&highlighted, Some([x, y]), false, &[], NOW);
         assert_eq!(state.pick.hovered_id(), None);
+        state.pick_frame(&highlighted, Some([x + 0.5, y]), false, &[], NOW);
+        assert_eq!(state.pick.hovered_id(), Some(id));
+
+        // zooming: no card, even as the pointer moves, until it moves with the map at rest
+        let rest = state.controller.view();
+        state.controller.set_view(ViewState { zoom: rest.zoom + 0.2, ..rest });
+        assert!(state.pick_frame(&highlighted, Some([x + 0.5, y]), false, &[], NOW).scene);
+        assert!(state.pick.hover_flight().is_none() && state.pick.hovered_id().is_none());
+        state.controller.set_view(rest);
+        for _ in 0..2 {
+            state.pick_frame(&highlighted, Some([x, y]), false, &[], NOW);
+            assert!(state.pick.hover_flight().is_none(), "the pointer rests");
+        }
         state.pick_frame(&highlighted, Some([x + 0.5, y]), false, &[], NOW);
         assert_eq!(state.pick.hovered_id(), Some(id));
 

@@ -374,7 +374,8 @@ mod tests {
                     resized += usize::from((ours - today).abs() > 1e-12 * today);
                 }
                 let outline_scale = want["outline"].as_f64().unwrap() / want["size"].as_f64().unwrap();
-                assert!((icon.size_px - size(f.min_px)).abs() <= 1e-9, "{what}: {} against {}", icon.size_px, size(f.min_px));
+                let least = size(f.min_px).max(ICON_FILL * rustradar_scene::aircraft::MIN_PX_FAR);
+                assert!((icon.size_px - least).abs() <= 1e-9, "{what}: {} against {least}", icon.size_px);
                 assert!((icon.outline_size_px - icon.size_px * outline_scale).abs() <= 1e-9, "{what} outline");
                 close(icon.angle, &want["angle"], 1e-9, &what);
             }

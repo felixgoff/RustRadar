@@ -50,7 +50,7 @@ pub mod mesh;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rustradar_scene::camera::Viewport;
+use rustradar_scene::camera::{ViewState, Viewport};
 use rustradar_scene::geom::{js_max, js_min};
 use rustradar_scene::hillshade::terrain_surface;
 use rustradar_scene::lod::{Lod, Selection};
@@ -59,6 +59,7 @@ use rustradar_scene::terrain::martini::TerrainOptions;
 use super::{DrawCx, Init, Layer, LodSelect, Pass, PrepareCx, Refinement, Select, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::FrameSlot;
 use crate::io;
+use crate::look::camera_metres;
 use cover::{Covers, TerrainPipeline};
 use ground::Ground;
 use mesh::{SurfaceGpu, SurfaceMesh};
@@ -69,6 +70,19 @@ use rustradar_scene::terrain::heights::Heights;
 pub struct Input {
     /// The *terrain* setting: the surface is drawn (on any basemap, in both projections).
     pub shown: bool,
+}
+
+/// From this far out (the camera from what it looks at, metres) the relief begins to rise as the
+/// camera comes closer, all of it from the nearer: further out a mountain is a few pixels, the flat
+/// map shows the same, and each place has its own day (`Look::globe`).
+const RISE_M: [f64; 2] = [150_000.0, 100_000.0];
+
+/// How much of its relief the surface has for the camera `view` on a canvas `height` CSS pixels
+/// high: 0 from far out, where the terrain need not be drawn at all, to 1 close in, so the relief
+/// rises out of the flat map with no jump.
+pub fn rise(view: &ViewState, height: f64) -> f64 {
+    let t = ((camera_metres(view, height) - RISE_M[0]) / (RISE_M[1] - RISE_M[0])).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// `SURFACE_LOD` (`terrain-layer.ts:375`): the surface's tiles by their distance from the camera,
@@ -218,12 +232,13 @@ impl Layer for Terrain {
             *self.z_range.lock().unwrap_or_else(PoisonError::into_inner) = range;
             self.reselect = true;
         }
-        self.pipeline.prepare(cx);
+        let rise = rise(&cx.view.view, cx.view.size[1]);
+        self.pipeline.prepare(cx, rise);
         for (tile, _) in self.tiles.visible() {
             self.slots.push((cx.tile_frame(tile, 0.0), tile));
         }
-        // what the 3D layers stand on: the tiles drawn (Z3)
-        let drawn: Vec<_> = self.tiles.visible().map(|(t, gpu)| (t, Arc::clone(gpu.heights()))).collect();
+        // what the 3D layers stand on: the tiles drawn (Z3), none while they are nearer flat
+        let drawn: Vec<_> = self.tiles.visible().filter(|_| rise >= 0.5).map(|(t, gpu)| (t, Arc::clone(gpu.heights()))).collect();
         let held = self.ground.heights().map_or(0, |h| h.tiles().count());
         let same = held == drawn.len()
             && self.ground.heights().is_some_and(|h| drawn.iter().all(|(t, g)| h.grids().any(|(u, f)| u == *t && Arc::ptr_eq(f, g))));
@@ -238,8 +253,14 @@ impl Layer for Terrain {
         if !self.shown || cx.pass != Pass::Map || self.slots.is_empty() {
             return;
         }
-        let tiles = self.slots.iter().filter_map(|&(slot, tile)| Some((slot, tile, self.tiles.get(tile)?)));
+        // (a square whose cover is still to come leaves the flat ground under it to show: `gaps`)
+        let tiles = self.slots.iter().filter(|s| self.covers.shows(s.1)).filter_map(|&(slot, tile)| Some((slot, tile, self.tiles.get(tile)?)));
         self.pipeline.draw(pass, cx, &self.covers, tiles);
+    }
+
+    fn gaps(&self) -> bool {
+        let shows = |tile: TileIndex| self.slots.iter().any(|s| s.1.contains(tile) && self.covers.shows(s.1));
+        self.shown && !self.tiles.selected().iter().all(|&t| shows(t))
     }
 
     fn covers(&mut self) -> Option<&mut Covers> {
@@ -264,7 +285,6 @@ mod tests {
     use glam::DVec3;
     use rustradar_core::geo::Basemap;
     use rustradar_core::weather::PRESETS;
-    use rustradar_scene::camera::ViewState;
     use rustradar_scene::hillshade::MESH_COLOR;
 
     use super::*;
@@ -275,6 +295,15 @@ mod tests {
     use crate::layers::sky;
     use crate::pipelines::mesh::{Material, render_turn};
     use crate::renderer::{MapRenderer, SceneInput};
+
+    /// The relief rises as the camera comes closer: none from far out, all of it near the ground.
+    #[test]
+    fn the_relief_rises_on_the_way_in() {
+        let at = |zoom| rise(&ViewState { zoom, pitch: 0.0, position: None, ..SKYLINE }, 800.0);
+        assert_eq!((at(5.0), at(12.0)), (0.0, 1.0));
+        let on_the_way: Vec<f64> = (0..=70).map(|i| at(5.0 + f64::from(i) / 10.0)).collect();
+        assert!(on_the_way.is_sorted() && on_the_way.iter().any(|r| (0.2..0.8).contains(r)), "{on_the_way:?}");
+    }
 
     /// `SKYLINE_VIEWS`' Zermatt skyline (X1): looking north down the Mattertal at pitch 75 from
     /// above Zermatt, the target raised to the ground there (1608 m, as the terrain's camera aim
@@ -468,8 +497,8 @@ mod tests {
     }
 
     /// On the globe (zoom 1.2, the whole disc in view) the surface stands on the sphere: rough ground everywhere (martini
-    /// keeps every cell, so the mesh follows the curve) fills the globe's disc, lit, and leaves the
-    /// space round it the clear colour.
+    /// keeps every cell, so the mesh follows the curve) fills the globe's disc, flat and unlit so far
+    /// out ([`rise`]), and leaves the space round it the clear colour.
     #[test]
     fn the_globe_is_covered_too() {
         let Some(gpu) = gpu() else { return };
@@ -485,7 +514,7 @@ mod tests {
         eprintln!("{tiles} tiles; centre {:?}, corner {clear:?}", image.pixel(300, 200));
         assert_eq!(clear, [30, 30, 30, 255], "the clear colour (--ink) in the corner");
         assert!(tiles >= 4, "{tiles} tiles");
-        assert!(luma(image.pixel(300, 200)) > luma(clear) + 10.0, "the ground at the centre, lit");
+        assert_eq!(image.pixel(300, 200)[..3], MESH_COLOR[..3], "the ground at the centre");
         assert_eq!(image.pixel(599, 399), clear, "space round the globe");
         // the disc: ground along the middle row round the centre
         let ground = (0..600).filter(|&x| image.pixel(x, 200) != clear).count();

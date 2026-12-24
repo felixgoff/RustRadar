@@ -64,8 +64,11 @@ use crate::camera::{FLAT_ABOVE_ZOOM, GlobeViewport, ViewState, Viewport};
 use crate::pick::{DepthTest, OrientedBox, PickList};
 use crate::screen::screen_angle;
 
-/// The size floor on the whole globe, px (`MIN_PX_GLOBE`).
+/// The size floor on the whole globe, px (`MIN_PX_GLOBE`): an airliner's length on Flightradar24's
+/// map with a continent in view.
 pub const MIN_PX_GLOBE: f64 = 12.0;
+/// The least any aircraft shrinks to as the globe does, px (a glider any smaller cannot be seen).
+pub const MIN_PX_FAR: f64 = 5.0;
 /// The size floor at city level, px (`MIN_PX_CITY`).
 pub const MIN_PX_CITY: f64 = 24.0;
 /// Up to this tilt (degrees) the view reads as a flat map, where silhouettes belong (`FLAT_PITCH`).
@@ -110,8 +113,13 @@ fn js_max(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
 }
 
-/// The size floor at `zoom`, px (`minPxAt`, G:339): 12 at zoom ≤ 3 rising to 24 at zoom ≥ 10.
+/// The size floor at `zoom`, px (`minPxAt`, G:339): 12 at zoom 3 rising to 24 at zoom ≥ 10. Further
+/// out it halves with the globe each zoom, so aircraft never bury it (Flightradar24 shows 1500 at
+/// most there; here they are all drawn).
 pub fn min_px_at(zoom: f64) -> f64 {
+    if zoom < 3.0 {
+        return (MIN_PX_GLOBE * 2f64.powf(zoom - 3.0)).max(MIN_PX_FAR);
+    }
     MIN_PX_GLOBE + (MIN_PX_CITY - MIN_PX_GLOBE) * clamp01((zoom - 3.0) / 7.0)
 }
 
@@ -324,7 +332,7 @@ impl Frame {
     /// itself says big from small (an A380 about 1.8× an A320 at the floor, a Cessna 0.6×).
     pub fn screen_px(&self, metres: f64) -> f64 {
         let ratio = (metres / model_size(ModelKind::Narrow)).powf(0.8);
-        let floor = self.min_px * js_min(2.0, js_max(0.6, ratio));
+        let floor = js_max(MIN_PX_FAR, self.min_px * js_min(2.0, js_max(0.6, ratio)));
         js_max(floor, metres / self.mpp)
     }
 
@@ -937,7 +945,9 @@ mod tests {
 
     #[test]
     fn the_size_floor_at_zoom_3_6_9_10_11() {
-        assert_eq!(min_px_at(1.9), 12.0);
+        // as large a share of the globe further out, down to a dot
+        assert_eq!(min_px_at(0.5), 5.0);
+        assert_eq!(min_px_at(2.0), 6.0);
         assert_eq!(min_px_at(3.0), 12.0);
         assert_close!(min_px_at(6.0), 12.0 + 12.0 * 3.0 / 7.0, 12);
         assert_close!(min_px_at(9.0), 12.0 + 12.0 * 6.0 / 7.0, 12);
@@ -1027,6 +1037,9 @@ mod tests {
         assert_close!(far.screen_px(79.8) / far.screen_px(38.0), 1.81, 3);
         assert_close!(far.screen_px(10.55), 12.0 * 0.6, 12);
         assert_close!(far.screen_px(200.0), 24.0, 12);
+        // the whole globe: the smallest no smaller than can be seen
+        let globe = Frame::new(&view(0.0, 0.0, 1.9, 0.0), [1100.0, 720.0], 1.0, true);
+        assert_eq!(globe.screen_px(10.55), MIN_PX_FAR);
         // close in: true size, no ceiling
         let close = Frame::new(&view(59.33, 18.07, 16.0, 0.0), [1100.0, 720.0], 1.0, true);
         assert_eq!(close.min_px, 24.0);

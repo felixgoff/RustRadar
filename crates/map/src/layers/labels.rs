@@ -13,11 +13,9 @@
 //!   (`maxRequests` 6, a cache of five times the selection). It draws nothing itself: each tile is
 //!   decoded on the worker pool into its labels (`labels_map::decode`: the `place` and
 //!   `aerodrome_label` layers, `isLabel`). One tile set serves both projections.
-//! - **Which labels** (`onViewportLoad`, `labelsInView`, `withoutMarked`). Whenever every tile
-//!   selected for the view has settled (loaded, empty or failed) and the selection or the loading
-//!   state changed since the last frame, the labels become the selected tiles' labels in selection
-//!   order (deck's `tileset.selectedTiles`), and until then the previous ones stay: there is no
-//!   refinement, so labels never come from a parent or a child tile. Nothing is de-duplicated,
+//! - **Which labels** (`onViewportLoad`, `labelsInView`, `withoutMarked`). The selected tiles'
+//!   labels in selection order (deck's `tileset.selectedTiles`), each as it comes in; where one is
+//!   still to come, those of the tiles shown there before stay. Nothing is de-duplicated,
 //!   although OpenMapTiles' `place` layer carries a buffer of about a tile round each tile, so a
 //!   place sits in the labels of up to nine neighbouring tiles (doc 01 §5.9 says one): the copies
 //!   share position and priority, so in the collision map the last drawn takes every texel and the
@@ -40,7 +38,9 @@
 //!   anchor and the rectangle round its glyph quads as drawn; [`Drawn::picks`] makes the pick list
 //!   (rectangles, depth `always`, keyed by the airport's code or `None` for a place).
 //!
-//! Deviations from today's app, all invisible or nearly so:
+//! Deviations from today's app, all but the first invisible or nearly so:
+//! - deck changes the labels only once every selected tile is in, so a moving map had none on its
+//!   new ground, then all of them at once;
 //! - deck picks a label where its glyph quads are (each glyph's whole atlas frame); here the
 //!   rectangle round them, which differs only at the ends of a row of letters of unequal height;
 //! - the collision fade is applied to the colour's 8-bit alpha (deck multiplies the float);
@@ -61,7 +61,8 @@ use rustradar_scene::pick::{DepthTest, PickList};
 use rustradar_scene::text::{Face, FontSettings, GlyphAtlas, LaidText, TextLayout};
 use rustradar_scene::tiles::VECTOR_TILES;
 
-use super::{DeckSelect, DrawCx, Drape, Init, Layer, Pass, PrepareCx, Source, TileSet, TileSetOptions};
+use super::{DeckSelect, DrawCx, Drape, Init, Layer, Pass, PrepareCx, Source, TileIndex, TileSet, TileSetOptions};
+use crate::tiles::TileState;
 use crate::frame::ViewFrame;
 use crate::io;
 use crate::pipelines::text::{AtlasTexture, BackgroundStyle, Glyph, Label, TextBatch, TextPipeline, TextStyle};
@@ -175,10 +176,11 @@ struct Placed {
 /// Row 18: `label-tiles`, `labels`.
 pub struct Labels {
     tiles: TileSet<Vec<MapLabel>>,
-    /// The tile set's loading state and frame number at the last frame (`onViewportLoad`).
+    /// The tile set's loading state at the last frame.
     was_loaded: bool,
-    frame_number: Option<u64>,
-    /// `labelFeatures`: the selected tiles' labels as of the last viewport load.
+    /// The tiles [`Self::features`] are from.
+    from: Vec<TileIndex>,
+    /// `labelFeatures`: the labels of the tiles shown.
     features: Vec<MapLabel>,
     /// Moves on with each new `features`.
     version: u64,
@@ -212,7 +214,7 @@ impl Labels {
         Labels {
             tiles,
             was_loaded: false,
-            frame_number: None,
+            from: Vec::new(),
             features: Vec::new(),
             version: 0,
             in_view: InView::default(),
@@ -238,9 +240,21 @@ impl Labels {
         &self.features
     }
 
-    /// `onLabelTiles`: the selected tiles' labels, in selection order.
-    fn viewport_loaded(&mut self) {
-        self.features = self.tiles.selected().iter().filter_map(|&t| self.tiles.get(t)).flatten().cloned().collect();
+    /// The tiles whose labels show: the selected ones that are in, in selection order, then those
+    /// shown before where a selected one is still to come.
+    fn sources(&self) -> Vec<TileIndex> {
+        let (mut sources, waiting): (Vec<_>, Vec<_>) = self.tiles.selected().iter().partition(|&&t| self.tiles.get(t).is_some());
+        let waiting: Vec<_> = waiting.into_iter().filter(|&t| !matches!(self.tiles.state(t), Some(TileState::Empty | TileState::Failed))).collect();
+        let held = |t: &TileIndex| !sources.contains(t) && self.tiles.get(*t).is_some() && waiting.iter().any(|w| w.contains(*t) || t.contains(*w));
+        let held: Vec<_> = self.from.iter().copied().filter(held).collect();
+        sources.extend(held);
+        sources
+    }
+
+    /// `onLabelTiles`: the labels of the tiles `from`.
+    fn show(&mut self, from: Vec<TileIndex>) {
+        self.features = from.iter().filter_map(|&t| self.tiles.get(t)).flatten().cloned().collect();
+        self.from = from;
         self.version += 1;
         self.in_view.reset();
         self.laid = vec![None; self.features.len()];
@@ -307,21 +321,18 @@ impl Layer for Labels {
                 self.tiles.clear();
             }
             self.was_loaded = false;
-            self.frame_number = None;
+            self.from.clear();
             self.placed = None;
             input.drawn.set(Vec::new());
             return;
         }
         cx.update_tiles(&mut self.tiles, |_, _, labels| labels);
-        // `_updateTileset`: a viewport load when all selected tiles have settled and the loading
-        // state or the selection changed
         let loaded = self.tiles.is_loaded();
-        let frame_number = self.tiles.frame_number();
-        if loaded && (loaded != self.was_loaded || Some(frame_number) != self.frame_number) {
-            self.viewport_loaded();
+        let from = self.sources();
+        if from != self.from || (loaded && !self.was_loaded) {
+            self.show(from);
         }
         self.was_loaded = loaded;
-        self.frame_number = Some(frame_number);
 
         // `textLayer(withoutMarked(labelsInView(cLon, cLat, zoom), marked), labelScale)`
         let scene_view = cx.scene.view;
@@ -424,7 +435,6 @@ mod tests {
 
     use super::*;
     use crate::gpu::testing::gpu;
-    use crate::layers::TileIndex;
     use crate::headless::{FORMAT, Image, Offscreen, render_with};
     use crate::io::{DirTiles, FetchRequest, FetchResult, FnFetcher, TileFetcher};
     use crate::layers::{earth, vector_map};
@@ -674,14 +684,13 @@ mod tests {
         TileIndex::new(((lon + 180.0) / 360.0 * n).floor() as u32, y.floor() as u32, 9)
     }
 
-    /// `onViewportLoad`: the labels change only once every tile selected for the view has come in.
-    /// While one is held back nothing is drawn at first; after a pan the old labels stay drawn
-    /// (moved with the camera) until the new tile is in. Every label tile also carries its
+    /// Each tile's labels show as it comes in. While one is held back the others' are drawn; after a
+    /// pan the labels already there stay (moved with the camera). Every label tile also carries its
     /// neighbours' places (OpenMapTiles' place buffer), so the tile held back after the pan is
     /// answered with the bytes of 279/150 to tell its labels apart: Eskilstuna's lands 4 columns
     /// east, in the sea off the archipelago, where no other tile has a label.
     #[test]
-    fn labels_change_only_once_every_selected_tile_is_in() {
+    fn labels_show_as_their_tiles_come_in() {
         let Some(gpu) = gpu() else { return };
         // 1000 × 400 px at V3 spans about 17.38° to 18.76° east (z9 columns 280 to 282, row 150);
         // 0.6° further east it reaches into column 283
@@ -706,12 +715,12 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        // every tile but the centre's: still nothing
+        // every tile but the centre's: theirs already
         frames(&mut renderer, start, &|_| gate.waiting() > 0);
         let asked = Instant::now();
         frames(&mut renderer, start, &|_| asked.elapsed() > Duration::from_secs(2));
         assert!(renderer.pending(), "the held tile keeps the layer loading");
-        assert!(drawn.labels().is_empty(), "drawn before the view loaded: {:?}", drawn.labels());
+        assert!(!drawn.labels().is_empty(), "nothing drawn before the last tile is in");
         // the centre's tile comes in: the labels of every selected tile
         gate.open(None);
         frames(&mut renderer, start, &|r| !r.pending());

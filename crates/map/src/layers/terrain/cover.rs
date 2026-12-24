@@ -26,9 +26,11 @@
 //!   layers pushed for the map's camera are measured from the view centre, which these globals keep,
 //!   so the same frames land in the tile's square. In a cover pass `globals.mode` is the flat map's,
 //!   `globals.mercator.y` is 1 (`rl_clear` then gives 1: the draped ground takes no air, as
-//!   `rlight.cover` does in deck's pass), and `globals.camera_render` is the map's own camera
-//!   (`aimMapEye`, `rlight.eye`), so what the realistic ground lights by the view (water's sheen) is
-//!   lit from where the map is seen. Pixels are the cover's texels (deck draws the pass at
+//!   in deck's pass), and `globals.camera_render` is the map's own camera
+//!   (`aimMapEye`, `rlight.eye`), for what fades with its distance (the far roads' glow). What the
+//!   realistic ground lights by the view (its water's mirror, the towns' wash) stays out of the
+//!   covers, which outlast the view: the surface adds it each frame (`lib/seen_ground.wgsl`), from
+//!   the water the cover's alpha marks. Pixels are the cover's texels (deck draws the pass at
 //!   `devicePixelRatio` 1), so lines given in pixels are that many texels wide: at a tile's zoom
 //!   plus one, thinner on the screen close in, as today.
 //! - **The covers** ([`Covers`], `scene::terrain::cover`): one `Rgba8Unorm` texture a terrain tile
@@ -88,6 +90,7 @@ use glam::{DMat4, DVec3};
 use rustradar_core::geo::Basemap;
 use rustradar_scene::camera::{WORLD_SIZE, lng_lat_to_world, mercator_units_per_meter, world_to_lng_lat};
 use rustradar_scene::hillshade::HillshadeLayer;
+use rustradar_scene::look::display_rgb;
 pub use rustradar_scene::terrain::cover::{
     BUDGET, COVERS_PER_FRAME, Cover, CoverCache, CoverState, MAX_COVER_SIZE, Want, cover_bytes, cover_size, cover_zoom,
 };
@@ -104,6 +107,7 @@ use crate::renderer::SceneInput;
 use crate::shaders;
 use crate::state::DrawState;
 use crate::target::MAP_FORMAT;
+use crate::textures::Sampling;
 
 /// `shaders/terrain.wgsl`.
 pub const SHADER: &str = include_str!("../../shaders/terrain.wgsl");
@@ -139,6 +143,10 @@ pub struct CoverLook {
     /// On the realistic map its light's night, in [`NIGHT_STEPS`]ths: the ground's covers darken
     /// with the evening (the port's own; the light is the local clock's).
     realistic_night: Option<i64>,
+    /// The realistic light on white ground as the screen shows it, how wet it is and its snow, in
+    /// [`NIGHT_STEPS`]ths: it changes as the camera climbs out of the weather and across the
+    /// globe's day, and squares drawn under different light would not match.
+    realistic_light: Option<[i64; 5]>,
     /// The realistic textures are still loading (the ground draws with stand-ins until then).
     textures_pending: bool,
 }
@@ -162,6 +170,11 @@ pub fn cover_look(scene: &SceneInput, view: &ViewFrame, look: &crate::look::Look
         vector_map: (dark && scene.vector_map.shown).then(|| true_aeroways(view.view.zoom, view.view.latitude)),
         night: night::drawn(scene).then(|| (scene.feed_now_ms / 60_000.0).floor() as i64),
         realistic_night: (scene.basemap == Basemap::Realistic).then(|| (look.night * NIGHT_STEPS).round() as i64),
+        realistic_light: (scene.basemap == Basemap::Realistic).then(|| {
+            let white = look.sun_color.map(|c| look.ambient + c * look.sun_up.max(0.0));
+            let [r, g, b] = display_rgb(white, look.exposure).map(|c| f64::from(c) / 255.0);
+            [r, g, b, look.wet, look.snow].map(|v| (v * NIGHT_STEPS).round() as i64)
+        }),
         textures_pending,
     }
 }
@@ -756,12 +769,14 @@ impl Covers {
         jobs
     }
 
+    /// Whether `tile` has a cover to show (drawn, if out of date).
+    pub fn shows(&self, tile: TileIndex) -> bool {
+        self.textures.contains_key(&tile) && self.cache.get(tile).is_some_and(|c| c.state != CoverState::Fresh)
+    }
+
     /// The bind group of `tile`'s cover, or of no cover.
     pub fn group(&self, tile: TileIndex) -> &wgpu::BindGroup {
-        match (self.textures.get(&tile), self.cache.get(tile)) {
-            (Some(texture), Some(cover)) if cover.state != CoverState::Fresh => &texture.group,
-            _ => &self.none,
-        }
+        self.textures.get(&tile).filter(|_| self.shows(tile)).map_or(&self.none, |t| &t.group)
     }
 
     /// `tile`'s cover texture, if it has one (tests).
@@ -806,13 +821,20 @@ fn cover_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &wgp
 }
 
 /// `shaders/terrain.wgsl`'s two pipelines (`fs`, and `fs_air` for the realistic map) with the
-/// light, the rig and the style.
+/// light, the rig, the style, how much of its relief it has ([`super::rise`]) and the pictures the
+/// realistic map's water and towns take.
 pub struct TerrainPipeline {
     plain: wgpu::RenderPipeline,
     air: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
     rlight: wgpu::Buffer,
     lights: wgpu::Buffer,
-    group: wgpu::BindGroup,
+    style: wgpu::Buffer,
+    rise: wgpu::Buffer,
+    repeat: wgpu::Sampler,
+    globe: wgpu::Sampler,
+    /// Made from the textures as they were (whether they were in: `RealisticTextures::ready`).
+    group: Option<(bool, wgpu::BindGroup)>,
 }
 
 impl TerrainPipeline {
@@ -828,12 +850,33 @@ impl TerrainPipeline {
             },
             count: None,
         };
+        let picture = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sampler = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("terrain light, rig and style"),
             entries: &[
                 uniform(0, size_of::<RLight>()),
                 uniform(1, size_of::<LightsUniform>()),
                 uniform(2, size_of::<crate::pipelines::mesh::StyleUniform>()),
+                uniform(3, size_of::<[f32; 4]>()),
+                picture(4),
+                picture(5),
+                sampler(6),
+                sampler(7),
             ],
         });
         let covers = cover_layout(device);
@@ -862,22 +905,43 @@ impl TerrainPipeline {
         let rlight = buffer("terrain light", bytemuck::bytes_of(&RLight::zeroed()));
         let lights = buffer("terrain rig", bytemuck::bytes_of(&LightsUniform::zeroed()));
         let style = buffer("terrain style", bytemuck::bytes_of(&style_uniform()));
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("terrain light, rig and style"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: rlight.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: lights.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: style.as_entire_binding() },
-            ],
-        });
-        TerrainPipeline { plain: pipeline("terrain", "fs"), air: pipeline("terrain air", "fs_air"), rlight, lights, group }
+        TerrainPipeline {
+            plain: pipeline("terrain", "fs"),
+            air: pipeline("terrain air", "fs_air"),
+            layout,
+            rlight,
+            lights,
+            style,
+            rise: buffer("terrain rise", bytemuck::bytes_of(&[1f32; 4])),
+            repeat: Sampling::Repeat.sampler(device),
+            globe: Sampling::Globe.sampler(device),
+            group: None,
+        }
     }
 
-    /// This frame's rig (turned for the camera) and light (the realistic map's look for this frame,
-    /// `TerrainAirExtension.draw`'s `rlightProps`).
-    pub fn prepare(&self, cx: &PrepareCx<'_>) {
+    /// This frame's rig (turned for the camera), light (the realistic map's look for this frame,
+    /// `TerrainAirExtension.draw`'s `rlightProps`) and `rise`.
+    pub fn prepare(&mut self, cx: &PrepareCx<'_>, rise: f64) {
+        let ready = cx.textures.ready;
+        if self.group.as_ref().is_none_or(|(bound, _)| *bound != ready) {
+            let group = cx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("terrain light, rig and style"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.rlight.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: self.lights.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: self.style.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.rise.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&cx.textures.water.view) },
+                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&cx.textures.night.view) },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.repeat) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.globe) },
+                ],
+            });
+            self.group = Some((ready, group));
+        }
         let queue = &cx.gpu.queue;
+        queue.write_buffer(&self.rise, 0, bytemuck::bytes_of(&[rise as f32; 4]));
         queue.write_buffer(&self.lights, 0, bytemuck::bytes_of(&LightsUniform::new(cx.lights(), cx.view)));
         let look = cx.look;
         queue.write_buffer(&self.rlight, 0, bytemuck::bytes_of(&RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]))));
@@ -886,7 +950,8 @@ impl TerrainPipeline {
     /// Draws each tile in its frame with its cover; with the air over it on the realistic map.
     pub fn draw<'t>(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, covers: &Covers, tiles: impl IntoIterator<Item = (FrameSlot, TileIndex, &'t SurfaceGpu)>) {
         pass.set_pipeline(if cx.scene.basemap == Basemap::Realistic { &self.air } else { &self.plain });
-        pass.set_bind_group(STYLE_GROUP, &self.group, &[]);
+        let Some((_, group)) = &self.group else { return };
+        pass.set_bind_group(STYLE_GROUP, group, &[]);
         for (slot, tile, gpu) in tiles {
             cx.bind_frame(pass, slot);
             pass.set_bind_group(COVER_GROUP, covers.group(tile), &[]);
@@ -1173,6 +1238,18 @@ mod tests {
         assert!(mean < 5.0, "{mean:.2}");
     }
 
+    /// Where no terrain has come in the map shows the flat ground, not the bare globe or mesh.
+    #[test]
+    fn ground_without_its_terrain_is_the_flat_map() {
+        let Some(gpu) = gpu() else { return };
+        let tiles = DirTiles::fixtures();
+        let none: Arc<dyn TileFetcher> = Arc::new(FnFetcher(move |source: &str, tile| if source == io::MAPTERHORN { Ok(None) } else { tiles.read(source, tile) }));
+        let shoot = |terrain| render_with(&gpu, &mut renderer_on(&gpu, Arc::clone(&none)), &dark(V5, V5_SIZE, terrain), 1.0).expect("rendered");
+        let (flat, bare) = (shoot(false), shoot(true));
+        let off = flat.rgba.iter().zip(&bare.rgba).map(|(a, b)| a.abs_diff(*b)).max();
+        assert_eq!(off, Some(0));
+    }
+
     /// The registration: over a surface at sea level the draped map is the flat map where it is
     /// plain water or plain land (the covers' colours shown as they are under a rig that leaves
     /// them so); then the acceptance: over ridges 150 m high (running north and south, 700 m
@@ -1265,7 +1342,9 @@ mod tests {
         let covers = renderer.terrain_covers().expect("the terrain's covers");
         let (textures, drawn) = (covers.textures(), covers.drawn());
         eprintln!("{textures} covers, {} MB, drawn {drawn} times", covers.texture_bytes() / MIB);
-        assert!(textures >= 8 && covers.waiting() == 0 && drawn >= textures);
+        // (a cover made for a tile that has left the view since may not have been drawn)
+        let visible = covers.cache.iter().filter(|(_, c)| c.visible()).count();
+        assert!(visible >= 8 && covers.waiting() == 0 && drawn >= visible, "{visible} visible");
         let flat = render_with(&gpu, &mut renderer, &off, 1.0).expect("rendered");
         assert!(renderer.terrain_covers().is_none(), "no covers with the terrain off");
         let never = render_with(&gpu, &mut renderer_on(&gpu, Arc::clone(&fixtures)), &off, 1.0).expect("rendered");

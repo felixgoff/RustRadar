@@ -30,7 +30,8 @@
 //!   sun in common space, as deck's (unused there).
 //! - `time` is the renderer's clock (seconds since its first frame), modulo 100 000 s as today's
 //!   `performance.now()` is.
-//! - `eye` and `cover` are for the terrain's cover passes (stage 9): 0 here.
+//! - `eye` is unused (deck's terrain cover passes): 0. `cover` says the 3D terrain is on, for the flat
+//!   ground's air ([`LightUniform::prepare`]).
 
 use std::f64::consts::PI;
 
@@ -253,7 +254,8 @@ impl LightUniform {
     /// look is returned for what the layer works out on the CPU.
     pub fn prepare(&self, cx: &PrepareCx<'_>) -> Look {
         let look = cx.look;
-        let light = RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]));
+        let mut light = RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]));
+        light.cover = f32::from(u8::from(cx.scene.hillshade.terrain));
         cx.gpu.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&light));
         look
     }

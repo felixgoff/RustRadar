@@ -26,6 +26,10 @@ pub const PROJECT: &str = include_str!("shaders/lib/project.wgsl");
 /// `lib/project.wgsl`.
 pub const RLIGHT: &str = include_str!("shaders/lib/rlight.wgsl");
 
+/// `lib/seen_ground.wgsl`: what of the realistic ground changes with the view (its water's mirror,
+/// the towns' glow); includes `lib/rlight.wgsl`.
+pub const SEEN_GROUND: &str = include_str!("shaders/lib/seen_ground.wgsl");
+
 /// `lib/deck.wgsl`: deck.gl's helpers its point, path and text layers share (units, edges);
 /// includes `lib/project.wgsl`.
 pub const DECK: &str = include_str!("shaders/lib/deck.wgsl");
@@ -43,7 +47,14 @@ pub const COMPOSITE: &str = include_str!("shaders/composite.wgsl");
 
 /// Every library a shader may include, by its path under `shaders/`.
 pub const LIBRARIES: &[(&str, &str)] =
-    &[("lib/project.wgsl", PROJECT), ("lib/rlight.wgsl", RLIGHT), ("lib/deck.wgsl", DECK), ("lib/mesh_light.wgsl", MESH_LIGHT), ("lib/traffic.wgsl", TRAFFIC)];
+    &[
+        ("lib/project.wgsl", PROJECT),
+        ("lib/rlight.wgsl", RLIGHT),
+        ("lib/seen_ground.wgsl", SEEN_GROUND),
+        ("lib/deck.wgsl", DECK),
+        ("lib/mesh_light.wgsl", MESH_LIGHT),
+        ("lib/traffic.wgsl", TRAFFIC),
+    ];
 
 /// A shader that names a library nobody has.
 #[derive(Debug, Clone, PartialEq, Eq)]

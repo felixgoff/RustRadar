@@ -82,6 +82,8 @@ struct RLight {
     night: f32,
     time: f32,
     globe: f32,
+    // 1 while the 3D terrain is on: the flat ground, which fills in for it far out and under squares
+    // still to come, takes its air as the terrain does (`lib/seen_ground.wgsl`)
     cover: f32,
     // aerial perspective: the air's depth `x = metres · haze_aerial` takes `x · (0.4 + x)` of the light
     haze_aerial: f32,
@@ -152,12 +154,7 @@ fn rl_line_side(d: vec2<f32>, side: vec2<f32>) -> vec2<f32> {
 // centre) whose place for what is fixed to the world is `m` (`rl_mercator`).
 fn rl_vertex(rel: vec3<f32>, m: vec2<f32>) -> RlVary {
     var out: RlVary;
-    // (draped on the 3D terrain, stage 9: seen from the map's own camera, `rlight.eye`)
-    var camera = globals.camera_render;
-    if (rlight.cover > 0.5) {
-        camera = rlight.eye;
-    }
-    let to_camera = (camera - rel) / globals.centre.z;
+    let to_camera = (globals.camera_render - rel) / globals.centre.z;
     if (globals.mode == MODE_FLAT) {
         // the flat map's common space is east, north and up already
         out.eye = to_camera;
@@ -335,7 +332,7 @@ fn rl_shade(
 // air, as it is drawn
 fn rl_clear(rl: RlVary) -> f32 {
     // (a terrain cover pass, stage 9, says so in `globals.mercator.y`: `layers::terrain::cover`)
-    if (rlight.cover > 0.5 || globals.mercator.y > 0.5) {
+    if (globals.mercator.y > 0.5) {
         return 1.0;
     }
     let d = length(rl.eye);

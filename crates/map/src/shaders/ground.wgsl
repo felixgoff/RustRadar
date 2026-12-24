@@ -1,4 +1,4 @@
-//!include lib/rlight.wgsl
+//!include lib/seen_ground.wgsl
 //!include lib/deck.wgsl
 // ground.wgsl: the realistic map's ground (doc 04 §6.8; `realistic-ground.ts`'s `GroundExtension`,
 // `RG:463-624`): areas and lines in Streets GL's ground textures, procedural water and fields,
@@ -37,31 +37,15 @@ const ICE: u32 = 14u;
 const UP: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
 const LUM: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 // At night (the port's own): what is paved takes a little of the towns' light besides the sky's,
-// so roads and aprons read a few levels over the grass (`layers::ground::twin::PAVED_NIGHT_LIGHT`);
-// water mirrors the night's hazy horizon, more at a glancing angle, so it stays apart from the land
+// so roads and aprons read a few levels over the grass (`layers::ground::twin::PAVED_NIGHT_LIGHT`)
 const PAVED_NIGHT_LIGHT: vec3<f32> = vec3<f32>(0.026, 0.026, 0.029);
 // (as if it were at least this pale: dark asphalt too catches the towns' light)
 const PAVED_NIGHT_FLOOR: f32 = 0.14;
-const WATER_NIGHT_MIRROR: f32 = 4.0;
-// By day water is a deep teal, not the whitish sky it mirrors (its bright glints stay white).
-const WATER_DAY_TINT: vec3<f32> = vec3<f32>(0.38, 0.74, 0.82);
 // The towns from up high at night, on the zoomed-out ground (no street lamps there): its roads and
 // built land glow, more where NASA's Black Marble has a town (`layers::ground::twin::town_glow`).
 const TOWN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.6, 0.25);
 const ROAD_GLOW: f32 = 0.3;
 const BUILT_GLOW: f32 = 0.022;
-// The towns' lights as the Black Marble has them, on all the far ground however far the camera is,
-// less the dim grey it has its land in (linear: the picture is sRGB, so sampling decodes it), dim
-// towns lifted by CITY_LIGHTS_LIFT so they outlast the picture's smaller mips far out. Lamps shine
-// through haze: the air takes at most the rest of CITY_LIGHTS_THROUGH. The picture's texels are
-// some 10 km, so closer than CITY_LIGHTS_FULL_M its wash fades (to CITY_LIGHTS_NEAR at the least),
-// leaving the towns to their roads' glow and lamps.
-const CITY_LIGHTS: vec3<f32> = vec3<f32>(0.65, 0.5, 0.32);
-const CITY_LIGHTS_LIFT: f32 = 0.7;
-const CITY_LIGHTS_FULL_M: f32 = 1.2e6;
-const CITY_LIGHTS_NEAR: f32 = 0.1;
-const NIGHT_PICTURE_LAND: f32 = 0.015;
-const CITY_LIGHTS_THROUGH: f32 = 0.6;
 
 // `layers::ground::GroundUniform`.
 struct Ground {
@@ -105,19 +89,6 @@ struct GroundOut {
     // the 3D track's (`vs_track`, `vs_sleeper`): how much of it is drawn here, 1 near the camera
     // to 0 far from it; 0 elsewhere (unread)
     @location(10) fade: f32,
-}
-
-// `rg_e` for a point `d` (world Mercator offset from the view centre): its longitude and latitude
-// on the globe (`geometry.worldPosition`), the view's centre on the flat map (`rlight.anchor`), as
-// equirectangular coordinates into the whole-Earth pictures.
-fn earth_place(d: vec2<f32>) -> vec2<f32> {
-    var ll = rlight.anchor;
-    if (globals.mode != MODE_FLAT) {
-        let dx = d.x - 512.0 * round(d.x / 512.0);
-        let centre_lat = atan2(globals.centre.y, globals.centre.x);
-        ll = vec2<f32>(rlight.anchor.x + degrees(dx * RADIANS_PER_UNIT), degrees(centre_lat + delta_latitude(d.y * RADIANS_PER_UNIT)));
-    }
-    return vec2<f32>((ll.x + 180.0) / 360.0, (90.0 - ll.y) / 180.0);
 }
 
 // ------------------------------------------------------------------ areas
@@ -407,6 +378,8 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     let duvdx = dpdx(g.uv);
     let duvdy = dpdy(g.uv);
     let earth = textureSample(earth_color, globe_sampler, g.e);
+    let dedx = dpdx(g.e);
+    let dedy = dpdy(g.e);
     let night = textureSampleBias(earth_night, globe_sampler, g.e, -1.0);
 
     let id = g.paint.w;
@@ -419,11 +392,13 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     let paint = vec3<f32>(g.paint.xyz) / 255.0;
     var tint = rl_linear(paint);
     var layer = row.x;
-    let v = normalize(rl.eye);
+    // (a terrain cover outlasts the view it was drawn in: it is lit as seen from straight above)
+    let draped = globals.mercator.y > 0.5;
+    let v = select(normalize(rl.eye), UP, draped);
     var n = UP;
     var albedo: vec3<f32>;
+    var lit: vec3<f32>;
     var rough = row.z;
-    var glint = 1.0;
     // texture coordinates: fixed to the world, whole repeats to the period; or along a line, across
     // its width (and their derivatives)
     var uv: vec2<f32>;
@@ -440,19 +415,16 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         gy = duvdy * 0.5;
     }
     if (layer < 0.0) {
-        // water: Streets GL's ripples, two of them drifting across each other, under a mirror of
-        // the sky
-        let k = max(1.0, floor(rlight.period_metres / 18.0 + 0.5));
-        let w = g.t * k;
-        let n1 = textureSampleGrad(water_normal, repeat_sampler, w + vec2<f32>(rlight.time * 0.011, rlight.time * 0.007), dtdx * k, dtdy * k).xyz * 2.0 - 1.0;
-        let n2 = textureSampleGrad(water_normal, repeat_sampler, w * 1.7 - vec2<f32>(rlight.time * 0.008, -rlight.time * 0.012), dtdx * (k * 1.7), dtdy * (k * 1.7)).xyz * 2.0 - 1.0;
-        n = normalize(vec3<f32>(n1.xy + n2.xy, n1.z * n2.z) * vec3<f32>(0.6, 0.6, 1.0));
-        albedo = vec3<f32>(0.014, 0.026, 0.03) * tint * 2.0;
-        // ripples too small to see from up here still break up the sun's reflection: a soft
-        // sheen, not a mirror's spot
-        let unseen = smoothstep(0.04, 0.5, k * cells_t);
-        rough = mix(rough, 0.25, unseen);
-        glint = 1.0 - 0.8 * unseen;
+        // water: Streets GL's ripples under a mirror of the sky
+        let water = vec3<f32>(0.014, 0.026, 0.03) * tint * 2.0;
+        if (draped) {
+            // its own colour alone, marked as water: the surface adds what it mirrors
+            let still = Waves(UP, 1.0);
+            let own = water_light(rl, water, still, v, rough) - water_light(rl, vec3<f32>(0.0), still, v, rough);
+            return vec4<f32>(rl_display(max(own, vec3<f32>(0.0))), WATER_COVER);
+        }
+        let waves = water_waves(water_normal, repeat_sampler, g.t, dtdx, dtdy);
+        lit = water_light(rl, water, waves, v, rough) + water_night(rl, waves.normal, v);
     } else {
         // Fields: the land round points scattered over it (40 to the clouds' period), so each
         // field has straight edges and its own shape, size and lie; to each its crop (one of
@@ -548,22 +520,9 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         albedo *= 1.0 - 0.45 * wet;
         rough = mix(rough, 0.12, wet * more.x * (1.0 - rlight.snow));
         n = normalize(mix(n, UP, wet * 0.6));
-    }
-    var lit = rl_shade(rl, albedo, n, v, rough, 0.0, 1.0, rl_sun_visible(rl), glint);
-    if (layer < 0.0) {
-        let by_day = (1.0 - max(rlight.night, rlight.twilight)) * (1.0 - smoothstep(0.4, 1.0, dot(lit, LUM)));
-        lit *= mix(vec3<f32>(1.0), WATER_DAY_TINT, by_day);
-        let glance = 0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
-        // (less in the blue hour, whose haze is bright: the water a deep blue, not a pale sheet)
-        // (the hazy horizon it mirrors warmer towards where the sun has set, in the blue hour)
-        let mirrored = rl_haze_toward(rl, reflect(-v, n));
-        lit += mirrored * glance * WATER_NIGHT_MIRROR * rlight.night * (1.0 - 0.75 * rlight.twilight);
-    } else {
+        lit = rl_shade(rl, albedo, n, v, rough, 0.0, 1.0, rl_sun_visible(rl), 1.0);
         lit += max(albedo, vec3<f32>(PAVED_NIGHT_FLOOR)) * PAVED_NIGHT_LIGHT * (more.x * rlight.night);
     }
-    let dark = 1.0 - smoothstep(-0.12, 0.03, rl.sun.z);
-    // (a close view's near ground has its own street lamps)
-    let far = max(rlight.globe, smoothstep(15000.0, 30000.0, length(rl.eye)));
     var lamps = vec3<f32>(0.0);
     // (only the zoomed-out ground draws its lines no thinner than a hairline)
     if (ground.line.x > 0.0) {
@@ -576,20 +535,21 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         }
         lamps = TOWN_GLOW * glow * (1.0 - rlight.globe);
     }
-    // not on lines
-    if (!line) {
-        let wash = clamp(pow(length(rl.eye) / CITY_LIGHTS_FULL_M, 0.6), CITY_LIGHTS_NEAR, 1.0);
-        lamps += pow(max(night.rgb - NIGHT_PICTURE_LAND, vec3<f32>(0.0)), vec3<f32>(CITY_LIGHTS_LIFT)) * CITY_LIGHTS * wash;
+    // on lines only from far out, where they have no glow of their own (and not in a cover: the
+    // surface adds it)
+    if (!draped) {
+        lamps += city_glow(rl, night_picture(earth_night, globe_sampler, g.e, dedx, dedy), select(0.0, 1.0, layer < 0.0)) * select(1.0, rlight.globe, line);
     }
-    lamps *= far * dark;
-    // (down to the haze's own share at the horizon, so the land still meets the sky without a seam)
-    let through = max(rl_clear(rl), CITY_LIGHTS_THROUGH * smoothstep(0.02, 0.15, v.z));
-    return vec4<f32>(rl_display(rl_aerial(rl, lit) + lamps * through), 1.0);
+    return vec4<f32>(seen_ground(rl, lit, lamps * far_lamps(rl) * lamps_through(rl, v), rlight.cover > 0.5), 1.0);
 }
 
 @fragment
 fn fs_area(g: GroundOut) -> @location(0) vec4<f32> {
-    return ground_colour(g, false);
+    let colour = ground_colour(g, false);
+    if (colour.a == 0.0) {
+        discard;
+    }
+    return colour;
 }
 
 // path-layer-fragment.glsl (no antialiasing): round joints and caps cut to their circles, then the

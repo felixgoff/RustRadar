@@ -117,8 +117,9 @@ impl SceneBuilder {
         // *terrain* setting; the layer works out the basemap's rule
         scene.hillshade = rustradar_map::layers::hillshade::Input { shown: true, terrain: settings.terrain };
         // the 3D terrain (Z1, Z2; G:2639-2645, `relief = terrain`): on every basemap and both
-        // projections, the flat layers draped over it
-        scene.terrain = rustradar_map::layers::terrain::Input { shown: settings.terrain };
+        // projections, the flat layers draped over it; from far out the flat map alone
+        let relief = rustradar_map::layers::terrain::rise(&scene.view, scene.size[1]) > 0.0;
+        scene.terrain = rustradar_map::layers::terrain::Input { shown: settings.terrain && relief };
         self.radar.build(state, &mut scene);
         // the ship hovered in the ships list while ships are the focus (U15), handed over when it
         // changes

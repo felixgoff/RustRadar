@@ -271,7 +271,8 @@ struct DetailView: View {
                 ForEach(detail.sections, id: \.title) { section in
                     if !section.rows.isEmpty {
                         Section(section.title) {
-                            ForEach(Array(section.rows.enumerated()), id: \.offset) { FactRow(row: $0.element) }
+                            // ids no other section has: the list is one, and would show a row twice
+                            ForEach(section.rows.enumerated().map { Line(id: "\(section.title) \($0.offset)", row: $0.element) }) { FactRow(row: $0.row) }
                         }
                     }
                 }
@@ -358,6 +359,11 @@ struct DetailView: View {
             if let credit = detail.photoCredit { Text(credit).font(.caption).foregroundStyle(.secondary) }
         }
     }
+}
+
+private struct Line: Identifiable {
+    let id: String
+    let row: DetailRow
 }
 
 @available(iOS 16.0, macOS 13.0, *)

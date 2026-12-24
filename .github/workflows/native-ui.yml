@@ -90,11 +90,10 @@ jobs:
           mkdir -p shots
           for show in aircraft aircraft-detail aircraft-settings ships-detail; do
             RUSTRADAR_SHOW=$show target/debug/rustradar 2> "shots/mac-$show.log" &
-            pid=$!
             sleep 30
             screencapture -x "shots/mac-$show.png" || true
-            kill $pid || true
-            wait $pid || true
+            # the app and its crash watcher together, or the watcher reports it
+            killall -9 rustradar || true
           done
           otool -L target/debug/rustradar > shots/mac-libraries.txt
       - uses: actions/upload-artifact@v4
@@ -134,7 +133,7 @@ jobs:
             [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $image.Save("$PWD/shots/windows-$show.png")
             "exited: $($app.HasExited) $($app.ExitCode)"
-            if (-not $app.HasExited) { $app.Kill() }
+            taskkill /F /IM rustradar.exe
           }
           Get-Content shots/*.log | Select-Object -First 60
       - uses: actions/upload-artifact@v4

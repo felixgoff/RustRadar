@@ -54,10 +54,11 @@ crates/core/     pure logic: geometry, settings, filters, formats, trains, label
 crates/backend/  network and disk: feeds, tiles, radar, weather, images, keys, caches
 crates/scene/    what to draw: per-frame lists for every layer, tessellation, picking
 crates/map/      wgpu renderer: pipelines, shaders, tile runtime, textures, headless render
-crates/app/      the app (package rustradar): window, input, state, egui UI, updater, platforms
+crates/app/      the app (package rustradar): window, input, state, egui UI, native UI bridge, updater, platforms
 crates/xtask/    developer and release tooling (`cargo xtask`)
 assets/          fonts, icons, textures, aircraft/train meshes, rail and tree data
-platform/        Android (Gradle), iOS (xcodegen), Linux/macOS/Windows packaging, app icons
+platform/        SwiftUI (apple, ios, macos) and WinUI (windows/native) interfaces, Android (Gradle),
+                 iOS (xcodegen), Linux/macOS/Windows packaging, app icons
 scripts/         asset pipelines, release version, CI helpers
 docs/port/       architecture and port notes
 ```
@@ -77,9 +78,10 @@ Install Rust with [rustup](https://rustup.rs) (CI uses 1.97.0). The build compil
 - **Linux** (Ubuntu/Debian):
   `sudo apt install build-essential clang libclang-dev cmake pkg-config libxkbcommon-x11-0 libvulkan1 mesa-vulkan-drivers`
   (the last three are needed at run time: winit loads xkbcommon-x11, wgpu needs a Vulkan driver).
-- **macOS**: the Xcode command line tools and `brew install cmake`.
+- **macOS**: the Xcode command line tools (their Swift builds the interface) and `brew install cmake`.
 - **Windows**: Visual Studio Build Tools (C++), CMake and LLVM (for libclang). Without NASM, set
-  `AWS_LC_SYS_PREBUILT_NASM=1`.
+  `AWS_LC_SYS_PREBUILT_NASM=1`. For the WinUI interface run
+  `pwsh platform/windows/native/build.ps1 -Out target/debug/winui`; without it the app draws its own.
 
 ```sh
 cargo run -p rustradar                      # debug build, opens the window

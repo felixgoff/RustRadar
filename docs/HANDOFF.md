@@ -14,7 +14,7 @@
 
 ## Never verified
 
-- **The crash dialog on Windows and macOS**, and on Linux with a real `zenity` (a stand-in was used).
+- **The crash dialog on Windows**, and on Linux with a real `zenity` (a stand-in was used).
 - **What the scanned materials cost on a phone** (up to three more texture reads on airport models).
 - **What the corner shading costs on a phone**: it keeps the multisampled depth buffer after the map
   pass, which phone GPUs would rather throw away.
@@ -26,6 +26,26 @@
 - **Real GPUs and phones.** All pictures and timings come from a software renderer. Frame rate,
   battery use and the OpenGL ES backend (some Android devices) are untested.
 - **FAA runway lights end to end.** No app test fetches NASR; the parts are tested separately.
+
+## The native interfaces: how they work
+
+iPhone and Mac use SwiftUI, Windows uses WinUI 3. Linux, Android, iOS 15, macOS 11 and 12, and any
+system where the native one cannot start use the interface egui draws (`crates/app/src/ui`), which
+`RUSTRADAR_UI=egui` also forces on the desktop.
+
+- `crates/app/src/native.rs` is the bridge. `Model::document` describes everything on screen as
+  JSON; `Model::action` turns a command (`{"do": "pick", "id": "…"}`) into one of the app's actions.
+  A platform's side only lays the document out, so a new row or setting usually needs Rust alone.
+- `platform/apple/{Model,Views}.swift` is shared by iPhone and Mac. `platform/ios/Sources/Host.swift`
+  puts it in a bottom sheet (a card at the side on iPad and in landscape); `platform/macos/Host.swift`
+  in a card in the window. Xcode builds the first, `crates/app/build.rs` the second.
+- `platform/windows/native/Host.cpp` is WinUI in two XAML islands. `build.ps1` builds it into a
+  `winui` folder with the Windows App SDK parts it needs; `cargo xtask package nsis msi` runs it.
+- egui still draws the keys dialog, the shortcuts' help, the hover card, the error card and the update
+  toast. Not in the native interfaces yet: the filter panels, the altitude chart and its export, and
+  the lists' placeholders.
+- None of it can be built on Linux. `.github/workflows/native-ui.yml` builds all three on each push to
+  `dev` that touches them and uploads pictures. `RUSTRADAR_SHOW` (debug builds) picks what they show.
 
 ## The realistic map at night: where it lives
 

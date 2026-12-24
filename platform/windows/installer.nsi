@@ -737,6 +737,8 @@ Section Uninstall
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
 
+  ; (the native interface's folder with the folders in it: the loop below would meet it first, not yet empty)
+  RMDir /r "$INSTDIR\winui"
   {{#each resources_dirs}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}

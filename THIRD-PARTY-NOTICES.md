@@ -3,6 +3,12 @@
 RustRadar ships, or draws from, the following third-party work. Licence texts that live in this
 repository are named beside each entry.
 
+## Windows App SDK (WinUI 3)
+
+The Windows packages carry parts of Microsoft's Windows App SDK 2.7.2 (WinUI, Foundation and
+InteractiveExperiences) in their `winui` folder, under the Microsoft software licence terms whose text
+is beside them (`*.license.txt`). <https://github.com/microsoft/WindowsAppSDK>
+
 ## Bundled with the app
 
 | What | Where | Licence |

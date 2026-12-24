@@ -129,6 +129,8 @@ pub const RPM_TOML: &str = "platform/linux/rpm.toml";
 pub const NSIS_TEMPLATE: &str = "platform/windows/installer.nsi";
 pub const NSIS_UTILS: &str = "platform/windows/utils.nsh";
 pub const WIX_TEMPLATE: &str = "platform/windows/main.wxs";
+/// Builds the Windows interface with what it runs on.
+pub const WINUI_BUILD: &str = "platform/windows/native/build.ps1";
 pub const INFO_PLIST: &str = "platform/macos/Info.plist";
 pub const DMG_SCRIPT: &str = "platform/macos/bundle_dmg.sh";
 pub const DMG_APPLESCRIPT: &str = "platform/macos/template.applescript";
@@ -425,12 +427,12 @@ fn template_path(path: &Path) -> Result<String, String> {
 
 /// Fills in what cargo-packager's data lacks or derives otherwise in `platform/windows/installer.nsi`
 /// (its text): tauri-bundler's `utils.nsh` (`utils`), the folder holding nsis_tauri_utils 0.5.3
-/// (`plugins`), and the estimated size as tauri-bundler computes it (the main binary's bytes / 1024).
-pub fn nsis_template(text: &str, utils: &Path, plugins: &Path, binary_len: u64) -> Result<String, String> {
+/// (`plugins`), and the estimated size as tauri-bundler computes it (the installed bytes / 1024).
+pub fn nsis_template(text: &str, utils: &Path, plugins: &Path, installed: u64) -> Result<String, String> {
     let filled = text
         .replace("@@UTILS_NSH@@", &template_path(utils)?)
         .replace("@@PLUGINS_DIR@@", &template_path(plugins)?)
-        .replace("@@ESTIMATED_SIZE@@", &(binary_len / 1024).to_string());
+        .replace("@@ESTIMATED_SIZE@@", &(installed / 1024).to_string());
     if filled.contains("@@") {
         return Err(format!("{NSIS_TEMPLATE} names a value `cargo xtask package` does not fill in"));
     }
@@ -937,6 +939,21 @@ fn move_file(from: &Path, to: &Path) -> Result<(), String> {
     fs::remove_file(from).map_err(|e| format!("{}: {e}", from.display()))
 }
 
+/// The target folder a format's `work` folder is in (`<target>/package-work/<format>`).
+fn target_folder(work: &Path) -> &Path {
+    work.ancestors().nth(2).unwrap_or(work)
+}
+
+/// The bytes of the files in `dir` and its folders.
+fn folder_size(dir: &Path) -> Result<u64, String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    fs::read_dir(dir).map_err(failed)?.try_fold(0, |sum, entry| {
+        let entry = entry.map_err(failed)?;
+        let meta = entry.metadata().map_err(failed)?;
+        Ok(sum + if meta.is_dir() { folder_size(&entry.path())? } else { meta.len() })
+    })
+}
+
 /// Packs `format` from the release binary `binary` into `out`, under today's name.
 fn pack(root: &Path, work: &Path, format: Format, binary: &[u8], version: &str, args: &Args, out: &Path) -> Result<PathBuf, String> {
     let arch = arch(args.target.as_deref());
@@ -969,6 +986,13 @@ fn pack(root: &Path, work: &Path, format: Format, binary: &[u8], version: &str, 
                 _ => Vec::new(),
             };
             let mut config = packager_config(&text, format, version, &bin_dir, &out_dir, &depends)?;
+            // the native interface beside rustradar.exe (crates/app/src/native.rs loads it from there)
+            let winui = target_folder(work).join("winui");
+            let mut installed = binary.len() as u64;
+            if format.windows() && cfg!(windows) {
+                config["resources"] = json!([{ "src": winui, "target": "winui" }]);
+                installed += folder_size(&winui)?;
+            }
             // the Windows templates, filled in with what cargo-packager does not derive as
             // tauri-bundler did, then handed to cargo-packager as the template
             let read = |file: &str| fs::read_to_string(root.join(file)).map_err(|e| format!("{file}: {e}"));
@@ -976,9 +1000,9 @@ fn pack(root: &Path, work: &Path, format: Format, binary: &[u8], version: &str, 
                 Format::Nsis => {
                     let plugins = work.join("nsis-plugins");
                     // kept beside the target folder's packages: <target>/package-tools
-                    let tools = work.ancestors().nth(2).unwrap_or(work).join("package-tools");
+                    let tools = target_folder(work).join("package-tools");
                     nsis_plugin(&tools, &plugins)?;
-                    Some(("nsis", nsis_template(&read(NSIS_TEMPLATE)?, &root.join(NSIS_UTILS), &plugins, binary.len() as u64)?))
+                    Some(("nsis", nsis_template(&read(NSIS_TEMPLATE)?, &root.join(NSIS_UTILS), &plugins, installed)?))
                 }
                 Format::Msi => {
                     let product = config["product-name"].as_str().ok_or_else(|| format!("{PACKAGER_TOML} names no product-name"))?.to_owned();
@@ -1099,6 +1123,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let out = args.out.clone().unwrap_or_else(|| target_dir.join("package"));
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
 
+    if args.formats.iter().any(|f| f.windows()) {
+        if cfg!(windows) {
+            let mut command = Command::new("pwsh");
+            command.args(["-NoProfile", "-File"]).arg(root.join(WINUI_BUILD)).arg("-Out").arg(target_dir.join("winui"));
+            run_command(command, WINUI_BUILD)?;
+        } else {
+            eprintln!("warning: the installer has no WinUI interface: it is built on Windows only (the app draws its own without it)");
+        }
+    }
     for format in &args.formats {
         let work = target_dir.join("package-work").join(format.name());
         let package = pack(&root, &work, *format, &bytes, &version, &args, &out)?;

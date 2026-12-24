@@ -331,7 +331,7 @@ impl GroundCity {
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader) {
         let clip = &self.clip;
         pass.set_stencil_reference(REFERENCE);
-        for &(slot, tile) in self.drawn.iter().rev() {
+        for &(slot, tile) in self.drawn.iter().rev().filter(|(_, t)| cx.meets(*t)) {
             let Some(m) = self.tiles.get(tile) else { continue };
             let width = line_width(tile);
             clip.mark.draw(pass, cx, slot, &clip.mark_style, &clip.square);
@@ -357,7 +357,7 @@ impl GroundCity {
             clip.seal.draw(pass, cx, slot, &clip.seal_style, &clip.square);
         }
         // (the low bits back to 0 for what is drawn after, and the reference with them)
-        for &(slot, _) in &self.drawn {
+        for &(slot, _) in self.drawn.iter().filter(|(_, t)| cx.meets(*t)) {
             clip.reset.draw(pass, cx, slot, &clip.reset_style, &clip.square);
         }
         pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);

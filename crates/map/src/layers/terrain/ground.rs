@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rustradar_scene::terrain::heights::{HeightGrid, Heights};
 
 use crate::frame::tile_extent;
+use crate::jobs::{Job, JobPoll, Pool};
 use crate::layers::TileIndex;
 use crate::renderer::SceneInput;
 
@@ -190,13 +191,26 @@ pub const STAND_BUDGET_MS: f64 = 4.0;
 /// above the building's foot (a wall's foot shading) stays as decoded.
 pub struct Standing {
     /// Each vertex's place in its tile's frame, `(u, v)` (tile units, `v` south).
-    places: Vec<[f32; 2]>,
+    places: Arc<Vec<[f32; 2]>>,
     /// The ground under each vertex, metres: 0 until raised.
     buffer: wgpu::Buffer,
     /// What the buffer was raised from (empty: at sea level).
     footing: Footing,
     /// What each vertex stands on without the terrain (metres: a bridge's deck); empty: 0.
-    base: Vec<f32>,
+    base: Arc<Vec<f32>>,
+    /// The heights a worker works out, and what from ([`Self::stand_on`]).
+    rising: Option<(Footing, Job<Vec<f32>>)>,
+}
+
+/// The ground under each of `places` in `tile` on `footing`; on none, its `base` (none: 0).
+fn heights_under(tile: TileIndex, footing: &Footing, places: &[[f32; 2]], base: &[f32]) -> Vec<f32> {
+    if !footing.is_empty() {
+        places.iter().map(|&[u, v]| footing.at(tile, f64::from(u), f64::from(v)) as f32).collect()
+    } else if base.len() == places.len() {
+        base.to_vec()
+    } else {
+        vec![0.0; places.len()]
+    }
 }
 
 impl Standing {
@@ -213,7 +227,7 @@ impl Standing {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Standing { places, buffer, footing: Footing::default(), base: Vec::new() }
+        Standing { places: Arc::new(places), buffer, footing: Footing::default(), base: Arc::default(), rising: None }
     }
 
     /// Vertices at `(u, v)` each standing on its `base` (metres up: a bridge's deck) without the
@@ -229,7 +243,7 @@ impl Standing {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             },
         );
-        Standing { places, buffer, footing: Footing::default(), base }
+        Standing { places: Arc::new(places), buffer, footing: Footing::default(), base: Arc::new(base), rising: None }
     }
 
     /// A mesh of `vertices` vertices that stays at sea level (a far tile drawn flat, which is
@@ -241,7 +255,7 @@ impl Standing {
             usage: wgpu::BufferUsages::VERTEX,
             mapped_at_creation: false,
         });
-        Standing { places: Vec::new(), buffer, footing: Footing::default(), base: Vec::new() }
+        Standing { places: Arc::default(), buffer, footing: Footing::default(), base: Arc::default(), rising: None }
     }
 
     /// Whether the mesh of `tile` needs raising again for `ground`.
@@ -257,14 +271,34 @@ impl Standing {
             return false;
         }
         if !self.places.is_empty() {
-            let heights: Vec<f32> = if footing.is_empty() {
-                if self.base.len() == self.places.len() { self.base.clone() } else { vec![0.0; self.places.len()] }
-            } else {
-                self.places.iter().map(|&[u, v]| footing.at(tile, f64::from(u), f64::from(v)) as f32).collect()
-            };
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&heights));
+            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&heights_under(tile, &footing, &self.places, &self.base)));
         }
         self.footing = footing;
+        true
+    }
+
+    /// [`Self::stand`] with the heights worked out on `pool`, for a mesh too large for a frame (New
+    /// York's tracks took 130 ms): it stands as it stood until they are in. Whether some are to come.
+    pub fn stand_on(&mut self, queue: &wgpu::Queue, pool: &Pool, tile: TileIndex, ground: &Ground) -> bool {
+        if let Some((footing, mut job)) = self.rising.take() {
+            match job.poll() {
+                JobPoll::Pending => {
+                    self.rising = Some((footing, job));
+                    return true;
+                }
+                JobPoll::Done(heights) => {
+                    queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&heights));
+                    self.footing = footing;
+                }
+                JobPoll::Cancelled | JobPoll::Lost => {}
+            }
+        }
+        let footing = ground.footing(tile);
+        if self.places.is_empty() || footing == self.footing {
+            return false;
+        }
+        let (under, places, base) = (footing.clone(), Arc::clone(&self.places), Arc::clone(&self.base));
+        self.rising = Some((footing, pool.spawn(0.0, move |_| heights_under(tile, &under, &places, &base))));
         true
     }
 
@@ -348,6 +382,21 @@ mod tests {
         assert!((lifted[2] - 1585.0).abs() < 1e-3 && lifted[0] == lon_lat[0] && lifted[1] == lon_lat[1]);
         assert_eq!(ground.at([0.0, 0.0]), 0.0);
         assert_eq!(Ground::default().lift([7.0, 46.0, 12.0]), [7.0, 46.0, 12.0]);
+    }
+
+    /// A mesh raised by a worker says so while its heights are to come, then stands on the ground
+    /// asked for, on the terrain and back on its bases.
+    #[test]
+    fn a_mesh_raised_by_a_worker_stands_once_its_heights_are_in() {
+        let Some(gpu) = gpu() else { return };
+        let (tile, pool) = (TileIndex::new(4265, 2894, 13), Pool::new(1));
+        let mut mesh = Standing::on_bases(&gpu.device, vec![[0.25, 0.5], [0.75, 0.5]], vec![6.0, 7.0]);
+        for (ground, heights) in [(Ground::new(Heights::new([(tile, sloped(1500.0))])), [1530.0, 1580.0]), (Ground::default(), [6.0, 7.0])] {
+            assert!(mesh.stand_on(&gpu.queue, &pool, tile, &ground) && mesh.stale(tile, &ground));
+            pool.wait_idle();
+            assert!(!mesh.stand_on(&gpu.queue, &pool, tile, &ground) && !mesh.stale(tile, &ground));
+            assert_eq!(heights_under(tile, &mesh.footing, &mesh.places, &mesh.base), heights);
+        }
     }
 
     /// A tile's footing is the ground's tiles its square meets, deepest first; a place in the tile

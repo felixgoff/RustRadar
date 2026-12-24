@@ -109,6 +109,7 @@ pub mod vector_map;
 use std::cell::RefCell;
 
 use rustradar_core::geo::Basemap;
+use rustradar_scene::terrain::cover::tiles_meet;
 
 use crate::frame::{Bindings, FrameArena, FrameSlot, GLOBALS_GROUP, ViewFrame};
 use crate::gpu::Gpu;
@@ -342,6 +343,8 @@ pub struct DrawCx<'a> {
     /// [`crate::pipelines::build`].
     pub globals: &'a wgpu::BindGroup,
     pub pass: Pass,
+    /// The terrain tile whose cover is drawn (`None`: the map pass, the flat parts under it too).
+    pub cover: Option<TileIndex>,
     /// Whether any water is marked for the lights' reflections this frame ([`PrepareCx::water`]):
     /// none drawn when not.
     pub water: bool,
@@ -358,11 +361,31 @@ impl DrawCx<'_> {
         self.frames.bind(pass, slot);
     }
 
+    /// Whether what is drawn within `tile`'s square shows in this pass: all of it but in a cover, where
+    /// the tiles that do not meet it would cost the GPU their vertices for nothing.
+    pub fn meets(&self, tile: TileIndex) -> bool {
+        self.cover.is_none_or(|cover| tiles_meet(cover, tile))
+    }
+
+    /// [`Self::meets`] for what reaches out of `tile`: `[west, north, east, south]` in its units.
+    pub fn meets_area(&self, tile: TileIndex, area: [f32; 4]) -> bool {
+        self.cover.is_none_or(|cover| area_meets(cover, tile, area))
+    }
+
     /// Whether a [`Drape::Part`] layer draws its flat parts in this pass: into the covers, or in
     /// the map pass while the 3D terrain is not drawn.
     pub fn draws_draped(&self) -> bool {
         self.pass == Pass::Cover || !self.scene.terrain.shown
     }
+}
+
+/// Whether `area` (`[west, north, east, south]` in `tile`'s units) meets `cover`'s square, on either
+/// side of the antimeridian.
+fn area_meets(cover: TileIndex, tile: TileIndex, area: [f32; 4]) -> bool {
+    let [west, north, east, south] = area.map(f64::from);
+    let (side, world) = (2f64.powi(tile.z as i32 - cover.z as i32), 2f64.powi(tile.z as i32));
+    let (x, y) = (f64::from(cover.x) * side - f64::from(tile.x), f64::from(cover.y) * side - f64::from(tile.y));
+    north < y + side && south > y && [x - world, x, x + world].iter().any(|x| west < x + side && east > *x)
 }
 
 /// One row group of doc 03 §3.
@@ -458,4 +481,20 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(aircraft::Aircraft::with_glow(init, glow).floodlit_by(floodlit)),
         Box::new(markers::SelectionRing::new(init)),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An area meets the cover it reaches into, whatever their zooms and over the antimeridian too.
+    #[test]
+    fn an_area_meets_the_covers_it_reaches_into() {
+        let (tile, inside) = (TileIndex::new(4, 4, 4), [0.1, 0.1, 0.9, 0.9]);
+        assert!(area_meets(tile, tile, inside) && area_meets(TileIndex::new(1, 1, 2), tile, inside) && area_meets(TileIndex::new(17, 17, 6), tile, inside));
+        let east = TileIndex::new(5, 4, 4);
+        assert!(!area_meets(east, tile, inside) && area_meets(east, tile, [0.1, 0.1, 1.2, 0.9]));
+        assert!(!area_meets(TileIndex::new(4, 3, 4), tile, inside) && area_meets(TileIndex::new(4, 3, 4), tile, [0.1, -0.1, 0.9, 0.9]));
+        assert!(area_meets(TileIndex::new(0, 4, 4), TileIndex::new(15, 4, 4), [0.1, 0.1, 1.2, 0.9]));
+    }
 }

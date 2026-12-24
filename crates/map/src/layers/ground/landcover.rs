@@ -312,7 +312,7 @@ impl Layer for GroundLandCover {
             return;
         }
         self.shader.begin(pass, &self.pipeline, LineWidth::Hairline);
-        for &(slot, tile) in &self.slots {
+        for &(slot, tile) in self.slots.iter().filter(|(_, t)| cx.meets(*t)) {
             if let Some(mesh) = self.tiles.get(tile) {
                 self.shader.draw_areas(pass, cx, slot, mesh);
             }

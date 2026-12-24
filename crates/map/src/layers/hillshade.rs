@@ -379,14 +379,14 @@ impl Layer for Hillshade {
         if drawn.haze {
             pass.set_pipeline(&self.haze.pipeline);
             self.haze.light.bind(pass);
-            for &(slot, tile) in &self.slots {
+            for &(slot, tile) in self.slots.iter().filter(|(_, t)| cx.meets(*t)) {
                 let Some(texture) = self.tiles.get(tile) else { continue };
                 cx.bind_frame(pass, slot);
                 pass.set_bind_group(HAZE_IMAGE_GROUP, &texture.haze, &[]);
                 mesh(tile).draw(pass);
             }
         } else {
-            for &(slot, tile) in &self.slots {
+            for &(slot, tile) in self.slots.iter().filter(|(_, t)| cx.meets(*t)) {
                 let Some(texture) = self.tiles.get(tile) else { continue };
                 self.bitmap.draw(pass, cx, slot, &texture.plain, &self.style, mesh(tile));
             }

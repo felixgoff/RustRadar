@@ -76,6 +76,7 @@ use rustradar_scene::tess::buildings::{self as tess, Footprints, RealisticTile, 
 use std::sync::Arc;
 
 use rustradar_scene::airport_models::{ReplaceMask, replaced};
+use rustradar_scene::camera::{WORLD_SIZE, mercator_units_per_meter};
 use rustradar_scene::tiles::osm_tile_to_lng_lat;
 
 use super::airport_models::ModelCasters;
@@ -206,6 +207,8 @@ const CORNER_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayou
 /// A tile's shadows under one sun on the GPU, with their colour.
 struct Shadows {
     mesh: fill::Mesh<[f32; 2]>,
+    /// The area they fall in ([`bounds`]).
+    area: [f32; 4],
     /// `0.35 · sunlight(up)` at the tile's middle.
     alpha: f64,
     /// What the uniform holds.
@@ -233,6 +236,8 @@ struct Shade {
     /// The foot shade's segments (an instance buffer; `None` with none).
     foot: Option<wgpu::Buffer>,
     foot_count: u32,
+    /// The area of the footprints and the shade round them ([`bounds`]).
+    foot_area: [f32; 4],
     cast: Option<Cast>,
 }
 
@@ -241,14 +246,24 @@ impl Shade {
     fn new(device: &wgpu::Device, tile: TileIndex, footprints: &Footprints, masks: u64, dropped: Vec<bool>) -> Shade {
         let kept = dropped.iter().any(|&d| d).then(|| footprints.without(&dropped));
         let segments = foot_shade(tile, kept.as_ref().unwrap_or(footprints));
+        // (a sharp corner's reaches four times its half width at most: deck's miter limit)
+        let latitude = osm_tile_to_lng_lat(f64::from(tile.x), f64::from(tile.y) + 0.5, tile.z)[1];
+        let reach = 2.0 * FOOT_SHADE_M * mercator_units_per_meter(latitude) / WORLD_SIZE * 2f64.powi(tile.z as i32);
         let foot = (!segments.is_empty()).then(|| {
             wgpu::util::DeviceExt::create_buffer_init(
                 device,
                 &wgpu::util::BufferInitDescriptor { label: Some("foot shade"), contents: bytemuck::cast_slice(&segments), usage: wgpu::BufferUsages::VERTEX },
             )
         });
-        Shade { key: key_of(footprints), masks, dropped, kept, foot, foot_count: segments.len() as u32, cast: None }
+        Shade { key: key_of(footprints), masks, dropped, kept, foot, foot_count: segments.len() as u32, foot_area: bounds(&footprints.positions, reach as f32), cast: None }
     }
+}
+
+/// The least `[west, north, east, south]` round the points of `positions` (`u, v` after `u, v`), grown
+/// by `reach`.
+fn bounds(positions: &[f32], reach: f32) -> [f32; 4] {
+    let none = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    positions.as_chunks::<2>().0.iter().fold(none, |[w, n, e, s], &[u, v]| [w.min(u - reach), n.min(v - reach), e.max(u + reach), s.max(v + reach)])
 }
 
 /// Which of a tile's buildings (by their anchors, `tess::Anchors::at`) the airport models'
@@ -350,7 +365,7 @@ impl BuildingShadows {
                 let color = shadow_color(s.alpha, strength);
                 let (buffer, group) = uniform_group(device, "building shadow colour", layout, &ShadowUniform::new(color));
                 let mesh = fill::Mesh::new(device, "building shadows", bytemuck::cast_slice::<f32, [f32; 2]>(&s.positions), &s.indices);
-                Shadows { mesh, alpha: s.alpha, color, buffer, group }
+                Shadows { mesh, area: bounds(&s.positions, 0.0), alpha: s.alpha, color, buffer, group }
             });
             shade.cast = Some(Cast { sun, shadows });
         };
@@ -419,18 +434,20 @@ impl BuildingShadows {
     /// `slot`; nothing for a tile it holds nothing of (a far one).
     pub fn draw_tile(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, slot: FrameSlot, tile: TileIndex) {
         let Some(shade) = self.tiles.get(&tile) else { return };
-        self.draw_shade(pass, cx, slot, shade);
+        self.draw_shade(pass, cx, slot, tile, shade);
     }
 
     /// Draws the airport models' foot shade and shadows in their tile's frame `slot`.
     pub fn draw_models(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, slot: FrameSlot) {
-        if let Some((_, shade)) = &self.models {
-            self.draw_shade(pass, cx, slot, shade);
+        if let Some((casters, shade)) = &self.models {
+            self.draw_shade(pass, cx, slot, casters.tile, shade);
         }
     }
 
-    fn draw_shade(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, slot: FrameSlot, shade: &Shade) {
-        if let Some(foot) = &shade.foot {
+    fn draw_shade(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, slot: FrameSlot, tile: TileIndex, shade: &Shade) {
+        if let Some(foot) = &shade.foot
+            && cx.meets_area(tile, shade.foot_area)
+        {
             pass.set_pipeline(&self.foot);
             self.light.bind(pass);
             cx.bind_frame(pass, slot);
@@ -442,7 +459,9 @@ impl BuildingShadows {
         if self.strength <= 0.0 {
             return;
         }
-        if let Some(Cast { shadows: Some(shadows), .. }) = &shade.cast {
+        if let Some(Cast { shadows: Some(shadows), .. }) = &shade.cast
+            && cx.meets_area(tile, shadows.area)
+        {
             pass.set_pipeline(&self.shadow);
             self.light.bind(pass);
             pass.set_bind_group(SHADOW_GROUP, &shadows.group, &[]);

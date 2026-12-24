@@ -728,7 +728,7 @@ impl MapRenderer {
                 pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);
                 pass.set_bind_group(GLOBALS_GROUP, globals, &[]);
                 frames.bind(pass, FrameArena::DEFAULT);
-                let cx = DrawCx { scene, view, frames, globals, pass: Pass::Cover, water: false };
+                let cx = DrawCx { scene, view, frames, globals, pass: Pass::Cover, cover: Some(job.tile), water: false };
                 for layer in layers.iter().filter(|l| l.drape().into_covers()) {
                     layer.draw(pass, &cx);
                 }
@@ -776,6 +776,7 @@ impl MapRenderer {
                 frames: &self.frames,
                 globals: self.bindings.globals_group(),
                 pass: Pass::Map,
+                cover: None,
                 water: self.water && !self.scene.terrain.shown,
             };
             // while the 3D terrain is drawn the cover layers are drawn into its covers instead, and

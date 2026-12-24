@@ -194,7 +194,10 @@ impl Drop for Pool {
         self.shared.lock().shutdown = true;
         self.shared.work.notify_all();
         for thread in self.threads.drain(..) {
-            let _ = thread.join();
+            // (a job may hold the pool's last handle and drop it on its worker, which can't wait for itself)
+            if thread.thread().id() != std::thread::current().id() {
+                let _ = thread.join();
+            }
         }
         // what never ran goes now, so its handles see the channel closed
         self.shared.lock().queue.clear();
@@ -468,6 +471,21 @@ mod tests {
         let mut good = pool.spawn(1.0, |_| 7u32);
         assert_eq!(bad.wait(), JobPoll::Lost);
         assert_eq!(good.wait(), JobPoll::Done(7));
+    }
+
+    /// A job left with the pool's last handle ends it from its own worker (the roofs' at quitting).
+    #[test]
+    fn a_job_may_drop_the_pool_it_runs_on() {
+        let pool = Arc::new(Pool::new(2));
+        let (held, (go, wait), (done, ended)) = (Arc::clone(&pool), mpsc::channel(), mpsc::channel());
+        let _job = pool.spawn(0.0, move |_| {
+            wait.recv().expect("told to go on");
+            drop(held);
+            done.send(()).expect("the test waits");
+        });
+        drop(pool);
+        go.send(()).expect("the job waits");
+        ended.recv_timeout(Duration::from_secs(10)).expect("the pool ended without a panic");
     }
 
     #[test]

@@ -317,12 +317,10 @@ impl TrackMeshes {
         self.shadow = Some((key, fill::Mesh::new(device, "track shadows", &vertices, &indices)));
     }
 
-    /// The ground under each vertex and sleeper on the 3D terrain (or their bases off it).
-    fn stand(&mut self, queue: &wgpu::Queue, tile: TileIndex, ground: &crate::layers::terrain::ground::Ground) {
-        if self.bases.stale(tile, ground) {
-            self.bases.stand(queue, tile, ground);
-            self.sleeper_bases.stand(queue, tile, ground);
-        }
+    /// The ground under each vertex and sleeper on the 3D terrain (or their bases off it), worked out
+    /// on `pool`. Whether some of it is to come.
+    fn stand(&mut self, queue: &wgpu::Queue, pool: &crate::jobs::Pool, tile: TileIndex, ground: &crate::layers::terrain::ground::Ground) -> bool {
+        self.bases.stand_on(queue, pool, tile, ground) | self.sleeper_bases.stand_on(queue, pool, tile, ground)
     }
 }
 
@@ -621,7 +619,7 @@ impl Layer for GroundRails {
                     continue;
                 }
                 self.track_drawn = true;
-                t.stand(&cx.gpu.queue, tile, &cx.scene.stands_on);
+                self.unstood += usize::from(t.stand(&cx.gpu.queue, &cx.tiles.pool, tile, &cx.scene.stands_on));
                 if !terrain {
                     t.shade(&cx.gpu.device, light);
                 }
@@ -645,7 +643,7 @@ impl Layer for GroundRails {
                     m.standing.stand(&cx.gpu.queue, tile, &cx.scene.stands_on);
                 }
             }
-            self.unstood = budget.left;
+            self.unstood += budget.left;
             for (tile, _) in self.platforms.visible() {
                 self.platforms_drawn.push((cx.tile_frame(tile, 0.0), tile));
             }
@@ -675,7 +673,7 @@ impl Layer for GroundRails {
             }
             Shown::Flat => {
                 let p = LinePipelines { lines: &self.flat_lines, structures: &self.structures, width: RAILS_WIDTH };
-                for &(slot, tile) in &self.rails_drawn {
+                for &(slot, tile) in self.rails_drawn.iter().filter(|(_, t)| cx.meets(*t)) {
                     let Some(m) = self.flat.get(tile).filter(|_| draped) else { continue };
                     self.clip.mark(pass, cx, slot);
                     draw_passes(pass, cx, shader, slot, m, &p);

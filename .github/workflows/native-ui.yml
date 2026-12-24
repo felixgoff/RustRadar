@@ -1,0 +1,103 @@
+# Builds the native interfaces (SwiftUI on iPhone and Mac) when they change on dev, and takes
+# pictures of them, since they can only be built and seen on Apple's systems.
+name: Native UI
+on:
+  push:
+    branches: [dev]
+    paths:
+      - "platform/apple/**"
+      - "platform/ios/**"
+      - "platform/macos/**"
+      - "crates/app/src/native.rs"
+      - "crates/app/build.rs"
+      - ".github/workflows/native-ui.yml"
+concurrency:
+  group: native-ui-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+
+jobs:
+  iphone:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
+        with:
+          toolchain: "1.97.0"
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: native-ui-ios
+      - name: Swift first (quick)
+        run: |
+          xcrun -sdk iphonesimulator swiftc -typecheck -parse-as-library -swift-version 5 -DDEBUG \
+            -target arm64-apple-ios15.0-simulator platform/apple/*.swift platform/ios/Sources/Host.swift
+      - name: Simulator app
+        working-directory: platform/ios
+        run: |
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          xcodegen generate
+          xcodebuild -project RustRadar.xcodeproj -scheme RustRadar -configuration Debug -quiet \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Pictures
+        run: |
+          mkdir -p shots
+          app=platform/ios/build/Build/Products/Debug-iphonesimulator/RustRadar.app
+          for kind in iPhone iPad; do
+            id=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print([x['udid'] for k in sorted(d) if 'iOS' in k for x in d[k] if x['name'].startswith('$kind')][-1])")
+            xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" -b
+            xcrun simctl install "$id" "$app"
+            for show in aircraft aircraft-detail aircraft-settings ships-detail; do
+              SIMCTL_CHILD_RUSTRADAR_SHOW=$show xcrun simctl launch --terminate-running-process \
+                --stderr="$PWD/shots/$kind-$show.log" "$id" com.felix.rustradar
+              sleep 30
+              xcrun simctl io "$id" screenshot "shots/$kind-$show.png"
+            done
+            xcrun simctl shutdown "$id"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-ui-iphone
+          path: shots
+
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
+        with:
+          toolchain: "1.97.0"
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: native-ui-mac
+      - name: Swift first (quick)
+        run: |
+          xcrun -sdk macosx swiftc -typecheck -parse-as-library -swift-version 5 -DDEBUG \
+            -target arm64-apple-macosx11.0 platform/apple/*.swift platform/macos/Host.swift
+      - run: cargo build --locked -p rustradar --bin rustradar
+      - name: Pictures
+        run: |
+          mkdir -p shots
+          for show in aircraft aircraft-detail aircraft-settings ships-detail; do
+            RUSTRADAR_SHOW=$show target/debug/rustradar 2> "shots/mac-$show.log" &
+            pid=$!
+            sleep 30
+            screencapture -x "shots/mac-$show.png" || true
+            kill $pid || true
+            wait $pid || true
+          done
+          otool -L target/debug/rustradar > shots/mac-libraries.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-ui-mac
+          path: shots

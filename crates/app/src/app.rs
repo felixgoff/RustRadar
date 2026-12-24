@@ -32,6 +32,7 @@ use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::input::{self, KeyGate, MapInput};
+use crate::native::Native;
 use crate::requests::{self, Requests, WakeLatch};
 use crate::scene_builder::{Pacer, SceneBuilder};
 use crate::state::{Action, AppState, Clock};
@@ -141,6 +142,8 @@ pub struct Engine {
     /// map alone, as they were written to (the error card and the map's tooltip are drawn either
     /// way).
     pub shell: bool,
+    /// The platform's own interface, drawn over the window in the shell's place (`native`).
+    pub native: Option<Native>,
 }
 
 impl Engine {
@@ -167,6 +170,7 @@ impl Engine {
             rebuilt_for_loss: false,
             draw: true,
             shell: false,
+            native: None,
         }
     }
 
@@ -240,6 +244,10 @@ impl Engine {
         raw_input: egui::RawInput,
         local_ms: f64,
     ) -> (egui::PlatformOutput, Next) {
+        // the native interface's taps since the last frame, drawn by this one
+        if self.native.as_mut().is_some_and(|n| n.take_commands(&mut self.state, local_ms)) {
+            self.pacer.force();
+        }
         // 2 poll
         let mut wants = self.state.poll(local_ms);
         // 3 camera: on a canvas of the surface's size in CSS pixels
@@ -256,7 +264,7 @@ impl Engine {
         wants.merge(camera_wants);
         // hover and clicks against the scene the map draws, before the scene refresh (A9): a new
         // highlight or selection refreshes it now
-        let pointer = self.input.pointer().filter(|_| !self.egui.is_pointer_over_egui());
+        let pointer = self.input.pointer().filter(|_| !self.egui.is_pointer_over_egui() && !self.native.as_ref().is_some_and(|n| n.covered));
         let clicks = self.input.take_clicks();
         let picked = self.state.pick_frame(self.map.scene(), pointer, self.input.dragging(), &clicks, local_ms);
         wants.merge(picked);
@@ -284,11 +292,14 @@ impl Engine {
         let map = &mut self.map;
         let mut retry = None;
         let draw_shell = self.shell;
+        let native = self.native.is_some();
         // the hovered aircraft's card with the shell (U18), read before the pass: reading the
         // hover loader's cache refreshes its recency
         let card = if draw_shell { self.state.hover_card(local_ms) } else { None };
         let output = self.egui.run_ui(raw_input, |ui| {
-            if draw_shell {
+            if draw_shell && native {
+                native_pass(ui, &self.state, local_ms, &mut actions);
+            } else if draw_shell {
                 ui_pass(ui, &self.state, local_ms, &mut actions);
             }
             // deck's tooltip at the pointer, over the map and under the panels (T8)
@@ -311,6 +322,7 @@ impl Engine {
         if retry == Some(Retry::Rebuild) {
             self.rebuild = true;
         }
+        let native_at = self.native.as_mut().map(|n| n.show(&self.state, local_ms));
         // what may take the keys as of this pass (B8; the keys dialog and the help turn the map's
         // shortcuts off: U6), and deck's cursor over the map (a pointing hand over anything
         // pickable: A9)
@@ -331,6 +343,7 @@ impl Engine {
         if let Some(t) = wants.wake_at {
             at_ms = at_ms.min(t);
         }
+        at_ms = at_ms.min(native_at.unwrap_or(f64::INFINITY));
         // a click or double click waiting out its 300 ms (B8)
         at_ms = at_ms.min(self.input.next_due_ms());
         if repaint_delay != Duration::MAX {
@@ -453,6 +466,28 @@ fn ui_pass(ui: &mut egui::Ui, state: &AppState, local_ms: f64, actions: &mut Vec
     dev_panel::ui(ui.ctx(), state, local_ms, actions);
 }
 
+/// The UI pass under a native interface (`native`): the page's keys, and what has no native twin.
+fn native_pass(ui: &mut egui::Ui, state: &AppState, local_ms: f64, actions: &mut Vec<Action>) {
+    shell::keys(ui.ctx(), state, actions);
+    speed_legend::ui(ui.ctx(), state, 0.0);
+    toast::ui(ui.ctx(), state);
+    shortcuts::ui(ui.ctx(), state, actions);
+    keys_dialog::ui(ui.ctx(), state, actions);
+    dev_panel::ui(ui.ctx(), state, local_ms, actions);
+}
+
+/// The window's native view, as a platform's interface draws over it: iOS's `UIView`, macOS's
+/// `NSView`, Windows's `HWND`; null elsewhere.
+fn native_view(window: &Window) -> *mut std::ffi::c_void {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match window.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::UiKit(h)) => h.ui_view.as_ptr(),
+        Ok(RawWindowHandle::AppKit(h)) => h.ns_view.as_ptr(),
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get() as *mut std::ffi::c_void,
+        _ => std::ptr::null_mut(),
+    }
+}
+
 /// Opens the window and runs until it is closed.
 pub fn run(options: Options) -> Result<(), Error> {
     run_with(EventLoop::<UserEvent>::with_user_event(), options)
@@ -558,6 +593,8 @@ impl View {
         let mut engine = Engine::new(&gpu, config.format, state);
         // the window draws the UI over the map (U6)
         engine.shell = true;
+        // or the platform's own interface does, where there is one
+        engine.native = engine.state.requests.as_ref().map(|r| r.wake()).and_then(|wake| Native::attach(native_view(&window), wake));
         // the map's tiles: the --fixture folder's, else the network through the backend's cache (T1)
         tile_fetcher::connect(&mut engine.map, &engine.state);
         // remote pictures (photos, logos) through the backend's picture cache (U18)

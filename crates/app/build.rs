@@ -12,6 +12,9 @@
 //! every part's runtime statically; the hybrid is then left out (`cargo xtask package nsis msi`
 //! refuses an executable that imports the redistributable's DLLs).
 //!
+//! On macOS it compiles the native interface (`platform/apple`, `platform/macos/Host.swift`) with the
+//! system's `swiftc` into a static library linked into the app; `crates/app/src/native.rs` calls it.
+//!
 //! On every other target it does nothing, so Linux, Android and iOS builds compile no resource tool:
 //! `embed-resource` (the crate tauri-winres compiles with) is a build dependency on Windows hosts only.
 //! A Windows target built from another host (a cross check) compiles the script with `llvm-rc` when
@@ -36,6 +39,45 @@ fn main() {
             static_vc_runtime();
         }
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        swift_interface();
+    }
+}
+
+/// The SwiftUI interface as `librustradar_native.a`. The Swift runtime it needs is the system's
+/// (`/usr/lib/swift`, in macOS since 10.14.4).
+fn swift_interface() {
+    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR")).join("../../platform");
+    let sources = ["apple/Model.swift", "apple/Views.swift", "macos/Host.swift"].map(|f| root.join(f));
+    for source in &sources {
+        println!("cargo:rerun-if-changed={}", source.display());
+    }
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    let xcrun = |args: &[&str]| -> String {
+        let out = std::process::Command::new("xcrun").args(args).output().unwrap_or_else(|e| panic!("xcrun (Xcode's command line tools): {e}"));
+        assert!(out.status.success(), "xcrun {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).expect("a path").trim().to_owned()
+    };
+    let (swiftc, sdk) = (xcrun(&["--sdk", "macosx", "--find", "swiftc"]), xcrun(&["--sdk", "macosx", "--show-sdk-path"]));
+    let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("cargo sets the target's architecture").replace("aarch64", "arm64");
+    // Packager.toml's minimum system version, which a release build passes on
+    let system = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".to_owned());
+    let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let mut command = std::process::Command::new(&swiftc);
+    command.args(["-emit-library", "-static", "-parse-as-library", "-swift-version", "5", "-module-name", "RustRadarNative", "-sdk", &sdk]);
+    command.args(["-target", &format!("{arch}-apple-macosx{system}")]);
+    command.args(if env::var("PROFILE").as_deref() == Ok("release") { ["-O", "-wmo"] } else { ["-Onone", "-DDEBUG"] });
+    command.arg("-o").arg(out.join("librustradar_native.a")).args(&sources);
+    let status = command.status().unwrap_or_else(|e| panic!("{swiftc}: {e}"));
+    assert!(status.success(), "the native interface does not compile: {status}");
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-lib=static=rustradar_native");
+    // where the libraries its objects ask for are found, now and when the app runs
+    println!("cargo:rustc-link-search=native={sdk}/usr/lib/swift");
+    if let Some(toolchain) = Path::new(&swiftc).parent().and_then(Path::parent) {
+        println!("cargo:rustc-link-search=native={}", toolchain.join("lib/swift/macosx").display());
+    }
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
 }
 
 /// tauri-build 2.7.1's `static_vcruntime::build` (from ChrisDenton's static_vcruntime): the static

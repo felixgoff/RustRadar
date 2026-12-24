@@ -25,6 +25,7 @@ pub mod dev;
 pub mod headless;
 pub mod images;
 pub mod input;
+pub mod native;
 pub mod persist;
 pub mod platform;
 pub mod requests;

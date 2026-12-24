@@ -1391,8 +1391,8 @@ mod tests {
     }
 
     /// The roof shot: Gamla stan from the fixtures on a summer morning. Each large roof face
-    /// turned to the camera is drawn where it stands, one with a mapped roof colour in it (a warm one
-    /// warm, a grey one grey); the faces turned most to the
+    /// turned to the camera is drawn where it stands, in its mapped
+    /// roof colour, else its roofing's (a warm one warm, a grey one grey); the faces turned most to the
     /// low sun lighter than those turned least.
     #[test]
     fn old_town_roofs_stand_in_their_colours() {
@@ -1438,12 +1438,17 @@ mod tests {
                 // a small patch at its middle)
                 let p = median_pixel(&image, m);
                 seen += 1;
-                // (a face in its own mapped colour: the others are their roofing's)
-                if roofs.info[3 * k][2] != ROOF_OWN_COLOUR {
-                    lit_by.push((n.dot(sun), luma(p)));
-                    continue;
-                }
                 let [r, g, b] = [t[0].tint[0], t[0].tint[1], t[0].tint[2]].map(i32::from);
+                // (a face with no colour of its own mapped: its roofing's, picked as `building.wgsl` does)
+                let which = (f64::from(r) * 71.23 + f64::from(g) * 43.17 + f64::from(b) * 36.19) / 255.0 % 1.0;
+                let [r, g, b] = match t[0].style[1] {
+                    _ if roofs.info[3 * k][2] == ROOF_OWN_COLOUR => [r, g, b],
+                    tess::TILES if which < 0.75 => [149, 115, 101],
+                    tess::METAL if (0.4..0.7).contains(&which) => [127, 82, 69],
+                    // copper is neither
+                    tess::METAL if (0.7..0.82).contains(&which) => [104, 137, 126],
+                    _ => [136, 136, 136],
+                };
                 let [pr, pg, pb] = [p[0], p[1], p[2]].map(i32::from);
                 if r > b + 40 && r >= g {
                     warm += 1;

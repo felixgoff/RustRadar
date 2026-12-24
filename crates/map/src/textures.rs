@@ -1185,7 +1185,7 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(swaps, 1);
-        assert_eq!(set.buildings.color.texture.depth_or_array_layers(), 16);
+        assert_eq!(set.buildings.color.texture.depth_or_array_layers(), 18);
         assert_eq!(set.buildings.glow.size, [64, 64]);
         assert_eq!(set.ground.normal.texture.depth_or_array_layers(), 23);
         assert_eq!(set.trees.mask.texture.depth_or_array_layers(), 5);

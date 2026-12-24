@@ -1049,6 +1049,7 @@ pub fn on_exit(hook: impl Fn() + Send + Sync + 'static) {
 /// Closes the app through [`on_exit`]'s hook.
 pub fn exit() {
     // (the installer may end the app before it has closed)
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     crate::crash::finished();
     match EXIT.get() {
         Some(hook) => hook(),

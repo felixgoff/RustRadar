@@ -59,12 +59,44 @@ constexpr int BUTTONS_H = 268;
 
 std::wstring g_folder;  // this library's, with WinUI's own beside it
 
+void log(const char* what) {
+    OutputDebugStringA(what);
+    fprintf(stderr, "native interface: %s\n", what);
+}
+
+/// WinUI's classes are found through this library's manifest (build.ps1), not a system-wide
+/// installation: XAML's threads and windows inherit the context they are made in.
+struct Context {
+    ULONG_PTR cookie{};
+    bool active = false;
+    Context() {
+        static HANDLE context = [] {
+            auto manifest = g_folder + L"\\winui.manifest";
+            ACTCTXW info{sizeof(info)};
+            info.lpSource = manifest.c_str();
+            info.dwFlags = ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID;
+            info.lpAssemblyDirectory = g_folder.c_str();
+            return CreateActCtxW(&info);
+        }();
+        if (context == INVALID_HANDLE_VALUE) throw_last_error();
+        active = ActivateActCtx(context, &cookie);
+    }
+    ~Context() {
+        if (active) DeactivateActCtx(0, cookie);
+    }
+};
+
 /// The application XAML needs: WinUI's control styles and their types.
 struct App : ApplicationT<App, Markup::IXamlMetadataProvider> {
     App() {
         // WinUI's resources, beside this library rather than beside the .exe
         ResourceManagerRequested([](auto&&, ResourceManagerRequestedEventArgs const& args) {
             args.CustomResourceManager(winrt::Microsoft::Windows::ApplicationModel::Resources::ResourceManager(g_folder + L"\\resources.pri"));
+        });
+        // an error in the interface is no reason to end the app
+        UnhandledException([](auto&&, UnhandledExceptionEventArgs const& args) {
+            log((to_string(args.Message()) + " " + std::to_string(static_cast<int32_t>(args.Exception()))).c_str());
+            args.Handled(true);
         });
     }
     Markup::IXamlType GetXamlType(winrt::Windows::UI::Xaml::Interop::TypeName const& type) { return provider().GetXamlType(type); }
@@ -78,11 +110,6 @@ private:
     }
     XamlTypeInfo::XamlControlsXamlMetaDataProvider m_provider{nullptr};
 };
-
-void log(const char* what) {
-    OutputDebugStringA(what);
-    fprintf(stderr, "native interface: %s\n", what);
-}
 
 // ---- the document -------------------------------------------------------------------------------
 
@@ -228,18 +255,24 @@ void paint(TextBlock const& block, hstring const& tone) {
 /// own request, which does not say who asks (crates/backend/src/images.rs).
 fire_and_forget load(Image image, hstring url) {
     try {
+        Media::Imaging::BitmapImage source;
+        image.Source(source);
         winrt::Windows::Web::Http::HttpClient client;
         client.DefaultRequestHeaders().TryAppendWithoutValidation(L"User-Agent", L"RustRadar (+https://github.com/felixgoff/RustRadar)");
         auto bytes = co_await client.GetBufferAsync(winrt::Windows::Foundation::Uri(url));
         winrt::Windows::Storage::Streams::InMemoryRandomAccessStream stream;
         co_await stream.WriteAsync(bytes);
         stream.Seek(0);
-        Media::Imaging::BitmapImage source;
-        image.Source(source);
-        co_await source.SetSourceAsync(stream);
+        winrt::Windows::Foundation::IAsyncAction shown;
+        {
+            Context context;  // not the caller's any more
+            shown = source.SetSourceAsync(stream);
+        }
+        co_await shown;
     } catch (hresult_error const& e) {
         log(("photo: " + to_string(e.message())).c_str());
-        image.Visibility(Visibility::Collapsed);
+    } catch (...) {
+        log("photo: failed");
     }
 }
 
@@ -787,28 +820,6 @@ bool guarded(F&& run) {
     }
     return false;
 }
-
-/// WinUI's classes are found through this library's manifest (build.ps1), not a system-wide
-/// installation: XAML's threads and windows inherit the context they are made in.
-struct Context {
-    ULONG_PTR cookie{};
-    bool active = false;
-    Context() {
-        static HANDLE context = [] {
-            auto manifest = g_folder + L"\\winui.manifest";
-            ACTCTXW info{sizeof(info)};
-            info.lpSource = manifest.c_str();
-            info.dwFlags = ACTCTX_FLAG_ASSEMBLY_DIRECTORY_VALID;
-            info.lpAssemblyDirectory = g_folder.c_str();
-            return CreateActCtxW(&info);
-        }();
-        if (context == INVALID_HANDLE_VALUE) throw_last_error();
-        active = ActivateActCtx(context, &cookie);
-    }
-    ~Context() {
-        if (active) DeactivateActCtx(0, cookie);
-    }
-};
 
 }  // namespace
 

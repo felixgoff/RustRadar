@@ -133,6 +133,7 @@ jobs:
             [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $image.Save("$PWD/shots/windows-$show.png")
             "exited: $($app.HasExited) $($app.ExitCode)"
+            if ($app.HasExited) { Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2 } -MaxEvents 3 | Format-List TimeCreated, ProviderName, Message }
             taskkill /F /IM rustradar.exe
           }
           Get-Content shots/*.log | Select-Object -First 60

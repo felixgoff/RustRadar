@@ -34,6 +34,8 @@ final class Host {
     private var shownDetail: String?
 
     private static let peek = UISheetPresentationController.Detent.Identifier("peek")
+    /// Lower than the system's medium: what the map follows stands in the middle of the screen.
+    private static let half = UISheetPresentationController.Detent.Identifier("half")
 
     func start(over map: UIView) {
         self.map = map
@@ -66,7 +68,7 @@ final class Host {
         if detail != shownDetail {
             shownDetail = detail
             if detail != nil, let controller = sheet?.sheetPresentationController, controller.selectedDetentIdentifier == Self.peek {
-                controller.animateChanges { controller.selectedDetentIdentifier = .medium }
+                controller.animateChanges { controller.selectedDetentIdentifier = Self.half }
             }
         }
     }
@@ -75,9 +77,9 @@ final class Host {
         let host = UIHostingController(rootView: PanelView(model: Model.shared))
         host.isModalInPresentation = true
         if let controller = host.sheetPresentationController {
-            controller.detents = [.custom(identifier: Self.peek) { _ in 128 }, .medium(), .large()]
-            controller.selectedDetentIdentifier = .medium
-            controller.largestUndimmedDetentIdentifier = .medium
+            controller.detents = [.custom(identifier: Self.peek) { _ in 128 }, .custom(identifier: Self.half) { $0.maximumDetentValue * 0.42 }, .large()]
+            controller.selectedDetentIdentifier = Self.half
+            controller.largestUndimmedDetentIdentifier = Self.half
             controller.prefersGrabberVisible = true
         }
         root.present(host, animated: true)

@@ -41,6 +41,10 @@ use rustradar_scene::radar::{BAND_COUNT, band_color};
 
 const SIZE: [u32; 2] = [1100, 720];
 
+/// The pixels two shots of one scene may differ in: the place names' letters stand in the atlas in
+/// the order their tiles came in, which moves a letter's edge (8 px seen). Radar is thousands.
+const LETTERS: usize = 32;
+
 /// The committed fixtures' folder, as `--fixture` takes it.
 fn fixtures() -> Options {
     Options { fixture: Some(io::fixture_tiles_dir().parent().expect("the data folder").to_owned()), ..Default::default() }
@@ -174,7 +178,8 @@ fn v2_draws_rainviewer_from_the_fixture_with_the_weather_on() {
     assert!(c.bands[..9].iter().all(|&n| n > 0), "cyan to orange: {:?}", c.bands);
     // the weather off again is the map alone: the same as a shot that never had it on
     let again = shot(&gpu, V2.view(), false);
-    assert_eq!(again.rgba, base.rgba, "the weather off draws no radar");
+    let changed = changes(&base, &again, 0.55).changed;
+    assert!(changed <= LETTERS, "the weather off draws no radar: {changed} px");
 }
 
 /// Over the Ohio Valley the recorded MRMS scan: its bands at 70 % over the dark map.
@@ -247,9 +252,9 @@ fn rainviewer_stands_back_where_a_measured_volume_sees() {
     }
     eprintln!("covered: the quarter seen {seen:?}, the three unseen {unseen:?}, far east {far:?} ([radar before, radar now, as before])");
     assert!(seen[0] > 2_000, "the plain shot has RainViewer in the quarter seen: {seen:?}");
-    assert_eq!(seen[1], 0, "no RainViewer where the volume sees");
+    assert!(seen[1] <= LETTERS, "no RainViewer where the volume sees: {seen:?}");
     assert!(unseen[0] > 5_000, "the plain shot has RainViewer in the quarters not seen: {unseen:?}");
     assert!(unseen[2] * 100 >= unseen[0] * 99 && unseen[1] <= unseen[0] + unseen[0] / 100, "RainViewer as before where the volume does not see: {unseen:?}");
     assert!(far[0] > 5_000, "{far:?}");
-    assert_eq!((far[1], far[2]), (far[0], far[0]), "far from the volume nothing changes");
+    assert!(far[1].abs_diff(far[0]) <= LETTERS && far[0] - far[2] <= LETTERS, "far from the volume nothing changes: {far:?}");
 }

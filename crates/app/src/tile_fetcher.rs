@@ -27,7 +27,8 @@ use rustradar_backend::tiles::{self, Tiles};
 use rustradar_map::MapRenderer;
 use rustradar_map::io::{self, DirTiles, FetchError, FetchRequest, FetchResult, TileFetcher};
 use rustradar_map::jobs::Cancel;
-use rustradar_scene::{bridges, sgl_bridges};
+use rustradar_scene::tiles::TileIndex;
+use rustradar_scene::{bridges, crop_fields, sgl_bridges};
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
@@ -206,14 +207,16 @@ impl TileFetcher for BackendTiles {
                     };
                     let sgl = rustradar_backend::streets_gl::tile(&tiles, &source, tile.z, tile.x, tile.y);
                     let (sgl, roads) = tokio::join!(sgl, roads);
-                    return sgl.map(|sgl| sgl.map(|sgl| sgl_bridges::with_bridges(sgl, &roads.ok().flatten().unwrap_or_default())));
+                    let sgl = sgl.map(|sgl| sgl.map(|sgl| sgl_bridges::with_bridges(sgl, &roads.ok().flatten().unwrap_or_default())));
+                    return with_fields(&tiles, tile, sgl).await;
                 }
                 // the 3D surface (Z1): Mapzen's terrarium where Mapterhorn has nothing (`terrainFetch`)
                 if source.name == rustradar_backend::terrain::MAPTERHORN {
                     let mapzen = sources.resolve(&tiles, io::TERRARIUM).await?;
                     return rustradar_backend::terrain::tile(&tiles, &source, &mapzen, tile.z, tile.x, tile.y).await;
                 }
-                tiles.tile(&source, tile.z, tile.x, tile.y).await
+                let answer = tiles.tile(&source, tile.z, tile.x, tile.y).await;
+                if source.name == io::OPENFREEMAP { with_fields(&tiles, tile, answer).await } else { answer }
             };
             let result = tokio::select! {
                 result = get => result,
@@ -225,6 +228,18 @@ impl TileFetcher for BackendTiles {
             }
         });
         rx
+    }
+}
+
+/// A ground tile with Sweden's crop fields in it (as it is where there are none, or none to be had).
+async fn with_fields(tiles: &Tiles, tile: TileIndex, answer: Result<Option<Vec<u8>>, String>) -> Result<Option<Vec<u8>>, String> {
+    let (Ok(Some(bytes)), Some(square)) = (&answer, crop_fields::square(tile)) else { return answer };
+    match rustradar_backend::fields::square(tiles.root(), square.x, square.y).await {
+        Ok(fields) => Ok(Some(crop_fields::with_fields(tile, bytes.clone(), &fields))),
+        Err(e) => {
+            log::debug!("crop fields: {e}");
+            answer
+        }
     }
 }
 

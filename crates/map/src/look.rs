@@ -109,6 +109,7 @@ pub fn frame_look(input: &sky::Input, view: &ViewState, size: [f64; 2], now_ms: 
     let weather = weather_here(input.weather, camera_altitude(view, size[1]));
     let mut look = look_for(&weather, sun, camera_metres(view, size[1]));
     look.rooms_lit = rooms_lit(solar_hour(now_ms, view.longitude));
+    look.season = (now_ms / 86_400_000.0 / 365.2425).rem_euclid(1.0);
     look
 }
 
@@ -163,7 +164,8 @@ pub struct RLight {
     pub haze_aerial: f32,
     /// The blue hour (`Look::twilight`; doc 04's block had a spare slot here).
     pub twilight: f32,
-    /// The day's soft highlights (`Look::shoulder`), and two spare.
+    /// The day's soft highlights (`Look::shoulder`), the time of the year (`Look::season`), the snow that
+    /// falls (`Look::snow`; `snow` counts what lies in the middle of the view too).
     pub tone: [f32; 3],
     /// The blue hour's afterglow, 0 to 1 (`scene::look::afterglow`; the port's own, in the
     /// padding after `eye`).
@@ -208,7 +210,7 @@ impl RLight {
             haze_color: f3(look.haze_color),
             wet: look.wet as f32,
             ground_color: f3(look.ground_color),
-            snow: look.snow as f32,
+            snow: look.snow.max(look.lying) as f32,
             sun_globe: f3(sun_globe.to_array()),
             haze_start: look.haze_start as f32,
             origin: [modulo(at.x, PERIOD) as f32, modulo(at.y, PERIOD) as f32],
@@ -224,7 +226,7 @@ impl RLight {
             cover: 0.0,
             haze_aerial: look.haze_aerial as f32,
             twilight: look.twilight as f32,
-            tone: [look.shoulder as f32, 0.0, 0.0],
+            tone: [look.shoulder as f32, look.season as f32, look.snow as f32],
             afterglow: rustradar_scene::look::afterglow(look) as f32,
             rooms: look.rooms_lit.map(|r| r as f32),
         }
@@ -557,6 +559,9 @@ mod tests {
         let mut expected = look_for(&weather_here(Some(PRESETS.cloudy), camera_altitude(&v, 900.0)), fixed, camera_metres(&v, 900.0));
         // (noon in Stockholm, by its sun: offices full, few homes lit)
         expected.rooms_lit = rustradar_scene::night_windows::rooms_lit(rustradar_scene::night_windows::solar_hour(MIDSUMMER, 18.07));
+        // (a little before the year's middle)
+        assert!((0.46..0.48).contains(&look.season), "{}", look.season);
+        expected.season = look.season;
         assert_eq!(look, expected);
         assert!(look.rooms_lit[1] > 0.7 && look.rooms_lit[0] < 0.2, "{:?}", look.rooms_lit);
         // close in, under the clouds: the chosen weather's own grey sky

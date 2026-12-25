@@ -9,7 +9,7 @@
 //! trains on the map (`trainCredits(trainsOnMap)` while trains are on it), so the ellipsis cannot
 //! hide them, as links (`--text-2`, underlined in white at 25 % 2 px under the baseline, `--text-1`
 //! under the pointer, a click opens the page in the system's browser); then, in the page's order,
-//! each credit whose condition holds ([`credits`], the 19 rows of doc 06 §2.6), all joined by
+//! each credit whose condition holds ([`credits`], the rows of doc 06 §2.6 and the data added since), all joined by
 //! `" · "`. On phones ([`Place`]) it sits on the bottom sheet across the window at 7 px with square
 //! corners, or (landscape) at the bottom right clear of 360 px, measured in the whole window
 //! (`viewport-fit=cover`); item U19 places it there.
@@ -56,7 +56,7 @@ use rustradar_scene::camera::ViewState;
 use rustradar_scene::canopy::CANOPY_ATTRIBUTION;
 use rustradar_scene::clouds::CLOUDS_ATTRIBUTION;
 use rustradar_scene::hillshade::TERRAIN_ATTRIBUTION;
-use rustradar_scene::landcover::LANDCOVER_ATTRIBUTION;
+use rustradar_scene::landcover::{LANDCOVER_ATTRIBUTION, in_sweden_at};
 use rustradar_scene::overture::OVERTURE_ATTRIBUTION;
 use rustradar_scene::rail::rail_attribution;
 use rustradar_scene::street_trees::STREET_TREES_ATTRIBUTION;
@@ -95,13 +95,17 @@ pub const EARTH_DAY: &str = "Earth: NASA Blue Marble";
 pub const WEATHER: &str = "Weather: MET Norway";
 /// Row 18: the realistic map's airports (`backend::xplane`).
 pub const AIRPORT_SIGNS: &str = "Airport signs and lines: X-Plane Scenery Gateway";
-/// Row 19: always.
+/// The realistic map's Swedish crop fields (`backend::fields`).
+pub const FIELDS: &str = "Crop fields: Jordbruksverket";
+/// The last row: always.
 pub const MAP: &str = "Map, names and buildings: OpenFreeMap, © OpenMapTiles, © OpenStreetMap contributors";
 
 /// From this zoom the realistic map's land cover is credited (row 12).
 pub const LANDCOVER_ZOOM: f64 = 12.0;
 /// From this zoom the landmarks and the airports' signs are (rows 11 and 18).
 pub const LANDMARKS_ZOOM: f64 = 11.0;
+/// From this zoom the crop fields are, with Sweden in the middle of the view.
+pub const FIELDS_ZOOM: f64 = 12.0;
 /// From this zoom the trees close in are (row 13: Globe's `TREES_ZOOM`).
 pub const TREES_ZOOM: f64 = 14.5;
 /// From this zoom the road widths are (row 14).
@@ -153,6 +157,8 @@ pub struct Conditions {
     pub terrain: bool,
     /// The view's zoom (`view.zoom`).
     pub zoom: f64,
+    /// The view's middle is in Sweden's box (`scene::landcover::in_sweden`).
+    pub in_sweden: bool,
     /// `settings.daylight`.
     pub daylight: bool,
     /// `settings.sky`.
@@ -175,6 +181,7 @@ impl Default for Conditions {
             rail_map: false,
             terrain: false,
             zoom: 0.0,
+            in_sweden: false,
             daylight: false,
             sky: Sky::Sunny,
             live_weather: false,
@@ -199,6 +206,10 @@ impl Conditions {
             rail_map: settings.rail_map,
             terrain: settings.terrain,
             zoom: state.controller.view().zoom,
+            in_sweden: {
+                let view = state.controller.view();
+                in_sweden_at(view.longitude, view.latitude)
+            },
             daylight: settings.daylight,
             sky: settings.sky,
             // (R11: `liveWeather`, once MET Norway has answered)
@@ -218,7 +229,7 @@ impl Conditions {
 pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
     let realistic = c.basemap == Basemap::Realistic;
     let close_in = realistic && c.zoom >= f64::from(SGL_ZOOM) - 0.5;
-    let rows: [Option<Cow<'static, str>>; 19] = [
+    let rows: [Option<Cow<'static, str>>; 22] = [
         c.aircraft_on.then_some(Cow::Borrowed(if c.authenticated { FLIGHT_DATA_SIGNED_IN } else { FLIGHT_DATA })),
         c.weather.then_some(Cow::Borrowed(RADAR)),
         (c.basemap == Basemap::Satellite).then_some(Cow::Borrowed(IMAGERY)),
@@ -239,6 +250,9 @@ pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
         (realistic && c.zoom < CLOUDS_ZOOM).then_some(Cow::Borrowed(CLOUDS_ATTRIBUTION)),
         (c.weather_live() && c.live_weather).then_some(Cow::Borrowed(WEATHER)),
         (realistic && c.zoom >= LANDMARKS_ZOOM).then_some(Cow::Borrowed(AIRPORT_SIGNS)),
+        (realistic && c.zoom >= FIELDS_ZOOM && c.in_sweden).then_some(Cow::Borrowed(FIELDS)),
+        c.weather_live().then_some(Cow::Borrowed(rustradar_backend::snow::ATTRIBUTION)),
+        c.weather_live().then_some(Cow::Borrowed(rustradar_backend::lightning::ATTRIBUTION)),
         Some(Cow::Borrowed(MAP)),
     ];
     rows.into_iter().flatten().collect()
@@ -506,7 +520,7 @@ mod tests {
     use super::*;
 
     /// Every row of doc 06 §2.6 with its condition, in the documented order.
-    const ROWS: [&str; 19] = [
+    const ROWS: [&str; 22] = [
         FLIGHT_DATA,
         RADAR,
         IMAGERY,
@@ -525,6 +539,9 @@ mod tests {
         CLOUDS_ATTRIBUTION,
         WEATHER,
         AIRPORT_SIGNS,
+        FIELDS,
+        rustradar_backend::snow::ATTRIBUTION,
+        rustradar_backend::lightning::ATTRIBUTION,
         MAP,
     ];
 
@@ -545,6 +562,8 @@ mod tests {
             9..=16 => Conditions { daylight: true, ..realistic([11.0, 15.5, 15.5, 12.0, 14.5, 14.0, 11.0, 10.9][n - 9]) },
             17 => Conditions { sky: Sky::Live, live_weather: true, daylight: true, ..realistic(11.0) },
             18 => Conditions { daylight: true, ..realistic(11.0) },
+            19 => Conditions { daylight: true, in_sweden: true, ..realistic(12.0) },
+            20 | 21 => Conditions { sky: Sky::Live, daylight: true, ..realistic(11.0) },
             _ => c,
         }
     }
@@ -560,7 +579,7 @@ mod tests {
 
     #[test]
     fn each_of_the_19_conditions_brings_its_credit_in_the_documented_order() {
-        for n in 1..=19 {
+        for n in 1..=22 {
             let got = credits(&only(n));
             assert!(got.iter().any(|c| c == ROWS[n - 1]), "row {n}: {got:?}");
             in_order(&got);
@@ -584,6 +603,7 @@ mod tests {
             rail_map: true,
             terrain: true,
             zoom: 16.0,
+            in_sweden: true,
             daylight: true,
             sky: Sky::Live,
             live_weather: true,
@@ -594,11 +614,11 @@ mod tests {
         assert_eq!(got, want);
         // far out: the clouds, none of the close-in rows
         let got = credits(&Conditions { zoom: 5.0, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13, 17].contains(i)).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13, 17, 18].contains(i)).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
         // on satellite: the imagery, none of the realistic rows
         let got = credits(&Conditions { basemap: Basemap::Satellite, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 18).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 21).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
     }
 

@@ -359,11 +359,11 @@ fn fs_paint(g: PaintOut) -> @location(0) vec4<f32> {
     if (alpha <= 0.0) {
         discard;
     }
-    // rain darkens it and makes it shine; snow lies on it a little
+    // rain darkens it and makes it shine; falling snow lies on it a little (what has lain is cleared)
     let v = normalize(rl.eye);
-    albedo = mix(albedo, vec3<f32>(0.75, 0.77, 0.8), 0.3 * rlight.snow);
+    albedo = mix(albedo, vec3<f32>(0.75, 0.77, 0.8), 0.3 * rlight.tone.z);
     albedo *= 1.0 - 0.45 * rlight.wet;
-    let rough = mix(0.85, 0.15, rlight.wet * (1.0 - rlight.snow));
+    let rough = mix(0.85, 0.15, rlight.wet * (1.0 - rlight.tone.z));
     var lit = rl_shade(rl, albedo, PAINT_UP, v, rough, 0.0, 1.0, rl_sun_visible(rl), mix(0.2, 1.0, rlight.wet));
     // at night the paint (its beads: retro-reflective) keeps a faint light of its own, so the
     // field's layout reads before its lights are on; not the bare runway between the markings

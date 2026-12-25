@@ -11,10 +11,13 @@
 //! ask (no answer, a status that is not ok, a body that is no picture) keeps the picture there
 //! was, as today's `.catch(() => {})` does.
 //!
-//! Sources: the network ([`Feed::network`]: [`URL`] through the app's HTTP client on the
-//! runtime, waking the main thread when the answer is in), a `--fixture` folder ([`Feed::fixture`]:
+//! The daily snow map ([`crate::snow`]) and the lightning ([`crate::lightning`]) are had the same way,
+//! each by its [`Spec`].
+//!
+//! Sources: the network ([`Source::Network`]: [`URL`] through the app's HTTP client on the
+//! runtime, waking the main thread when the answer is in), a `--fixture` folder ([`Source::Fixture`]:
 //! [`FIXTURE`] in it, read at the ask itself, so the first frame that asks has it), or none
-//! ([`Feed::none`]: shots without a fixture folder and tests never ask).
+//! ([`Source::None`]: shots without a fixture folder and tests never ask).
 //!
 //! The picture is handed over as the JPEG's bytes ([`Picture::jpeg`]), checked to be a picture
 //! (its header read, as `createImageBitmap` would refuse what is not one); the map decodes it on
@@ -26,6 +29,7 @@
 //! never ends would stop the asking for good); the picture is not cached on disk (today's browser
 //! cache may keep it, for at most what EUMETView's headers allow).
 
+use std::fmt::Debug;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -54,11 +58,26 @@ pub const TIMEOUT: Duration = Duration::from_secs(120);
 /// saying when it was fetched).
 pub const FIXTURE: &str = "clouds/worldcloudmap_ir108.jpg";
 
+/// What a [`Feed`] asks for.
+#[derive(Debug, Clone, Copy)]
+pub struct Spec<T> {
+    /// Where it is at a time (Unix ms): the first of these that answers with one that can be read.
+    pub urls: fn(f64) -> Vec<String>,
+    /// Its file in a `--fixture` folder.
+    pub fixture: &'static str,
+    /// A newer one is asked for this long after the last ask, ms.
+    pub refresh_ms: f64,
+    pub read: fn(Vec<u8>) -> CmdResult<T>,
+}
+
+/// The cloud picture's.
+pub const CLOUDS: Spec<Picture> = Spec { urls: |_| vec![URL.to_owned()], fixture: FIXTURE, refresh_ms: REFRESH_MS, read: Picture::new };
+
 /// Whether to ask for the picture at `now_ms` (`cloudPicture`'s test): not while an ask is out
-/// (`loading`), else [`REFRESH_MS`] after the last ask (`asked_at_ms`, `None` before the first:
+/// (`loading`), else `refresh_ms` after the last ask (`asked_at_ms`, `None` before the first:
 /// the TypeScript's `-Infinity`) once there is a picture, [`RETRY_MS`] while there is none.
-pub fn is_due(now_ms: f64, asked_at_ms: Option<f64>, have_picture: bool, loading: bool) -> bool {
-    let wait = if have_picture { REFRESH_MS } else { RETRY_MS };
+pub fn is_due(now_ms: f64, asked_at_ms: Option<f64>, have_picture: bool, loading: bool, refresh_ms: f64) -> bool {
+    let wait = if have_picture { refresh_ms } else { RETRY_MS };
     !loading && asked_at_ms.is_none_or(|asked| now_ms - asked > wait)
 }
 
@@ -103,118 +122,75 @@ fn client() -> Option<&'static reqwest::Client> {
     .as_ref()
 }
 
-/// The picture at `url`, asked with `http` (`fetch(URL).then(r => r.ok ? r.blob() : reject)`,
-/// then `createImageBitmap`): an error when it cannot be had, its status is not ok, or it is no
-/// picture.
-pub async fn fetch(http: &reqwest::Client, url: &str) -> CmdResult<Picture> {
-    let response = http.get(url).send().await.map_err(|e| format!("can't reach EUMETSAT: {e}"))?;
+/// What is at `url`, asked with `http`: an error when it cannot be had or its status is not ok.
+pub async fn fetch(http: &reqwest::Client, url: &str) -> CmdResult<Vec<u8>> {
+    let response = http.get(url).send().await.map_err(|e| format!("can't reach the server: {e}"))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("EUMETSAT answered {}", status.as_u16()));
+        return Err(format!("the server answered {}", status.as_u16()));
     }
-    let body = response.bytes().await.map_err(|e| e.to_string())?;
-    Picture::new(body.to_vec())
+    Ok(response.bytes().await.map_err(|e| e.to_string())?.to_vec())
 }
 
-/// The picture in the `--fixture` folder `dir` ([`FIXTURE`]).
-pub fn read(dir: &Path) -> CmdResult<Picture> {
-    let path = dir.join(FIXTURE);
-    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Picture::new(bytes)
+/// The wake, which has no `Debug` of its own.
+struct Waker(Wake);
+
+impl Debug for Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wake")
+    }
 }
 
 /// Where a [`Feed`]'s pictures come from.
+#[derive(Debug)]
 enum Source {
     /// Nowhere: never asked.
     None,
     /// A `--fixture` folder, read at the ask.
     Fixture(PathBuf),
-    /// The network: `url` through `http` on `rt`, `wake` once the answer is in.
-    Network { rt: Handle, wake: Wake, http: Option<reqwest::Client>, url: String },
+    /// The network: the spec's (`url` instead in tests) through `http` on `rt`, `wake` once the
+    /// answer is in.
+    Network { rt: Handle, wake: Waker, http: Option<reqwest::Client>, url: Option<String> },
 }
 
 /// `cloudPicture`: the latest cloud picture, and the asks for a newer one (see the module docs).
-pub struct Feed {
+#[derive(Debug)]
+pub struct Feed<T = Picture> {
+    spec: Spec<T>,
     source: Source,
     /// When the last ask started (local Unix ms; `askedAt`).
     asked_at_ms: Option<f64>,
     /// The ask out (`loading`): its answer, once.
-    loading: Option<Receiver<CmdResult<Picture>>>,
+    loading: Option<Receiver<CmdResult<T>>>,
     /// The latest picture (`image`).
-    picture: Option<Picture>,
+    picture: Option<T>,
 }
 
-impl std::fmt::Debug for Feed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let source = match &self.source {
-            Source::None => "none".to_owned(),
-            Source::Fixture(dir) => dir.display().to_string(),
-            Source::Network { url, .. } => url.clone(),
+impl<T: Send + 'static> Feed<T> {
+    /// The feed for the app: the `--fixture` folder's when there is one, else the network's on
+    /// `network`'s runtime when there is one, else one that never asks.
+    pub fn new(spec: Spec<T>, fixture: Option<&Path>, network: Option<(Handle, Wake)>) -> Self {
+        let source = match (fixture, network) {
+            (Some(dir), _) => Source::Fixture(dir.into()),
+            (None, Some((rt, wake))) => Source::Network { rt, wake: Waker(wake), http: None, url: None },
+            (None, None) => Source::None,
         };
-        f.debug_struct("Feed")
-            .field("source", &source)
-            .field("asked_at_ms", &self.asked_at_ms)
-            .field("loading", &self.loading.is_some())
-            .field("picture", &self.picture)
-            .finish()
-    }
-}
-
-impl Default for Feed {
-    fn default() -> Self {
-        Feed::none()
-    }
-}
-
-impl Feed {
-    fn with(source: Source) -> Self {
-        Feed { source, asked_at_ms: None, loading: None, picture: None }
-    }
-
-    /// A feed that never asks.
-    pub fn none() -> Self {
-        Feed::with(Source::None)
-    }
-
-    /// The picture of the `--fixture` folder `dir`.
-    pub fn fixture(dir: impl Into<PathBuf>) -> Self {
-        Feed::with(Source::Fixture(dir.into()))
-    }
-
-    /// EUMETSAT's picture ([`URL`]) through the app's client, asked on `rt`; `wake` brings the
-    /// main thread round once the answer is in.
-    pub fn network(rt: Handle, wake: Wake) -> Self {
-        Feed::with(Source::Network { rt, wake, http: None, url: URL.to_owned() })
-    }
-
-    /// As [`Feed::network`], from `url` with `http` (tests).
-    pub fn network_from(rt: Handle, wake: Wake, http: reqwest::Client, url: impl Into<String>) -> Self {
-        Feed::with(Source::Network { rt, wake, http: Some(http), url: url.into() })
-    }
-
-    /// The feed for the app: the `--fixture` folder's picture when there is one, else the
-    /// network's on `network`'s runtime when there is one, else none.
-    pub fn new(fixture: Option<&Path>, network: Option<(Handle, Wake)>) -> Self {
-        match (fixture, network) {
-            (Some(dir), _) => Feed::fixture(dir),
-            (None, Some((rt, wake))) => Feed::network(rt, wake),
-            (None, None) => Feed::none(),
-        }
+        Feed { spec, source, asked_at_ms: None, loading: None, picture: None }
     }
 
     /// One frame of `cloudPicture`: while the clouds are `wanted` (they show), asks for the
     /// picture when it is due at `now_ms` (local Unix ms); then takes the answer if it is in.
     /// Whether a new picture came (the scene should be built again: today's `onLoad`).
     pub fn poll(&mut self, now_ms: f64, wanted: bool) -> bool {
-        if wanted && !matches!(self.source, Source::None) && is_due(now_ms, self.asked_at_ms, self.picture.is_some(), self.loading.is_some()) {
+        if wanted && !matches!(self.source, Source::None) && is_due(now_ms, self.asked_at_ms, self.picture.is_some(), self.loading.is_some(), self.spec.refresh_ms) {
             self.asked_at_ms = Some(now_ms);
-            self.loading = Some(self.ask());
+            self.loading = Some(self.ask(now_ms));
         }
         let Some(rx) = &self.loading else { return false };
         let answer = match rx.try_recv() {
             Ok(answer) => answer,
             Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => Err("the ask for the cloud picture went away".to_owned()),
+            Err(TryRecvError::Disconnected) => Err("the ask went away".to_owned()),
         };
         self.loading = None;
         match answer {
@@ -223,27 +199,39 @@ impl Feed {
                 true
             }
             Err(e) => {
-                log::warn!("clouds: {e}");
+                log::warn!("{}: {e}", self.spec.fixture);
                 false
             }
         }
     }
 
     /// Starts an ask; its answer comes on the receiver (at once from a fixture folder).
-    fn ask(&self) -> Receiver<CmdResult<Picture>> {
+    fn ask(&self, now_ms: f64) -> Receiver<CmdResult<T>> {
         let (tx, rx) = mpsc::channel();
+        let Spec { urls, fixture, read, .. } = self.spec;
         match &self.source {
             Source::None => {}
             Source::Fixture(dir) => {
-                let _ = tx.send(read(dir));
+                let path = dir.join(fixture);
+                let _ = tx.send(std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display())).and_then(read));
             }
             Source::Network { rt, wake, http, url } => {
-                let (wake, http, url) = (wake.clone(), http.clone(), url.clone());
+                let (wake, http) = (wake.0.clone(), http.clone());
+                let urls = url.clone().map_or_else(|| urls(now_ms), |url| vec![url]);
                 rt.spawn(async move {
-                    let answer = match http.or_else(|| client().cloned()) {
-                        Some(http) => fetch(&http, &url).await,
-                        None => Err("no HTTP client".to_owned()),
-                    };
+                    let mut answer = Err("no HTTP client".to_owned());
+                    if let Some(http) = http.or_else(|| client().cloned()) {
+                        for url in urls {
+                            answer = match fetch(&http, &url).await {
+                                // (the snow map takes most of a second to read)
+                                Ok(bytes) => tokio::task::spawn_blocking(move || read(bytes)).await.unwrap_or_else(|e| Err(e.to_string())),
+                                Err(e) => Err(e),
+                            };
+                            if answer.is_ok() {
+                                break;
+                            }
+                        }
+                    }
                     // (a feed that is gone wants nothing)
                     let _ = tx.send(answer);
                     wake();
@@ -254,7 +242,7 @@ impl Feed {
     }
 
     /// The latest picture (`image`; `None` until one has come).
-    pub fn picture(&self) -> Option<&Picture> {
+    pub fn picture(&self) -> Option<&T> {
         self.picture.as_ref()
     }
 
@@ -303,24 +291,23 @@ mod tests {
     /// `clouds.ts`'s rule, as `scene::clouds::picture_due` has it.
     #[test]
     fn asked_for_hourly_and_again_soon_after_a_failure() {
-        assert!(is_due(0.0, None, false, false));
-        assert!(!is_due(0.0, None, false, true));
-        assert!(!is_due(1000.0 + RETRY_MS, Some(1000.0), false, false));
-        assert!(is_due(1001.0 + RETRY_MS, Some(1000.0), false, false));
-        assert!(!is_due(1001.0 + RETRY_MS, Some(1000.0), true, false));
-        assert!(is_due(1001.0 + REFRESH_MS, Some(1000.0), true, false));
-        assert!(!is_due(1001.0 + REFRESH_MS, Some(1000.0), true, true));
+        assert!(is_due(0.0, None, false, false, REFRESH_MS));
+        assert!(!is_due(0.0, None, false, true, REFRESH_MS));
+        assert!(!is_due(1000.0 + RETRY_MS, Some(1000.0), false, false, REFRESH_MS));
+        assert!(is_due(1001.0 + RETRY_MS, Some(1000.0), false, false, REFRESH_MS));
+        assert!(!is_due(1001.0 + RETRY_MS, Some(1000.0), true, false, REFRESH_MS));
+        assert!(is_due(1001.0 + REFRESH_MS, Some(1000.0), true, false, REFRESH_MS));
+        assert!(!is_due(1001.0 + REFRESH_MS, Some(1000.0), true, true, REFRESH_MS));
         assert_eq!((REFRESH_MS, RETRY_MS), (3_600_000.0, 300_000.0));
     }
 
     #[test]
     fn the_fixture_picture_is_eumetsats_4096_by_1934() {
-        let picture = read(&fixture_dir()).expect("the committed picture");
+        let picture = Picture::new(std::fs::read(fixture_dir().join(FIXTURE)).unwrap()).expect("the committed picture");
         assert_eq!((picture.width, picture.height), (4096, 1934));
         assert_eq!(&picture.jpeg[..3], &[0xff, 0xd8, 0xff]);
         let json = std::fs::read_to_string(fixture_dir().join("clouds/worldcloudmap_ir108.json")).unwrap();
         assert!(json.contains(&format!("\"url\": \"{URL}\"")), "{json}");
-        assert!(read(Path::new("/nonexistent")).is_err());
     }
 
     #[test]
@@ -336,7 +323,7 @@ mod tests {
     /// again hourly while wanted.
     #[test]
     fn a_fixture_folder_answers_at_once() {
-        let mut feed = Feed::fixture(fixture_dir());
+        let mut feed = Feed::new(CLOUDS, Some(&fixture_dir()), None);
         assert!(!feed.poll(T0, false), "not wanted: not asked");
         assert_eq!((feed.picture(), feed.asked_at_ms()), (None, None));
         assert!(feed.poll(T0, true));
@@ -346,7 +333,7 @@ mod tests {
         assert!(feed.poll(T0 + REFRESH_MS + 1.0, true), "asked again");
         assert_eq!(feed.asked_at_ms(), Some(T0 + REFRESH_MS + 1.0));
         // a folder without the picture: none, asked again after five minutes
-        let mut missing = Feed::fixture("/nonexistent");
+        let mut missing = Feed::new(CLOUDS, Some(Path::new("/nonexistent")), None);
         assert!(!missing.poll(T0, true));
         assert_eq!((missing.picture(), missing.asked_at_ms(), missing.loading()), (None, Some(T0), false));
         assert!(!missing.poll(T0 + RETRY_MS, true));
@@ -357,11 +344,11 @@ mod tests {
 
     #[test]
     fn a_feed_without_a_source_never_asks() {
-        let mut feed = Feed::none();
+        let mut feed = Feed::new(CLOUDS, None, None);
         assert!(!feed.poll(T0, true));
         assert_eq!((feed.picture(), feed.asked_at_ms(), feed.loading()), (None, None, false));
-        assert!(matches!(Feed::new(None, None).source, Source::None));
-        assert!(matches!(Feed::new(Some(&fixture_dir()), None).source, Source::Fixture(_)));
+        assert!(matches!(Feed::new(CLOUDS, None, None).source, Source::None));
+        assert!(matches!(Feed::new(CLOUDS, Some(&fixture_dir()), None).source, Source::Fixture(_)));
     }
 
     /// An HTTP/1.1 server on 127.0.0.1 answering every request with `status` and `body`, counting
@@ -408,20 +395,26 @@ mod tests {
     #[tokio::test]
     async fn a_picture_is_read_and_a_failure_is_an_error() {
         let (base, hits, task) = serve(200, jpeg()).await;
-        let p = fetch(&local_client(), &base).await.unwrap();
+        let p = Picture::new(fetch(&local_client(), &base).await.unwrap()).unwrap();
         assert_eq!((p.width, p.height, hits.load(Ordering::SeqCst)), (16, 8, 1));
         task.abort();
         let (base, _, task) = serve(503, jpeg()).await;
-        assert_eq!(fetch(&local_client(), &base).await, Err("EUMETSAT answered 503".to_owned()));
+        assert_eq!(fetch(&local_client(), &base).await, Err("the server answered 503".to_owned()));
         task.abort();
         // a WMS exception comes with status 200
         let (base, _, task) = serve(200, b"<ServiceExceptionReport/>".to_vec()).await;
-        assert!(fetch(&local_client(), &base).await.is_err());
+        assert!(Picture::new(fetch(&local_client(), &base).await.unwrap()).is_err());
         task.abort();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let gone = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
-        assert!(fetch(&local_client(), &gone).await.unwrap_err().starts_with("can't reach EUMETSAT"));
+        assert!(fetch(&local_client(), &gone).await.unwrap_err().starts_with("can't reach the server"));
+    }
+
+    /// The network's feed, from `url` with `http`.
+    fn network_from(rt: Handle, wake: Wake, http: reqwest::Client, url: impl Into<String>) -> Feed {
+        let source = Source::Network { rt, wake: Waker(wake), http: Some(http), url: Some(url.into()) };
+        Feed { source, ..Feed::new(CLOUDS, None, None) }
     }
 
     /// Polls `feed` until its ask is answered (or 5 s pass).
@@ -450,7 +443,7 @@ mod tests {
         let wake: Wake = Arc::new(move || {
             w.fetch_add(1, Ordering::SeqCst);
         });
-        let mut feed = Feed::network_from(rt.handle().clone(), wake, local_client(), base.clone());
+        let mut feed = network_from(rt.handle().clone(), wake, local_client(), base.clone());
         assert!(!feed.poll(T0, false));
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         assert!(!feed.poll(T0, true));
@@ -476,7 +469,7 @@ mod tests {
         assert_eq!(feed.picture().map(|p| p.width), Some(16));
         assert!(!feed.poll(at + RETRY_MS + 1.0, true) && !feed.loading(), "with a picture, not after five minutes");
         // with none: five minutes
-        let mut fresh = Feed::network_from(rt.handle().clone(), Arc::new(|| {}), local_client(), base);
+        let mut fresh = network_from(rt.handle().clone(), Arc::new(|| {}), local_client(), base);
         fresh.poll(T0, true);
         assert!(!settle(&mut fresh, T0, true));
         assert_eq!(fresh.picture(), None);

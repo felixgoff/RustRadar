@@ -124,6 +124,8 @@ use rustradar_core::geo::meters_per_pixel;
 use rustradar_scene::camera::{CAMERA_HEIGHTS, ViewState, viewport_for};
 use rustradar_scene::canopy::{is_mask, pick_image, place_in_file, window};
 use rustradar_scene::clouds::CLOUD_URL;
+use rustradar_backend::{landmarks, lightning, snow};
+use rustradar_scene::crop_fields;
 use rustradar_scene::ground_rails::{RAIL_TILES, platform_lod};
 use rustradar_scene::hillshade::{
     GROUND_ZOOM, HILLSHADE_MAX_ZOOM, MAPTERHORN_URL, TERRAIN_ATTRIBUTION, TERRAIN_ATTRIBUTION_FULL, TERRARIUM_MAX_ZOOM,
@@ -160,6 +162,8 @@ pub const RAINVIEWER: &str = "rainviewer";
 pub const STREETS_GL: &str = "streets-gl";
 /// OpenRailwayMap's tracks and platforms (`map::layers::rail::RAIL_TILES`, the app's `railtiles:`).
 pub const OPENRAILWAYMAP: &str = "openrailwaymap";
+/// OpenStreetMap's marks and level crossings (`map::layers::objects::OSM_MARKS`).
+const OSM_MARKS: &str = "osm-marks";
 /// Naturvårdsverket's NMD land cover pictures.
 pub const NMD: &str = "nmd";
 /// ESA WorldCover's land cover pictures.
@@ -303,7 +307,7 @@ pub const CLOSE_UP_VIEWS: [View; 2] = [
 /// Arlanda's apron and terminal 5 close in, San Francisco's terminals and its field close in,
 /// San Francisco tilted to the realistic map's limit, its sky over the bay, and Stockholm's city
 /// (V5's place, whose committed tiles are for its reference size, not the shot's).
-pub const NIGHT_VIEWS: [View; 17] = [
+pub const NIGHT_VIEWS: [View; 19] = [
     View::at("Arlanda apron", 59.6505, 17.9290, 16.0, 65.0, 330.0),
     View::at("SFO terminals", 37.6150, -122.3870, 16.0, 65.0, 60.0),
     View::at("SFO field", 37.6213, -122.3790, 16.0, 65.0, 300.0),
@@ -328,6 +332,10 @@ pub const NIGHT_VIEWS: [View; 17] = [
     View::at("Basel region", 47.5500, 7.6000, 8.6, 30.0, 0.0),
     View::at("Basel towns", 47.5300, 7.6200, 10.6, 45.0, 0.0),
     View::at("Basel city", 47.5550, 7.5950, 12.4, 55.0, 0.0),
+    // the plain east of Lund: Sweden's crop fields
+    View::at("Lund fields", 55.6400, 13.3000, 13.6, 55.0, 20.0),
+    // a level crossing with barriers in Eslöv, close in
+    View::at("Eslöv crossing", 55.8041, 13.2861, 18.0, 60.0, 30.0),
 ];
 
 /// The Alps from above (R12's hillshade on the three basemaps): the Pennine Alps round the
@@ -609,10 +617,15 @@ pub fn night_plan() -> BTreeMap<&'static str, BTreeSet<Zxy>> {
             for (source, tiles) in view_tiles(view, size, Cover::NIGHT) {
                 plan.entry(source).or_default().extend(tiles);
             }
+            // Sweden's crop fields, which the ground's tiles take in as they are fetched
+            let ground: Vec<Zxy> = [OPENFREEMAP, STREETS_GL].iter().filter_map(|s| plan.get(s)).flatten().copied().collect();
+            add(&mut plan, crop_fields::LAYER, ground.into_iter().filter_map(|(z, x, y)| crop_fields::square(TileIndex::new(x, y, z))));
             // the land cover under every tree tile (the trees read it with the canopy heights)
             land_cover(&mut plan, tree_tiles(view, size[1]));
         }
     }
+    // the crossing's own square of OpenStreetMap's marks (Overpass is no server for all the views')
+    add(&mut plan, OSM_MARKS, [TileIndex::new(549, 319, landmarks::ZOOM)]);
     plan
 }
 
@@ -648,6 +661,13 @@ pub fn download_night(out: &Path) -> Result<(), String> {
     }
     let tilejson = fixtures_dir().join(OPENFREEMAP).join("tilejson.json");
     write(&tiles_staging.join(OPENFREEMAP).join("tilejson.json"), &fs::read(&tilejson).map_err(|e| format!("cannot read {}: {e}", tilejson.display()))?)?;
+    // the day's snow and ice and the last minutes' lightning, for the live sky
+    for (file, urls) in [(snow::FEED.fixture, snow::FEED.urls), (lightning::FEED.fixture, lightning::FEED.urls)] {
+        if !out.join(file).exists() {
+            let answer = urls(now() as f64 * 1000.0).iter().find_map(|url| get(url).ok()).ok_or_else(|| format!("no {file}"))?;
+            write(&staging.join(file), &answer)?;
+        }
+    }
     move_into(&staging, &staging, out)?;
     fs::remove_dir_all(&staging).map_err(|e| format!("cannot remove {}: {e}", staging.display()))?;
     let views: Vec<String> = NIGHT_VIEWS
@@ -793,6 +813,7 @@ pub fn extension(source: &str) -> &'static str {
         OPENFREEMAP | STREETS_GL | OPENRAILWAYMAP => "pbf",
         ESRI => "jpg",
         MAPTERHORN => "webp",
+        crop_fields::LAYER | OSM_MARKS => "json",
         _ => "png",
     }
 }
@@ -990,6 +1011,8 @@ fn source_url(found: &Found, source: &str, tile: Zxy) -> Result<Option<String>, 
         RAINVIEWER => tile_url(&found.rainviewer_template, tile),
         STREETS_GL => tile_url(SGL_TILES, tile),
         NMD => nmd_url(x, y, z),
+        crop_fields::LAYER => rustradar_backend::fields::url(x, y),
+        OSM_MARKS => landmarks::url(x, y),
         WORLDCOVER => {
             let id = found.worldcover_id.as_deref().ok_or("WorldCover's mosaic is not registered")?;
             world_cover_url(id, x, y, z).ok_or_else(|| format!("WorldCover has no tile {z}/{x}/{y}"))?
@@ -1464,7 +1487,8 @@ fn read_json(path: &Path) -> Result<serde_json::Value, String> {
 fn curl() -> Command {
     let mut curl = Command::new("curl");
     curl.args(["--silent", "--show-error", "--compressed", "--location", "--retry", "4", "--retry-delay", "2"]);
-    curl.args(["--connect-timeout", "20", "--max-time", "300"]);
+    // (Overpass refuses curl's own name)
+    curl.args(["--connect-timeout", "20", "--max-time", "300", "--user-agent", "map-fixtures/1.0"]);
     curl
 }
 

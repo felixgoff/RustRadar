@@ -250,6 +250,10 @@ impl Layer for Earth {
         // the view's centre)
         self.pipeline.set_lights(&cx.gpu.queue, cx.lights(), cx.view);
         let mut earth = earth_instance(cx.view, cx.scene.basemap);
+        // (the ice's map ends where the ground does: the North Pole's cap is ice as far as that has it)
+        if cx.scene.basemap == Basemap::Realistic && cx.view.view.latitude > 0.0 && cx.scene.ground.snow.is_some() {
+            earth.color = [255; 4];
+        }
         // on the realistic map the polar cap (all that shows of it) has the pole's own day and night
         if cx.scene.basemap == Basemap::Realistic && cx.scene.sky.daylight {
             let light = pole_light(sun_direction(cx.scene.local_now_ms), cx.view.view.latitude);

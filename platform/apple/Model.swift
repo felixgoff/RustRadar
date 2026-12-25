@@ -377,6 +377,9 @@ final class Model: ObservableObject {
     @Published var document: Document?
     /// The button the settings were opened from.
     @Published var settingsAt: String?
+    /// Where the buttons for the settings are, and what the settings grow out of (the Mac's).
+    var settingsButtons: [String: CGRect] = [:]
+    var settingsFrom = CGRect.zero
     /// How much of a phone's screen the keyboard takes.
     @Published var keyboard: CGFloat = 0
     /// Which parts of the window the panels cover, and the only part that shows the map, if there is one.
@@ -412,6 +415,14 @@ final class Model: ObservableObject {
         covered.values.contains { $0.contains(point) } || hole.map { !$0.contains(point) } ?? false
     }
 
+    /// Opens the settings out of the button `id`, or out of the few buttons it is among.
+    func openSettings(_ id: String) {
+        let button = settingsButtons[id] ?? .zero
+        let group = covered.values.filter { $0.contains(button) && $0.width <= 360 && $0.height <= 360 }.min { $0.width * $0.height < $1.width * $1.height }
+        settingsFrom = group ?? button
+        settingsAt = id
+    }
+
     /// Closes the page and, on a phone, the settings under it.
     func closeSheet() {
         #if os(iOS)
@@ -445,7 +456,7 @@ final class Model: ObservableObject {
         case "": show = []
         case "settings":
             show = []
-            settingsAt = "map"
+            openSettings("map")
         case "filters", "keys", "help":
             show = []
             send(what)

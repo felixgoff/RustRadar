@@ -42,7 +42,7 @@ $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $defines = if ($Pictures) { "/DDEBUG /Zi /Fd`"$Out\rustradar_native.pdb`"" } else { "" }
 $compile = "cl /nologo /std:c++20 /EHsc /O1 /MT /LD /utf-8 /bigobj /permissive- /DNOMINMAX /DUNICODE $defines" +
     " /I`"$headers`" /I`"$($parts[2])\include`" /I`"$($parts[0])\include`" `"$PSScriptRoot\Host.cpp`" /Fo`"$work\\`" /Fe`"$Out\rustradar_native.dll`"" +
-    " /link /IMPLIB:`"$work\rustradar_native.lib`" user32.lib comctl32.lib windowsapp.lib `"$($parts[2])\lib\native\x64\Microsoft.UI.Dispatching.lib`""
+    " /link /IMPLIB:`"$work\rustradar_native.lib`" user32.lib comctl32.lib CoreMessaging.lib windowsapp.lib `"$($parts[2])\lib\native\x64\Microsoft.UI.Dispatching.lib`""
 cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && $compile"
 Remove-Item "$Out\*.exp" -ErrorAction Ignore
 

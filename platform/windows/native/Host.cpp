@@ -8,6 +8,7 @@
 #include <windows.h>
 #undef GetCurrentTime
 #include <commctrl.h>
+#include <DispatcherQueue.h>
 #include <unknwn.h>
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include <Microsoft.UI.Dispatching.Interop.h>
+#include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Content.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Input.h>
@@ -47,6 +49,7 @@
 #include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.h>
+#include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Windows.UI.h>
@@ -120,6 +123,27 @@ private:
         return m_provider;
     }
     XamlTypeInfo::XamlControlsXamlMetaDataProvider m_provider{nullptr};
+};
+
+/// Nothing behind an island but the map: without a backdrop of its own WinUI paints one, all white.
+struct Clear : Media::SystemBackdropT<Clear> {
+    using Target = winrt::Microsoft::UI::Composition::ICompositionSupportsSystemBackdrop;
+    void OnTargetConnected(Target const& target, XamlRoot const& root) {
+        Media::SystemBackdropT<Clear>::OnTargetConnected(target, root);
+        // (the system's own compositor, which wants the system's own queue on this thread)
+        static winrt::Windows::System::DispatcherQueueController queue = [] {
+            winrt::Windows::System::DispatcherQueueController made{nullptr};
+            if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread())
+                check_hresult(CreateDispatcherQueueController({sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE}, reinterpret_cast<ABI::Windows::System::IDispatcherQueueController**>(put_abi(made))));
+            return made;
+        }();
+        static winrt::Windows::UI::Composition::Compositor compositor;
+        target.SystemBackdrop(compositor.CreateColorBrush({}));
+    }
+    void OnTargetDisconnected(Target const& target) {
+        target.SystemBackdrop(nullptr);
+        Media::SystemBackdropT<Clear>::OnTargetDisconnected(target);
+    }
 };
 
 // ---- the document -------------------------------------------------------------------------------
@@ -673,6 +697,7 @@ struct Host {
         made.source = DesktopWindowXamlSource();
         made.source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
         if (auto root = content.try_as<FrameworkElement>()) root.RequestedTheme(ElementTheme::Dark);
+        made.source.SystemBackdrop(make<Clear>());
         made.source.Content(content);
         made.source.SiteBridge().Hide();
         return made;

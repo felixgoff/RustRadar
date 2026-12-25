@@ -9,7 +9,8 @@
 //! gradient (`scene::look::sky_gradient`: the top's and the horizon's colours as whole bytes, the
 //! horizon at a whole percent, the sun's glow), drawn as CSS draws it ([`twin`]). At night, over it
 //! (the port's own, `scene::look::night_sky`): the towns' warm glow low over the horizon and the
-//! stars, fixed to the sky ([`night_twin`]).
+//! stars, fixed to the sky ([`night_twin`]). Far out, in space: the stars whatever the hour, the
+//! sun, and over the ground the Earth's atmosphere ([`Sky::air`]).
 //!
 //! This layer's [`Input`] is also what the realistic map's light is made from (the chosen or live
 //! weather, the *daylight* setting): every realistic layer reads `SceneInput::sky` through
@@ -66,8 +67,11 @@ pub struct SkyUniform {
     /// The night sky: the stars' brightness, the towns' glow; the camera's longitude and latitude
     /// (degrees), where the towns' lights are looked up.
     pub night: [f32; 4],
-    /// Where the camera looks: CSS pixels right of and below the canvas's middle.
+    /// Where the camera looks: CSS pixels right of and below the canvas's middle; `[2]`: how much
+    /// of space shows, 0 to 1.
     pub middle: [f32; 4],
+    /// Towards the sun: east, north and up at the view's centre.
+    pub sun: [f32; 4],
 }
 
 /// `sky.wgsl`'s `CITY_GLOW`, `CITY_GLOW_MIX` and `CITY_GLOW_DEG`: the towns' light in the haze over
@@ -97,8 +101,8 @@ pub const AFTERGLOW: [f64; 3] = [1.0, 0.64, 0.48];
 pub const AFTERGLOW_MIX: f64 = 0.5;
 pub const AFTERGLOW_DEG: f64 = 7.0;
 pub const AFTERGLOW_POWER: f64 = 2.0;
-/// `sky.wgsl`'s stars: a lattice of cells [`STAR_CELL_DEG`] a side in azimuth and elevation
-/// ([`STAR_CELLS`] round the sky), [`STAR_SHARE`] of them with a star, a Gaussian of
+/// `sky.wgsl`'s stars: a lattice of cells [`STAR_CELL_DEG`] a side in the Earth's longitude and
+/// latitude ([`STAR_CELLS`] round its equator), [`STAR_SHARE`] of them with a star, a Gaussian of
 /// [`STAR_SIGMA_PX`] device pixels whose light over each pixel's square times [`STAR_GAIN`] is
 /// drawn, coming out between [`STAR_FROM_DEG`] and [`STAR_FULL_DEG`] over the horizon.
 pub const STAR_CELL_DEG: f64 = 0.36;
@@ -117,15 +121,16 @@ fn camera(view: &ViewState, height: f64) -> [f32; 4] {
 
 impl SkyUniform {
     /// The uniform for the gradient `g`, the night sky `night`, and the camera `view` on a canvas
-    /// `height` CSS pixels high.
-    pub fn new(g: &SkyGradient, night: &NightSky, view: &ViewState, height: f64) -> Self {
+    /// `height` CSS pixels high, the sun towards `sun` (east, north, up).
+    pub fn new(g: &SkyGradient, night: &NightSky, view: &ViewState, height: f64, sun: [f64; 3]) -> Self {
+        let space = sky_view(view.zoom, view.pitch, view.bearing, sun, height, height).space;
         let stars = [night.stars as f32, night.glow as f32, view.longitude as f32, view.latitude as f32];
         let plain = SkyUniform::from(g);
         let mut camera = camera(view, height);
         camera[3] = night.sun_azimuth as f32;
         let top = [plain.top[0], plain.top[1], plain.top[2], night.afterglow as f32];
         let [x, y] = middle();
-        SkyUniform { camera, night: stars, top, middle: [x as f32, y as f32, 0.0, 0.0], ..plain }
+        SkyUniform { camera, night: stars, top, middle: [x as f32, y as f32, space as f32, 0.0], sun: [sun[0] as f32, sun[1] as f32, sun[2] as f32, 0.0], ..plain }
     }
 }
 
@@ -137,7 +142,7 @@ impl From<&SkyGradient> for SkyUniform {
             Some(glow) => ([glow.at[0] as f32, glow.at[1] as f32, glow.stops[0].alpha as f32, glow.stops[2].alpha as f32], c(glow.stops[2].rgb, 1.0)),
             None => ([0.0; 4], [0.0; 4]),
         };
-        SkyUniform { top: c(g.top, 0.0), horizon: c(g.horizon, g.horizon_percent / 100.0), glow_at, glow, camera: [0.0; 4], night: [0.0; 4], middle: [0.0; 4] }
+        SkyUniform { top: c(g.top, 0.0), horizon: c(g.horizon, g.horizon_percent / 100.0), glow_at, glow, camera: [0.0; 4], night: [0.0; 4], middle: [0.0; 4], sun: [0.0; 4] }
     }
 }
 
@@ -205,22 +210,25 @@ pub fn pixel_share(off: [f64; 2]) -> f64 {
 pub fn stars_at(view: &ViewState, size: [f64; 2], xy: [f64; 2]) -> Vec<(f64, [f64; 3])> {
     let d = direction(view, size, xy);
     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let elevation = (d[2] / len).clamp(-1.0, 1.0).asin().to_degrees();
-    let azimuth = d[0].atan2(d[1]).to_degrees();
-    let at = [azimuth / STAR_CELL_DEG, elevation / STAR_CELL_DEG];
-    let base = [at[0].floor() as i32, at[1].floor() as i32];
+    let [x, y, z] = rustradar_scene::look::from_local(d.map(|v| v / len), view.latitude, view.longitude);
+    let around = (y.atan2(x) / std::f64::consts::TAU).rem_euclid(1.0);
+    let high = z.atan2(x.hypot(y)).to_degrees();
+    let row = (high / STAR_CELL_DEG).floor() as i32;
     let device_px = STAR_CELL_DEG * 0.017_453_292 * 1.5 * size[1];
-    let squeeze = elevation.to_radians().cos();
+    let squeeze = high.to_radians().cos();
     let mut found = Vec::new();
     for dy in -1..=1 {
+        let columns = ((f64::from(STAR_CELLS) * ((f64::from(row + dy) + 0.5) * STAR_CELL_DEG).to_radians().cos()).round() as i32).max(1);
+        let at = [around * f64::from(columns), high / STAR_CELL_DEG];
+        let wide = squeeze * f64::from(STAR_CELLS) / f64::from(columns);
         for dx in -1..=1 {
-            let c = [base[0] + dx, base[1] + dy];
-            let cell = [c[0].rem_euclid(STAR_CELLS), c[1]];
+            let c = [at[0].floor() as i32 + dx, row + dy];
+            let cell = [c[0].rem_euclid(columns), c[1]];
             if cell_random(cell, 0) >= STAR_SHARE {
                 continue;
             }
             let star = [f64::from(c[0]) + 0.25 + 0.5 * cell_random(cell, 1), f64::from(c[1]) + 0.25 + 0.5 * cell_random(cell, 2)];
-            let off = [(at[0] - star[0]) * squeeze * device_px, (at[1] - star[1]) * device_px];
+            let off = [(at[0] - star[0]) * wide * device_px, (at[1] - star[1]) * device_px];
             let b = cell_random(cell, 3);
             let k = cell_random(cell, 4);
             found.push(((0.25 + 0.75 * b * b * b) * STAR_GAIN * pixel_share(off), [0.8 + 0.2 * k, 0.88 + 0.04 * k, 1.0 - 0.2 * k]));
@@ -304,8 +312,9 @@ pub fn twin(g: &SkyGradient, height: f64, xy: [f64; 2]) -> [f64; 3] {
     rgb
 }
 
-/// The realistic sky.
+/// The realistic sky, and as [`Sky::air`] the atmosphere over the ground.
 pub struct Sky {
+    name: &'static str,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     buffer: wgpu::Buffer,
@@ -320,6 +329,15 @@ pub struct Sky {
 
 impl Sky {
     pub fn new(init: &Init<'_>) -> Self {
+        Self::drawing(init, "sky", "fs")
+    }
+
+    /// The Earth's atmosphere as space sees it, over the ground and round the globe's edge.
+    pub fn air(init: &Init<'_>) -> Self {
+        Self::drawing(init, "air", "fs_air")
+    }
+
+    fn drawing(init: &Init<'_>, name: &'static str, fragment_entry: &'static str) -> Self {
         let device = &init.gpu.device;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky"),
@@ -364,10 +382,10 @@ impl Sky {
         let pipeline = build(
             init,
             &Desc {
-                label: "sky",
+                label: name,
                 module: &module,
                 vertex_entry: "vs",
-                fragment_entry: "fs",
+                fragment_entry,
                 buffers: &[],
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 // over the whole target whatever its depth, writing none
@@ -375,17 +393,21 @@ impl Sky {
                 groups: &[&layout],
             },
         );
-        Sky { pipeline, layout, buffer, sampler: Sampling::Globe.sampler(device), group: None, bound: None, visible: false }
+        Sky { name, pipeline, layout, buffer, sampler: Sampling::Globe.sampler(device), group: None, bound: None, visible: false }
     }
 }
 
 impl Layer for Sky {
     fn name(&self) -> &'static str {
-        "sky"
+        self.name
     }
 
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
-        self.visible = cx.scene.sky.shown && cx.scene.basemap == Basemap::Realistic;
+        let look = &cx.look;
+        let sky = gradient(look, &cx.view.view, cx.view.size);
+        let night = night(look, &cx.view.view, cx.view.size);
+        let uniform = SkyUniform::new(&sky, &night, &cx.view.view, cx.view.size[1], look.sun_dir);
+        self.visible = cx.scene.sky.shown && cx.scene.basemap == Basemap::Realistic && (self.name == "sky" || uniform.middle[2] > 0.0);
         if !self.visible {
             return;
         }
@@ -402,10 +424,7 @@ impl Layer for Sky {
             }));
             self.bound = Some(ready);
         }
-        let look = &cx.look;
-        let sky = gradient(look, &cx.view.view, cx.view.size);
-        let night = night(look, &cx.view.view, cx.view.size);
-        cx.gpu.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&SkyUniform::new(&sky, &night, &cx.view.view, cx.view.size[1])));
+        cx.gpu.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&uniform));
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -517,10 +536,10 @@ mod tests {
 
     #[test]
     fn the_uniform_is_the_shaders() {
-        let names = ["top", "horizon", "glow_at", "glow", "camera", "night", "middle"];
+        let names = ["top", "horizon", "glow_at", "glow", "camera", "night", "middle", "sun"];
         let wgsl: Vec<(String, u32)> = names.iter().enumerate().map(|(i, n)| (n.to_string(), 16 * i as u32)).collect();
-        assert_eq!(wgsl_members(SHADER, "Sky"), (112, wgsl));
-        assert_eq!(size_of::<SkyUniform>(), 112);
+        assert_eq!(wgsl_members(SHADER, "Sky"), (128, wgsl));
+        assert_eq!(size_of::<SkyUniform>(), 128);
     }
 
     /// The sky alone (the scene has no earth or ground on it), on the realistic basemap only.
@@ -656,20 +675,45 @@ mod tests {
         };
         assert!(afternoon.top[2] > 100, "{afternoon:?}");
         assert_eq!(no_night, NightSky::default());
-        // V2 is far out: space's colours, the horizon above the screen
+        // V2 is far out: space's colours behind the globe, the horizon above the screen
         let v2 = ViewState { latitude: 52.0, longitude: 10.0, zoom: 4.5, pitch: 0.0, bearing: 0.0, position: None };
-        let Some((image, sky, _)) = sky_shot(v2, MIDSUMMER_NOON, Input { shown: true, weather: Some(PRESETS.rain), daylight: true }, Basemap::Realistic) else {
-            return;
-        };
+        let look = look::frame_look(&Input { shown: true, weather: Some(PRESETS.rain), daylight: true }, &v2, SIZE, MIDSUMMER_NOON);
+        let sky = gradient(&look, &v2, SIZE);
         assert_eq!((sky.top, sky.horizon, sky.horizon_percent), ([4, 7, 16], [12, 18, 34], 0.0));
-        assert_eq!(image.pixel(0, 0)[..3], [12, 18, 34]);
-        assert_eq!(image.pixel(1099, 719)[..3], [12, 18, 34]);
-        // and from far out at night, space as it was: no stars, no glow
-        let Some((image, _, night)) = sky_shot(v2, MIDWINTER_NIGHT, Input { shown: true, weather: None, daylight: true }, Basemap::Realistic) else {
+    }
+
+    /// From space by day: the atmosphere a blue rim round the globe, thinning outwards, brighter on
+    /// the sun's side; stars past it; and the sun a white disc where it is, looking past the globe.
+    #[test]
+    fn space_has_an_atmosphere_a_sun_and_stars() {
+        let input = Input { shown: true, weather: Some(PRESETS.rain), daylight: true };
+        let luma = |p: [u8; 4]| 0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2]);
+        // the whole globe, the sun over the middle of the view
+        let whole = ViewState { latitude: 23.0, longitude: 30.0, zoom: 1.0, pitch: 0.0, bearing: 0.0, position: None };
+        let Some((image, _, _)) = sky_shot(whole, MIDSUMMER_NOON, input, Basemap::Realistic) else {
             return;
         };
-        assert_eq!(night, NightSky::default());
-        assert_eq!(image.pixel(0, 0)[..3], [12, 18, 34]);
+        save(&image, "space-globe.png");
+        let rim = (550..1100).max_by(|a, b| luma(image.pixel(*a, 360)).total_cmp(&luma(image.pixel(*b, 360)))).unwrap();
+        let edge = image.pixel(rim, 360);
+        assert!(rim > 650 && rim < 950 && edge[2] > 150 && edge[2] > edge[0] + 40, "{edge:?} at {rim}");
+        assert!(luma(image.pixel(rim + 4, 360)) < luma(edge) && luma(image.pixel(rim + 60, 360)) < 40.0, "it thins outwards");
+        assert!(luma(image.pixel(550, 360)) + 5.0 < luma(edge), "clearer air straight down (over what the sky has behind the globe)");
+        let stars = (0..720).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| luma(image.pixel(x, y)) > 60.0).count();
+        assert!((20..3000).contains(&stars), "{stars} bright pixels left of the globe");
+        // tilted, turned to a low evening sun
+        let low = ViewState { zoom: 4.0, pitch: 80.0, ..stockholm(0.0, 0.0) };
+        let sun = look::frame_look(&input, &low, SIZE, MIDSUMMER_EVENING).sun_dir;
+        let low = ViewState { bearing: sun[0].atan2(sun[1]).to_degrees(), ..low };
+        let Some((image, _, _)) = sky_shot(low, MIDSUMMER_EVENING, input, Basemap::Realistic) else {
+            return;
+        };
+        save(&image, "space-sun.png");
+        let y = (0..720).min_by(|a, b| {
+            let off = |y: u32| (elevation(&low, SIZE, [550.0, f64::from(y) + 0.5]) - sun[2].asin().to_degrees()).abs();
+            off(*a).total_cmp(&off(*b))
+        });
+        assert_eq!(image.pixel(550, y.unwrap())[..3], [255; 3], "the sun's disc");
     }
 
     /// In the blue hour the sky over the horizon the sun has set behind keeps a warm afterglow (the

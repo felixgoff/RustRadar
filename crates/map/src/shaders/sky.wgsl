@@ -4,7 +4,8 @@
 // than CSS's straight one), `horizon` below it, and over it the sun's glow, a radial gradient of
 // four stops, composited with normal alpha blending. At night, over it all, the towns' light in the
 // haze over the horizon (as bright as the towns that way) and the stars (fixed to the sky: they
-// turn with the camera).
+// turn with the camera). Far out, in space: the stars whatever the hour, the sun, and (`fs_air`, over
+// the ground) the Earth's atmosphere.
 // As CSS does: positions in CSS pixels at each pixel's centre, colours interpolated in sRGB bytes
 // (the map target holds gamma-space values), the glow's stops in premultiplied alpha. Its CPU twin
 // is `layers::sky::twin`.
@@ -27,8 +28,11 @@ struct Sky {
     // the night sky (`scene::look::NightSky`): x the stars' brightness, y the towns' glow, 0 to 1;
     // z, w the camera's longitude and latitude (degrees), where the towns' lights are looked up
     night: vec4<f32>,
-    // where the camera looks: CSS pixels right of and below the canvas's middle
+    // where the camera looks: CSS pixels right of and below the canvas's middle; z: how much of
+    // space shows, 0 to 1
     middle: vec4<f32>,
+    // towards the sun: east, north and up at the view's centre
+    sun: vec4<f32>,
 }
 
 // `layers::sky::CITY_GLOW*`: the towns' light in the haze over the horizon (sRGB: a pale blue grey,
@@ -66,6 +70,22 @@ const STAR_SIGMA_PX: f32 = 0.7;
 const STAR_GAIN: f32 = 3.0;
 const STAR_FROM_DEG: f32 = 0.3;
 const STAR_FULL_DEG: f32 = 3.0;
+// how bright space's stars are, of the night's
+const SPACE_STARS: f32 = 1.6;
+// space's sun: its disc's radius (CSS pixels, a little over the real one's) and its glare
+const SUN_PX: f32 = 9.0;
+const SUN_GLARE: vec3<f32> = vec3<f32>(1.0, 0.93, 0.8);
+// the atmosphere seen from space: how much of it there is at the globe's edge, how fast it thins
+// with height (globe units: thicker than the real one, which would hardly show) and, over the
+// ground, with the cosine of the angle it is seen at, and looking up out of it (globe units); its
+// colour by day, at dusk and at night
+const AIR_EDGE: f32 = 0.8;
+const AIR_THIN: vec2<f32> = vec2<f32>(1.2, 5.0);
+const AIR_SLANT: f32 = 0.16;
+const AIR_OVERHEAD: f32 = 25.0;
+const AIR_DAY: vec3<f32> = vec3<f32>(0.5, 0.75, 1.0);
+const AIR_DUSK: vec3<f32> = vec3<f32>(1.0, 0.62, 0.4);
+const AIR_NIGHT: vec3<f32> = vec3<f32>(0.2, 0.36, 0.62);
 const KM_PER_DEGREE: f32 = 111.32;
 const LUM: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
@@ -149,7 +169,7 @@ fn night_sky(rgb_in: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
     let d = normalize(direction(css));
     let elevation = degrees(asin(clamp(d.z, -1.0, 1.0)));
     let glows = sky.night.y > 0.0 && abs(elevation) < CITY_GLOW_SKIP_DEG;
-    let stars = sky.night.x * smoothstep(STAR_FROM_DEG, STAR_FULL_DEG, elevation);
+    let stars = mix(sky.night.x * smoothstep(STAR_FROM_DEG, STAR_FULL_DEG, elevation), SPACE_STARS, smoothstep(0.5, 1.0, sky.middle.z));
     if (!glows && stars <= 0.0) {
         return rgb;
     }
@@ -161,22 +181,31 @@ fn night_sky(rgb_in: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
         rgb = mix(rgb, CITY_GLOW, strength * CITY_GLOW_MIX * exp(-abs(elevation) / CITY_GLOW_DEG));
     }
     // the stars of the pixel's cell and its neighbours (each somewhere in its cell's middle, some
-    // much brighter than others), their light over the pixel's square; the lattice wraps round
-    // the sky whole, so no star is cut where the azimuth turns from 180° to −180°
+    // much brighter than others), their light over the pixel's square; the lattice is the Earth's
+    // longitude and latitude, so they stay put while the map moves, each row of it cut into whole
+    // cells about as wide as high, so no star is cut at ±180° nor squeezed at the poles
     if (stars > 0.0) {
-        let at = vec2<f32>(degrees(azimuth), elevation) / STAR_CELL_DEG;
-        let base = vec2<i32>(floor(at));
+        let lat = radians(sky.night.w);
+        let out = d.z * cos(lat) - d.y * sin(lat);
+        let north = d.z * sin(lat) + d.y * cos(lat);
+        let around = fract((degrees(atan2(d.x, out)) + sky.night.z) / 360.0);
+        let high = degrees(atan2(north, length(vec2<f32>(d.x, out))));
+        let row = i32(floor(high / STAR_CELL_DEG));
         let device_px = STAR_CELL_DEG * 0.017453292 * sky.camera.z * globals.viewport.z;
-        let squeeze = cos(radians(elevation));
+        let squeeze = cos(radians(high));
         for (var dy = -1; dy <= 1; dy++) {
+            let y = row + dy;
+            let columns = max(i32(round(f32(STAR_CELLS) * cos(radians((f32(y) + 0.5) * STAR_CELL_DEG)))), 1);
+            let at = vec2<f32>(around * f32(columns), high / STAR_CELL_DEG);
+            let wide = squeeze * f32(STAR_CELLS) / f32(columns);
             for (var dx = -1; dx <= 1; dx++) {
-                let c = base + vec2<i32>(dx, dy);
-                let cell = vec2<i32>(((c.x % STAR_CELLS) + STAR_CELLS) % STAR_CELLS, c.y);
+                let c = vec2<i32>(i32(floor(at.x)) + dx, y);
+                let cell = vec2<i32>((c.x + columns) % columns, c.y);
                 if (cell_random(cell, 0u) >= STAR_SHARE) {
                     continue;
                 }
                 let star = vec2<f32>(c) + 0.25 + 0.5 * vec2<f32>(cell_random(cell, 1u), cell_random(cell, 2u));
-                let off = (at - star) * vec2<f32>(squeeze, 1.0) * device_px;
+                let off = (at - star) * vec2<f32>(wide, 1.0) * device_px;
                 let b = cell_random(cell, 3u);
                 let light = min(stars * (0.25 + 0.75 * b * b * b) * STAR_GAIN * pixel_share(off), 1.0);
                 let tint = mix(vec3<f32>(0.8, 0.88, 1.0), vec3<f32>(1.0, 0.92, 0.8), cell_random(cell, 4u));
@@ -185,6 +214,44 @@ fn night_sky(rgb_in: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
         }
     }
     return rgb;
+}
+
+// Space's sun over `rgb` at the CSS pixel `css`: a white disc in its glare.
+fn space_sun(rgb: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
+    let r = distance(normalize(direction(css)), sky.sun.xyz) * sky.camera.z;
+    let disc = 1.0 - smoothstep(SUN_PX - 1.0, SUN_PX + 1.0, r);
+    let glare = 0.75 * exp(-max(r - SUN_PX, 0.0) / 14.0) + 0.25 * exp(-r / 90.0);
+    // (as bright as an HDR screen goes: elsewhere `mercator.z` is 0)
+    let white = vec3<f32>(pow(1.0 + globals.mercator.z, 1.0 / 2.2));
+    return mix(rgb, mix(mix(rgb, SUN_GLARE, glare), white, disc), min(4.0 * sky.middle.z, 1.0));
+}
+
+// The Earth's atmosphere at the CSS pixel `css`: its colour, lit where the sun is up under it, and
+// how much of it there is, most at the globe's edge, where it is looked through edge on; `all`: as
+// much over the whole globe.
+fn air(css: vec2<f32>, all: bool) -> vec4<f32> {
+    let look = normalize(direction(css));
+    // (east, north and up in the render frame, lib/project.wgsl; from the Earth's centre)
+    let d = vec3<f32>(look.x, -look.z, look.y);
+    let sun = vec3<f32>(sky.sun.x, -sky.sun.z, sky.sun.y);
+    let eye = globals.camera_render + globals.centre_offset - vec3<f32>(0.0, GLOBE_RADIUS, 0.0);
+    // where the line of sight passes nearest the Earth's centre
+    let along = -dot(eye, d);
+    var at = eye + d * max(along, 0.0);
+    let height = length(at) - GLOBE_RADIUS;
+    var thick = (0.7 * exp(-height / AIR_THIN.x) + 0.3 * exp(-height / AIR_THIN.y)) * exp(min(along, 0.0) / AIR_OVERHEAD);
+    // (the sun still shines through it as it sets)
+    let from_sun = distance(look, sky.sun.xyz) * sky.camera.z / (1.5 * SUN_PX);
+    thick *= 1.0 - 0.8 * exp(-from_sun * from_sun);
+    if (height < 0.0) {
+        at -= d * sqrt(-height * (2.0 * GLOBE_RADIUS + height));
+        thick = select(exp(dot(d, normalize(at)) / AIR_SLANT), 1.0, all);
+    }
+    let sun_up = dot(normalize(at), sun);
+    let day = smoothstep(-0.15, 0.2, sun_up);
+    let dusk = 0.7 * exp(-sun_up * sun_up / 0.012);
+    let colour = mix(mix(AIR_NIGHT, AIR_DAY, day), AIR_DUSK, dusk);
+    return vec4<f32>(colour, AIR_EDGE * thick * mix(0.25, 1.0, day) * sky.middle.z);
 }
 
 // The blue hour's afterglow over `rgb` at the CSS pixel `css` (`layers::sky::night_twin`'s last
@@ -235,8 +302,13 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         // the sun itself as bright as an HDR screen goes (elsewhere `mercator.z` is 0)
         rgb *= mix(1.0, pow(1.0 + globals.mercator.z, 1.0 / 2.2), alpha * (1.0 - smoothstep(10.0, 40.0, r)));
     }
-    if (sky.night.x > 0.0 || sky.night.y > 0.0) {
+    if (sky.night.x > 0.0 || sky.night.y > 0.0 || sky.middle.z > 0.0) {
         rgb = night_sky(rgb, css);
+    }
+    if (sky.middle.z > 0.0) {
+        // (behind the globe the air's colour, not space's: it shows past the edge of its flat facets)
+        let behind = air(css, true);
+        rgb = space_sun(mix(rgb, behind.rgb, behind.a), css);
     }
     // (last, over the towns' glow too: the land's haze takes it over all it has, lib/rlight.wgsl's
     // `rl_aerial`, so the two meet at the horizon)
@@ -244,4 +316,10 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         rgb = afterglow(rgb, css);
     }
     return vec4<f32>(rgb, 1.0);
+}
+
+// The atmosphere from space, drawn over the ground.
+@fragment
+fn fs_air(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return air(position.xy / globals.viewport.z, false);
 }

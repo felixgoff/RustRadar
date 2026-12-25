@@ -50,14 +50,16 @@ pub mod mesh;
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rustradar_scene::camera::{ViewState, Viewport};
+use glam::DVec3;
+
+use rustradar_scene::camera::{ViewState, Viewport, WORLD_SIZE};
 use rustradar_scene::geom::{js_max, js_min};
 use rustradar_scene::hillshade::terrain_surface;
 use rustradar_scene::lod::{Lod, Selection};
 use rustradar_scene::terrain::martini::TerrainOptions;
 
 use super::{DrawCx, Init, Layer, LodSelect, Pass, PrepareCx, Refinement, Select, Source, TileIndex, TileSet, TileSetOptions};
-use crate::frame::FrameSlot;
+use crate::frame::{FrameSlot, ViewFrame, wrap_world_x};
 use crate::io;
 use crate::look::camera_metres;
 use cover::{Covers, TerrainPipeline};
@@ -193,6 +195,43 @@ impl Terrain {
     }
 }
 
+/// The rectangle of the map target (x, y, width, height) that holds all there is over `tiles` between
+/// `heights` (metres), none where that is off it: the whole target on the globe, or where some of it
+/// is beside or behind the camera.
+fn on_target(view: &ViewFrame, tiles: &[TileIndex], heights: [f64; 2]) -> Option<[u32; 4]> {
+    let size = view.size.map(|s| (s * view.map_scale).round().max(1.0));
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for tile in tiles {
+        if view.is_globe() {
+            return Some([0, 0, size[0] as u32, size[1] as u32]);
+        }
+        let extent = WORLD_SIZE / f64::from(1u32 << tile.z);
+        let base = &*view.viewport;
+        // (the world's copy nearest the camera)
+        let west = base.center.x + wrap_world_x((f64::from(tile.x) + 0.5) * extent - base.center.x) - 0.5 * extent;
+        let mut square = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for corner in 0..8u32 {
+            let at = |bit: u32| f64::from(corner >> bit & 1);
+            let common = DVec3::new(
+                west + at(0) * extent,
+                WORLD_SIZE - (f64::from(tile.y) + at(1)) * extent,
+                heights[(corner >> 2 & 1) as usize] * base.distance_scales.units_per_meter[2],
+            );
+            let clip = base.view_projection_matrix * common.extend(1.0);
+            if clip.w <= 0.0 {
+                return Some([0, 0, size[0] as u32, size[1] as u32]);
+            }
+            let at = [(0.5 + 0.5 * clip.x / clip.w) * size[0], (0.5 - 0.5 * clip.y / clip.w) * size[1]];
+            square = [square[0].min(at[0]), square[1].min(at[1]), square[2].max(at[0]), square[3].max(at[1])];
+        }
+        bounds = [bounds[0].min(square[0]), bounds[1].min(square[1]), bounds[2].max(square[2]), bounds[3].max(square[3])];
+    }
+    // (a pixel more all round, for the samples on its edge)
+    let [x0, y0] = [bounds[0], bounds[1]].map(|v| (v.floor() - 1.0).max(0.0));
+    let [x1, y1] = [(bounds[2].ceil() + 1.0).min(size[0]), (bounds[3].ceil() + 1.0).min(size[1])];
+    (x1 > x0 && y1 > y0).then(|| [x0, y0, x1 - x0, y1 - y0].map(|v| v as u32))
+}
+
 impl Layer for Terrain {
     fn name(&self) -> &'static str {
         "terrain"
@@ -258,9 +297,13 @@ impl Layer for Terrain {
         self.pipeline.draw(pass, cx, &self.covers, tiles);
     }
 
-    fn gaps(&self) -> bool {
+    fn gaps(&self, view: &ViewFrame) -> Option<[u32; 4]> {
         let shows = |tile: TileIndex| self.slots.iter().any(|s| s.1.contains(tile) && self.covers.shows(s.1));
-        self.shown && !self.tiles.selected().iter().all(|&t| shows(t))
+        let missing: Vec<TileIndex> = if self.shown { self.tiles.selected().iter().copied().filter(|&t| !shows(t)).collect() } else { Vec::new() };
+        // what is seen through a missing square is seen through the space over it, from the sea (or the
+        // lowest ground) to the highest
+        let [low, high] = self.z_range().unwrap_or_default();
+        on_target(view, &missing, [low.min(0.0), high.max(0.0)])
     }
 
     fn covers(&mut self) -> Option<&mut Covers> {
@@ -282,13 +325,11 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
-    use glam::DVec3;
     use rustradar_core::geo::Basemap;
     use rustradar_core::weather::PRESETS;
     use rustradar_scene::hillshade::MESH_COLOR;
 
     use super::*;
-    use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
     use crate::headless::{FORMAT, Image, render_with};
     use crate::io::{DirTiles, FetchResult, FnFetcher, Held};
@@ -377,6 +418,39 @@ mod tests {
     }
 
     // ------------------------------------------------------------------ the CPU side
+
+    /// The flat ground under a square still to come is drawn over all that is seen through it, and
+    /// over no more than that where the square is a small part of the view.
+    #[test]
+    fn the_ground_under_a_missing_square_is_drawn_where_it_is_seen() {
+        let size = [1200.0, 800.0];
+        let at = |zoom, pitch| ViewFrame::new(&ViewState { longitude: 7.75, latitude: 46.02, zoom, pitch, bearing: 30.0, position: None }, size, 1.5, 0.0);
+        let square = |[lon, lat]: [f64; 2], z: u32| {
+            let [x, y] = rustradar_scene::camera::lng_lat_to_world([lon, lat]);
+            let extent = WORLD_SIZE / f64::from(1u32 << z);
+            TileIndex::new((x / extent) as u32, ((WORLD_SIZE - y) / extent) as u32, z)
+        };
+        let view = at(14.0, 60.0);
+        for lon in [7.75, 7.76, 7.74] {
+            let tile = square([lon, 46.025], 15);
+            let [x, y, w, h] = on_target(&view, &[tile], [0.0, 600.0]).expect("in view").map(f64::from);
+            assert!(w * h < 0.6 * 1800.0 * 1200.0, "{w} x {h}");
+            // every point over it that is on the screen is inside
+            for (i, metres) in (0..125).map(|i| (i, 150.0 * f64::from(i / 25))) {
+                let extent = WORLD_SIZE / f64::from(1u32 << tile.z);
+                let world = [(f64::from(tile.x) + f64::from(i % 5) / 4.0) * extent, WORLD_SIZE - (f64::from(tile.y) + f64::from(i / 5 % 5) / 4.0) * extent];
+                let [lon, lat] = rustradar_scene::camera::world_to_lng_lat(world);
+                let [px, py, _] = view.viewport.project([lon, lat, metres]).map(|v| v * 1.5);
+                let on_screen = (0.0..1800.0).contains(&px) && (0.0..1200.0).contains(&py);
+                assert!(!on_screen || ((x..=x + w).contains(&px) && (y..=y + h).contains(&py)), "{px},{py} of {metres} m outside {x},{y} {w}x{h}");
+            }
+        }
+        assert_eq!(on_target(&view, &[], [0.0, 3000.0]), None);
+        // under the camera, and on the globe: everywhere
+        let [lon, lat, _] = view.viewport.unproject_position(view.viewport.camera_position);
+        assert_eq!(on_target(&view, &[square([lon, lat], 13)], [0.0, 3000.0]), Some([0, 0, 1800, 1200]));
+        assert_eq!(on_target(&at(8.0, 40.0), &[square([7.75, 46.02], 8)], [0.0, 3000.0]), Some([0, 0, 1800, 1200]));
+    }
 
     /// `SURFACE_LOD` and the layer's settings (`terrainSurfaceLayer`).
     #[test]

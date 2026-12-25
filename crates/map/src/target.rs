@@ -16,6 +16,12 @@ use crate::shaders;
 /// The map texture's format.
 pub const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// The map target's format for a surface of `surface` format: a floating-point surface is an HDR one
+/// (the Mac's and the iPhone's), and the map keeps its highlights over 1 for it.
+pub fn map_format(surface: wgpu::TextureFormat) -> wgpu::TextureFormat {
+    if surface == wgpu::TextureFormat::Rgba16Float { surface } else { MAP_FORMAT }
+}
+
 /// The map's clear colour, `--ink` `#1e1e1e`: the "space" around the globe on dark and satellite,
 /// unless a scene has another ([`crate::renderer::SceneInput::space`]);
 /// on realistic the sky layer paints over it (doc 04 §3.6).
@@ -45,7 +51,7 @@ pub struct MapTarget {
 impl MapTarget {
     /// Attachments of `size` map pixels with `samples` (4 or 1) samples; with `read_depth` a
     /// shader may read the depth a pass kept.
-    pub fn new(device: &wgpu::Device, size: [u32; 2], samples: u32, read_depth: bool) -> Self {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, size: [u32; 2], samples: u32, read_depth: bool) -> Self {
         let size = [size[0].max(1), size[1].max(1)];
         let texture = |label, format, sample_count, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -61,13 +67,13 @@ impl MapTarget {
         };
         let resolved = texture(
             "map",
-            MAP_FORMAT,
+            format,
             1,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
         );
         // (transient: only its resolve is kept, so a tile-based GPU needs no memory for it)
         let passing = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
-        let msaa = (samples > 1).then(|| texture("map msaa", MAP_FORMAT, samples, passing).create_view(&Default::default()));
+        let msaa = (samples > 1).then(|| texture("map msaa", format, samples, passing).create_view(&Default::default()));
         let read = if read_depth { wgpu::TextureUsages::TEXTURE_BINDING } else { wgpu::TextureUsages::empty() };
         let depth = texture("map depth", DEPTH_FORMAT, samples, wgpu::TextureUsages::RENDER_ATTACHMENT | read);
         let depth_to_read =
@@ -83,7 +89,7 @@ impl MapTarget {
     pub fn ensure_size(&mut self, device: &wgpu::Device, size: [u32; 2]) {
         let size = [size[0].max(1), size[1].max(1)];
         if size != self.size {
-            *self = Self::new(device, size, self.samples, self.depth_to_read.is_some());
+            *self = Self::new(device, self.resolved.format(), size, self.samples, self.depth_to_read.is_some());
         }
     }
 

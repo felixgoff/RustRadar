@@ -65,6 +65,21 @@ pub extern "C" fn rustradar_native_register(attach: Attach, update: Update) {
     let _ = PLATFORM.set((attach, update));
 }
 
+/// The iPhone's screen's brightest over its white, an `f32`'s bits, as the Swift host last said it.
+#[cfg(target_os = "ios")]
+static HEADROOM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0f32.to_bits());
+
+#[cfg(target_os = "ios")]
+#[unsafe(no_mangle)]
+pub extern "C" fn rustradar_native_headroom(headroom: f32) {
+    HEADROOM.store(headroom.to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn headroom() -> f32 {
+    f32::from_bits(HEADROOM.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     safe fn rustradar_native_attach(view: *mut c_void, send: extern "C" fn(*const c_char)) -> bool;

@@ -309,7 +309,12 @@ impl Standing {
 
     /// Sets the ground under the vertices as vertex buffer `slot`.
     pub fn bind(&self, pass: &mut wgpu::RenderPass<'_>, slot: u32) {
-        pass.set_vertex_buffer(slot, self.buffer.slice(..));
+        self.bind_from(pass, slot, 0);
+    }
+
+    /// [`Self::bind`] from the vertex `first` on.
+    pub fn bind_from(&self, pass: &mut wgpu::RenderPass<'_>, slot: u32, first: u32) {
+        pass.set_vertex_buffer(slot, self.buffer.slice(u64::from(first) * size_of::<f32>() as u64..));
     }
 
     /// The bytes it keeps on the CPU.

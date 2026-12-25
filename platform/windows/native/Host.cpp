@@ -20,7 +20,6 @@
 #include <vector>
 
 #include <Microsoft.UI.Dispatching.Interop.h>
-#include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Content.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Input.h>
@@ -48,7 +47,6 @@
 #include <winrt/Windows.Graphics.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.System.h>
-#include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Text.h>
 #include <winrt/Windows.UI.Xaml.Interop.h>
 #include <winrt/Windows.UI.h>
@@ -122,31 +120,6 @@ private:
         return m_provider;
     }
     XamlTypeInfo::XamlControlsXamlMetaDataProvider m_provider{nullptr};
-};
-
-// (DispatcherQueue.h has a second IInspectable)
-struct QueueOptions { DWORD size, thread, apartment; };
-extern "C" HRESULT __stdcall CreateDispatcherQueueController(QueueOptions, void**);
-
-/// Nothing behind an island but the map: without a backdrop of its own WinUI paints one, all white.
-struct Clear : Media::SystemBackdropT<Clear> {
-    using Target = winrt::Microsoft::UI::Composition::ICompositionSupportsSystemBackdrop;
-    void OnTargetConnected(Target const& target, XamlRoot const& root) {
-        Media::SystemBackdropT<Clear>::OnTargetConnected(target, root);
-        // (the system's own compositor, which wants the system's own queue on this thread)
-        static winrt::Windows::System::DispatcherQueueController queue = [] {
-            winrt::Windows::System::DispatcherQueueController made{nullptr};
-            if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread())
-                check_hresult(CreateDispatcherQueueController({sizeof(QueueOptions), 2, 0}, put_abi(made)));  // on this thread, COM as it is
-            return made;
-        }();
-        static winrt::Windows::UI::Composition::Compositor compositor;
-        target.SystemBackdrop(compositor.CreateColorBrush({}));
-    }
-    void OnTargetDisconnected(Target const& target) {
-        target.SystemBackdrop(nullptr);
-        Media::SystemBackdropT<Clear>::OnTargetDisconnected(target);
-    }
 };
 
 // ---- the document -------------------------------------------------------------------------------
@@ -584,12 +557,6 @@ bool shows(JsonObject const& piece, JsonObject const& doc) {
     return true;
 }
 
-bool trial(wchar_t way) {
-    wchar_t text[16]{};
-    GetEnvironmentVariableW(L"RUSTRADAR_TRIAL", text, 16);
-    return wcschr(text, way);
-}
-
 struct Host {
     HWND window{};
     Send to_rust{};
@@ -605,7 +572,7 @@ struct Host {
         bool shown = false;
 
         HWND window() const { return winrt::Microsoft::UI::GetWindowFromWindowId(source.SiteBridge().WindowId()); }
-        /// Next to nothing all over, which lets the map through but keeps the mouse.
+        /// Next to nothing all over, which lets the map through but keeps the mouse; again at each size.
         void fill(int width, int height) const {
             BITMAPINFO info{{sizeof(BITMAPINFOHEADER), width, height, 1, 32}};
             void* bits{};
@@ -726,7 +693,6 @@ struct Host {
         made.source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
         if (auto root = content.try_as<FrameworkElement>()) root.RequestedTheme(ElementTheme::Dark);
         made.source.Content(content);
-        if (!trial(L'N')) made.source.SystemBackdrop(make<Clear>());  // (WinUI crashes on one set before the content)
         // a layered window: the map shows through it, and it is its own to fill
         SetWindowLongPtrW(made.window(), GWL_EXSTYLE, GetWindowLongPtrW(made.window(), GWL_EXSTYLE) | WS_EX_LAYERED);
         made.source.SiteBridge().Hide();
@@ -875,7 +841,7 @@ struct Host {
         auto [x, y] = *point;
         auto height = static_cast<double>(measure(panel.island.source.Content(), width).Height);
         auto first = x + 44 + width <= w - 14;
-        auto left = std::fmin(std::fmax(first ? x + 44 : x - 44 - width, 14.0), w - 14 - width);  // (std::min and max here crash as MSVC builds them)
+        auto left = std::fmin(std::fmax(first ? x + 44 : x - 44 - width, 14.0), w - 14 - width);  // (std::min and max crashed here)
         auto top = std::fmin(std::fmax(std::fmax(y - 150, y + 34 - height), BAR + 22), h - height - 14);
         panel.island.move(pixels(left, top, width, height));
         auto middle = std::fmin(std::fmax(y, top + 34), top + height - 34);
@@ -1008,7 +974,13 @@ struct Host {
             if (!slot.made || now != slot.now) {
                 slot.made = true;
                 slot.now = now;
-                slot.holder.Child(slot.make(doc));
+                auto piece = slot.make(doc);
+                // its real size, known once its controls have their templates
+                if (auto element = piece.try_as<FrameworkElement>()) element.Loaded([this](auto&&, auto&&) {
+                    Context context;
+                    layout();
+                });
+                slot.holder.Child(piece);
             }
             if (slot.each) slot.each(doc);
         }

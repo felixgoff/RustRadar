@@ -137,29 +137,14 @@ jobs:
           # its screen is smaller than the window the pictures show
           Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Continue
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          foreach ($show in "$env:SHOWS flight-deck.aircraft-detail" -split " ") {
+          foreach ($show in $env:SHOWS -split " ") {
             $theme, $env:RUSTRADAR_SHOW = $show -split "\.", 2
-            if (Test-Path "shots/windows-$show.jpg") { $env:RUSTRADAR_TRIAL = "N"; $show = "no-backdrop" }  # TRIAL
             $app = Start-Process target/debug/rustradar.exe -ArgumentList "--size", "1200x750", "--set", "theme=$theme", "--basemap", "satellite" -PassThru -RedirectStandardError "shots/windows-$show.log"
-            Start-Sleep 45
+            Start-Sleep 45  # (it has no graphics card)
             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $image = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $image.Save("$PWD/shots/windows-$show.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
-            # TRIAL: do presses ("Ships", a chip) and typing (the search) reach the panels
-            if ($show -eq "flight-deck.aircraft-detail") {
-              Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, int[] r);'
-              $app.Refresh(); $rect = New-Object int[] 4
-              "window: $([Win.Api]::GetWindowRect($app.MainWindowHandle, $rect)) $rect"
-              foreach ($press in @(500, 20, "KLM"), @(181, 75, "")) {
-                [Win.Api]::SetCursorPos($rect[0] + $press[0], $rect[1] + $press[1]) | Out-Null; Start-Sleep 1
-                [Win.Api]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200; [Win.Api]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 2
-                if ($press[2]) { [System.Windows.Forms.SendKeys]::SendWait($press[2]) }
-                Start-Sleep 25
-                [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-                $image.Save("$PWD/shots/windows-pressed-$($press[0]).jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
-              }
-            }
             "exited: $($app.HasExited) $($app.ExitCode)"
             if ($app.HasExited) { Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2 } -MaxEvents 3 | Format-List TimeCreated, ProviderName, Message }
             taskkill /F /IM rustradar.exe

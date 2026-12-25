@@ -31,7 +31,7 @@
       { "id": "search", "at": { "top": 14, "centre": true, "width": 460, "details": { "centre": false, "left": 88 } }, "windows": { "hide": true }, "radius": 99, "padding": [5, 5], "gap": 0, "pieces": [
         { "piece": "row", "gap": 0, "items": [{ "piece": "search", "style": "everything", "grow": true, "bare": true }, "filters"] }
       ] },
-      { "id": "found", "at": { "top": 66, "centre": true, "width": 460, "height": 480, "windows": { "top": 12 }, "details": { "centre": false, "left": 88 } }, "hide": true, "browsing": { "hide": false }, "padding": [12, 12], "gap": 12, "pieces": [
+      { "id": "found", "at": { "top": 66, "centre": true, "width": 460, "height": 480, "windows": { "top": 12 }, "details": { "centre": false, "left": 88, "windows": { "centre": true } } }, "hide": true, "browsing": { "hide": false }, "padding": [12, 12], "gap": 12, "pieces": [
         [{ "piece": "modes", "grow": true }, { "piece": "filters", "hide": true, "windows": { "hide": false } }],
         "heading",
         { "piece": "list", "grow": true }

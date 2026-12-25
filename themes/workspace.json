@@ -7,8 +7,8 @@
     "phone": { "panel": "#2c3342cc", "page": "#12161f", "border": "#ffffff29", "radius": 31, "textSize": 16, "small": 13, "button": 44, "field": 46 }
   },
   "wide": {
-    "map": { "left": 212, "right": 276, "top": 64, "bottom": 246, "none": { "right": 0 }, "folded": { "right": 0 } },
-    "window": { "left": 212, "right": 276, "top": 52, "bottom": 246, "none": { "right": 0 }, "folded": { "right": 0 } },
+    "map": { "left": 212, "right": 276, "top": 64, "bottom": 246, "windows": { "top": 108 }, "none": { "right": 0 }, "folded": { "right": 0 } },
+    "window": { "left": 212, "right": 276, "top": 52, "bottom": 246, "windows": { "top": 96 }, "none": { "right": 0 }, "folded": { "right": 0 } },
     "lights": [16, 18],
     "bar": { "id": "bar", "fill": "#202227", "pieces": [] },
     "panels": [

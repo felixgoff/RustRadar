@@ -38,7 +38,7 @@
         { "piece": "row", "gap": 6, "items": [{ "piece": "search", "width": 330, "bare": true, "details": { "width": 190 } }, { "piece": "modes", "width": 220 }, "filters"] }
       ] },
       { "id": "modes", "at": { "left": 14, "top": 12 }, "hide": true, "windows": { "hide": false }, "pieces": [{ "piece": "row", "gap": 4, "items": ["modes", "filters"] }] },
-      { "id": "found", "at": { "top": 66, "centre": true, "width": 460, "height": 440, "windows": { "top": 12 }, "details": { "centre": false, "left": 88 } }, "hide": true, "browsing": { "hide": false }, "radius": 20, "windows": { "radius": 8 }, "padding": [12, 12], "gap": 12, "pieces": ["heading", { "piece": "list", "grow": true }] }
+      { "id": "found", "at": { "top": 66, "centre": true, "width": 460, "height": 440, "windows": { "top": 12 }, "details": { "centre": false, "left": 88, "windows": { "centre": true } } }, "hide": true, "browsing": { "hide": false }, "radius": 20, "windows": { "radius": 8 }, "padding": [12, 12], "gap": 12, "pieces": ["heading", { "piece": "list", "grow": true }] }
     ]
   },
   "phone": {

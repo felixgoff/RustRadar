@@ -131,6 +131,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force shots | Out-Null
+          # its screen is smaller than the window the pictures show
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Continue
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           foreach ($show in $env:SHOWS -split " ") {
             $theme, $env:RUSTRADAR_SHOW = $show -split "\.", 2

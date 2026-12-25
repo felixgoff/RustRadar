@@ -23,7 +23,7 @@
 //!    neither selected nor visible are cancelled, oldest first;
 //! 6. trims the cache (`_resizeCache`) to `max_cache_size` tiles (by default `DEFAULT_CACHE_SCALE` times the
 //!    selection) and `max_cache_bytes`, dropping the least recently used tiles that are neither
-//!    selected nor visible;
+//!    selected nor visible nor round the camera;
 //! 7. issues requests (the scheduler's pass): the waiting requests are re-prioritised, those of
 //!    tiles neither selected, visible nor ahead are dropped (cancelled), and the lowest
 //!    priorities go out while fewer than `max_requests` are in flight. A request holds its slot
@@ -50,7 +50,7 @@
 //!   `LodTileset` (it overrides only `_getRequestPriority`): they use spare request slots only.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,7 @@ use rustradar_scene::tiles::{best_available, link_tree, request_priority, tile_d
 
 use crate::io::{Fetch, FetchError, TileFetcher};
 use crate::jobs::{Cancel, Job, JobPoll, Pool};
+use crate::layers::terrain::ground::Ground;
 
 /// Requests in flight per tile set unless its spec says otherwise (plan 1.4.8).
 pub const MAX_REQUESTS: usize = 8;
@@ -84,12 +85,15 @@ pub struct TileRuntime {
     fetcher: Arc<RwLock<Arc<dyn TileFetcher>>>,
     /// Moves on with each [`TileRuntime::set_fetcher`].
     generation: Arc<AtomicU64>,
+    /// Whether the tiles round the camera, out of its view, are kept ready ([`Select::round`]): where
+    /// it may turn, not for a picture.
+    round: Arc<AtomicBool>,
     pub pool: Arc<Pool>,
 }
 
 impl TileRuntime {
     pub fn new(fetcher: Arc<dyn TileFetcher>, pool: Arc<Pool>) -> Self {
-        TileRuntime { fetcher: Arc::new(RwLock::new(fetcher)), generation: Arc::new(AtomicU64::new(0)), pool }
+        TileRuntime { fetcher: Arc::new(RwLock::new(fetcher)), generation: Arc::new(AtomicU64::new(0)), round: Arc::default(), pool }
     }
 
     /// A runtime whose sources have nothing anywhere (every tile settles empty), with a pool of
@@ -109,6 +113,16 @@ impl TileRuntime {
     pub fn set_fetcher(&self, fetcher: Arc<dyn TileFetcher>) {
         *self.fetcher.write().unwrap_or_else(PoisonError::into_inner) = fetcher;
         self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Keeps the tiles round the camera ready from now on, or not.
+    pub fn keep_round(&self, keep: bool) {
+        self.round.store(keep, Ordering::Release);
+    }
+
+    /// Whether they are kept.
+    pub fn keeps_round(&self) -> bool {
+        self.round.load(Ordering::Acquire)
     }
 
     /// How many times the fetcher was set.
@@ -150,11 +164,17 @@ pub type DecodeFn<D> = dyn Fn(TileIndex, Vec<u8>, &Cancel) -> Result<Option<D>, 
 /// How a tile set picks its tiles for a view.
 pub trait Select: Send {
     /// The tiles for a view: those to load ahead (created and requested first) and those in view.
-    /// `cached` says whether the tile set holds a tile already.
-    fn select(&mut self, viewport: &Viewport, cached: &dyn Fn(TileIndex) -> bool) -> Selection;
+    /// `ground` is what the 3D terrain draws (none: sea level), `cached` says whether the tile set
+    /// holds a tile already.
+    fn select(&mut self, viewport: &Viewport, ground: &Ground, cached: &dyn Fn(TileIndex) -> bool) -> Selection;
     /// Whether a tile is being loaded ahead (its request is kept, after every tile in view).
     fn is_ahead(&self, _tile: TileIndex) -> bool {
         false
+    }
+    /// The tiles to keep ready round the camera, out of its view, for the last view selected: loaded
+    /// once every tile in view is in.
+    fn round(&self) -> &[TileIndex] {
+        &[]
     }
     /// The lowest zoom a tile's ancestors are looked for at (deck's `ceil(minZoom)`, else 0).
     fn min_zoom(&self) -> u32 {
@@ -172,8 +192,9 @@ fn tree_min_zoom(min_zoom: Option<f64>) -> u32 {
 pub struct DeckSelect(pub TilesetOptions);
 
 impl Select for DeckSelect {
-    fn select(&mut self, viewport: &Viewport, _cached: &dyn Fn(TileIndex) -> bool) -> Selection {
-        Selection { ahead: Vec::new(), tiles: tile_indices(viewport, &self.0) }
+    fn select(&mut self, viewport: &Viewport, ground: &Ground, _cached: &dyn Fn(TileIndex) -> bool) -> Selection {
+        let z_range = self.0.z_range.or_else(|| ground.range(TileIndex::ROOT));
+        Selection { ahead: Vec::new(), tiles: tile_indices(viewport, &TilesetOptions { z_range, ..self.0 }) }
     }
 
     fn min_zoom(&self) -> u32 {
@@ -191,20 +212,31 @@ pub struct LodSelect {
     pub zoom_offset: f64,
     /// The layer's `minZoom`: nothing is selected while the view is below it.
     pub min_zoom: Option<f64>,
-    /// The lowest and highest ground in metres, for the tiles' bounding volumes.
+    /// The lowest and highest ground in metres where the terrain drawn has none.
     pub z_range: Option<[f64; 2]>,
+    /// How far what stands in a tile reaches out of it, metres ([`lod::Extent::reach`]).
+    pub reach: f64,
     tileset: LodTileset,
+    /// The tiles kept ready round the camera, out of its view ([`lod::tiles_round`]).
+    round: Vec<TileIndex>,
 }
 
 impl LodSelect {
     /// `lod` for `tile_size` px tiles, with no zoom offset, minimum zoom or elevation range.
     pub fn new(lod: Lod, tile_size: f64) -> Self {
-        LodSelect { lod, tile_size, zoom_offset: 0.0, min_zoom: None, z_range: None, tileset: LodTileset::new() }
+        LodSelect { lod, tile_size, zoom_offset: 0.0, min_zoom: None, z_range: None, reach: 0.0, tileset: LodTileset::new(), round: Vec::new() }
+    }
+
+    /// With what stands in a tile reaching `metres` out of it.
+    pub fn reaching(self, metres: f64) -> Self {
+        LodSelect { reach: metres, ..self }
     }
 }
 
 impl Select for LodSelect {
-    fn select(&mut self, viewport: &Viewport, cached: &dyn Fn(TileIndex) -> bool) -> Selection {
+    fn select(&mut self, viewport: &Viewport, ground: &Ground, cached: &dyn Fn(TileIndex) -> bool) -> Selection {
+        let under = |tile| ground.range(tile).or(self.z_range).unwrap_or_default();
+        let extent = lod::Extent { ground: &under, reach: self.reach };
         let opts = lod::TilesetOptions {
             lod: Some(&self.lod),
             tile_size: self.tile_size,
@@ -212,7 +244,7 @@ impl Select for LodSelect {
             min_zoom: self.min_zoom,
             extent: false,
         };
-        self.tileset.tile_indices(viewport, &opts, self.z_range, cached).unwrap_or_else(|| {
+        let selection = self.tileset.tile_indices(viewport, &opts, &extent, cached).unwrap_or_else(|| {
             // (only a viewport that is not geospatial gets here: deck's own way)
             let deck = TilesetOptions {
                 tile_size: self.tile_size,
@@ -222,11 +254,22 @@ impl Select for LodSelect {
                 ..TilesetOptions::DEFAULT
             };
             Selection { ahead: Vec::new(), tiles: tile_indices(viewport, &deck) }
-        })
+        });
+        // (nothing in view: the layer is hidden at this zoom)
+        self.round = if selection.tiles.is_empty() {
+            Vec::new()
+        } else {
+            lod::tiles_round(viewport, &self.lod, &extent, (lod::TILE_SIZE / self.tile_size).log2() + self.zoom_offset, &selection.tiles)
+        };
+        selection
     }
 
     fn is_ahead(&self, tile: TileIndex) -> bool {
-        self.tileset.is_ahead(tile)
+        self.tileset.is_ahead(tile) || self.round.contains(&tile)
+    }
+
+    fn round(&self) -> &[TileIndex] {
+        &self.round
     }
 
     fn min_zoom(&self) -> u32 {
@@ -451,6 +494,8 @@ pub struct TileSet<D, T = D> {
     queue: Vec<TileIndex>,
     selected: Vec<TileIndex>,
     viewport: Option<Viewport>,
+    /// The ground the last selection was made on.
+    ground: Ground,
     seq: u64,
     clock: u64,
     cache_bytes: usize,
@@ -496,6 +541,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
             queue: Vec::new(),
             selected: Vec::new(),
             viewport: None,
+            ground: Ground::default(),
             seq: 0,
             clock: 0,
             cache_bytes: 0,
@@ -520,7 +566,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         if self.viewport.as_ref() != Some(viewport) {
             self.viewport = Some(viewport.clone());
             let at = &self.at;
-            let Selection { ahead, tiles } = self.select.select(viewport, &|tile| at.contains_key(&tile));
+            let Selection { ahead, tiles } = self.select.select(viewport, &self.ground, &|tile| at.contains_key(&tile));
             for index in ahead {
                 self.get_tile(index);
             }
@@ -536,6 +582,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
                 self.get_tile(index);
             }
         }
+        self.load_round();
         self.upload(budget, &mut upload);
         let changed = self.states_dirty && self.update_tile_states();
         self.prune_requests();
@@ -549,6 +596,28 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
             self.frame_number += 1;
         }
         changed
+    }
+
+    /// Selects on `ground` (what the 3D terrain draws now) from the next update on.
+    pub fn stand_on(&mut self, ground: &Ground) {
+        if self.ground != *ground {
+            self.ground = ground.clone();
+            self.reselect();
+        }
+    }
+
+    /// Asks for the tiles round the camera ([`Select::round`]) once every tile in view is in, as many
+    /// as there are free slots for.
+    fn load_round(&mut self) {
+        if !self.runtime.keeps_round() || !self.is_loaded() {
+            return;
+        }
+        let max = if self.options.max_requests == 0 { usize::MAX } else { self.options.max_requests };
+        let free = max.saturating_sub(self.tiles.iter().filter(|t| t.load.is_loading()).count());
+        let wanted = |t: &&TileIndex| self.at.get(t).is_none_or(|&i| self.wants_request(i));
+        for tile in self.select.round().iter().filter(wanted).take(free).copied().collect::<Vec<_>>() {
+            self.get_tile(tile);
+        }
     }
 
     /// The tiles to draw, coarse to fine (finer tiles draw over the coarser ones standing in
@@ -622,9 +691,10 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
     }
 
     /// Whether any tile is still on its way (queued, fetching, decoding or waiting for its upload):
-    /// the headless path renders until no layer has one.
+    /// the headless path renders until no layer has one. Those round the camera are not waited for:
+    /// nothing shows them.
     pub fn pending(&self) -> bool {
-        self.tiles.iter().any(|t| !matches!(t.load, Load::Idle))
+        self.tiles.iter().any(|t| !matches!(t.load, Load::Idle) && (t.is_selected || t.is_visible || !self.select.round().contains(&t.index)))
     }
 
     /// Whether a layer drawing this set should count as still loading (its
@@ -944,13 +1014,13 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
     }
 
     /// Step 6, `_resizeCache`: past the size or byte limit, the least recently used tiles that are
-    /// neither selected nor visible go.
+    /// neither selected nor visible nor kept round the camera go.
     fn resize_cache(&mut self) {
         self.dirty = false;
         let max_size = self.options.max_cache_size.unwrap_or(if self.options.max_cache_bytes.is_some() {
             usize::MAX
         } else {
-            DEFAULT_CACHE_SCALE * self.selected.len()
+            DEFAULT_CACHE_SCALE * (self.selected.len() + self.select.round().len())
         });
         let max_bytes = self.options.max_cache_bytes.unwrap_or(usize::MAX);
         if self.tiles.len() <= max_size && self.cache_bytes <= max_bytes {
@@ -962,7 +1032,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         let (mut size, mut bytes) = (self.tiles.len(), self.cache_bytes);
         for i in order {
             let tile = &self.tiles[i];
-            if !tile.is_visible && !tile.is_selected {
+            if !tile.is_visible && !tile.is_selected && !self.select.round().contains(&tile.index) {
                 keep[i] = false;
                 size -= 1;
                 bytes -= tile.bytes;
@@ -1126,7 +1196,7 @@ mod tests {
     struct Fixed(Arc<Mutex<(Vec<TileIndex>, Vec<TileIndex>)>>);
 
     impl Select for Fixed {
-        fn select(&mut self, _viewport: &Viewport, _cached: &dyn Fn(TileIndex) -> bool) -> Selection {
+        fn select(&mut self, _viewport: &Viewport, _ground: &Ground, _cached: &dyn Fn(TileIndex) -> bool) -> Selection {
             let (tiles, ahead) = self.0.lock().unwrap().clone();
             Selection { ahead, tiles }
         }
@@ -1813,6 +1883,29 @@ mod tests {
         assert_eq!(asked, in_view(14.0));
     }
 
+    /// Once the view is in, the tiles round the camera load too, and stay: a turn on the spot finds
+    /// them there, and however little is in view close in, the cache keeps them.
+    #[test]
+    fn the_tiles_round_the_camera_are_there_when_it_turns() {
+        let mut h = lod_harness(8);
+        h.set.runtime.keep_round(true);
+        let close = |bearing| viewport_for(&ViewState { longitude: 13.19, latitude: 55.705, zoom: 18.0, bearing, pitch: 60.0, position: None }, [1100.0, 720.0]);
+        h.viewport = close(20.0);
+        h.update();
+        let view = h.set.selected().to_vec();
+        assert!(h.fake.asked().iter().all(|t| view.contains(t)), "the view first");
+        for _ in 0..10 {
+            h.load_all();
+            h.update();
+        }
+        let asked = h.fake.asked().len();
+        assert!(asked > view.len());
+        h.viewport = close(200.0);
+        h.update();
+        let near: Vec<TileIndex> = h.set.selected().iter().filter(|t| lod::tile_distance_m(&close(200.0), **t, [0.0; 2]) < 400.0).copied().collect();
+        assert!(!near.is_empty() && near.iter().all(|&t| h.set.state(t) == Some(TileState::Loaded)), "{near:?}");
+    }
+
     #[test]
     fn tiles_ahead_load_after_the_view_s_and_are_there_on_arrival() {
         let mut h = lod_harness(64);
@@ -1885,7 +1978,7 @@ mod tests {
             let viewport = viewport_for(&view_state, [1100.0, 720.0]);
             for options in [rustradar_scene::tiles::VECTOR_TILES, rustradar_scene::tiles::IMAGERY_TILES] {
                 let mut select = DeckSelect(options);
-                let selection = select.select(&viewport, &|_| false);
+                let selection = select.select(&viewport, &Ground::default(), &|_| false);
                 assert_eq!(selection.tiles, tile_indices(&viewport, &options));
                 assert!(selection.ahead.is_empty());
             }

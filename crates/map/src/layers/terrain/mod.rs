@@ -110,9 +110,14 @@ struct SurfaceSelect {
 }
 
 impl Select for SurfaceSelect {
-    fn select(&mut self, viewport: &Viewport, cached: &dyn Fn(TileIndex) -> bool) -> Selection {
+    fn select(&mut self, viewport: &Viewport, _ground: &Ground, cached: &dyn Fn(TileIndex) -> bool) -> Selection {
+        // (not by the ground drawn, which knows nothing of the hills still to be loaded)
         self.lod.z_range = *self.z_range.lock().unwrap_or_else(PoisonError::into_inner);
-        self.lod.select(viewport, cached)
+        self.lod.select(viewport, &Ground::default(), cached)
+    }
+
+    fn round(&self) -> &[TileIndex] {
+        self.lod.round()
     }
 
     fn is_ahead(&self, tile: TileIndex) -> bool {

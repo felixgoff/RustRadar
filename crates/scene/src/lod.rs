@@ -467,6 +467,38 @@ pub fn compute_visibility(planes: &[Plane], volume: &BoundingVolume) -> Intersec
     intersect
 }
 
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+/// Whether `volume` and the frustum of `planes` (left, right, bottom, top, near, far, inward) share
+/// a point. [`compute_visibility`] keeps a box beside the frustum's edges that no one plane has
+/// outside; two convex shapes are apart exactly when their shadows are on a face's normal of either
+/// or across an edge of each, so those are tried too.
+fn box_in_frustum(planes: &[Plane; 6], volume: &AxisAlignedBox) -> bool {
+    if compute_visibility(planes, &BoundingVolume::Aligned(*volume)) == Intersection::Outside {
+        return false;
+    }
+    let [left, right, bottom, top, near, far] = planes;
+    // where three planes meet, from the box's middle (its own numbers are large against its size)
+    let corner = |a: &Plane, b: &Plane, c: &Plane| {
+        let from = |p: &Plane| -(p.distance + dot(p.normal, volume.center));
+        let (bc, ca, ab) = (cross(b.normal, c.normal), cross(c.normal, a.normal), cross(a.normal, b.normal));
+        let det = dot(a.normal, bc);
+        [0, 1, 2].map(|i| (from(a) * bc[i] + from(b) * ca[i] + from(c) * ab[i]) / det)
+    };
+    let at = |end| [corner(left, bottom, end), corner(right, bottom, end), corner(right, top, end), corner(left, top, end)];
+    let (front, back) = (at(near), at(far));
+    let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let edges = [sub(back[0], front[0]), sub(back[1], front[1]), sub(back[2], front[2]), sub(back[3], front[3]), sub(front[1], front[0]), sub(front[3], front[0])];
+    let apart = |axis: [f64; 3]| {
+        let half: f64 = (0..3).map(|i| volume.half_diagonal[i] * axis[i].abs()).sum();
+        let (lo, hi) = front.iter().chain(&back).map(|&p| dot(p, axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), d| (lo.min(d), hi.max(d)));
+        lo > half || hi < -half
+    };
+    !axes.iter().any(|&a| apart(a) || edges.iter().any(|&e| apart(cross(a, e))))
+}
+
 /// deck.gl's frustum planes made into the culling's: their normals turned inward
 /// (`new Plane(normal.clone().negate(), distance)`).
 pub fn culling_planes(planes: &[FrustumPlane; 6]) -> [Plane; 6] {
@@ -506,6 +538,18 @@ fn bounding_volume<V: LodViewport>(x: u32, y: u32, z: u32, elevation: [f64; 2], 
     BoundingVolume::Aligned(AxisAlignedBox::new([ox, oy, elevation[0]], [ox + extent, oy + extent, elevation[1]]))
 }
 
+/// `volume` with what stands in it reaching `reach` out of its square and up.
+fn reaching(volume: &BoundingVolume, reach: f64) -> BoundingVolume {
+    match volume {
+        BoundingVolume::Aligned(b) if reach > 0.0 => {
+            let ([x0, y0, z0], [x1, y1, z1]) = (b.minimum, b.maximum);
+            BoundingVolume::Aligned(AxisAlignedBox::new([x0 - reach, y0 - reach, z0], [x1 + reach, y1 + reach, z1 + reach]))
+        }
+        // (on the globe, 7 km up and more, a house is under a pixel or two)
+        _ => *volume,
+    }
+}
+
 /// Whether a tile on the globe is all on the far side of it from the camera.
 fn beyond_horizon<V: LodViewport>(x: u32, y: u32, z: u32, camera: [f64; 3], viewport: &V, elevation: f64) -> bool {
     let [cx, cy, cz] = camera;
@@ -526,8 +570,12 @@ pub const GLOBE_FARTHEST_FROM_ZOOM: u32 = 8;
 
 struct Traversal<'a, V> {
     globe: Option<&'a V>,
-    planes: [Plane; 6],
-    elevation: [f64; 2],
+    /// None: every way round the camera.
+    planes: &'a [Plane],
+    /// The lowest and highest ground under a tile, common units.
+    ground: &'a dyn Fn(TileIndex) -> [f64; 2],
+    /// How far what stands in a tile reaches out of its square, beside it and up, common units.
+    reach: f64,
     camera: [f64; 3],
     k: f64,
     farthest: f64,
@@ -552,12 +600,13 @@ impl<V: LodViewport> Traversal<'_, V> {
     }
 
     fn visit(&self, x: u32, y: u32, z: u32, out: &mut Vec<TileIndex>) {
-        let volume = bounding_volume(x, y, z, self.elevation, self.globe);
-        if compute_visibility(&self.planes, &volume) == Intersection::Outside {
+        let ground = (self.ground)(TileIndex { x, y, z });
+        let volume = bounding_volume(x, y, z, ground, self.globe);
+        if compute_visibility(self.planes, &reaching(&volume, self.reach)) == Intersection::Outside {
             return;
         }
         if let Some(viewport) = self.globe
-            && beyond_horizon(x, y, z, self.camera, viewport, self.elevation[1])
+            && beyond_horizon(x, y, z, self.camera, viewport, ground[1])
         {
             return;
         }
@@ -593,13 +642,56 @@ impl<V: LodViewport> Traversal<'_, V> {
 /// children are visited, down to the highest level. `z_range`: the lowest and highest ground in
 /// metres (none: 0); `offset`: `log2(512 / tileSize) + zoomOffset`.
 pub fn distance_tile_indices<V: LodViewport>(viewport: &V, lod: &Lod, z_range: Option<[f64; 2]>, offset: f64) -> Vec<TileIndex> {
+    let planes = culling_planes(&viewport.frustum_planes());
+    tiles_by_distance(viewport, lod, &Extent { ground: &|_| z_range.unwrap_or_default(), reach: 0.0 }, offset, &planes)
+}
+
+/// What a tile's box holds.
+#[derive(Clone, Copy)]
+pub struct Extent<'a> {
+    /// The lowest and highest ground under a tile, metres.
+    pub ground: &'a dyn Fn(TileIndex) -> [f64; 2],
+    /// How far what stands in a tile reaches out of its square, beside it (a shadow, a house over
+    /// the edge) and up, metres.
+    pub reach: f64,
+}
+
+impl Extent<'static> {
+    /// Nothing but the sea.
+    pub const SEA: Extent<'static> = Extent { ground: &|_| [0.0; 2], reach: 0.0 };
+}
+
+/// [`distance_tile_indices`] with each tile's own [`Extent`].
+pub fn view_tiles<V: LodViewport>(viewport: &V, lod: &Lod, extent: &Extent, offset: f64) -> Vec<TileIndex> {
+    tiles_by_distance(viewport, lod, extent, offset, &culling_planes(&viewport.frustum_planes()))
+}
+
+/// The tiles round the camera whichever way it looks, out to as far as what it looks at (at least
+/// [`ROUND_M`]), at the zooms [`view_tiles`] has them, without those `in_view`: the nearest [`MAX_AROUND`], nearest
+/// first. Loaded too, they are there when the camera turns or moves.
+pub fn tiles_round<V: LodViewport>(viewport: &V, lod: &Lod, extent: &Extent, offset: f64, in_view: &[TileIndex]) -> Vec<TileIndex> {
+    // (from far out a turn shows nothing that is not half in view already)
+    if viewport.is_globe() {
+        return Vec::new();
+    }
+    let distance = crate::camera::CAMERA_HEIGHTS * viewport.height() / viewport.scale() / viewport.units_per_meter();
+    let near = Lod { max_distance: lod.max_distance.min(distance.max(ROUND_M)), ..lod.clone() };
+    let mut tiles: Vec<(f64, TileIndex)> =
+        tiles_by_distance(viewport, &near, extent, offset, &[]).into_iter().filter(|t| !in_view.contains(t)).map(|t| (tile_distance_m(viewport, t, (extent.ground)(t)), t)).collect();
+    tiles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    tiles.truncate(MAX_AROUND);
+    tiles.into_iter().map(|(_, t)| t).collect()
+}
+
+fn tiles_by_distance<V: LodViewport>(viewport: &V, lod: &Lod, extent: &Extent, offset: f64, planes: &[Plane]) -> Vec<TileIndex> {
     let Lod { levels, bias, max_distance } = lod;
     let (Some(&lowest), Some(&highest)) = (levels.first(), levels.last()) else { return Vec::new() };
     let upm = viewport.units_per_meter();
     let traversal = Traversal {
         globe: viewport.is_globe().then_some(viewport),
-        planes: culling_planes(&viewport.frustum_planes()),
-        elevation: z_range.map_or([0.0, 0.0], |[lo, hi]| [lo * upm, hi * upm]),
+        planes,
+        ground: &|tile| (extent.ground)(tile).map(|h| h * upm),
+        reach: extent.reach * upm,
         camera: viewport.camera_position(),
         // deck.gl's distance is in view heights at the view's scale; without the zoom
         k: viewport.scale() / 2f64.powf(viewport.zoom()) / viewport.height(),
@@ -621,16 +713,16 @@ pub fn tile_in_view<V: LodViewport>(viewport: &V, tile: TileIndex, heights: [f64
     let upm = viewport.units_per_meter();
     let extent = TILE_SIZE / 2f64.powi(tile.z as i32);
     let (x, y, m) = (f64::from(tile.x) * extent, TILE_SIZE - (f64::from(tile.y) + 1.0) * extent, margin * upm);
-    let volume = BoundingVolume::Aligned(AxisAlignedBox::new([x - m, y - m, heights[0] * upm], [x + extent + m, y + extent + m, heights[1] * upm]));
-    compute_visibility(&culling_planes(&viewport.frustum_planes()), &volume) != Intersection::Outside
+    let volume = AxisAlignedBox::new([x - m, y - m, heights[0] * upm], [x + extent + m, y + extent + m, heights[1] * upm]);
+    box_in_frustum(&culling_planes(&viewport.frustum_planes()), &volume)
 }
 
-/// How far `tile`'s bounding volume (at sea level) is from the camera, metres: the distance the
-/// selection compares with [`Lod::max_distance`].
-pub fn tile_distance_m<V: LodViewport>(viewport: &V, tile: TileIndex) -> f64 {
-    let globe = viewport.is_globe().then_some(viewport);
-    let volume = bounding_volume(tile.x, tile.y, tile.z, [0.0, 0.0], globe);
-    volume.distance_to(viewport.camera_position()) / viewport.units_per_meter()
+/// How far `tile`'s bounding volume (its ground between `heights`, metres) is from the camera,
+/// metres: the distance the selection compares with [`Lod::max_distance`].
+pub fn tile_distance_m<V: LodViewport>(viewport: &V, tile: TileIndex, heights: [f64; 2]) -> f64 {
+    let (globe, upm) = (viewport.is_globe().then_some(viewport), viewport.units_per_meter());
+    let volume = bounding_volume(tile.x, tile.y, tile.z, heights.map(|h| h * upm), globe);
+    volume.distance_to(viewport.camera_position()) / upm
 }
 
 // --- the tileset ------------------------------------------------------------------
@@ -639,6 +731,10 @@ pub fn tile_distance_m<V: LodViewport>(viewport: &V, tile: TileIndex) -> f64 {
 pub const LOOK_AHEAD_ZOOM: f64 = 1.0;
 /// At most this many tiles loaded ahead at once.
 pub const MAX_AHEAD: usize = 32;
+/// At most this many tiles kept ready round the camera, out of its view.
+pub const MAX_AROUND: usize = 24;
+/// They reach at least this far from the camera, metres: a turn or a step close in stays within.
+pub const ROUND_M: f64 = 800.0;
 /// Tiles loaded ahead come after every tile in view (deck.gl's in-view ones are below 2e8).
 pub const AHEAD_PRIORITY: f64 = 2e8;
 
@@ -696,7 +792,7 @@ impl LodTileset {
         &mut self,
         viewport: &V,
         opts: &TilesetOptions,
-        z_range: Option<[f64; 2]>,
+        extent: &Extent,
         cached: impl Fn(TileIndex) -> bool,
     ) -> Option<Selection> {
         let lod = opts.lod.filter(|_| viewport.is_geospatial())?;
@@ -709,8 +805,8 @@ impl LodTileset {
             return Some(Selection::default());
         }
         let offset = (TILE_SIZE / opts.tile_size).log2() + opts.zoom_offset;
-        let ahead = self.load_ahead(viewport, lod, z_range, offset, cached);
-        Some(Selection { ahead, tiles: distance_tile_indices(viewport, lod, z_range, offset) })
+        let ahead = self.load_ahead(viewport, lod, extent, offset, cached);
+        Some(Selection { ahead, tiles: view_tiles(viewport, lod, extent, offset) })
     }
 
     /// The look-ahead (`loadAhead`): when the zoom has moved since the last view, the tiles of the
@@ -721,7 +817,7 @@ impl LodTileset {
         &mut self,
         viewport: &V,
         lod: &Lod,
-        z_range: Option<[f64; 2]>,
+        extent: &Extent,
         offset: f64,
         cached: impl Fn(TileIndex) -> bool,
     ) -> Vec<TileIndex> {
@@ -737,7 +833,7 @@ impl LodTileset {
             now.zoom + sign0(dz) * LOOK_AHEAD_ZOOM,
         );
         let mut ahead = IndexSet::new();
-        for index in distance_tile_indices(&there, lod, z_range, offset) {
+        for index in view_tiles(&there, lod, extent, offset) {
             if ahead.len() >= MAX_AHEAD {
                 break;
             }
@@ -873,6 +969,49 @@ mod tests {
         let seen = |dy: i32, margin| tile_in_view(&viewport, TileIndex { y: middle.y.wrapping_add_signed(dy), ..middle }, [0.0, 100.0], margin);
         assert!(seen(0, 0.0) && seen(-1, 0.0));
         assert!(!seen(5, 0.0) && seen(5, 10_000.0));
+    }
+
+    /// A house whose foot is under the view's bottom edge but whose top is in it, and a hill the sea
+    /// level's box misses: their tiles are chosen, with the tiles round the camera besides.
+    #[test]
+    fn what_stands_or_rises_into_the_view_is_chosen() {
+        let view = crate::camera::ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 18.0, pitch: 75.0, bearing: 0.0, position: Some([0.0, 0.0, 600.0]) };
+        let viewport = crate::camera::viewport_for(&view, [1000.0, 620.0]);
+        let lod = Lod { bias: 0.5, max_distance: 25_000.0, ..Lod::new([13, 14, 16]) };
+        let hill = Extent { ground: &|_| [600.0, 600.0], reach: 0.0 };
+        let middle = TileIndex { x: 36057, y: 19273, z: 16 };
+        assert!(!view_tiles(&viewport, &lod, &Extent::SEA, 0.0).contains(&middle), "the sea under the hill is out of view");
+        let bare = view_tiles(&viewport, &lod, &hill, 0.0);
+        let housed = view_tiles(&viewport, &lod, &Extent { reach: 200.0, ..hill }, 0.0);
+        assert!(bare.contains(&middle) && bare.iter().all(|t| housed.contains(t)) && housed.len() > bare.len());
+        let round = tiles_round(&viewport, &lod, &hill, 0.0, &bare);
+        assert!(round.len() > 8 && round.len() <= MAX_AROUND && round.iter().all(|t| !bare.contains(t)), "{round:?}");
+    }
+
+    /// A box is in the frustum exactly when some point of it projects onto the canvas: checked
+    /// against points all through boxes strewn round the view.
+    #[test]
+    fn the_culling_is_exact() {
+        let view = crate::camera::ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 16.0, pitch: 70.0, bearing: 33.0, position: None };
+        let viewport = crate::camera::viewport_for(&view, [1000.0, 620.0]);
+        let planes = culling_planes(&LodViewport::frustum_planes(&viewport));
+        let (centre, size) = (viewport.center.to_array(), 512.0 / 2f64.powi(14));
+        let (mut loose, mut exact) = (0, 0);
+        for i in -20..=20 {
+            for j in -20..=20 {
+                let low = [centre[0] + (f64::from(i) / 3.0 - 0.5) * size, centre[1] + (f64::from(j) / 3.0 - 0.5) * size, 0.0];
+                let volume = AxisAlignedBox::new(low, [low[0] + size, low[1] + size, 0.2 * size]);
+                let inside = |p: [f64; 3]| planes.iter().all(|q| dot(p, q.normal) + q.distance >= 0.0);
+                let step = |k: usize| f64::from(k as u32) / 24.0;
+                let any = (0..25 * 25 * 6).any(|k| inside([low[0] + size * step(k % 25), low[1] + size * step(k / 25 % 25), 0.2 * size * f64::from((k / 625) as u32) / 5.0]));
+                let seen = box_in_frustum(&planes, &volume);
+                assert!(seen || !any, "a box in view left out: {i} {j}");
+                exact += usize::from(seen != any);
+                loose += usize::from((compute_visibility(&planes, &BoundingVolume::Aligned(volume)) != Intersection::Outside) != any);
+            }
+        }
+        // (a box the points just miss is not an error)
+        assert!(exact <= loose / 4 && loose > 8, "{exact} of the exact test, {loose} of the planes alone");
     }
 
     // --- a Web Mercator viewport, as deck.gl 9.4's `WebMercatorViewport` makes one ---------
@@ -1133,7 +1272,7 @@ mod tests {
         fn update(&mut self, viewport: &Mercator) {
             let opts = TilesetOptions { lod: Some(&self.lod), tile_size: 512.0, zoom_offset: 0.0, min_zoom: None, extent: false };
             let cache = &self.cache;
-            let selection = self.set.tile_indices(viewport, &opts, None, |i| cache.borrow().contains(&i)).expect("a lod");
+            let selection = self.set.tile_indices(viewport, &opts, &Extent::SEA, |i| cache.borrow().contains(&i)).expect("a lod");
             for index in selection.ahead.iter().chain(&selection.tiles) {
                 if self.cache.borrow_mut().insert(*index) {
                     self.asked.push(id(index));
@@ -1229,8 +1368,9 @@ mod tests {
         let v = view(16.0, 0.0);
         let traversal = Traversal::<Mercator> {
             globe: None,
-            planes: culling_planes(&v.frustum_planes()),
-            elevation: [0.0; 2],
+            planes: &culling_planes(&v.frustum_planes()),
+            ground: Extent::SEA.ground,
+            reach: 0.0,
             camera: v.camera,
             k: 1.0,
             farthest: f64::INFINITY,
@@ -1255,12 +1395,12 @@ mod tests {
         let lod = lod(&[12, 14, 16], 0.0);
         let mut set = LodTileset::new();
         let opts = |min_zoom| TilesetOptions { lod: Some(&lod), tile_size: 512.0, zoom_offset: 0.0, min_zoom, extent: false };
-        assert_eq!(set.tile_indices(&v, &opts(Some(14.0)), None, |_| false), Some(Selection::default()));
+        assert_eq!(set.tile_indices(&v, &opts(Some(14.0)), &Extent::SEA, |_| false), Some(Selection::default()));
         // no lod: deck.gl's own selection
-        assert_eq!(set.tile_indices(&v, &TilesetOptions { lod: None, ..opts(None) }, None, |_| false), None);
+        assert_eq!(set.tile_indices(&v, &TilesetOptions { lod: None, ..opts(None) }, &Extent::SEA, |_| false), None);
         // smaller tiles want finer levels: the offset (zooms as the TypeScript's for offsets 1 and 2)
         let at = |set: &mut LodTileset, tile_size| {
-            let selection = set.tile_indices(&v, &TilesetOptions { tile_size, ..opts(Some(f64::NAN)) }, None, |_| false);
+            let selection = set.tile_indices(&v, &TilesetOptions { tile_size, ..opts(Some(f64::NAN)) }, &Extent::SEA, |_| false);
             zooms(&selection.expect("a lod").tiles)
         };
         assert_eq!(at(&mut set, 512.0), [14]);
@@ -1272,20 +1412,20 @@ mod tests {
     fn tiles_ahead_wait_after_the_view_and_go_when_it_turns() {
         let lod = ahead_lod();
         let mut set = LodTileset::new();
-        assert!(set.load_ahead(&view60(13.8), &lod, None, 0.0, |_| false).is_empty());
-        let ahead = set.load_ahead(&view60(14.0), &lod, None, 0.0, |_| false);
+        assert!(set.load_ahead(&view60(13.8), &lod, &Extent::SEA, 0.0, |_| false).is_empty());
+        let ahead = set.load_ahead(&view60(14.0), &lod, &Extent::SEA, 0.0, |_| false);
         assert_eq!(ahead.len(), MAX_AHEAD);
         let first = ahead[0];
         assert_eq!(set.request_priority(first, false, false, 7.0), Some(AHEAD_PRIORITY + 7.0));
         assert_eq!(set.request_priority(first, true, false, 7.0), None);
         // standing still keeps them
-        assert!(set.load_ahead(&view60(14.0), &lod, None, 0.0, |_| true).is_empty());
+        assert!(set.load_ahead(&view60(14.0), &lod, &Extent::SEA, 0.0, |_| true).is_empty());
         assert!(set.is_ahead(first));
         // cached tiles ahead stay ahead; other cached ones are not asked for again
-        let again = set.load_ahead(&view60(14.2), &lod, None, 0.0, |_| true);
+        let again = set.load_ahead(&view60(14.2), &lod, &Extent::SEA, 0.0, |_| true);
         assert!(again.iter().all(|i| ahead.contains(i)));
         // zooming out instead: the tiles of a level further out
-        let out = set.load_ahead(&view60(13.9), &lod, None, 0.0, |_| false);
+        let out = set.load_ahead(&view60(13.9), &lod, &Extent::SEA, 0.0, |_| false);
         let further_out: HashSet<String> = distance_tile_indices(&view60(12.9), &lod, None, 0.0).iter().map(id).collect();
         assert!(!out.is_empty() && out.iter().all(|i| further_out.contains(&id(i))));
         assert_eq!(set.is_ahead(first), out.contains(&first));

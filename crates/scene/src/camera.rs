@@ -717,6 +717,11 @@ impl std::ops::Deref for MercatorViewport {
 impl MercatorViewport {
     /// `new WebMercatorViewport({ ...view, width, height })`.
     pub fn new(view: &ViewState, width: f64, height: f64) -> Self {
+        Self::seeing(view, width, height, 0.0)
+    }
+
+    /// [`Self::new`] with the far plane at least `metres` away.
+    fn seeing(view: &ViewState, width: f64, height: f64, metres: f64) -> Self {
         let ViewState { latitude, longitude, zoom, pitch, bearing, .. } = *view;
         let altitude = CAMERA_HEIGHTS;
         let scale = 2f64.powf(zoom);
@@ -725,6 +730,7 @@ impl MercatorViewport {
         let fovy = altitude_to_fovy(altitude);
         let raised = view.position.map(|p| [0.0, 0.0, p[2] * mercator_units_per_meter(latitude)]);
         let (near, far) = mercator_projection_parameters(height, scale, raised, pitch, fovy);
+        let far = far.max(metres * mercator_units_per_meter(latitude) * scale / height);
         let view_matrix_uncentered = mercator_view_matrix(height, pitch, bearing, scale, altitude);
         let center_on_ground = Self::project_position_static([longitude, latitude, 0.0]);
         let base = ViewportBase::new(
@@ -902,6 +908,20 @@ pub fn viewport_for(view: &ViewState, [width, height]: [f64; 2]) -> Viewport {
         Viewport::Mercator(MercatorViewport::new(view, width, height))
     } else {
         Viewport::Globe(GlobeViewport::new(view, width, height))
+    }
+}
+
+/// The map is drawn at least this far from the camera, metres. (deck.gl's far plane, 15 view heights
+/// off, cuts the skyline off a kilometre away in a close, tilted view; four times this takes twice
+/// the time to draw there.)
+pub const SEEN_M: f64 = 3_000.0;
+
+/// The viewport the map is drawn in, and its tiles chosen by: [`viewport_for`]'s, seeing at least
+/// [`SEEN_M`] far.
+pub fn drawn_viewport(view: &ViewState, [width, height]: [f64; 2]) -> Viewport {
+    match viewport_for(view, [width, height]) {
+        Viewport::Mercator(_) => Viewport::Mercator(MercatorViewport::seeing(view, width, height, SEEN_M)),
+        globe => globe,
     }
 }
 
@@ -1389,6 +1409,21 @@ mod tests {
 
     fn scalar(ours: f64, want: f64) -> f64 {
         (ours - want).abs() / want.abs()
+    }
+
+    /// Close in and tilted the map is drawn [`SEEN_M`] out, looking the same as deck's nearer in; from
+    /// farther out, where deck sees farther, it is deck's.
+    #[test]
+    fn the_drawn_view_reaches_the_skyline() {
+        let view = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 20.0, pitch: 74.0, bearing: 20.0, position: None };
+        let size = [1200.0, 750.0];
+        let (deck, drawn) = (viewport_for(&view, size), drawn_viewport(&view, size));
+        let metres = |v: &Viewport| v.far * v.height * v.meters_per_pixel();
+        assert!(metres(&deck) < 2000.0 && (metres(&drawn) - SEEN_M).abs() < 1.0, "{} {}", metres(&deck), metres(&drawn));
+        let (a, b) = (deck.project([18.07, 59.33, 10.0]), drawn.project([18.07, 59.33, 10.0]));
+        assert!((a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
+        let out = ViewState { zoom: 13.0, ..view };
+        assert_eq!(drawn_viewport(&out, size), viewport_for(&out, size));
     }
 
     #[test]

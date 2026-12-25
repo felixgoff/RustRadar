@@ -82,7 +82,7 @@ use rustradar_scene::lod::Selection;
 use super::{ByteSize, DrawCx, Init, Layer, LodSelect, Pass, PrepareCx, Refinement, Select, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::{FrameSlot, ViewFrame};
 use crate::io;
-use crate::layers::terrain::ground::{StandBudget, Standing};
+use crate::layers::terrain::ground::{Ground, StandBudget, Standing};
 use crate::jobs::Cancel;
 use crate::pipelines::fill::{self, Fill};
 use crate::pipelines::mesh::{self, LightRig, LightsUniform, Material, StyleUniform};
@@ -151,14 +151,6 @@ fn vs_building(v: BuildingVertex) -> BuildingVaryings {
     return out;
 }
 
-// The level-of-detail dissolve (`LodFade`): a tile draws only the pixels whose screen-door
-// threshold lies in its frame's band `[pad.x, pad.y)`; a tile coming in and the one it replaces
-// hold complementary bands, so each pixel shows exactly one of them while they cross over.
-fn lod_dissolved(pixel: vec2<f32>) -> bool {
-    let d = fract(52.9829189 * fract(dot(floor(pixel), vec2<f32>(0.06711056, 0.00583715))));
-    return d < frame.pad.x || d >= frame.pad.y;
-}
-
 // deck's ClipExtension by fragment (`clip_isInBounds`, bounds [0, 0, 1, 1] in tile units): the
 // map's x within [west, east), y within [south, north), so u in [0, 1) and v (south) in (0, 1].
 @fragment
@@ -203,11 +195,14 @@ pub struct TileMeshes {
     pub standing: Standing,
     /// Which upload made it (a tile loaded again is a new one: its shadows are cast anew).
     serial: u64,
+    /// How high it stands and how far out of the tile it reaches, metres.
+    extent: [f64; 2],
 }
 
 /// The upload step, on the main thread.
-pub fn upload(device: &wgpu::Device, decoded: BuildingTile, serial: u64) -> TileMeshes {
+pub fn upload(device: &wgpu::Device, tile: TileIndex, decoded: BuildingTile, serial: u64) -> TileMeshes {
     TileMeshes {
+        extent: extent(tile, decoded.vertices.iter().map(|v| v.position)),
         extruded: decoded.extruded,
         mesh: fill::Mesh::new(device, "buildings", &decoded.vertices, &decoded.indices),
         standing: if decoded.extruded {
@@ -243,21 +238,25 @@ pub struct BuildingSelect(pub LodSelect);
 
 impl BuildingSelect {
     pub fn new(lod: rustradar_scene::lod::Lod) -> Self {
-        BuildingSelect(LodSelect::new(lod, TILE_SIZE))
+        BuildingSelect(LodSelect::new(lod, TILE_SIZE).reaching(tess::TALLEST_M))
     }
 }
 
 impl Select for BuildingSelect {
-    fn select(&mut self, viewport: &Viewport, cached: &dyn Fn(TileIndex) -> bool) -> Selection {
+    fn select(&mut self, viewport: &Viewport, ground: &Ground, cached: &dyn Fn(TileIndex) -> bool) -> Selection {
         let Some(lod) = tess::lod_for(&self.0.lod, viewport) else { return Selection::default() };
         self.0.lod = lod;
-        let mut selection = self.0.select(viewport, cached);
+        let mut selection = self.0.select(viewport, ground, cached);
         tess::keep_nearest(viewport, &mut selection.tiles, tess::MAX_TILES);
         selection
     }
 
     fn is_ahead(&self, tile: TileIndex) -> bool {
         self.0.is_ahead(tile)
+    }
+
+    fn round(&self) -> &[TileIndex] {
+        self.0.round()
     }
 
     fn min_zoom(&self) -> u32 {
@@ -334,6 +333,14 @@ impl LodFade {
         self.tiles.clear();
         self.busy = false;
     }
+}
+
+/// How high the buildings of a tile's `vertices` stand and how far out of it they reach, metres.
+pub fn extent(tile: TileIndex, vertices: impl Iterator<Item = [f32; 3]>) -> [f64; 2] {
+    let [tall, out] = vertices.fold([0f32; 2], |[tall, out], [u, v, h]| [tall.max(h), out.max(-u).max(u - 1.0).max(-v).max(v - 1.0)]);
+    let [_, lat] = rustradar_scene::tiles::osm_tile_to_lng_lat(0.0, f64::from(tile.y) + 0.5, tile.z);
+    // (a hundredth more: the tile's middle stands for all its latitudes)
+    [f64::from(tall), f64::from(out) * 1.01 * 40_075_016.686 * lat.to_radians().cos() / 2f64.powi(tile.z as i32)]
 }
 
 /// `tile`'s frame with its dissolve `band`.
@@ -482,8 +489,9 @@ pub struct Buildings {
     stale: usize,
     /// Tiles on screen left standing on an older ground this frame (Z3).
     unstood: usize,
-    /// This frame's tiles in draw order, each with its frame.
-    drawn: Vec<(FrameSlot, TileIndex)>,
+    /// This frame's tiles in draw order, each with its frame
+    /// (and whether its buildings are in view: its shadows are draped whatever the view).
+    drawn: Vec<(FrameSlot, TileIndex, bool)>,
     /// The crossfade as tiles refine.
     fade: LodFade,
 }
@@ -584,9 +592,9 @@ impl Layer for Buildings {
             return;
         }
         let serial = &mut self.serial;
-        cx.update_tiles(&mut self.tiles, |gpu, _tile, decoded| {
+        cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| {
             *serial += 1;
-            upload(&gpu.device, decoded, *serial)
+            upload(&gpu.device, tile, decoded, *serial)
         });
         let sun = self.sun.at(cx.scene.feed_now_ms);
         self.cast(&cx.gpu.device, &cx.gpu.queue, &cx.view.viewport, sun);
@@ -606,7 +614,8 @@ impl Layer for Buildings {
         self.pipeline.set_lights(&cx.gpu.queue, cx.lights(), cx.view);
         let tiles = &self.tiles;
         for (tile, band) in self.fade.update(Instant::now(), &visible, |t| tiles.get(t).is_some()) {
-            self.drawn.push((faded_frame(cx, tile, band).0, tile));
+            let seen = tiles.get(tile).is_some_and(|m| cx.in_view(tile, m.extent[0], m.extent[1]));
+            self.drawn.push((faded_frame(cx, tile, band).0, tile, seen));
         }
     }
 
@@ -616,7 +625,7 @@ impl Layer for Buildings {
         }
         // stage 9: the shadows draped over the 3D terrain, the buildings standing
         let (draped, standing) = (cx.draws_draped(), cx.pass == Pass::Map);
-        for &(slot, tile) in &self.drawn {
+        for &(slot, tile, seen) in &self.drawn {
             let Some(meshes) = self.tiles.get(tile) else { continue };
             // under the tile's buildings, on the ground; not clipped to the tile (a tile
             // dissolving out keeps its shadows to the end: each pixel is darkened once anyway)
@@ -626,7 +635,7 @@ impl Layer for Buildings {
             {
                 self.shadows.draw(pass, cx, slot, &cast.style, shadows);
             }
-            if standing {
+            if standing && seen {
                 self.pipeline.draw(pass, cx, slot, &self.lit, &meshes.mesh, &meshes.standing);
             }
         }
@@ -824,7 +833,7 @@ mod tests {
         assert!(!wanted.is_empty() && wanted.iter().all(|t| t.z == 14), "{wanted:?}");
         let Some(gpu) = gpu() else { return };
         let (image, fixtures) = shots(&gpu, &[dark(v5(), size)], "b7-dark-v5-straight-1440x900.png");
-        assert!(fixtures.misses().is_empty(), "{:?}", fixtures.misses());
+        assert!(fixtures.misses_in(&v5(), size).is_empty(), "{:?}", fixtures.misses_in(&v5(), size));
         let buildings = image.rgba.chunks_exact(4).filter(|p| is_building([p[0], p[1], p[2], p[3]])).count();
         assert!(buildings > 100_000, "{buildings}");
     }
@@ -835,7 +844,7 @@ mod tests {
     fn v4_draws_the_buildings() {
         let Some(gpu) = gpu() else { return };
         let (image, fixtures) = shots(&gpu, &[dark(v4(), [1440.0, 900.0])], "b7-dark-v4-1440x900.png");
-        assert!(fixtures.misses().is_empty(), "the fixtures lack {:?}", fixtures.misses());
+        assert!(fixtures.misses_in(&v4(), [1440.0, 900.0]).is_empty(), "the fixtures lack {:?}", fixtures.misses_in(&v4(), [1440.0, 900.0]));
         let buildings = image.rgba.chunks_exact(4).filter(|p| is_building([p[0], p[1], p[2], p[3]])).count();
         eprintln!("V4: {buildings} building px");
         assert!(buildings > 10_000, "{buildings}");
@@ -852,7 +861,7 @@ mod tests {
         let wanted = distance_tile_indices(&viewport_for(&view, size), &tess::plain_lod(), None, 0.0);
         assert!(!wanted.is_empty() && wanted.iter().all(|t| t.z == 13), "{wanted:?}");
         let (image, fixtures) = shots(&gpu, &[dark(view, size)], "b7-dark-v4-z12.1-1440x900.png");
-        assert!(fixtures.misses().is_empty(), "the fixtures lack {:?}", fixtures.misses());
+        assert!(fixtures.misses_in(&view, size).is_empty(), "the fixtures lack {:?}", fixtures.misses_in(&view, size));
         let pixels: Vec<[u8; 4]> = image.rgba.chunks_exact(4).map(|p| [p[0], p[1], p[2], p[3]]).collect();
         let flat = pixels.iter().filter(|p| p[..3] == tess::BUILDING_COLOR).count();
         let buildings = pixels.iter().filter(|p| is_building(**p)).count();

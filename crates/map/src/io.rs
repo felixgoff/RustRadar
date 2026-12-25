@@ -247,6 +247,14 @@ impl DirTiles {
         self.misses.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// The misses whose own ground `view` shows: a tile beside it is asked for too, for what may stand
+    /// up into it from there, and a recording need not hold those.
+    #[cfg(test)]
+    pub(crate) fn misses_in(&self, view: &rustradar_scene::camera::ViewState, size: [f64; 2]) -> Vec<(String, TileIndex)> {
+        let viewport = rustradar_scene::camera::viewport_for(view, size);
+        self.misses().into_iter().filter(|(_, tile)| rustradar_scene::lod::tile_in_view(&viewport, *tile, [0.0; 2], 0.0)).collect()
+    }
+
     /// Every tile the folder holds of `source` (files and "nothing there" markers), sorted by zoom,
     /// column and row.
     pub fn tiles(&self, source: &str) -> Vec<TileIndex> {

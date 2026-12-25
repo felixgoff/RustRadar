@@ -45,13 +45,16 @@ pub struct HeightGrid {
     side: usize,
     /// Row after row from the north, `side` a row.
     heights: Vec<f32>,
+    /// Its lowest and highest.
+    range: [f64; 2],
 }
 
 impl HeightGrid {
     /// A grid of `side`² heights, row after row from the north (`side` at least 2).
     pub fn new(side: usize, heights: Vec<f32>) -> Self {
         assert!(side >= 2 && heights.len() == side * side, "a {side}² grid needs {} heights, not {}", side * side, heights.len());
-        HeightGrid { side, heights }
+        let range = heights.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], &h| [lo.min(f64::from(h)), hi.max(f64::from(h))]);
+        HeightGrid { side, heights, range }
     }
 
     /// A grid of `side`² heights `metres(u, v)` at its points.
@@ -106,7 +109,7 @@ impl HeightGrid {
         for row in heights.chunks_exact_mut(side) {
             fill_row(row);
         }
-        HeightGrid { side, heights }
+        HeightGrid::new(side, heights)
     }
 
     /// Points across.
@@ -165,6 +168,8 @@ pub struct Heights {
     tiles: HashMap<TileIndex, Arc<HeightGrid>>,
     /// The tiles' zooms, deepest first.
     zooms: Vec<u32>,
+    /// The lowest and highest ground of each tile and of all the tiles over it, up to the world's.
+    ranges: HashMap<TileIndex, [f64; 2]>,
 }
 
 impl Heights {
@@ -175,7 +180,21 @@ impl Heights {
         let mut zooms: Vec<u32> = tiles.keys().map(|t| t.z).collect();
         zooms.sort_unstable_by(|a, b| b.cmp(a));
         zooms.dedup();
-        Heights { tiles, zooms }
+        let mut ranges: HashMap<TileIndex, [f64; 2]> = HashMap::new();
+        for (&tile, grid) in &tiles {
+            for up in 0..=tile.z {
+                let over = TileIndex { x: tile.x >> up, y: tile.y >> up, z: tile.z - up };
+                let range = ranges.entry(over).or_insert(grid.range);
+                *range = [range[0].min(grid.range[0]), range[1].max(grid.range[1])];
+            }
+        }
+        Heights { tiles, zooms, ranges }
+    }
+
+    /// The lowest and highest ground known under `tile`'s square, metres: its own, else that of the
+    /// smallest square round it with any; `None` with no ground at all.
+    pub fn range(&self, tile: TileIndex) -> Option<[f64; 2]> {
+        (0..=tile.z).find_map(|up| self.ranges.get(&TileIndex { x: tile.x >> up, y: tile.y >> up, z: tile.z - up }).copied())
     }
 
     /// Whether it holds no tile (no height anywhere).

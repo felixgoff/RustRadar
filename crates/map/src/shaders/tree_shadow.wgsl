@@ -18,7 +18,8 @@
 
 // `layers::trees::TreeUniform`: the shadows' colour (straight RGBA, 0 to 1:
 // `[6, 12, 28, round(min(0.6, 0.55·sunStrength)·255)]`) and where the shadow of a point a metre
-// up lands, metres east and north (`shadowStep(look.sunDir)`).
+// up lands, metres east and north (`shadowStep(look.sunDir)`), then where the trees start to thin out
+// and where they end, metres from the camera.
 struct TreeUniform {
     shadow: vec4<f32>,
     step: vec4<f32>,
@@ -54,6 +55,11 @@ struct ShadowOut {
     @location(5) @interpolate(flat) colour: vec4<f32>,
 }
 
+// How much of a tree at `rel` stands: all of it, down to nothing at the edge of the trees' reach.
+fn grown(rel: vec3<f32>) -> f32 {
+    return 1.0 - smoothstep(trees.step.z, trees.step.w, distance(rel, globals.camera_render) / globals.centre.z);
+}
+
 // `[x, y, z]` to `[x + z·east, y + z·north, 0]` after the tree's own transform.
 fn laid(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(c.x + c.z * trees.step.x, c.y + c.z * trees.step.y, 0.0);
@@ -61,8 +67,8 @@ fn laid(c: vec3<f32>) -> vec3<f32> {
 
 @vertex
 fn vs_tree_shadow(card: CardIn, tree: TreeIn) -> ShadowOut {
-    let m = mat3x3<f32>(laid(tree.c0), laid(tree.c1), laid(tree.c2));
     let ground = project_local(vec3<f32>(tree.place, tree.ground));
+    let m = mat3x3<f32>(laid(tree.c0), laid(tree.c1), laid(tree.c2)) * grown(ground.rel);
     // (the trees' translation is none: the shadow's is 5 cm up)
     let offset = (m * card.position + vec3<f32>(0.0, 0.0, 0.05)) * globals.centre.z;
     let rel = ground.rel + offset;
@@ -83,7 +89,7 @@ fn fs_tree_shadow(f: ShadowOut) -> @location(0) vec4<f32> {
     let rl = RlVary(f.eye, f.sun, f.t, f.c);
     let code = floor(f.colour.a * 255.0 + 0.5) - 200.0;
     let mask = textureSample(tree_mask, tree_sampler, f.uv, i32(floor(code / 10.0 + 0.01))).r;
-    if (mask < 0.5) {
+    if (mask < 0.5 || lod_dissolved(f.clip.xy)) {
         discard;
     }
     return vec4<f32>(trees.shadow.rgb, trees.shadow.a * rl_clear(rl));

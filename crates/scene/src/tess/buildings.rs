@@ -158,6 +158,9 @@ pub const REACH_DISTANCES: f64 = 1.6;
 pub const FAR_REACH_M: f64 = 60_000.0;
 /// Over this last part of their reach they thin away.
 pub const EDGE_FADE: f64 = 0.3;
+/// How far a building reaches out of its tile, up or as a shadow beside it, metres: a view that
+/// shows its top alone still has its tile.
+pub const TALLEST_M: f64 = 300.0;
 /// At most this many building tiles are asked for at once, the nearest ones.
 pub const MAX_TILES: usize = 320;
 /// The decoded tiles a building layer keeps, bytes: about twice the farthest view's (zoom 10
@@ -210,7 +213,7 @@ pub fn keep_nearest(viewport: &Viewport, tiles: &mut Vec<TileIndex>, max: usize)
     if tiles.len() <= max {
         return;
     }
-    let mut by_distance: Vec<(f64, TileIndex)> = tiles.iter().map(|&t| (tile_distance_m(viewport, t), t)).collect();
+    let mut by_distance: Vec<(f64, TileIndex)> = tiles.iter().map(|&t| (tile_distance_m(viewport, t, [0.0; 2]), t)).collect();
     by_distance.sort_by(|a, b| a.0.total_cmp(&b.0));
     let keep: std::collections::HashSet<TileIndex> = by_distance[..max].iter().map(|&(_, t)| t).collect();
     tiles.retain(|t| keep.contains(t));
@@ -223,13 +226,13 @@ pub const SHADOW_REACH_M: f64 = 25_000.0;
 /// How strong `tile`'s shadows are in this view, 0–1: as the buildings with the camera's height,
 /// and fading out towards [`SHADOW_REACH_M`].
 pub fn shadow_presence(viewport: &Viewport, tile: TileIndex) -> f64 {
-    presence(camera_height_m(viewport)) * edge_presence(tile_distance_m(viewport, tile), SHADOW_REACH_M)
+    presence(camera_height_m(viewport)) * edge_presence(tile_distance_m(viewport, tile, [0.0; 2]), SHADOW_REACH_M)
 }
 
 /// How much of `tile` stands in this view: the camera's height ([`presence`]) and the tile's
 /// distance against the reach ([`edge_presence`]), 0–1.
 pub fn tile_presence(viewport: &Viewport, tile: TileIndex) -> f64 {
-    presence(camera_height_m(viewport)) * edge_presence(tile_distance_m(viewport, tile), reach_m(viewport))
+    presence(camera_height_m(viewport)) * edge_presence(tile_distance_m(viewport, tile, [0.0; 2]), reach_m(viewport))
 }
 
 /// `SHADOW_SUN_STEP` (G:985): the cosine of a quarter of a degree; the shadows are recast once the
@@ -1605,7 +1608,7 @@ mod tests {
             assert!(tiles.len() >= at_least && tiles.len() <= MAX_TILES, "zoom {zoom} pitch {pitch}: {}", tiles.len());
             assert!(zoom >= 12.0 || tiles.iter().all(|t| t.z == 13), "{tiles:?}");
             let reach = reach_m(&viewport);
-            assert!(tiles.iter().all(|&t| tile_distance_m(&viewport, t) <= reach));
+            assert!(tiles.iter().all(|&t| tile_distance_m(&viewport, t, [0.0; 2]) <= reach));
         }
         assert_eq!(reach_m(&stockholm(14.0, 60.0)), NEAR_REACH_M);
         assert_eq!(reach_m(&stockholm(9.0, 75.0)), FAR_REACH_M);
@@ -1615,10 +1618,10 @@ mod tests {
         // the budget keeps the nearest
         let viewport = stockholm(10.0, 75.0);
         let mut tiles = view_tiles(&plain_lod(), &viewport);
-        let farthest = tiles.iter().map(|&t| tile_distance_m(&viewport, t)).fold(0.0, f64::max);
+        let farthest = tiles.iter().map(|&t| tile_distance_m(&viewport, t, [0.0; 2])).fold(0.0, f64::max);
         keep_nearest(&viewport, &mut tiles, 50);
         assert_eq!(tiles.len(), 50);
-        assert!(tiles.iter().all(|&t| tile_distance_m(&viewport, t) < farthest));
+        assert!(tiles.iter().all(|&t| tile_distance_m(&viewport, t, [0.0; 2]) < farthest));
     }
 
     /// A tile thins away over the last part of the reach (no pop where it leaves), and its shadows

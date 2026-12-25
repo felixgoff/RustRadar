@@ -227,3 +227,11 @@ fn offset_clip_px(clip: vec4<f32>, px: vec2<f32>) -> vec4<f32> {
     let ndc = vec2<f32>(px.x, -px.y) * 2.0 / globals.viewport.xy;
     return vec4<f32>(clip.xy + ndc * clip.w, clip.zw);
 }
+
+// The level-of-detail dissolve (`layers::buildings::LodFade`): a tile draws only the pixels whose
+// screen-door threshold lies in its frame's band `[pad.x, pad.y)`; a tile coming in and the one it
+// replaces hold complementary bands, so each pixel shows one of them while they cross over.
+fn lod_dissolved(pixel: vec2<f32>) -> bool {
+    let d = fract(52.9829189 * fract(dot(floor(pixel), vec2<f32>(0.06711056, 0.00583715))));
+    return d < frame.pad.x || d >= frame.pad.y;
+}

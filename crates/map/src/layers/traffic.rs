@@ -95,12 +95,16 @@ pub fn frame_ms(pixels_a_metre: f64) -> f64 {
     (1000.0 * FRAME_PX / px_per_s).clamp(FRAME_MS[0], FRAME_MS[1])
 }
 
-/// How many CSS pixels a metre is at most in `tile` (at its nearest to the camera) in `viewport`:
+/// How far a vehicle reaches out of its tile, metres.
+const TALLEST_M: f64 = 10.0;
+
+/// How many CSS pixels a metre is at most in `tile` (at its nearest to the camera; its ground between
+/// `heights`, metres) in `viewport`:
 /// the focal length (deck's camera is [`CAMERA_HEIGHTS`] viewport heights from its target) over
 /// the distance, half again for the screen's edges, where a point at a distance is nearer the
 /// camera's plane.
-pub fn tile_pixels_a_metre<V: LodViewport>(viewport: &V, tile: TileIndex) -> f64 {
-    1.5 * CAMERA_HEIGHTS * viewport.height() / tile_distance_m(viewport, tile).max(1.0)
+pub fn tile_pixels_a_metre<V: LodViewport>(viewport: &V, tile: TileIndex, heights: [f64; 2]) -> f64 {
+    1.5 * CAMERA_HEIGHTS * viewport.height() / tile_distance_m(viewport, tile, heights).max(1.0)
 }
 
 /// What of a tile is drawn, by how many CSS pixels a metre its nearest vehicles are.
@@ -505,7 +509,7 @@ impl Traffic {
         let for_decode = Arc::clone(&shared);
         let tiles = init.tile_set(
             sources(),
-            LodSelect::new(traffic_lod(), TILE_SIZE),
+            LodSelect::new(traffic_lod(), TILE_SIZE).reaching(TALLEST_M),
             TileSetOptions { max_requests: MAX_REQUESTS, refinement: Refinement::KeepCoarserUntilIn, ..Default::default() },
             move |tile, bytes, _cancel| {
                 let runways = Arc::clone(&for_decode.lock().unwrap_or_else(PoisonError::into_inner));
@@ -708,8 +712,11 @@ impl Layer for Traffic {
                     }
                 }
             }
+            if !cx.in_view(tile, TALLEST_M, TALLEST_M) {
+                continue;
+            }
             let Some(t) = self.tiles.get(tile).filter(|t| !t.is_empty()) else { continue };
-            let px = tile_pixels_a_metre(&cx.view.viewport, tile);
+            let px = tile_pixels_a_metre(&cx.view.viewport, tile, cx.ground_under(tile));
             let detail = Detail::at(px);
             if (self.bodies_on && detail.bodies) || self.lamps_on {
                 self.moving = true;

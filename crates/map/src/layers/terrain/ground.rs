@@ -85,6 +85,11 @@ impl Ground {
         self.heights.as_deref()
     }
 
+    /// The lowest and highest ground under `tile` ([`Heights::range`]).
+    pub fn range(&self, tile: TileIndex) -> Option<[f64; 2]> {
+        self.heights.as_ref()?.range(tile)
+    }
+
     /// The ground's height at `[lon, lat]`, metres: 0 where no terrain tile holds it.
     pub fn at(&self, lon_lat: [f64; 2]) -> f64 {
         self.heights.as_ref().and_then(|h| h.at(lon_lat)).unwrap_or(0.0)

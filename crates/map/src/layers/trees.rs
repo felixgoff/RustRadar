@@ -10,11 +10,14 @@
 //! What today's app does, and so this layer:
 //! - **When.** On the realistic basemap, on the flat map from zoom 14 (`TREES_ZOOM`), always (no
 //!   setting); the scene builder shows it ([`Input::SHOWN`]) and the layer checks the rest.
-//! - **Which tiles** ([`tiles_for`]): those within `min(sgl ? 2400 : 4800, max(900, 1.6·d))`
-//!   metres of the view's centre, nearest first (`tilesAround`), `d` how far the camera is from the
-//!   point it looks at (`CAMERA_HEIGHTS · height · metresPerPixel`): from zoom 15.5
-//!   (`SGL_FROM_ZOOM`) Streets GL's zoom-16 tiles (layers `SGL_TREE_LAYERS`), else OpenFreeMap's
-//!   zoom-14 tiles (`TREE_LAYERS`).
+//! - **Which tiles** ([`tiles_for`]): those in view out to [`reach`] from the camera, by their
+//!   distance as the buildings' are ([`tree_lod`]): Streets GL's zoom-16 tiles (layers
+//!   `SGL_TREE_LAYERS`) near, OpenFreeMap's zoom-14 tiles (`TREE_LAYERS`) further off; then those
+//!   round the camera out of its view (`lod::tiles_round`), ready for a turn of it. Until a tile's
+//!   trees are in, the other level's stand there ([`standing`]) and the two cross over
+//!   ([`LodFade`]). Each tree shrinks away over the last of the reach by its own distance, so the
+//!   trees end in a circle round the camera, not at tiles' edges. (The old app planted a circle
+//!   round the point looked at, down to 900 m close in, of one level at a time.)
 //! - **The tile cache** ([`TreeTiles`], the module's `cache`): a tile is planted once, from its
 //!   features and what else is known of its ground, asked for at once of the tile fetcher: its
 //!   land cover ([`LAND_COVER`]: `landCover`, NMD's classes in Sweden, WorldCover's where NMD is
@@ -47,20 +50,20 @@
 //! `plantTile` plants under bun; the land cover and canopy read from the fixtures; at Humlegården
 //! (zoom 16, the fixtures' park) at noon the trees stand in the park, each card cut to its
 //! picture's shape, and their shadows lie on the ground on the side away from the sun, bluish and
-//! once darkened. Only the realistic flat map from zoom 14 asks for tiles, Streets GL's from 15.5.
+//! once darkened. Only the realistic flat map from zoom 14 asks for tiles.
 //!
 //! Deviations, invisible: the shadows are the trees' own instances sheared by the vertex shader
 //! for the held sun (`treeShadows` shears each tile's on the CPU, so a tile cast later takes the
 //! sun of that moment, at most half a degree on); a tile forgotten while it loads stops loading
 //! (today's promise runs on and still counts as loading until it ends); the GPU buffers of tiles
-//! not drawn this frame are let go of, as deck finalizes the layers that leave the list; the cards
+//! neither wanted nor drawn are let go of, as deck finalizes the layers that leave the list; the cards
 //! are sized at the view centre's metres, as deck's `project_size` does at these zooms. A
 //! `--fixture` folder holds the canopy files' recorded ranges ([`fixture_canopy`], read for
 //! `io::DirTiles` as `backend::canopy` reads the network); only the 25 close-up tiles' canopy and
 //! land cover are held, so elsewhere the fixtures' trees grow without them (sparser in the
 //! courtyards than with them).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -70,28 +73,29 @@ use rustradar_core::geo::Basemap;
 use rustradar_core::mvt::{self, GeomType};
 use rustradar_core::num::js_round;
 use rustradar_scene::building_shadow::shadow_step;
-use rustradar_scene::camera::ViewState;
+use rustradar_scene::camera::{SEEN_M, ViewState, Viewport};
 use rustradar_scene::canopy::{self as canopy_rules, CanopyGrid};
 use rustradar_scene::landcover::LandGrid;
-use rustradar_scene::lod::tile_in_view;
+use rustradar_scene::lod::{Extent, Lod, RefineTile, keep_coarser_until_in, tile_distance_m, tiles_round, view_tiles};
 use rustradar_scene::street_trees::{RegisteredTree, Town, parse_town, towns_for_tile, trees_in_tile};
-use rustradar_scene::streets_gl::{SGL_FROM_ZOOM, SGL_ZOOM};
+use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::tess::vector::classify_rings;
+use rustradar_scene::tiles::link_tree;
 use rustradar_scene::trees::{
     Feature, Geometry, SGL_TREE_LAYERS, Surroundings, TREE_LAYERS, TREE_TILE_ZOOM, TileAround, TileTrees, card_arrays, plant_tile, shadow_key,
-    tiles_around,
 };
 pub use rustradar_scene::trees::{MAX_CACHED, MAX_LOADING};
 use wgpu::util::DeviceExt;
 
 use super::building_shadows::{SHADOW_COLOR, sun_strength};
+use super::buildings::LodFade;
 use super::{DrawCx, Init, Layer, Pass, PrepareCx, TileIndex};
 use crate::frame::FrameSlot;
 use crate::io::{self, Fetch, FetchError, FetchResult, TileFetcher};
 use crate::jobs::{Job, JobPoll, Pool};
 use crate::layers::ground::load_textures;
 use crate::layers::terrain::ground::{StandBudget, Standing};
-use crate::look::{LightUniform, Look, camera_metres};
+use crate::look::{LightUniform, Look};
 use crate::pipelines::{Desc, build};
 use crate::shaders;
 use crate::state::DrawState;
@@ -117,18 +121,20 @@ pub const CANOPY_FIXTURE: &str = "canopy";
 /// LAND_COVER`, `backend::landcover::NAME`): a tile's answer is its classes, `size²` bytes.
 pub const LAND_COVER: &str = "landcover";
 
-/// The lowest and highest ground trees are looked for on, with the trees on it, metres.
-const GROUND_M: [f64; 2] = [-450.0, 9000.0];
 /// No tree is taller or wider than this, metres.
 const TALLEST_M: f64 = 100.0;
 
 /// Trees from this zoom (`TREES_ZOOM`, G:1003).
 pub const TREES_ZOOM: f64 = 14.0;
-/// The radius planted round the centre: `min(sgl ? 2400 : 4800, max(900, 1.6·distance))` metres.
-pub const SGL_RADIUS_M: f64 = 2400.0;
-pub const RADIUS_M: f64 = 4800.0;
-pub const MIN_RADIUS_M: f64 = 900.0;
+/// The trees reach at least this far from the camera, metres, however close in it is: as far as is
+/// seen there...
+pub const RADIUS_M: f64 = SEEN_M;
+/// ...and past the point it looks at by this many times its distance from it, at most
+/// [`BEYOND_M`] metres.
 pub const RADIUS_PER_DISTANCE: f64 = 1.6;
+pub const BEYOND_M: f64 = 4800.0;
+/// Over this last part of their reach they shrink away.
+pub const EDGE_FADE: f64 = 0.15;
 /// Shadows only with this much sun (`sunStrength() > 0.05`) and the sun this high (`sun[2] >
 /// 0.02`).
 pub const SHADOW_SUN_STRENGTH: f64 = 0.05;
@@ -151,23 +157,38 @@ pub fn drawn_at(view: &ViewState, basemap: Basemap) -> bool {
     basemap == Basemap::Realistic && view.is_flat() && view.zoom >= TREES_ZOOM
 }
 
-/// Whether the trees are Streets GL's at `view` (`sgl = realistic && flat && zoom >=
-/// SGL_FROM_ZOOM`).
-pub fn sgl_at(view: &ViewState) -> bool {
-    view.zoom >= SGL_FROM_ZOOM
+/// How far from the camera trees stand in this view, metres.
+pub fn reach(viewport: &Viewport) -> f64 {
+    let distance = viewport.focal_distance * viewport.height * viewport.meters_per_pixel();
+    RADIUS_M.max(distance + BEYOND_M.min(RADIUS_PER_DISTANCE * distance))
 }
 
-/// The radius planted round the centre of `view` on a canvas `height` CSS pixels high.
-pub fn radius(view: &ViewState, height: f64) -> f64 {
-    let distance = camera_metres(view, height);
-    let cap = if sgl_at(view) { SGL_RADIUS_M } else { RADIUS_M };
-    cap.min(MIN_RADIUS_M.max(RADIUS_PER_DISTANCE * distance))
+/// The trees' tiles by their distance, the levels at the buildings' distances.
+pub fn tree_lod(viewport: &Viewport) -> Lod {
+    Lod { levels: vec![TREE_TILE_ZOOM, SGL_ZOOM], bias: 0.5, max_distance: reach(viewport) }
 }
 
-/// The tiles planted for `view` on a canvas `height` CSS pixels high, nearest first.
-pub fn tiles_for(view: &ViewState, height: f64) -> Vec<TileAround> {
-    let zoom = if sgl_at(view) { SGL_ZOOM } else { TREE_TILE_ZOOM };
-    tiles_around(view.longitude, view.latitude, radius(view, height), zoom)
+/// The tiles planted for a view, nearest first: those in it, and those round the camera besides.
+pub fn tiles_for(viewport: &Viewport, extent: &Extent) -> [Vec<TileAround>; 2] {
+    let lod = tree_lod(viewport);
+    let seen = view_tiles(viewport, &lod, extent, 0.0);
+    let round = tiles_round(viewport, &lod, extent, 0.0, &seen);
+    [seen, round].map(|tiles| {
+        let mut tiles: Vec<TileAround> = tiles.into_iter().map(|tile| TileAround { tile, distance: tile_distance_m(viewport, tile, (extent.ground)(tile)) }).collect();
+        tiles.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        tiles
+    })
+}
+
+/// The tiles to draw for those `wanted`, of the ones `ready`: a wanted tile that is not has the
+/// coarser one over it, or the finer ones in it, stand there (`keep_coarser_until_in`).
+pub fn standing(wanted: &[TileIndex], ready: &HashSet<TileIndex>) -> Vec<TileIndex> {
+    let tiles: Vec<TileIndex> = ready.iter().chain(wanted.iter().filter(|t| !ready.contains(t))).copied().collect();
+    let mut refine: Vec<RefineTile> =
+        tiles.iter().map(|t| RefineTile { is_selected: wanted.contains(t), zoom: t.z, ready: ready.contains(t), ..Default::default() }).collect();
+    link_tree(&mut refine, &tiles, TREE_TILE_ZOOM);
+    keep_coarser_until_in(&mut refine);
+    tiles.into_iter().zip(refine).filter(|(t, r)| r.is_visible && ready.contains(t)).map(|(t, _)| t).collect()
 }
 
 /// The shadows' colour with `look`'s sun, none without enough of it (G:2709-2712).
@@ -384,7 +405,6 @@ impl Ask {
 /// A tile on its way: what it is planted from, being fetched, then its planting on the pool.
 struct Loading {
     tile: TileIndex,
-    sgl: bool,
     date_ms: f64,
     priority: f64,
     tile_bytes: Ask,
@@ -394,11 +414,10 @@ struct Loading {
 }
 
 impl Loading {
-    fn start(fetcher: &dyn TileFetcher, tile: TileIndex, sgl: bool, date_ms: f64, priority: f64) -> Self {
-        let source = if sgl { io::STREETS_GL } else { io::OPENFREEMAP };
+    fn start(fetcher: &dyn TileFetcher, tile: TileIndex, date_ms: f64, priority: f64) -> Self {
+        let source = if tile.z == SGL_ZOOM { io::STREETS_GL } else { io::OPENFREEMAP };
         Loading {
             tile,
-            sgl,
             date_ms,
             priority,
             tile_bytes: Ask::start(fetcher, source, tile),
@@ -422,8 +441,8 @@ impl Loading {
             let (Some(_), Some(_), Some(_)) = (self.tile_bytes.poll(), self.land.poll(), self.canopy.poll()) else { return None };
             let bytes = self.tile_bytes.bytes().unwrap_or_default();
             let ground = Ground { canopy: self.canopy.bytes(), land: self.land.bytes() };
-            let (tile, sgl, date_ms) = (self.tile, self.sgl, self.date_ms);
-            self.plant = Some(pool.spawn(self.priority, move |_| plant(tile, sgl, &bytes, &ground, date_ms).1));
+            let (tile, date_ms) = (self.tile, self.date_ms);
+            self.plant = Some(pool.spawn(self.priority, move |_| plant(tile, tile.z == SGL_ZOOM, &bytes, &ground, date_ms).1));
         }
         let job = self.plant.as_mut()?;
         match job.poll() {
@@ -497,11 +516,11 @@ impl TreeTiles {
         done
     }
 
-    /// A frame's `tiles` (nearest first; Streets GL's when `sgl`), planted on the day of
+    /// A frame's `tiles` (nearest first; Streets GL's at its zoom), planted on the day of
     /// `date_ms`: each not yet cached is started while fewer than [`MAX_LOADING`] load; every one
     /// is marked used; then the cache is cut to [`MAX_CACHED`], the tiles used longest ago going
     /// first.
-    pub fn around(&mut self, fetcher: &dyn TileFetcher, pool: &Pool, tiles: &[TileAround], sgl: bool, date_ms: f64) -> Around {
+    pub fn around(&mut self, fetcher: &dyn TileFetcher, pool: &Pool, tiles: &[TileAround], date_ms: f64) -> Around {
         self.frame += 1;
         let mut around = Around::default();
         for t in tiles {
@@ -518,7 +537,7 @@ impl TreeTiles {
                 }
                 self.loading += 1;
                 self.seq += 1;
-                let mut loading = Box::new(Loading::start(fetcher, t.tile, sgl, date_ms, t.distance));
+                let mut loading = Box::new(Loading::start(fetcher, t.tile, date_ms, t.distance));
                 // (a fetcher that answers at once: the tile moves on in this frame)
                 let state = match loading.poll(pool) {
                     None => TileState::Loading(loading),
@@ -803,7 +822,8 @@ pub fn fixture_canopy(root: &Path, tile: TileIndex) -> Option<FetchResult> {
 
 // --- the layer -----------------------------------------------------------------------------------------
 
-/// `shaders/tree_shadow.wgsl`'s `TreeUniform`: the shadows' colour (0 to 1) and their sun's step.
+/// `shaders/tree_shadow.wgsl`'s `TreeUniform`: the shadows' colour (0 to 1), their sun's step, then
+/// where the trees start to shrink away and where they end, metres from the camera.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct TreeUniform {
@@ -845,6 +865,8 @@ pub struct Trees {
     shadow: Option<([u8; 4], [f64; 2])>,
     /// This frame's tiles in draw order, each with its frame.
     drawn: Vec<(FrameSlot, TileIndex)>,
+    /// The crossfade as tiles come in and the other level's go.
+    fade: LodFade,
 }
 
 impl Trees {
@@ -935,6 +957,7 @@ impl Trees {
             held_sun: None,
             shadow: None,
             drawn: Vec::new(),
+            fade: LodFade::default(),
         }
     }
 
@@ -943,7 +966,7 @@ impl Trees {
         &self.tiles
     }
 
-    /// This frame's tiles in draw order, nearest first.
+    /// This frame's tiles in draw order.
     pub fn drawn(&self) -> impl Iterator<Item = TileIndex> + '_ {
         self.drawn.iter().map(|&(_, tile)| tile)
     }
@@ -1007,6 +1030,7 @@ impl Layer for Trees {
         if !self.shown {
             // (deck finalizes the layers that leave the list: their buffers go)
             self.buffers.clear();
+            self.fade.clear();
             self.textures_loading = false;
             self.shadow = None;
             return;
@@ -1016,57 +1040,64 @@ impl Layer for Trees {
         self.bind_textures(cx);
         let look = self.light.prepare(cx);
         self.shadow = shadow_color(&look).and_then(|colour| Some((colour, self.shadow_step(look.sun_dir)?)));
-        if let Some((colour, step)) = self.shadow {
-            let uniform = TreeUniform { shadow: colour.map(|c| f32::from(c) / 255.0), step: [step[0] as f32, step[1] as f32, 0.0, 0.0] };
-            cx.gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
-        }
-        // the tiles round the view's centre, nearest first, planted on the feed clock's day
-        let tiles = tiles_for(&view, cx.view.size[1]);
-        let around = self.tiles.around(&*fetcher, &cx.tiles.pool, &tiles, sgl_at(&view), cx.scene.feed_now_ms);
-        self.waiting = around.waiting;
-        let mut buffers = HashMap::with_capacity(around.planted.len());
-        for (tile, planted) in around.planted {
-            if planted.is_empty() {
+        let viewport = &cx.view.viewport;
+        let end = reach(viewport);
+        let (colour, step) = self.shadow.unwrap_or_default();
+        let uniform = TreeUniform {
+            shadow: colour.map(|c| f32::from(c) / 255.0),
+            step: [step[0], step[1], end * (1.0 - EDGE_FADE), end].map(|v| v as f32),
+        };
+        cx.gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        // the tiles in view, nearest first, a tree's shadow reaching in from beside it with them, then
+        // those round the camera, planted on the feed clock's day
+        let out = TALLEST_M * (1.0 + step[0].hypot(step[1]));
+        let ground = &cx.scene.stands_on;
+        let under = |tile| ground.range(tile).unwrap_or_default();
+        let [seen, round] = tiles_for(viewport, &Extent { ground: &under, reach: out });
+        let wanted: Vec<TileIndex> = seen.iter().map(|t| t.tile).collect();
+        let round = if cx.tiles.keeps_round() { round } else { Vec::new() };
+        let around = self.tiles.around(&*fetcher, &cx.tiles.pool, &[seen, round].concat(), cx.scene.feed_now_ms);
+        // (those round the camera are not waited for: nothing shows them)
+        self.waiting = wanted.iter().any(|&tile| self.tiles.planted(tile).is_none() && !self.tiles.failed(tile));
+        for (tile, planted) in &around.planted {
+            if planted.is_empty() || self.buffers.get(tile).is_some_and(|held| Arc::ptr_eq(&held.planted, planted)) {
                 continue;
             }
-            let buffer = match self.buffers.remove(&tile) {
-                Some(held) if Arc::ptr_eq(&held.planted, &planted) => held,
-                _ => {
-                    let bytes = planted.instances.len() * size_of::<TreeInstance>();
-                    if !cx.budget.take(bytes) {
-                        self.waiting = true;
-                        continue;
-                    }
-                    let buffer = cx.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("trees"),
-                        contents: bytemuck::cast_slice(&planted.instances),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                    let standing = Standing::new(&cx.gpu.device, &planted.instances, |t| [t.place[0], t.place[1], 0.0]);
-                    TileBuffer { planted, buffer, standing }
-                }
-            };
-            self.drawn.push((cx.tile_frame(tile, 0.0), tile));
-            buffers.insert(tile, buffer);
+            if !cx.budget.take(planted.instances.len() * size_of::<TreeInstance>()) {
+                self.waiting = true;
+                continue;
+            }
+            let buffer = cx.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("trees"),
+                contents: bytemuck::cast_slice(&planted.instances),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let standing = Standing::new(&cx.gpu.device, &planted.instances, |t| [t.place[0], t.place[1], 0.0]);
+            self.buffers.insert(*tile, TileBuffer { planted: Arc::clone(planted), buffer, standing });
         }
-        // (the tiles not drawn this frame let their buffers go)
-        self.buffers = buffers;
-        // each tree standing on the 3D terrain, by the ground under it (Z3)
+        // what is there of them, the other level's trees where they are still to come
+        let bare = around.planted.iter().filter(|(_, planted)| planted.is_empty()).map(|(tile, _)| *tile);
+        let ready: HashSet<TileIndex> = self.buffers.keys().copied().chain(bare).collect();
+        let shown = standing(&wanted, &ready);
+        let buffers = &self.buffers;
+        let faded = self.fade.update(Instant::now(), &shown, |tile| buffers.contains_key(&tile));
+        // (the tiles neither wanted nor drawn let their buffers go)
+        let kept: HashSet<TileIndex> = around.planted.iter().map(|(tile, _)| *tile).chain(faded.iter().map(|(tile, _)| *tile)).collect();
+        self.buffers.retain(|tile, _| kept.contains(tile));
+        // each tree standing on the 3D terrain, by the ground under it (Z3); those in view alone drawn
         let mut budget = StandBudget::default();
-        let ground = &cx.scene.stands_on;
-        for &(_, tile) in &self.drawn {
-            if let Some(held) = self.buffers.get_mut(&tile)
-                && held.standing.stale(tile, ground)
-                && budget.take()
-            {
+        for (tile, band) in faded {
+            let Some(held) = self.buffers.get_mut(&tile) else { continue };
+            if held.standing.stale(tile, ground) && budget.take() {
                 held.standing.stand(&cx.gpu.queue, tile, ground);
+            }
+            if cx.in_view(tile, TALLEST_M, out) {
+                let mut frame = cx.view.tile(tile, 0.0);
+                frame.pad = band;
+                self.drawn.push((cx.frames.push(&frame), tile));
             }
         }
         self.waiting |= budget.left > 0;
-        // those in view alone are drawn (the rest stand ready for a turn of the camera), a shadow
-        // reaching in from beside it with them
-        let reach = TALLEST_M * (1.0 + self.shadow.map_or(0.0, |(_, step)| step[0].hypot(step[1])));
-        self.drawn.retain(|&(_, tile)| tile_in_view(&cx.view.viewport, tile, GROUND_M, reach));
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -1100,7 +1131,7 @@ impl Layer for Trees {
     }
 
     fn pending(&self) -> bool {
-        self.shown && (self.waiting || self.textures_loading)
+        self.shown && (self.waiting || self.textures_loading || self.fade.busy())
     }
 }
 
@@ -1175,12 +1206,12 @@ mod tests {
         }
     }
 
-    /// `TreeTiles` over `fetcher` for `tiles` (Streets GL's when `sgl`) until none loads (10 s).
-    fn settle(fetcher: &dyn TileFetcher, pool: &Pool, set: &mut TreeTiles, tiles: &[TileAround], sgl: bool, date: f64) -> Around {
+    /// `TreeTiles` over `fetcher` for `tiles` until none loads (10 s).
+    fn settle(fetcher: &dyn TileFetcher, pool: &Pool, set: &mut TreeTiles, tiles: &[TileAround], date: f64) -> Around {
         let started = Instant::now();
         loop {
             set.poll(pool);
-            let around = set.around(fetcher, pool, tiles, sgl, date);
+            let around = set.around(fetcher, pool, tiles, date);
             if !around.waiting {
                 return around;
             }
@@ -1216,24 +1247,18 @@ mod tests {
     #[test]
     fn where_and_when_as_today() {
         let v5 = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 60.0, bearing: 20.0, position: None };
-        // V5 at 1440 × 900: the camera 1.16 km out, Streets GL's tiles out to 1.6 times that
-        let d = camera_metres(&v5, 900.0);
-        assert!((d - 1163.1).abs() < 0.1, "{d}");
-        assert!(sgl_at(&v5) && (radius(&v5, 900.0) - 1.6 * d).abs() < 1e-9);
-        assert!(tiles_for(&v5, 900.0).iter().all(|t| t.tile.z == SGL_ZOOM && t.distance <= 1.6 * d));
-        // at most 2.4 km of them, 4.8 km of OpenFreeMap's
-        assert_eq!(radius(&v5, 3000.0), SGL_RADIUS_M);
-        assert_eq!(radius(&ViewState { zoom: 14.5, ..v5 }, 3000.0), RADIUS_M);
-        let z15 = ViewState { zoom: 15.0, ..v5 };
-        let d = camera_metres(&z15, 900.0);
-        assert!(!sgl_at(&z15) && (radius(&z15, 900.0) - 1.6 * d).abs() < 1e-9);
-        assert!(tiles_for(&z15, 900.0).iter().all(|t| t.tile.z == TREE_TILE_ZOOM));
-        // a small canvas: at least 900 m
-        assert_eq!(radius(&ViewState { zoom: 14.0, ..v5 }, 100.0), MIN_RADIUS_M);
-        // nearest first, the centre's own tile first of all
-        let tiles = tiles_for(&v5, 900.0);
-        assert_eq!(tiles[0].distance, 0.0);
-        assert!(tiles.windows(2).all(|w| w[0].distance <= w[1].distance));
+        // out to 3 km from the camera, and no less however close in it comes; farther from farther out
+        let at = |zoom| rustradar_scene::camera::drawn_viewport(&ViewState { zoom, pitch: 75.0, ..v5 }, [1440.0, 900.0]);
+        assert!([17.0, 18.5, 20.0].iter().all(|&z| reach(&at(z)) == RADIUS_M) && reach(&at(14.0)) > 6000.0);
+        // Streets GL's near, OpenFreeMap's further off, nearest first; those round the camera besides
+        let extent = Extent { reach: TALLEST_M, ..Extent::SEA };
+        for zoom in [15.5, 17.0, 20.0] {
+            let [seen, round] = tiles_for(&at(zoom), &extent);
+            assert_eq!(seen[0].tile.z, SGL_ZOOM, "{zoom}");
+            assert!(seen.windows(2).all(|w| w[0].distance <= w[1].distance) && seen.last().unwrap().distance > 1500.0, "{zoom}");
+            assert!(!round.is_empty() && round.iter().all(|t| !seen.contains(t)), "{zoom}");
+        }
+        assert_eq!(tiles_for(&at(14.0), &extent)[0].last().unwrap().tile.z, TREE_TILE_ZOOM);
         assert!(drawn_at(&v5, Basemap::Realistic) && !drawn_at(&v5, Basemap::Dark) && !drawn_at(&ViewState { zoom: 13.9, ..v5 }, Basemap::Realistic));
         // shadows: in sunshine only, as dark as the sun is strong, at most 0.6
         let mut look = crate::look::frame_look(&sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true }, &v5, [1440.0, 900.0], MIDSUMMER);
@@ -1250,6 +1275,26 @@ mod tests {
         assert_eq!(shadow_color(&look), Some([6, 12, 28, 153]), "0.6 at most");
         look.sun_dir[2] = 0.02;
         assert_eq!(shadow_color(&look), None, "a sun 0.02 up casts none");
+    }
+
+    /// While the level wanted loads, the other stands there; never both, never neither.
+    #[test]
+    fn the_other_level_s_trees_stand_until_the_wanted_are_in() {
+        let near = TileIndex { x: PARK.x >> 2, y: PARK.y >> 2, z: 14 };
+        let fine: Vec<TileIndex> = (0..16).map(|i| TileIndex { x: near.x * 4 + i % 4, y: near.y * 4 + i / 4, z: 16 }).collect();
+        let shown = |wanted: &[TileIndex], ready: &[TileIndex]| {
+            let mut shown = standing(wanted, &ready.iter().copied().collect());
+            shown.sort_by_key(|t| (t.z, t.y, t.x));
+            shown
+        };
+        // zooming in: the coarse tile until all the fine ones in it are there
+        assert_eq!(shown(&fine, &[near]), [near]);
+        assert_eq!(shown(&fine, &[&[near], &fine[..15]].concat()), [near]);
+        assert_eq!(shown(&fine, &[&[near], &fine[..]].concat()), fine);
+        // zooming out: the fine ones until the coarse is
+        assert_eq!(shown(&[near], &fine), fine);
+        assert_eq!(shown(&[near], &[&[near], &fine[..]].concat()), [near]);
+        assert!(shown(&fine, &[]).is_empty());
     }
 
     /// Humlegården's tile from the fixtures: its features as loaders.gl hands them (local
@@ -1322,7 +1367,7 @@ mod tests {
         let pool = Pool::new(2);
         let mut set = TreeTiles::new();
         let wanted: Vec<TileAround> = TYPESCRIPT.iter().map(|&((x, y), ..)| at(TileIndex::new(x, y, 16))).collect();
-        let around = settle(&Fixtures(tiles.clone()), &pool, &mut set, &wanted, true, MIDSUMMER);
+        let around = settle(&Fixtures(tiles.clone()), &pool, &mut set, &wanted, MIDSUMMER);
         assert_eq!(around.planted.len(), 4);
         let sum = |v: &[f64]| v.iter().sum::<f64>();
         let msum = |v: &[f32]| v.iter().map(|&x| f64::from(x)).sum::<f64>();
@@ -1381,7 +1426,7 @@ mod tests {
         let mut set = TreeTiles::new();
         const N: usize = MAX_LOADING;
         let tiles: Vec<TileAround> = (0..N as u32 + 2).map(|i| at(TileIndex::new(36050 + i, 19270, 16))).collect();
-        let around = set.around(&held, &pool, &tiles, true, MIDSUMMER);
+        let around = set.around(&held, &pool, &tiles, MIDSUMMER);
         assert!(around.waiting && around.planted.is_empty());
         assert_eq!((set.len(), set.loading()), (N, N));
         let asked = held.waiting();
@@ -1394,29 +1439,29 @@ mod tests {
         // the first tile's own is not there: it fails; the others' ground is not there either
         let first = tiles[0].tile;
         held.answer(|source, tile| Ok((source == io::STREETS_GL && tile != first).then(Vec::new)));
-        let around = settle(&held, &pool, &mut set, &tiles[..N], true, MIDSUMMER);
+        let around = settle(&held, &pool, &mut set, &tiles[..N], MIDSUMMER);
         assert!(set.failed(first));
         assert_eq!(around.planted.len(), N - 1);
         assert!(around.planted.iter().all(|(_, p)| p.is_empty()), "an empty tile plants nothing");
         assert_eq!(set.loading(), 0);
         // the rest start; the failed one is not asked again
-        set.around(&held, &pool, &tiles, true, MIDSUMMER);
+        set.around(&held, &pool, &tiles, MIDSUMMER);
         let asked = held.waiting();
         assert!(asked.iter().all(|(_, t)| tiles[N..].iter().any(|a| a.tile == *t)), "{asked:?}");
         assert_eq!(set.loading(), 2);
         // ... until the retry delay has passed: then it is asked again
         held.answer(|_, _| Ok(None));
-        settle(&held, &pool, &mut set, &tiles[N..], true, MIDSUMMER);
+        settle(&held, &pool, &mut set, &tiles[N..], MIDSUMMER);
         set.retry_after = Duration::from_millis(50);
         std::thread::sleep(set.retry_after);
-        set.around(&held, &pool, &tiles[..1], true, MIDSUMMER);
+        set.around(&held, &pool, &tiles[..1], MIDSUMMER);
         assert!(!set.failed(first) && set.loading() == 1);
         assert!(held.waiting().contains(&(io::STREETS_GL.to_owned(), first)));
         // OpenFreeMap's zoom-14 tiles below Streets GL's zoom
         let mut set = TreeTiles::new();
         let held = Held::default();
         let paris = [at(TileIndex::new(8299, 5636, 14))];
-        set.around(&held, &pool, &paris, false, MIDSUMMER);
+        set.around(&held, &pool, &paris, MIDSUMMER);
         let mut asked: Vec<String> = held.waiting().into_iter().map(|(source, tile)| { assert_eq!(tile, paris[0].tile); source }).collect();
         asked.sort();
         assert_eq!(asked, [CANOPY, LAND_COVER, io::OPENFREEMAP]);
@@ -1430,15 +1475,15 @@ mod tests {
         let mut set = TreeTiles::new();
         let tiles: Vec<TileAround> = (0..300).map(|i| at(TileIndex::new(36000 + i, 19270, 16))).collect();
         for batch in tiles.chunks(4) {
-            settle(&empty, &pool, &mut set, batch, true, MIDSUMMER);
+            settle(&empty, &pool, &mut set, batch, MIDSUMMER);
         }
         assert_eq!(set.len(), MAX_CACHED);
         let kept: Vec<TileIndex> = set.cached().collect();
         assert!(tiles[..44].iter().all(|t| !kept.contains(&t.tile)));
         assert!(tiles[44..].iter().all(|t| kept.contains(&t.tile)));
         // a tile asked again is kept over the rest of its frame's
-        settle(&empty, &pool, &mut set, &tiles[44..45], true, MIDSUMMER);
-        settle(&empty, &pool, &mut set, &tiles[..1], true, MIDSUMMER);
+        settle(&empty, &pool, &mut set, &tiles[44..45], MIDSUMMER);
+        settle(&empty, &pool, &mut set, &tiles[..1], MIDSUMMER);
         let kept: Vec<TileIndex> = set.cached().collect();
         assert!(kept.contains(&tiles[44].tile) && kept.contains(&tiles[0].tile) && !kept.contains(&tiles[45].tile));
     }
@@ -1718,7 +1763,7 @@ mod tests {
                 image.save_png(&shots_dir().join(format!("r7-humlegarden-{name}{}.png", if trees { "" } else { "-bare" }))).expect("png");
             }
         }
-        assert!(park.fixtures.misses().iter().all(|(source, _)| [CANOPY, "nmd", "worldcover"].contains(&source.as_str())), "{:?}", park.fixtures.misses());
+        assert!(park.fixtures.misses_in(&HUMLEGARDEN, SIZE).iter().all(|(source, _)| [CANOPY, "nmd", "worldcover"].contains(&source.as_str())), "{:?}", park.fixtures.misses_in(&HUMLEGARDEN, SIZE));
     }
 
     /// V5 from the fixtures at noon with the trees and without, for review: Humlegården's crowns

@@ -100,7 +100,7 @@ pub struct ViewFrame {
     pub size: [f64; 2],
     /// Map pixels per CSS pixel (plan 1.4.1).
     pub map_scale: f64,
-    /// `scene::camera::viewport_for(view, size)`.
+    /// `scene::camera::drawn_viewport(view, size)`.
     pub viewport: Viewport,
     pub globals: Globals,
     /// What [`Self::common_offset`] subtracts (common space).
@@ -126,7 +126,7 @@ impl ViewFrame {
     }
 
     fn build(view: &ViewState, size: [f64; 2], map_scale: f64, time_s: f32, refresh: Option<&ViewFrame>) -> Self {
-        let viewport = camera::viewport_for(view, size);
+        let viewport = camera::drawn_viewport(view, size);
         let base = &*viewport;
         let view_proj = GL_TO_WGPU_DEPTH * base.projection_matrix * base.view_matrix_uncentered;
         let common_centre = match refresh {

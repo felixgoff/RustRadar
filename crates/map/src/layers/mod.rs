@@ -109,6 +109,7 @@ pub mod vector_map;
 use std::cell::RefCell;
 
 use rustradar_core::geo::Basemap;
+use rustradar_scene::lod::tile_in_view;
 use rustradar_scene::terrain::cover::tiles_meet;
 
 use crate::frame::{Bindings, FrameArena, FrameSlot, ViewFrame};
@@ -282,6 +283,7 @@ impl PrepareCx<'_> {
         let listening = DRAWN_CHANGES.with(|c| c.borrow().is_some());
         let before: Vec<TileIndex> = if listening { set.visible().map(|(t, _)| t).collect() } else { Vec::new() };
         let mut arrived = Vec::new();
+        set.stand_on(&self.scene.stands_on);
         let changed = set.update(&self.view.viewport, self.budget, |tile, decoded| {
             arrived.push(tile);
             upload(gpu, tile, decoded)
@@ -305,6 +307,18 @@ impl PrepareCx<'_> {
     /// [`ViewFrame::tile`]) for this frame's draws.
     pub fn tile_frame(&mut self, tile: TileIndex, z_offset_m: f64) -> FrameSlot {
         self.frames.push(&self.view.tile(tile, z_offset_m))
+    }
+
+    /// The lowest and highest ground under `tile`, metres.
+    pub fn ground_under(&self, tile: TileIndex) -> [f64; 2] {
+        self.scene.stands_on.range(tile).unwrap_or_default()
+    }
+
+    /// Whether anything standing in `tile` up to `tall` metres high, or reaching `out` metres out of
+    /// it, is in this frame's view (on the globe every tile selected is taken to be).
+    pub fn in_view(&self, tile: TileIndex, tall: f64, out: f64) -> bool {
+        let [low, high] = self.ground_under(tile);
+        self.view.is_globe() || tile_in_view(&self.view.viewport, tile, [low, high + tall], out)
     }
 
     /// The scene's light rig (`SceneInput::lights`).

@@ -35,6 +35,14 @@
 @group(3) @binding(4) var tree_sampler: sampler;
 @group(3) @binding(5) var volume_sampler: sampler;
 
+// `layers::trees::TreeUniform`, as `tree_shadow.wgsl`'s.
+struct TreeUniform {
+    shadow: vec4<f32>,
+    step: vec4<f32>,
+}
+
+@group(3) @binding(6) var<uniform> trees: TreeUniform;
+
 // `scene::trees::card_arrays`: a card's corner (metres across and up for a unit tree), its normal
 // and its picture's UV (v 0 at the top of the tree).
 struct CardIn {
@@ -70,12 +78,17 @@ struct TreeOut {
     @location(6) @interpolate(flat) colour: vec4<f32>,
 }
 
+// How much of a tree at `rel` stands: all of it, down to nothing at the edge of the trees' reach.
+fn grown(rel: vec3<f32>) -> f32 {
+    return 1.0 - smoothstep(trees.step.z, trees.step.w, distance(rel, globals.camera_render) / globals.centre.z);
+}
+
 @vertex
 fn vs_tree(card: CardIn, tree: TreeIn) -> TreeOut {
     let m = mat3x3<f32>(tree.c0, tree.c1, tree.c2);
     let ground = project_local(vec3<f32>(tree.place, tree.ground));
     // (`project_size`: metres to common units at the view centre)
-    let offset = (m * card.position) * globals.centre.z;
+    let offset = (m * card.position) * globals.centre.z * grown(ground.rel);
     let rel = ground.rel + offset;
     let rl = rl_vertex(rel, rl_mercator(local_offset(tree.place) + offset.xy));
     var out: TreeOut;
@@ -145,7 +158,7 @@ fn fs_tree(f: TreeOut) -> @location(0) vec4<f32> {
     var lit = rl_shade(rl, albedo, n, v, 0.9, 0.0, ao, sun, 1.0);
     // the sun through the leaves, seen from the shaded side
     lit += albedo * rl_sun_light(rl) * 0.3 * pow(max(dot(-v, rl_to_sun(rl)), 0.0), 3.0) * sun;
-    if (mask < 0.5) {
+    if (mask < 0.5 || lod_dissolved(f.clip.xy)) {
         discard;
     }
     return vec4<f32>(rl_display(rl_aerial(rl, lit)), 1.0);

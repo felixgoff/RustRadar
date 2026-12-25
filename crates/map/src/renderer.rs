@@ -513,9 +513,11 @@ impl MapRenderer {
     /// Where tiles come from from now on: the app's `fetcher` (on `backend::tiles`, or a folder of
     /// fixtures), and the `wake` the worker pool calls after each job (the event loop's; `None`
     /// for a loop that polls, as the headless path's). Call it before the first frame; a later
-    /// call makes every layer's tiles start over.
+    /// call makes every layer's tiles start over. With a wake (somebody watches, and may turn the
+    /// camera) the tiles round the camera are kept ready too.
     pub fn set_tiles(&mut self, fetcher: Arc<dyn TileFetcher>, wake: Option<Wake>) {
         self.tiles.set_fetcher(fetcher);
+        self.tiles.keep_round(wake.is_some());
         self.tiles.pool.set_wake(wake);
     }
 

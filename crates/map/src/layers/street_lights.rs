@@ -316,7 +316,7 @@ impl StreetLights {
         );
         let tiles = init.tile_set(
             sources(),
-            LodSelect::new(lamp_lod(), TILE_SIZE),
+            LodSelect::new(lamp_lod(), TILE_SIZE).reaching(15.0),
             TileSetOptions { max_requests: MAX_REQUESTS, refinement: Refinement::KeepCoarserUntilIn, ..Default::default() },
             |tile, bytes, _cancel| Ok(decode(tile, &bytes)),
         );

@@ -865,7 +865,7 @@ mod tests {
         };
         let with = shot(true, "r5-v5-low-sun.png");
         let bare = shot(false, "r5-v5-low-sun-bare.png");
-        assert!(fixtures.misses().is_empty(), "the fixtures lack {:?}", fixtures.misses());
+        assert!(fixtures.misses_in(&V5, V5_SIZE).is_empty(), "the fixtures lack {:?}", fixtures.misses_in(&V5, V5_SIZE));
 
         let view = ViewFrame::new(&V5, V5_SIZE, 1.0, 0.0);
         let look = frame_look(&realistic(V5, V5_SIZE, LOW_SUN, true, false).sky, &V5, V5_SIZE, LOW_SUN);
@@ -955,7 +955,7 @@ mod tests {
             image
         };
         let (with, bare) = (shot(true), shot(false));
-        assert!(fixtures.misses().is_empty(), "the fixtures lack {:?}", fixtures.misses());
+        assert!(fixtures.misses_in(&V5, V5_SIZE).is_empty(), "the fixtures lack {:?}", fixtures.misses_in(&V5, V5_SIZE));
         with.save_png(&shots_dir().join("r5-v5-low-sun-ground.png")).expect("png");
 
         let view = ViewFrame::new(&V5, V5_SIZE, 1.0, 0.0);

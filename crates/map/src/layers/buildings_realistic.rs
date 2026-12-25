@@ -73,7 +73,7 @@ use std::time::Instant;
 
 use super::airport_models::ModelCasters;
 use super::building_shadows::BuildingShadows;
-use super::buildings::{BuildingSelect, LodFade, faded_frame, shadow_frame};
+use super::buildings::{BuildingSelect, LodFade, extent, faded_frame, shadow_frame};
 use super::roofs::{self, Overture, Roofs};
 use super::{ByteSize, DrawCx, Init, Layer, Pass, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::FrameSlot;
@@ -158,6 +158,8 @@ pub struct TileMeshes {
     pub anchors: wgpu::Buffer,
     pub roof_anchors: wgpu::Buffer,
     pub anchor_at: Vec<[f32; 2]>,
+    /// How high it stands and how far out of the tile it reaches, metres.
+    pub extent: [f64; 2],
 }
 
 impl TileMeshes {
@@ -184,11 +186,12 @@ fn anchor_buffer(device: &wgpu::Device, anchors: &tess::Anchors, vertices: usize
 }
 
 /// The upload step, on the main thread.
-pub fn upload(device: &wgpu::Device, decoded: RealisticTile) -> TileMeshes {
+pub fn upload(device: &wgpu::Device, tile: TileIndex, decoded: RealisticTile) -> TileMeshes {
     let stands = |vertices: &[RealisticVertex]| {
         if decoded.extruded { Standing::new(device, vertices, |v| v.position) } else { Standing::at_sea(device, vertices.len()) }
     };
     TileMeshes {
+        extent: extent(tile, decoded.vertices.iter().chain(&decoded.roofs).map(|v| v.position)),
         extruded: decoded.extruded,
         sgl: decoded.sgl,
         mesh: fill::Mesh::new(device, "realistic buildings", &decoded.vertices, &decoded.indices),
@@ -488,8 +491,9 @@ pub struct BuildingsRealistic {
     /// This frame's light.
     look: Option<Look>,
     /// This frame's tiles in draw order, each with its frame (and whether all of it is drawn) and
-    /// its shadows' frame.
-    drawn: Vec<((FrameSlot, bool), FrameSlot, TileIndex)>,
+    /// its shadows' frame (and whether its buildings are in view: the shadows are draped whatever
+    /// the view).
+    drawn: Vec<((FrameSlot, bool), FrameSlot, TileIndex, bool)>,
     /// The airport models' shadows' frame this frame (none: none drawn).
     models_shadow: Option<FrameSlot>,
     /// The near tiles' foot shade and shadows (R5).
@@ -551,7 +555,7 @@ impl BuildingsRealistic {
 
     /// This frame's tiles in draw order (coarse to fine).
     pub fn drawn(&self) -> impl Iterator<Item = TileIndex> + '_ {
-        self.drawn.iter().map(|&(_, _, tile)| tile)
+        self.drawn.iter().map(|&(_, _, tile, _)| tile)
     }
 
     /// The light of the last frame drawn.
@@ -580,7 +584,7 @@ impl Layer for BuildingsRealistic {
             self.fade.clear();
             return;
         }
-        cx.update_tiles(&mut self.tiles, |gpu, _tile, decoded| upload(&gpu.device, decoded));
+        cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| upload(&gpu.device, tile, decoded));
         load_textures(cx);
         self.textures_loading = cx.textures.pending();
         self.look = Some(self.shader.prepare(cx));
@@ -609,7 +613,8 @@ impl Layer for BuildingsRealistic {
         let tiles = &self.tiles;
         for (tile, band) in self.fade.update(Instant::now(), &visible, |t| tiles.get(t).is_some()) {
             let (slot, whole) = faded_frame(cx, tile, band);
-            self.drawn.push(((slot, whole && !self.shader.masked(tile)), shadow_frame(cx, tile), tile));
+            let seen = tiles.get(tile).is_some_and(|m| cx.in_view(tile, m.extent[0], m.extent[1]));
+            self.drawn.push(((slot, whole && !self.shader.masked(tile)), shadow_frame(cx, tile), tile, seen));
         }
     }
 
@@ -622,7 +627,7 @@ impl Layer for BuildingsRealistic {
         if draped && let Some(slot) = self.models_shadow {
             self.shadows.draw_models(pass, cx, slot);
         }
-        for &((slot, whole), shadow_slot, tile) in &self.drawn {
+        for &((slot, whole), shadow_slot, tile, seen) in &self.drawn {
             let Some(meshes) = self.tiles.get(tile) else { continue };
             if meshes.mesh.index_count() == 0 {
                 continue;
@@ -632,7 +637,7 @@ impl Layer for BuildingsRealistic {
             if draped {
                 self.shadows.draw_tile(pass, cx, shadow_slot, tile);
             }
-            if !standing {
+            if !standing || !seen {
                 continue;
             }
             if whole {
@@ -644,7 +649,7 @@ impl Layer for BuildingsRealistic {
             }
         }
         // what may be left out in part comes last, so the GPU skips it behind the rest
-        for &((slot, whole), _, tile) in self.drawn.iter().filter(|_| standing) {
+        for &((slot, whole), _, tile, _) in self.drawn.iter().filter(|&&(.., seen)| standing && seen) {
             if let Some(meshes) = self.tiles.get(tile) {
                 meshes.draw(pass, cx, &self.shader, &self.walls, slot, if whole { meshes.inside } else { 0 }..meshes.mesh.index_count());
             }
@@ -896,7 +901,7 @@ mod tests {
         let bare_day = shot(MIDSUMMER, false, "r4-v5-day-bare.png");
         let night = shot(MIDWINTER_NIGHT, true, "r4-v5-night.png");
         let bare_night = shot(MIDWINTER_NIGHT, false, "r4-v5-night-bare.png");
-        assert!(fixtures.misses().is_empty(), "the fixtures lack {:?}", fixtures.misses());
+        assert!(fixtures.misses_in(&V5, V5_SIZE).is_empty(), "the fixtures lack {:?}", fixtures.misses_in(&V5, V5_SIZE));
         let differs = |a: [u8; 4], b: [u8; 4]| (0..3).map(|i| a[i].abs_diff(b[i]) as u32).sum::<u32>() > 6;
         let pixels = (V5_SIZE[0] * V5_SIZE[1]) as usize;
         let (mut covered, mut lit, mut ground) = (0usize, [0.0f64; 4], [0.0f64; 3]);
@@ -1193,7 +1198,7 @@ mod tests {
         scene.buildings = buildings::Input::SHOWN;
         let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
         image.save_png(&shots_dir().join("r4-far-standing.png")).expect("png");
-        assert!(fixtures.misses().is_empty(), "the fixtures lack {:?}", fixtures.misses());
+        assert!(fixtures.misses_in(&view, size).is_empty(), "the fixtures lack {:?}", fixtures.misses_in(&view, size));
         for tile in &wanted {
             let bytes = fixtures.read(io::OPENFREEMAP, *tile).expect("read").expect("a fixture tile");
             if let Some(decoded) = decode(*tile, &bytes, &Cancel::new()).expect("decoded") {

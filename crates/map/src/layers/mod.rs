@@ -89,6 +89,7 @@ pub mod imagery;
 pub mod labels;
 pub mod markers;
 pub mod night;
+pub mod objects;
 pub mod radar;
 pub mod rail;
 pub mod roofs;
@@ -476,6 +477,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(airport_models::AirportModels::new(init, replaced.clone(), models_shown.clone(), floodlit.clone())),
         Box::new(buildings_realistic::BuildingsRealistic::with_replaced(init, replaced)),
         Box::new(trees::Trees::new(init)),
+        Box::new(objects::MapObjects::new(init, glow.clone())),
         Box::new(traffic::Traffic::with_glow(init, &glow)),
         Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
         Box::new(apron_lights::ApronLights::with_glow(init, glow.clone(), floodlit.clone())),

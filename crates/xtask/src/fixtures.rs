@@ -2479,7 +2479,7 @@ overture/
   buildings.pmtiles: {tiles} zoom-14 tiles of Overture Maps' buildings, release {release} (the latest the
   catalogue at {catalog} named, kept as catalog.json), copied as stored from
   {archive} into a PMTiles v3 archive with one root directory.
-  Credit as the app gives it: Building heights: © Overture Maps Foundation, © OpenStreetMap (ODbL).
+  Credit as the app gives it: Building heights and landmarks: © Overture Maps Foundation, © OpenStreetMap (ODbL).
   Overture's buildings are under the Open Database License (ODbL) 1.0,
   https://docs.overturemaps.org/attribution/
 

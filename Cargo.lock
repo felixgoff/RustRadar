@@ -3601,6 +3601,7 @@ dependencies = [
 name = "rustradar-backend"
 version = "1.0.0"
 dependencies = [
+ "base64",
  "contour",
  "dirs",
  "flate2",

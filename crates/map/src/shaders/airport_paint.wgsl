@@ -11,6 +11,9 @@
 const KIND_RUNWAY: u32 = 0u;
 const KIND_TAXI: u32 = 1u;
 const KIND_HOLD: u32 = 2u;
+const KIND_LINE: u32 = 3u;
+// `airport_paint::LINE_BORDER_M`
+const LINE_BORDER_M: f32 = 0.15;
 const PAINT_UP: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
 // how much of its albedo the paint gives back at night (the port's own: retro-reflective beads)
 const PAINT_NIGHT_GLOW: f32 = 0.02;
@@ -38,8 +41,8 @@ struct PaintOut {
 fn vs_paint(v: PaintIn) -> PaintOut {
     var pos = v.pos;
     var st = v.st;
-    if ((v.code.x & 15u) == KIND_TAXI) {
-        // a taxi line: its own half width, or about 0.6 px at this end, whichever is more
+    if ((v.code.x & 15u) == KIND_TAXI || (v.code.x & 15u) == KIND_LINE) {
+        // a line: its own half width, or about 0.6 px at this end, whichever is more
         let p0 = project_local(vec3<f32>(pos, 0.0));
         let p1 = project_local(vec3<f32>(pos + v.across, 0.0));
         let size = globals.viewport.xy * globals.viewport.z;
@@ -288,6 +291,34 @@ fn runway(st: vec2<f32>, w: vec2<f32>, dims: vec4<f32>, code: vec2<u32>) -> vec3
 
 // ------------------------------------------------------------------ the fragment
 
+// ------------------------------------------------------------------ X-Plane's lines
+
+// How much of a pixel a line's paint covers, `x` along it and `y` right of it (metres), `half` its
+// half width without its border, dashed `dash.y` in every `dash.x` (`airport_paint`'s patterns).
+fn line_paint(pattern: u32, x: f32, y: f32, w: vec2<f32>, half: f32, dash: vec2<f32>) -> f32 {
+    var on = 1.0;
+    if (dash.x > 0.0) {
+        on = dashes(x, w.x, dash.x, dash.y, -1.0, 1e6);
+    }
+    switch pattern {
+        // two lines, a third of it each
+        case 1u: { return (cover(y, w.y, -half, -half / 3.0) + cover(y, w.y, half / 3.0, half)) * on; }
+        // a runway's holding position
+        case 2u: {
+            return (cover(y, w.y, -1.05, -0.75) + cover(y, w.y, -0.45, -0.15)) * on + cover(y, w.y, 0.15, 0.45) + cover(y, w.y, 0.75, 1.05);
+        }
+        // another holding position
+        case 3u: { return cover(y, w.y, -0.45, -0.15) * on + cover(y, w.y, 0.15, 0.45); }
+        // a ladder: its two sides, its rungs
+        case 4u: { return max(cover(y, w.y, -half, -half + 0.3) + cover(y, w.y, half - 0.3, half), cover(y, w.y, -half, half) * on); }
+        // a chequerboard: two rows, one a dash behind the other
+        case 5u: { return cover(y, w.y, -half, 0.0) * on + cover(y, w.y, 0.0, half) * (1.0 - on); }
+        // a line between two dashed ones
+        case 6u: { return cover(y, w.y, -0.15, 0.15) + (cover(y, w.y, -half, -half + 0.15) + cover(y, w.y, half - 0.15, half)) * on; }
+        default: { return cover(y, w.y, -half, half) * on; }
+    }
+}
+
 @fragment
 fn fs_paint(g: PaintOut) -> @location(0) vec4<f32> {
     // (derivatives first, in uniform control flow)
@@ -311,6 +342,17 @@ fn fs_paint(g: PaintOut) -> @location(0) vec4<f32> {
         let far = max(cover(y, w.y, 0.15, 0.45), cover(y, w.y, 0.75, 1.05));
         alpha = max(near, far);
         albedo = yellow;
+    } else if (kind == KIND_LINE) {
+        let border = select(0.0, LINE_BORDER_M, ((g.code.x >> 12u) & 1u) == 1u);
+        let paint = min(line_paint((g.code.x >> 4u) & 15u, g.st.x, g.st.y, w, g.dims.x - border, g.dims.yz), 1.0);
+        let colour = (g.code.x >> 8u) & 15u;
+        albedo = select(select(yellow, vec3<f32>(0.62), colour == 1u), vec3<f32>(0.42, 0.02, 0.02), colour == 2u);
+        alpha = paint;
+        if (border > 0.0) {
+            // (black round it, seen where the concrete is light)
+            alpha = max(paint, 0.85 * cover(g.st.y, w.y, -g.dims.x, g.dims.x));
+            albedo *= paint / max(alpha, 1e-3);
+        }
     } else {
         albedo = runway(g.st, w, g.dims, g.code);
     }

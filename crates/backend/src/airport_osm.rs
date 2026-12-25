@@ -6,7 +6,8 @@
 //! lines are ([`crate::taxiways`]): kept in memory and on disk for a month (airports' layouts
 //! change slowly), a failure gives an empty bundle and is not asked again for ten minutes, and
 //! only one Overpass request of the app's is out at a time ([`crate::taxiways::overpass_slot`]).
-//! The data is © OpenStreetMap contributors (ODbL).
+//! The data is © OpenStreetMap contributors (ODbL). The airport's signs and painted lines come with
+//! it from X-Plane's Scenery Gateway ([`crate::xplane`]).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -164,8 +165,15 @@ pub async fn airport(code: &str, lat: f64, lon: f64, cache_dir: &Path) -> CmdRes
         return Ok(Default::default());
     }
     let file = cache_dir.join(CACHE_DIR).join(format!("{code}.json"));
-    match load(lat, lon, &file).await {
-        Ok(features) => {
+    // shortcut: without X-Plane's answer the airport goes without signs until the app starts again;
+    // ask again after RETRY_AFTER if that shows
+    let (osm, xplane) = tokio::join!(load(lat, lon, &file), crate::xplane::airport(&code, cache_dir));
+    match osm {
+        Ok(mut features) => {
+            match xplane {
+                Ok(more) => features.extend(more),
+                Err(e) => eprintln!("airport signs for {code}: {e}"),
+            }
             let features = Arc::new(features);
             cache.failed.remove(&code);
             cache.features.insert(code, features.clone());
@@ -200,8 +208,10 @@ mod tests {
         let mast = r#"{"elements": [{"type": "node", "id": 1, "lat": 37.6, "lon": -122.4, "tags": {"man_made": "mast", "tower:type": "lighting"}}]}"#;
         let cached = Cached { fetched_at: now_s(), asked: ASKED, features: parse(mast).unwrap() };
         std::fs::write(dir.join(CACHE_DIR).join("ZQAO.json"), serde_json::to_vec(&cached).unwrap()).unwrap();
+        let sign = Feature { kind: Kind::Sign, ..cached.features[0].clone() };
+        crate::xplane::keep(&dir, "ZQAO", vec![sign]);
         let features = airport("zqao", 37.6, -122.4, &dir).await.unwrap();
-        assert_eq!(features.len(), 1);
+        assert_eq!(features.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::LightMast, Kind::Sign]);
         assert_eq!(features[0].kind, Kind::LightMast);
         assert!(airport("XY", 0.0, 0.0, &dir).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);

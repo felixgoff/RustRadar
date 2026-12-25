@@ -48,10 +48,14 @@ pub const NAME: &str = "overture";
 pub const CATALOG: &str = "https://stac.overturemaps.org/catalog.json";
 /// A release's archive of buildings; `{release}` is the release.
 pub const ARCHIVE: &str = "https://tiles.overturemaps.org/{release}/buildings.pmtiles";
+/// A release's archive of the `base` theme (its `infrastructure`: pylons, masts, tanks, turbines),
+/// the map's `layers::objects::OVERTURE_BASE`; and the zoom of its tiles (its deepest).
+pub const BASE_ARCHIVE: &str = "https://tiles.overturemaps.org/{release}/base.pmtiles";
+pub const BASE_ZOOM: u32 = 13;
 /// The zoom of the tiles read (`ZOOM`).
 pub const ZOOM: u32 = 14;
 /// Their credit (`OVERTURE_ATTRIBUTION`).
-pub const ATTRIBUTION: &str = "Building heights: © Overture Maps Foundation, © OpenStreetMap (ODbL)";
+pub const ATTRIBUTION: &str = "Building heights and landmarks: © Overture Maps Foundation, © OpenStreetMap (ODbL)";
 /// A `--fixture` folder's archive, as `cargo xtask fixtures` keeps it (with the catalogue it was
 /// picked by, `overture/catalog.json`).
 pub const FIXTURE: &str = "overture/buildings.pmtiles";
@@ -155,9 +159,11 @@ enum Source {
     File { path: PathBuf, reader: Mutex<Option<Arc<FileReader>>> },
 }
 
-/// One PMTiles archive of Overture's buildings (see the module docs).
+/// One PMTiles archive of Overture's (see the module docs).
 pub struct Archive {
     source: Source,
+    /// The zoom of its tiles.
+    zoom: u32,
 }
 
 impl std::fmt::Debug for Archive {
@@ -186,12 +192,13 @@ impl Archive {
                 release: tokio::sync::OnceCell::new(),
                 reader: tokio::sync::OnceCell::new(),
             },
+            zoom: ZOOM,
         }
     }
 
     /// The archive in the file at `path`.
     pub fn file(path: impl Into<PathBuf>) -> Self {
-        Archive { source: Source::File { path: path.into(), reader: Mutex::new(None) } }
+        Archive { source: Source::File { path: path.into(), reader: Mutex::new(None) }, zoom: ZOOM }
     }
 
     /// A `--fixture` folder's archive ([`FIXTURE`] in `dir`, or beside `dir` when `dir` is the
@@ -208,10 +215,10 @@ impl Archive {
         }
     }
 
-    /// The zoom-[`ZOOM`] tile `x`/`y`: its MVT, gunzipped; `None` where the archive has none
+    /// The tile `x`/`y` at its zoom: its MVT, gunzipped; `None` where the archive has none
     /// (`getZxy`'s `undefined`), or why it can't be had.
     pub async fn tile(&self, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
-        let coord = TileCoord::new(ZOOM as u8, x, y).map_err(|e| e.to_string())?;
+        let coord = TileCoord::new(self.zoom as u8, x, y).map_err(|e| e.to_string())?;
         match &self.source {
             Source::Network { http, catalog, archive, release, reader } => {
                 // (a failure leaves the cells empty: the next ask reads the catalogue or the header again)
@@ -227,7 +234,7 @@ impl Archive {
                     })
                     .await?;
                 // (`getZxy` answers nothing for a zoom outside the archive's)
-                if !holds_zoom(reader.get_header()) {
+                if !holds_zoom(reader.get_header(), self.zoom) {
                     return Ok(None);
                 }
                 let tile = tokio::time::timeout(TIMEOUT, reader.get_tile_decompressed(coord)).await.map_err(|_| format!("{url}: no answer"))?;
@@ -242,7 +249,7 @@ impl Archive {
         let Source::File { path, reader } = &self.source else {
             return Err("a network archive is read on the runtime".to_owned());
         };
-        let coord = TileCoord::new(ZOOM as u8, x, y).map_err(|e| e.to_string())?;
+        let coord = TileCoord::new(self.zoom as u8, x, y).map_err(|e| e.to_string())?;
         let reader = {
             let mut held = reader.lock().unwrap_or_else(PoisonError::into_inner);
             match &*held {
@@ -255,32 +262,37 @@ impl Archive {
                 }
             }
         };
-        if !holds_zoom(reader.get_header()) {
+        if !holds_zoom(reader.get_header(), self.zoom) {
             return Ok(None);
         }
         reader.get_tile_decompressed(coord).map(|t| t.map(|b| b.to_vec())).map_err(|e| format!("{}: {e}", path.display()))
     }
 }
 
-/// Whether an archive has tiles at [`ZOOM`].
-fn holds_zoom(header: &pmtiles::Header) -> bool {
-    (header.min_zoom..=header.max_zoom).contains(&(ZOOM as u8))
+/// Whether an archive has tiles at `zoom`.
+fn holds_zoom(header: &pmtiles::Header, zoom: u32) -> bool {
+    (header.min_zoom..=header.max_zoom).contains(&(zoom as u8))
 }
 
 /// The app's archive: the latest release's, through the app's HTTP client
 /// (`fr24::client_builder()`, doc 07 §2.3), made at the first ask.
 pub fn global() -> Option<&'static Archive> {
     static ARCHIVE: OnceLock<Option<Archive>> = OnceLock::new();
-    ARCHIVE
-        .get_or_init(|| {
-            let http = fr24::client_builder()
-                .user_agent(crate::USER_AGENT)
-                .timeout(TIMEOUT)
-                .build()
-                .ok()?;
-            Some(Archive::latest(http))
-        })
-        .as_ref()
+    ARCHIVE.get_or_init(|| Some(Archive::latest(client()?))).as_ref()
+}
+
+fn client() -> Option<reqwest::Client> {
+    fr24::client_builder().user_agent(crate::USER_AGENT).timeout(TIMEOUT).build().ok()
+}
+
+/// Tile `z/x/y` of the latest release's `base` theme, as [`tile`].
+pub async fn base_tile(z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
+    static BASE: OnceLock<Option<Archive>> = OnceLock::new();
+    if z != BASE_ZOOM {
+        return Ok(None);
+    }
+    let base = BASE.get_or_init(|| Some(Archive { zoom: BASE_ZOOM, ..Archive::network(client()?, CATALOG, BASE_ARCHIVE) }));
+    base.as_ref().ok_or("no HTTP client for Overture")?.tile(x, y).await
 }
 
 /// Tile `z/x/y` of the app's archive ([`global`]): `Ok(None)` at once for a zoom other than

@@ -20,7 +20,7 @@ use serde_json::Value;
 use crate::landcover::{js_max, js_min};
 use crate::streets_gl::{Properties, js_string_of};
 
-pub const OVERTURE_ATTRIBUTION: &str = "Building heights: © Overture Maps Foundation, © OpenStreetMap (ODbL)";
+pub const OVERTURE_ATTRIBUTION: &str = "Building heights and landmarks: © Overture Maps Foundation, © OpenStreetMap (ODbL)";
 /// The catalogue naming the latest release.
 pub const CATALOG: &str = "https://stac.overturemaps.org/catalog.json";
 /// The zoom of the tiles read.

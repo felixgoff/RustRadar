@@ -195,13 +195,19 @@ pub enum AirportFeatureKind {
     ParkingDeck,
     /// A part of a building with a shape of its own (`building:part`).
     BuildingPart,
+    /// A taxiway sign (X-Plane's apt.dat row 20, `backend::xplane`): where it stands and a place
+    /// ahead of who reads its front; `ref` its text as apt.dat writes it (`{@L}A{@Y,^r}B`),
+    /// `height_m` its face's height.
+    Sign,
+    /// A painted line (apt.dat's 110 and 120 nodes): `ref` its line type code.
+    PaintLine,
 }
 
 impl AirportFeatureKind {
     /// Whether a closed way of this kind is an area (a building or a paved surface) rather than a
     /// loop of a line.
     pub fn is_areal(self) -> bool {
-        !matches!(self, AirportFeatureKind::JetBridge | AirportFeatureKind::Gate | AirportFeatureKind::Stand)
+        !matches!(self, AirportFeatureKind::JetBridge | AirportFeatureKind::Gate | AirportFeatureKind::Stand | AirportFeatureKind::Sign | AirportFeatureKind::PaintLine)
     }
 }
 

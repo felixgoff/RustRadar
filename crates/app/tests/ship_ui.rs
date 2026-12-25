@@ -809,6 +809,7 @@ fn the_ships_through_the_window() {
     state.set_basemap(Basemap::Satellite, NOW_MS);
     let tern = state.ships.ships().iter().find(|x| x.id == TERN).cloned().unwrap();
     state.select_ship(Some(tern), NOW_MS);
+    state.persisted.settings.theme = "side-cards".into();
     let mut engine = Engine::new(&gpu, FORMAT, state);
     engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
     engine.shell = true;
@@ -828,9 +829,10 @@ fn the_ships_through_the_window() {
     assert_eq!(w.engine.state.ships.card_details().map(|d| d.mmsi), Some(219_018_273), "the tanker's card");
     // the pointer on NORDIC TRADER's row: its ship highlighted on the map at the next scene
     let egui = w.engine.egui.clone();
-    let row = |id: u64| egui.read_response(egui::Id::unique(("rustradar::lists::ships::row", id))).expect("the row").rect;
+    let row = |id: u64| common::placed(&egui, common::piece("list", &[4]).with(id.to_string().as_str())).expect("the row");
     let at = row(TRADER).center();
     w.frame(&gpu, vec![Event::PointerMoved(at)], NOW_MS + 16.0);
+    w.frame(&gpu, Vec::new(), NOW_MS + 16.0);
     assert_eq!(w.engine.state.hovered_ship, Some(TRADER));
     w.engine.draw = true;
     w.frame(&gpu, Vec::new(), NOW_MS + 32.0);
@@ -838,15 +840,13 @@ fn the_ships_through_the_window() {
     assert_eq!(latest.hovered.map(|i| latest.ids[i]), Some(TRADER), "the hovered ship on the map");
     let image = w.target.read(&gpu).expect("read back");
     save(&image, "u15-window-v6.png");
-    // the list card's left border and the panel's right one over the map
-    let border = |x: u32, y: std::ops::Range<u32>| y.clone().filter(|&y| close(pixel(&image, x, y), theme::LINE, 1)).count() == y.len();
-    assert!(border(16, 200..600), "the list card's left edge at x 16");
-    assert!(border(1423, 500..860), "the panel's right edge at right 16");
-    // the selected row on --amber-soft, the hovered one on --surface-hover
+    // off the list again
+    w.frame(&gpu, vec![Event::PointerMoved(Pos2::new(700.0, 450.0))], NOW_MS + 48.0);
+    w.frame(&gpu, Vec::new(), NOW_MS + 48.0);
+    assert_eq!(w.engine.state.hovered_ship, None);
+    // the ship's card at the right; the picked row in the accent
+    assert!(close(pixel(&image, 1415, 700), common::PANEL, 1), "the ship's card");
     let r = row(TERN);
     let rect = area(r.min.x as u32 + 2, r.min.y as u32 + 2, r.max.x as u32 - 2, r.max.y as u32 - 2);
-    assert!(painted(&image, rect, over(theme::AMBER_SOFT, theme::SURFACE), 3).is_some(), "the selected row");
-    let r = row(TRADER);
-    let rect = area(r.min.x as u32 + 2, r.min.y as u32 + 2, r.max.x as u32 - 2, r.max.y as u32 - 2);
-    assert!(painted(&image, rect, theme::SURFACE_HOVER, 3).is_some(), "the hovered row");
+    assert!(painted(&image, rect, common::ACCENT, 3).is_some(), "the selected row");
 }

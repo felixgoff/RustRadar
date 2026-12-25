@@ -2,13 +2,11 @@
 //! canned searches in a `--fixture` folder (`search_find.json`, `search_places.json`).
 //!
 //! - `search-dropdown` (`target/shots/u8-search-dropdown.png`): `/` focuses the field, `sk1` is
-//!   typed, the two searches settle after their debounces, and the dropdown hangs under the
-//!   field, with `Flights and airports` over two live flights (the `Plane` in `--amber`) and an
-//!   airport, the first row highlighted, a rule under them, and `Places` over two places;
-//! - `search-ships` (`target/shots/u8-search-ships.png`): the ships' local search: `Ships in
-//!   view` at once with the ships' rows in their map colours, the clear button in the field;
-//! - `search-messages` (`target/shots/u8-search-messages.png`): a failed flight search and no
-//!   places, as wrapped messages.
+//!   typed, the two searches settle after their debounces, and the panel under the field has the
+//!   flights and the airport, then the places; Enter picks the first;
+//! - `search-ships` (`target/shots/u8-search-ships.png`): the ships' local search, at once;
+//! - `search-messages` (`target/shots/u8-search-messages.png`, `u8-search-nothing.png`): a failed
+//!   flight search and one that finds nothing each say so.
 //!
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes.
@@ -19,12 +17,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use common::NOW_MS;
-use common::shots::{Rect, bounds, components, count, gpu, pixel, save};
+use common::shots::{Rect, count, gpu, save};
 use egui::{Color32, Event, Key, Pos2, RawInput, Vec2};
 use rustradar_app::app::Engine;
+use rustradar_app::native::Model;
 use rustradar_app::state::search::{FIXTURE_FIND, FIXTURE_PLACES};
 use rustradar_app::state::{AppState, Startup};
-use rustradar_app::ui::theme;
 use rustradar_core::geo::Basemap;
 use rustradar_core::model::Ship;
 use rustradar_core::settings::Mode;
@@ -132,61 +130,25 @@ fn rgb(c: Color32) -> [u8; 4] {
     [c.r(), c.g(), c.b(), 255]
 }
 
-/// Within 2 levels of `c`.
-fn is(c: Color32) -> impl Fn([u8; 4]) -> bool {
-    move |p| (0..3).all(|i| p[i].abs_diff(rgb(c)[i]) <= 2)
-}
-
 fn lum(p: [u8; 4]) -> f64 {
     (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / 3.0
 }
 
-/// The dropdown's fill: the largest patch of `--surface-raised` under the field (the map and the
-/// cards' antialiased corners have stray pixels of it).
-/// Its sides are read along a row in its top padding, its top and bottom down a column in its
-/// left padding, clear of the rounded corners' antialiasing.
-fn dropdown_fill(image: &Image) -> Option<Rect> {
-    let patch = components(image, Rect::new(20, 100, 320, 700), is(theme::SURFACE_RAISED)).into_iter().max_by_key(|c| c.pixels)?.bounds;
-    let fill = is(theme::SURFACE_RAISED);
-    let y = patch.y0 + 6;
-    let x0 = (patch.x0..patch.x1).find(|&x| fill(pixel(image, x, y)))?;
-    let x1 = (patch.x0..patch.x1).rev().find(|&x| fill(pixel(image, x, y)))? + 1;
-    let x = x0 + 2;
-    let y0 = (patch.y0..patch.y1).find(|&y| fill(pixel(image, x, y)))?;
-    let y1 = (patch.y0..patch.y1).rev().find(|&y| fill(pixel(image, x, y)))? + 1;
-    Some(Rect { x0, y0, x1, y1 })
+/// A result's row, by its key.
+fn row(w: &Window, key: &str) -> Option<egui::Rect> {
+    common::placed(&w.engine.egui, common::piece("found", &[2]).with(key))
 }
 
-/// The highlighted row in `fill`: its top and bottom down a column in its left padding, its sides
-/// along a row in its top padding (text antialiasing has pixels of `--surface-hover` too).
-fn highlighted(image: &Image, fill: Rect) -> Option<Rect> {
-    let hover = is(theme::SURFACE_HOVER);
-    let x = fill.x0 + 7;
-    let y0 = (fill.y0..fill.y1).find(|&y| hover(pixel(image, x, y)))?;
-    let y1 = (y0..fill.y1).find(|&y| !hover(pixel(image, x, y))).unwrap_or(fill.y1);
-    let y = y0 + 6;
-    let x0 = (fill.x0..fill.x1).find(|&x| hover(pixel(image, x, y)))?;
-    let x1 = (x0..fill.x1).find(|&x| !hover(pixel(image, x, y))).unwrap_or(fill.x1);
-    Some(Rect { x0, y0, x1, y1 })
+/// How many pixels of text and icons the list has.
+fn ink(w: &Window, image: &Image) -> usize {
+    let r = common::panel(&w.engine.egui, "found");
+    // under the modes and the heading
+    count(image, Rect::new(r.left() as u32 + 12, r.top() as u32 + 84, r.width() as u32 - 24, r.height() as u32 - 96), |p| lum(p) - lum(rgb(common::PANEL)) > 60.0)
 }
 
-/// The bounds of the pixels in `area` brighter than `under` by more than 30 levels: text and icons.
-fn ink(image: &Image, area: Rect, under: Color32) -> Option<Rect> {
-    bounds(image, area, |p| lum(p) - lum(rgb(under)) > 30.0)
-}
-
-/// The rows of `area` (top to bottom) holding ink over `under`, as runs `[start, end)`.
-fn ink_rows(image: &Image, area: Rect, under: Color32) -> Vec<[u32; 2]> {
-    let mut runs: Vec<[u32; 2]> = Vec::new();
-    for y in area.y0..area.y1 {
-        let inked = (area.x0..area.x1).any(|x| lum(pixel(image, x, y)) - lum(rgb(under)) > 30.0);
-        match runs.last_mut() {
-            Some(run) if inked && run[1] == y => run[1] = y + 1,
-            _ if inked => runs.push([y, y + 1]),
-            _ => {}
-        }
-    }
-    runs
+/// What the interface is told to say about the search.
+fn said(w: &Window) -> String {
+    Model::default().document(&w.engine.state, w.now)["search"]["message"].as_str().expect("a message").to_owned()
 }
 
 #[test]
@@ -201,28 +163,22 @@ fn search_dropdown() {
     assert_eq!(search.flights().results().len(), 3, "the operator left out");
     assert_eq!(search.places().results().len(), 2);
 
-    // the field focused: the accent on its border
-    assert!(count(&image, Rect::new(20, 60, 320, 55), is(theme::AMBER)) > 100, "the focused field's border");
-    // the dropdown under the field, the map beside it
-    let fill = dropdown_fill(&image).expect("the dropdown's fill");
-    assert!(fill.y0 > 100 && fill.x1 < 340, "{fill:?}");
-    // the first row highlighted, its tile holding the Plane in the accent
-    let active = highlighted(&image, fill).expect("the highlighted row");
-    assert!(active.y0 > fill.y0 + 10, "under the heading: {active:?} in {fill:?}");
-    let tile = bounds(&image, Rect::new(active.x0, active.y0, 40, active.height()), is(theme::SURFACE)).expect("the tile");
-    assert!(count(&image, tile, |p| p[2] > 180 && p[0] < 120) > 20, "the Plane in --amber");
-    // the row's text after the tile, the heading over the rows
-    let text = ink(&image, Rect::new(tile.x1, active.y0, fill.x1 - 4 - tile.x1, active.height()), theme::SURFACE_HOVER).expect("the row's text");
-    assert!(text.x0 > tile.x1, "{text:?} after {tile:?}");
-    assert!(ink(&image, Rect::new(fill.x0 + 4, fill.y0, fill.width() - 8, active.y0 - fill.y0), theme::SURFACE_RAISED).is_some(), "the heading");
+    // the two flights and the airport, then the places, under each other in the panel
+    let panel = common::panel(&w.engine.egui, "found");
+    let rows: Vec<f32> = ["f:3a4b5c6", "f:3a4b5d1", "f:SKX", "p:Skansen, Djurgardsslatten, 115 21 Stockholm, Sweden:59.326,18.104", "p:Skarholmen, Stockholm, Sweden:59.277,17.907"]
+        .map(|key| row(&w, key).unwrap_or_else(|| panic!("the row {key}")))
+        .iter()
+        .inspect(|r| assert!(panel.contains_rect(**r), "{r:?} in {panel:?}"))
+        .map(egui::Rect::top)
+        .collect();
+    assert!(rows.is_sorted(), "{rows:?}");
+    assert!(ink(&w, &image) > 500, "their words");
+    assert_eq!(said(&w), "");
 
-    // the places: a rule across the content under the flights' rows, then their heading and rows
-    let rule = (active.y1..fill.y1).find(|&y| (fill.x0 + 8..fill.x1 - 8).all(|x| is(theme::LINE)(pixel(&image, x, y)))).expect("the rule above the places");
-    assert!(rule > active.y1 + active.height(), "the other rows above it: {rule}");
-    let rows = ink_rows(&image, Rect::new(fill.x0 + 8, rule + 1, fill.width() - 16, fill.y1 - rule - 1), theme::SURFACE_RAISED);
-    assert!(rows.len() >= 3, "Places and two place rows under the rule: {rows:?}");
-    // the map shows round it
-    assert!(!is(theme::SURFACE_RAISED)(pixel(&image, 330, 200)));
+    // Enter picks the first
+    w.frame(&gpu, vec![Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    w.frame(&gpu, Vec::new());
+    assert_eq!(w.engine.state.flight.selected_id(), Some(0x03a4_b5c6));
 }
 
 fn ship(id: u64, name: &str, kind: u8, lat: f64) -> Ship {
@@ -239,22 +195,11 @@ fn search_ships() {
     let image = w.search(&gpu, "stena");
     save(&image, "u8-search-ships.png");
     assert_eq!(w.engine.state.search.list_query(Mode::Ships), "stena", "the ships' query narrows their list");
-    // the dropdown: the heading, three rows (the places failed: no places file), the first
-    // highlighted
-    let fill = dropdown_fill(&image).expect("the dropdown");
-    let active = highlighted(&image, fill).expect("the highlighted row");
-    let row = active.height();
-    // each row's tile holds the ship's colour (a passenger ship's blue, the tanker's red)
-    let passenger = [98u8, 152, 240];
-    let tanker = [218u8, 92, 92];
-    let near = |want: [u8; 3]| move |p: [u8; 4]| (0..3).all(|i| p[i].abs_diff(want[i]) <= 24);
-    assert!(count(&image, Rect::new(active.x0, active.y0, 40, row), near(passenger)) > 10, "the first ship's icon");
-    assert!(count(&image, Rect::new(active.x0, active.y0 + 2 * row, 40, row), near(tanker)) > 10, "the tanker's icon, third");
-    // the clear button's X at the field's right end
-    assert!(ink(&image, Rect::new(fill.x1 - 40, 75, 30, 25), theme::INK).is_some(), "the clear button");
-    // Places unavailable: the second group's quiet message
-    let rows = ink_rows(&image, Rect::new(fill.x0 + 8, active.y0 + 3 * row, fill.width() - 16, fill.y1 - active.y0 - 3 * row), theme::SURFACE_RAISED);
-    assert!(rows.len() >= 2, "the Places heading and its message: {rows:?}");
+    // the three that match, and not the fourth
+    for id in 265_100_001..=265_100_003_u64 {
+        assert!(row(&w, &format!("l:{id}")).is_some(), "{id}");
+    }
+    assert!(row(&w, "l:265100004").is_none(), "BIRKA does not match");
 }
 
 #[test]
@@ -265,9 +210,13 @@ fn search_messages() {
     let mut w = Window::new(&gpu, dir, Mode::Aircraft, ViewState::INITIAL);
     let image = w.search(&gpu, "zzzz");
     save(&image, "u8-search-messages.png");
-    let fill = dropdown_fill(&image).expect("the dropdown");
-    // the heading, the failure on two lines, the rule, the heading, the one-line message
-    let rows = ink_rows(&image, Rect::new(46, fill.y0, 260, fill.height()), theme::SURFACE_RAISED);
-    assert!(rows.len() >= 4, "{rows:?}");
-    assert!(highlighted(&image, fill).is_none(), "no row to highlight");
+    assert_eq!(said(&w), "Flight search failed. Check your connection and try again.");
+    assert!(ink(&w, &image) > 200, "it is said");
+    // one that finds nothing says so
+    let dir = fixture("u8-search-nothing", Some("[]"), Some("[]"), &[]);
+    let mut w = Window::new(&gpu, dir, Mode::Aircraft, ViewState::INITIAL);
+    let image = w.search(&gpu, "zzzz");
+    save(&image, "u8-search-nothing.png");
+    assert_eq!(said(&w), "No live flights or airports match \u{201c}zzzz\u{201d}.");
+    assert!(ink(&w, &image) > 200, "it is said");
 }

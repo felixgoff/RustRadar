@@ -535,12 +535,23 @@ fn results(state: &AppState, now_ms: f64) -> Vec<(Row, String, &'static str, Str
 
 fn search_of(state: &AppState, now_ms: f64, focus: u32) -> Value {
     let mode = state.persisted.settings.mode;
+    let query = state.search.query(mode);
     let rows: Vec<Value> = results(state, now_ms)
         .into_iter()
         .map(|(_, key, icon, title, detail, group)| json!({ "id": key, "icon": icon, "title": title, "subtitle": detail, "group": group }))
         .collect();
+    // (the ships' and the trains' lists say it themselves)
+    let message = match state.search.flights() {
+        _ if mode != Mode::Aircraft || query.is_empty() => String::new(),
+        search::Phase::Error => "Flight search failed. Check your connection and try again.".into(),
+        _ if !rows.is_empty() => String::new(),
+        _ if state.search.searching() => "Searching\u{2026}".into(),
+        search::Phase::Done(_) => format!("No live flights or airports match \u{201c}{query}\u{201d}."),
+        _ => String::new(),
+    };
     json!({
-        "query": state.search.query(mode), "placeholder": search::placeholder(mode, cfg!(any(target_os = "ios", target_os = "android"))),
+        "message": message,
+        "query": query, "placeholder": search::placeholder(mode, cfg!(any(target_os = "ios", target_os = "android"))),
         "placeholderAll": if cfg!(any(target_os = "ios", target_os = "android")) { "Flight, train, ship, place" } else { "Search flights, trains, ships, places" },
         "searching": state.search.searching(), "results": rows, "focus": focus,
     })

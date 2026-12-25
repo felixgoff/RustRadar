@@ -9,6 +9,7 @@ pub mod shots;
 
 use std::path::Path;
 
+use egui::{Context, Id, Rect};
 use rustradar_app::state::AppState;
 use rustradar_app::{Options, headless};
 use rustradar_core::geo::Basemap;
@@ -54,4 +55,30 @@ pub fn app_shot_with(gpu: &Gpu, options: &Options, setup: impl FnOnce(&mut AppSt
     let (size, scale) = headless::canvas(options);
     assert_eq!([shot.image.width, shot.image.height], headless::surface_size(size, scale), "the shot's size");
     shot.image
+}
+
+/// The colour of the default theme's panels, and its accent.
+pub const PANEL: egui::Color32 = egui::Color32::from_rgb(0x2c, 0x33, 0x42);
+pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x1f, 0x6f, 0xd6);
+
+/// The id the themed interface (`ui::themed`) gives the piece at `path` of a theme's `panel`, both
+/// as the theme's file lists them.
+pub fn piece(panel: &str, path: &[usize]) -> Id {
+    path.iter().fold(Id::unique(("rustradar::themed", panel)), |id, n| id.with(n))
+}
+
+/// The settings' and the filters' card.
+pub fn card() -> Id {
+    Id::unique("rustradar::themed::card")
+}
+
+/// Where what has `id` was in the last frame, if it was drawn.
+pub fn placed(egui: &Context, id: Id) -> Option<Rect> {
+    egui.read_response(id).map(|r| r.rect)
+}
+
+/// Where a theme's `panel` was in the last frame.
+#[track_caller]
+pub fn panel(egui: &Context, panel: &str) -> Rect {
+    placed(egui, piece(panel, &[]).with("back")).unwrap_or_else(|| panic!("the panel {panel}"))
 }

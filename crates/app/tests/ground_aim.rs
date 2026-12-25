@@ -359,7 +359,7 @@ fn the_whole_app_settles_on_the_ground_before_its_shot() {
     // (the 3D surface, drawn with the terrain on since Z2, also asks for its passing selections
     // while the camera rises and its range widens; X1 holds its settled ones, which
     // `the_surface_from_the_raised_camera_meets_the_centre_where_the_flat_map_has_it` checks)
-    let missing: Vec<_> = shot.missing_tiles.iter().filter(|(source, _)| source != io::MAPTERHORN).collect();
+    let missing: Vec<_> = shot.missing_in(&ZERMATT, SIZE).into_iter().filter(|(source, _)| source != io::MAPTERHORN).collect();
     assert!(missing.is_empty(), "the fixtures lack tiles the raised camera asks for: {missing:?}");
     let on = shot.image;
     save(&on, "z4-zermatt-app-on.png");

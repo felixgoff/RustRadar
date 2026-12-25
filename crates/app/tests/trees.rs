@@ -118,7 +118,7 @@ fn humlegarden_through_the_whole_app_is_full_of_trees() {
     let realistic = rustradar_app::Options { fixture: Some(fixture.clone()), ..options(HUMLEGARDEN, Basemap::Realistic, SIZE, 1.0) };
     let shot = headless::render_on(&gpu, &realistic).expect("the shot");
     save(&shot.image, "r7-app-humlegarden.png");
-    let lacking: Vec<&(String, String)> = shot.missing_tiles.iter().filter(|(source, _)| !["canopy", "nmd", "worldcover", "landcover"].contains(&source.as_str())).collect();
+    let lacking: Vec<&(String, String)> = shot.missing_in(&HUMLEGARDEN, SIZE).into_iter().filter(|(source, _)| !["canopy", "nmd", "worldcover", "landcover"].contains(&source.as_str())).collect();
     assert!(lacking.is_empty(), "the fixtures lack {lacking:?}");
     let dark = rustradar_app::Options { fixture: Some(fixture), ..options(HUMLEGARDEN, Basemap::Dark, SIZE, 1.0) };
     let plain = headless::render_on(&gpu, &dark).expect("the shot").image;

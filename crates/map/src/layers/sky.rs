@@ -218,7 +218,8 @@ pub fn stars_at(view: &ViewState, size: [f64; 2], xy: [f64; 2]) -> Vec<(f64, [f6
     let squeeze = high.to_radians().cos();
     let mut found = Vec::new();
     for dy in -1..=1 {
-        let columns = ((f64::from(STAR_CELLS) * ((f64::from(row + dy) + 0.5) * STAR_CELL_DEG).to_radians().cos()).round() as i32).max(1);
+        let lat2 = ((f64::from(row + dy) + 0.5) * STAR_CELL_DEG).powi(2);
+        let columns = ((f64::from(STAR_CELLS) * (32400.0 - 4.0 * lat2) / (32400.0 + lat2)).round() as i32).max(1);
         let at = [around * f64::from(columns), high / STAR_CELL_DEG];
         let wide = squeeze * f64::from(STAR_CELLS) / f64::from(columns);
         for dx in -1..=1 {

@@ -195,7 +195,10 @@ fn night_sky(rgb_in: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
         let squeeze = cos(radians(high));
         for (var dy = -1; dy <= 1; dy++) {
             let y = row + dy;
-            let columns = max(i32(round(f32(STAR_CELLS) * cos(radians((f32(y) + 0.5) * STAR_CELL_DEG)))), 1);
+            // (the cosine by Bhaskara's formula: GPUs' own differ enough to round a row's cells differently)
+            let middle = (f32(y) + 0.5) * STAR_CELL_DEG;
+            let lat2 = middle * middle;
+            let columns = max(i32(round(f32(STAR_CELLS) * (32400.0 - 4.0 * lat2) / (32400.0 + lat2))), 1);
             let at = vec2<f32>(around * f32(columns), high / STAR_CELL_DEG);
             let wide = squeeze * f32(STAR_CELLS) / f32(columns);
             for (var dx = -1; dx <= 1; dx++) {

@@ -905,7 +905,7 @@ mod tests {
             ("realistic/tree.color.ktx2", 512, 512, 5, 10, false),
             ("realistic/tree.normal.ktx2", 512, 512, 5, 10, false),
             ("realistic/tree.mask.ktx2", 512, 512, 5, 10, false),
-            ("realistic/water.normal.ktx2", 256, 256, 0, 9, false),
+            ("realistic/water.normal.ktx2", 512, 512, 0, 10, false),
             ("realistic/earth.color.ktx2", 4096, 2048, 0, 13, true),
             ("realistic/tree-volume.normal.ktx2", 512, 512, 0, 10, false),
             ("realistic/earth.night.ktx2", 4096, 2048, 0, 13, true),
@@ -961,6 +961,23 @@ mod tests {
             assert_eq!((t.target, t.width, t.height, t.levels.len()), (target, 256, 128, 9));
             assert_eq!(t.levels[0].data.len(), (256 / 4) * (128 / 4) * 16, "{target:?}");
         }
+    }
+
+    /// The night picture's alpha is how open the sea is (the waves' size): none on land, little in a
+    /// sound, much on the ocean, and no step on the way out from a coast.
+    #[test]
+    fn the_sea_opens_smoothly_from_the_shore() {
+        let t = transcode(&static_file("realistic/earth.night.ktx2"), Target::Rgba).unwrap();
+        let open = |lon: f64, lat: f64| {
+            let (x, y) = ((lon + 180.0) / 360.0 * 4096.0, (90.0 - lat) / 180.0 * 2048.0);
+            f64::from(t.levels[0].data[(y as usize * 4096 + x as usize) * 4 + 3]) / 255.0
+        };
+        let (land, sound, baltic, ocean) = (open(14.0, 56.5), open(12.8, 55.75), open(19.0, 56.5), open(-30.0, 45.0));
+        assert!(land < 0.03 && (0.05..0.25).contains(&sound) && (0.3..0.55).contains(&baltic) && ocean > 0.95, "{land} {sound} {baltic} {ocean}");
+        // west from Portugal, a texel at a time
+        let out: Vec<f64> = (0..60).map(|i| open(-9.0 - f64::from(i) * 360.0 / 4096.0, 40.2)).collect();
+        assert!(out.windows(2).all(|w| (w[1] - w[0]).abs() < 0.2), "{out:?}");
+        assert!(out[3..].windows(2).all(|w| (w[1] - w[0]).abs() < 0.08), "{out:?}");
     }
 
     #[test]

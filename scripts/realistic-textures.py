@@ -151,14 +151,13 @@ def main() -> None:
     out = Path(__file__).resolve().parent.parent / "textures" / "realistic"
     out.mkdir(parents=True, exist_ok=True)
     # the ground's roughness is its surface's (realistic-ground.ts), so it needs no masks
-    # (the Earth's picture is earth-texture.py's)
+    # (the Earth's pictures are earth-texture.py's and night-texture.py's, the waves water-texture.py's)
     for old in out.glob("*.webp"):
-        if not old.name.startswith("earth."):
+        if not old.name.startswith(("earth.", "water.")):
             old.unlink()
     build(root, out, BUILDINGS, masks=True)
     build(root, out, GROUND, masks=False)
     trees(root, out)
-    Image.open(root / "surfaces/water_normal.png").convert("RGB").save(out / "water.normal.webp", "WEBP", quality=90, method=6)
     shutil.copyfile(repo / "LICENSE", out / "LICENSE-streets-gl.txt")
     total = sum(f.stat().st_size for f in out.iterdir())
     print(f"{len(list(out.iterdir()))} files, {total / 1e6:.1f} MB in {out}")

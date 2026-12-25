@@ -23,6 +23,7 @@ is beside them (`*.license.txt`). <https://github.com/microsoft/WindowsAppSDK>
 | FlightGear's A320 family (Josh Davidson and the A320-family authors, <https://github.com/legoboyvdlp/A320-family>), its airframe and CFM engines, packed by `scripts/aircraft/full.mjs` | `assets/aircraft/full.bin` | **GPL-2.0**, as above |
 | 3D train models by Lardman (3D Warehouse), used with his permission and credited in the app | `assets/trains/` | by permission |
 | NASA Blue Marble: Next Generation (Reto Stöckli) and Black Marble 2016 (NASA Earth Observatory) | `assets/realistic/earth.*.ktx2` | public domain |
+| Natural Earth 1:10m land, islands and lakes (the distance to the shore) | `assets/realistic/earth.night.ktx2` (alpha) | public domain |
 | Natural Earth 1:10m railroads | `assets/rail/railroads.bin` | public domain |
 | Street trees of Malmö stad and Umeå kommun | `assets/street-trees/` | CC0 |
 

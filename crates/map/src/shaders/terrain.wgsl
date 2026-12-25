@@ -42,7 +42,8 @@
 const WATER_ROUGH: f32 = 0.05;
 
 struct Varyings {
-    @builtin(position) clip: vec4<f32>,
+    // (invariant: `fs_water`'s pass meets the depth the surface's wrote)
+    @builtin(position) @invariant clip: vec4<f32>,
     // the fragment in the render frame, relative to the view centre (common units)
     @location(0) rel: vec3<f32>,
     // where it is in its tile, tile units (`u` east, `v` south)
@@ -165,7 +166,8 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
     let pixel = textureSample(cover, cover_sampler, in.uv);
     let dpdx_place = dpdx(in.place);
     let dpdy_place = dpdy(in.place);
-    let night = night_picture(earth_night, globe_sampler, in.place, dpdx_place, dpdy_place);
+    let picture = night_picture(earth_night, globe_sampler, in.place, dpdx_place, dpdy_place);
+    let night = picture.rgb;
     let dtdx = dpdx(in.t);
     let dtdy = dpdy(in.t);
     let dpdx_uv = dpdx(in.uv);
@@ -184,7 +186,7 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
     var lit = rl_linear(shown) / max(rlight.exposure, 1e-6);
     lit *= mix(close_detail(in.t, cells, 1.0 - vegetation(pixel.rgb)), 1.0, water);
     if (water > 0.0) {
-        let waves = water_waves(water_normal, repeat_sampler, in.t, dtdx, dtdy);
+        let waves = water_waves(water_normal, repeat_sampler, in.t, dtdx, dtdy, picture.a);
         lit += water * (water_light(rl, vec3<f32>(0.0), waves, v, WATER_ROUGH) + water_night(rl, waves.normal, v));
     }
     let far = far_lamps(rl);
@@ -193,4 +195,16 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
         + built_lights(select(0.0, built, far > 0.0), night, in.place, dpdx_place, dpdy_place);
     let lamps = towns * far * lamps_through(rl, v);
     return vec4<f32>(seen_ground(rl, lit, lamps, true), 1.0);
+}
+
+// The water's stencil at night, for the lights' reflections on it (`cover::WATER_MARK`): the
+// surface drawn again where its cover is water, writing no colour.
+@fragment
+fn fs_water(in: Varyings) -> @location(0) vec4<f32> {
+    // (half way between water's alpha and land's; 0 where nothing is draped)
+    let a = textureSample(cover, cover_sampler, in.uv).a;
+    if (a < 0.5 * WATER_COVER || a > 0.5 * (WATER_COVER + 1.0)) {
+        discard;
+    }
+    return vec4<f32>(0.0);
 }

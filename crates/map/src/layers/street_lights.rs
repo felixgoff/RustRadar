@@ -604,6 +604,8 @@ mod tests {
         lights: StreetLights,
         lamps: Rc<Cell<usize>>,
         on_terrain: Rc<Cell<usize>>,
+        /// Whether the lamps are mirrored in the water.
+        mirrored: bool,
     }
 
     impl Layer for Probe {
@@ -619,7 +621,7 @@ mod tests {
         }
 
         fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-            self.lights.draw(pass, cx);
+            self.lights.draw(pass, &DrawCx { water: cx.water && self.mirrored, ..*cx });
         }
 
         fn drape(&self) -> Drape {
@@ -640,6 +642,11 @@ mod tests {
     /// `scene` rendered from `tiles` with or without the lamps: how many lamps were drawn, of how
     /// many tiles on the 3D terrain, and whether the layer still waited.
     fn shot_on(scene: SceneInput, tiles: Arc<dyn crate::io::TileFetcher>, lit: bool, name: &str) -> Option<(Image, usize, usize, bool)> {
+        shot_mirrored(scene, tiles, lit, true, name)
+    }
+
+    /// [`shot_on`], the lamps `mirrored` in the water or not.
+    fn shot_mirrored(scene: SceneInput, tiles: Arc<dyn crate::io::TileFetcher>, lit: bool, mirrored: bool, name: &str) -> Option<(Image, usize, usize, bool)> {
         let gpu = gpu()?;
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
         renderer.set_tiles(tiles, None);
@@ -648,12 +655,44 @@ mod tests {
         let on_terrain = Rc::new(Cell::new(0));
         if lit {
             let lights = StreetLights::new(&renderer.init(&gpu));
-            renderer.add_layer(Box::new(Probe { lights, lamps: lamps.clone(), on_terrain: on_terrain.clone() }));
+            renderer.add_layer(Box::new(Probe { lights, lamps: lamps.clone(), on_terrain: on_terrain.clone(), mirrored }));
         }
         let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
         image.save_png(&shots_dir().join(name)).expect("png");
         let pending = renderer.pending_layers().contains(&"street-lights");
         Some((image, lamps.get(), on_terrain.get(), pending))
+    }
+
+    /// The fixtures, their 3D terrain a plateau `height_m` up.
+    fn plateau(height_m: f64) -> Arc<dyn crate::io::TileFetcher> {
+        let v = ((height_m + 32768.0) * 256.0).round() as u32;
+        let image = image::RgbImage::from_pixel(256, 256, image::Rgb([(v >> 16) as u8, (v >> 8) as u8, v as u8]));
+        let mut png = Vec::new();
+        image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).expect("a PNG");
+        let dir = DirTiles::fixtures();
+        Arc::new(crate::io::FnFetcher(move |source: &str, tile: TileIndex| -> crate::io::FetchResult {
+            if source == io::MAPTERHORN { Ok(Some(png.clone())) } else { dir.read(source, tile) }
+        }))
+    }
+
+    /// Stockholm at night on the 3D terrain at the sea's height: the lamps are mirrored in its
+    /// water as they are on the flat map.
+    #[test]
+    fn v5_s_lamps_are_mirrored_in_the_terrain_s_water() {
+        let mut night = scene(NIGHT);
+        night.size = [800.0, 500.0];
+        let mirrored = |terrain: bool, name: &str| {
+            let mut scene = night.clone();
+            scene.terrain = crate::layers::terrain::Input { shown: terrain };
+            let (with, ..) = shot_mirrored(scene.clone(), plateau(0.0), true, true, name)?;
+            let (without, ..) = shot_mirrored(scene, plateau(0.0), true, false, "b5-street-lights-v5-unmirrored.png")?;
+            let brighter = |(a, b): &(&[u8], &[u8])| i32::from(a[0]) > i32::from(b[0]) + 8;
+            Some(with.rgba.chunks_exact(4).zip(without.rgba.chunks_exact(4)).filter(brighter).count())
+        };
+        let Some(flat) = mirrored(false, "b5-street-lights-v5-mirrored.png") else { return };
+        let terrain = mirrored(true, "b5-street-lights-v5-terrain-mirrored.png").expect("a GPU");
+        eprintln!("pixels lit by reflections: {flat} flat, {terrain} on the terrain");
+        assert!(flat > 200 && terrain > flat / 2 && terrain < flat * 2, "{flat} {terrain}");
     }
 
     /// Stockholm at night on the 3D terrain (V5 over a plateau 40 m up, the camera's target on
@@ -663,17 +702,7 @@ mod tests {
     #[test]
     fn v5_s_lamps_stand_on_the_terrain() {
         const PLATEAU_M: f64 = 40.0;
-        let plateau = {
-            let v = ((PLATEAU_M + 32768.0) * 256.0).round() as u32;
-            let image = image::RgbImage::from_pixel(256, 256, image::Rgb([(v >> 16) as u8, (v >> 8) as u8, v as u8]));
-            let mut png = Vec::new();
-            image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).expect("a PNG");
-            png
-        };
-        let dir = DirTiles::fixtures();
-        let tiles: Arc<dyn crate::io::TileFetcher> = Arc::new(crate::io::FnFetcher(move |source: &str, tile: TileIndex| -> crate::io::FetchResult {
-            if source == io::MAPTERHORN { Ok(Some(plateau.clone())) } else { dir.read(source, tile) }
-        }));
+        let tiles = plateau(PLATEAU_M);
         // (closer in and smaller than V5: the 3D terrain is slow to settle on a software GPU)
         let mut night = scene(NIGHT);
         night.view = ViewState { zoom: 16.5, pitch: 50.0, position: Some([0.0, 0.0, PLATEAU_M]), ..V5 };

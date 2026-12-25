@@ -279,8 +279,9 @@ fn light_quad(corner: vec2<f32>, light: Light) -> Vary {
 // also seen mirrored in the water below and before it, as a column of broken light (the glitter
 // path of a wind-rippled surface), drawn where the ground marked water in the stencil
 // (`state::WATER_STENCIL`, `layers::ground::city`) and tested against the depth, so bridges,
-// ships, piers and walls in front of it hide it. On the flat map only, with no 3D terrain (the
-// water is drawn into its covers there, unmarked). `glow::twin::mirror` is the geometry in f64.
+// ships, piers and walls in front of it hide it. On the flat map only; on the 3D terrain its
+// surface marks the water (`layers::terrain::cover`), and only water near the sea's height shows
+// them (shortcut: the mirror lies at 0 metres; give it the water's height for mountain lakes). `glow::twin::mirror` is the geometry in f64.
 // - The mirror image of a light `h` metres up stands `h` below the water, as the ground is (0
 //   metres); the line from the eye to it meets the water at the mirror point.
 // - The water's ripples tilt its facets, so the light is seen in the water over a band of angles

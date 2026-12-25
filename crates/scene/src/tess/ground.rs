@@ -722,7 +722,7 @@ mod tests {
     #[test]
     fn a_paint_becomes_its_tint_and_surface_id() {
         assert_eq!(explicit(crate::ground::LAND), [96, 98, 62, 0]);
-        assert_eq!(explicit(crate::ground::area::OCEAN), [200, 214, 222, WATER_ID]);
+        assert_eq!(explicit(crate::ground::area::POOL), [150, 255, 255, WATER_ID]);
         // nothing: an id the shader draws as nothing
         assert_eq!(explicit(NONE)[3], 255);
         assert!(usize::from(explicit(NONE)[3]) >= SURFACE_COUNT);

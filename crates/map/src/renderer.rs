@@ -816,7 +816,7 @@ impl MapRenderer {
                 globals: self.bindings.globals_group(),
                 pass: Pass::Map,
                 cover: None,
-                water: self.water && !self.scene.terrain.shown,
+                water: self.water,
             };
             // while the 3D terrain is drawn the cover layers are drawn into its covers instead, and
             // flat under it where its squares are still to come (what they drape: `Pass::Cover`)

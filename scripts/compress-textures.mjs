@@ -9,7 +9,7 @@
 //   node scripts/compress-textures.mjs path/to/@loaders.gl/textures/dist/libs [part of a file's name]
 //
 // From the images in textures/realistic/ (scripts/realistic-textures.py, pbr-textures.py,
-// earth-texture.py and night-texture.py make them) and the aircraft's icon
+// earth-texture.py, night-texture.py, sea-texture.py and water-texture.py make them) and the aircraft's icon
 // atlases in textures/aircraft/ (scripts/aircraft/build.mjs). Each texture
 // array is one file, its layers in the order the shaders index them
 // (BUILDING_TEXTURES and TREE_TEXTURES in crates/map/src/textures.rs, GROUND_TEXTURES in

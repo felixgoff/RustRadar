@@ -52,19 +52,30 @@ struct Waves {
     unseen: f32,
 }
 
-// Streets GL's ripples (`water_normal`) at `t` (its derivatives `dtdx`, `dtdy`), two of them
-// drifting across each other.
-fn water_waves(water_normal: texture_2d<f32>, repeat_sampler: sampler, t: vec2<f32>, dtdx: vec2<f32>, dtdy: vec2<f32>) -> Waves {
+// One size of waves: the slope east and north of `water_normal`, laid `turn` to the period and turned
+// to its angle (whole numbers, so it repeats with the period), moving with its wind (its +x) by
+// `speed` tiles a second.
+fn wave_slope(water_normal: texture_2d<f32>, repeat_sampler: sampler, t: vec2<f32>, dtdx: vec2<f32>, dtdy: vec2<f32>, turn: vec2<f32>, speed: f32) -> vec2<f32> {
+    let lay = mat2x2<f32>(turn.x, -turn.y, turn.y, turn.x);
+    let n = textureSampleGrad(water_normal, repeat_sampler, lay * t - vec2<f32>(rlight.time * speed, 0.0), lay * dtdx, lay * dtdy).xy * 2.0 - 1.0;
+    return n * lay / length(turn);
+}
+
+// The water's waves at `t` (its derivatives `dtdx`, `dtdy`), `open` (0 to 1) how open the sea is
+// there (`night_picture`'s alpha): ripples everywhere, and over them waves of some 20 m and a
+// swell of some 60 m that grow with it, two of each drifting across each other.
+fn water_waves(water_normal: texture_2d<f32>, repeat_sampler: sampler, t: vec2<f32>, dtdx: vec2<f32>, dtdy: vec2<f32>, open: f32) -> Waves {
     let k = max(1.0, floor(rlight.period_metres / 18.0 + 0.5));
-    let w = t * k;
-    let n1 = textureSampleGrad(water_normal, repeat_sampler, w + vec2<f32>(rlight.time * 0.011, rlight.time * 0.007), dtdx * k, dtdy * k).xyz * 2.0 - 1.0;
-    let n2 = textureSampleGrad(water_normal, repeat_sampler, w * 1.7 - vec2<f32>(rlight.time * 0.008, -rlight.time * 0.012), dtdx * (k * 1.7), dtdy * (k * 1.7)).xyz * 2.0 - 1.0;
+    var slope = 0.6 * (wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(k, 0.0), 0.05)
+        + wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(round(k * 1.3), round(k * 0.9)), 0.06));
+    // (the root: a sound or a bay has its own waves long before it has a swell)
+    slope += sqrt(open) * (wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(7.0, 2.0), 0.05)
+        + wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(9.0, -4.0), 0.055));
+    slope += open * open * (wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(2.0, 1.0), 0.03)
+        + wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(3.0, 0.0), 0.035));
     // (`rl_cells`)
     let cells = abs(dtdx) + abs(dtdy);
-    return Waves(
-        normalize(vec3<f32>(n1.xy + n2.xy, n1.z * n2.z) * vec3<f32>(0.6, 0.6, 1.0)),
-        smoothstep(0.04, 0.5, k * max(cells.x, cells.y)),
-    );
+    return Waves(normalize(vec3<f32>(slope, 1.0)), smoothstep(0.04, 0.5, k * max(cells.x, cells.y)));
 }
 
 // Water's look of `albedo`, seen along `v`: its own colour and the sun and sky it mirrors (0: the
@@ -95,13 +106,14 @@ fn far_lamps(rl: RlVary) -> f32 {
 
 // The Black Marble's colour at `place` (`earth_place`; its derivatives `dx`, `dy`), smooth (a cubic
 // B-spline of its texels, in four linear samples) where the camera is so close that its texels
-// would show as squares.
-fn night_picture(earth_night: texture_2d<f32>, globe_sampler: sampler, place: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+// would show as squares. Its alpha is how open the sea is (scripts/sea-texture.py): 0 at the shore,
+// rising smoothly to 1 at 400 km from land.
+fn night_picture(earth_night: texture_2d<f32>, globe_sampler: sampler, place: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     let size = vec2<f32>(textureDimensions(earth_night));
     let texels = (abs(dx) + abs(dy)) * size;
     let far = smoothstep(0.1, 0.4, max(texels.x, texels.y));
     // (a mip sharper than its own, as `ground_colour` samples it)
-    let seen = textureSampleGrad(earth_night, globe_sampler, place, dx * 0.5, dy * 0.5).rgb;
+    let seen = textureSampleGrad(earth_night, globe_sampler, place, dx * 0.5, dy * 0.5);
     if (far == 1.0) {
         return seen;
     }
@@ -115,8 +127,8 @@ fn night_picture(earth_night: texture_2d<f32>, globe_sampler: sampler, place: ve
     let a = (floor(x) - 0.5 + w1 / near) / size;
     let b = (floor(x) + 1.5 + w3 / (1.0 - near)) / size;
     let smooth_night = mix(
-        mix(textureSampleLevel(earth_night, globe_sampler, b, 0.0).rgb, textureSampleLevel(earth_night, globe_sampler, vec2<f32>(a.x, b.y), 0.0).rgb, near.x),
-        mix(textureSampleLevel(earth_night, globe_sampler, vec2<f32>(b.x, a.y), 0.0).rgb, textureSampleLevel(earth_night, globe_sampler, a, 0.0).rgb, near.x),
+        mix(textureSampleLevel(earth_night, globe_sampler, b, 0.0), textureSampleLevel(earth_night, globe_sampler, vec2<f32>(a.x, b.y), 0.0), near.x),
+        mix(textureSampleLevel(earth_night, globe_sampler, vec2<f32>(b.x, a.y), 0.0), textureSampleLevel(earth_night, globe_sampler, a, 0.0), near.x),
         near.y,
     );
     return mix(smooth_night, seen, far);

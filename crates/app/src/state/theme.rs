@@ -7,9 +7,10 @@
 use std::path::PathBuf;
 use std::{fs, io};
 
-use rustradar_core::theme::{Case, Look, Layout, MAX_BYTES, THEMES, Theme, built_in};
+use rustradar_core::theme::{Case, DEFAULT, Look, Layout, MAX_BYTES, THEMES, Theme, built_in};
 
-use super::AppState;
+use super::{AppState, Setting};
+use crate::requests::{Pending, Requests};
 
 /// The folder of the user's themes in the config folder.
 const FOLDER: &str = "themes";
@@ -28,6 +29,28 @@ pub enum Shown {
     MapOnly,
 }
 
+/// What the settings do with the user's own themes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum File {
+    /// A file is chosen, and its theme put on.
+    Add,
+    /// The theme in use is written to a file, to change.
+    Copy,
+    /// The theme in use, one of the user's, is removed.
+    Remove,
+    /// What was said about it is read.
+    Heard,
+}
+
+/// A file dialog's end: nothing when it was cancelled, else the theme's text to add, or what to say.
+type Chosen = Option<Result<Added, String>>;
+
+#[derive(Debug)]
+pub enum Added {
+    Text(String),
+    Saved(String),
+}
+
 #[derive(Debug, Default)]
 pub struct Themes {
     own: Vec<Theme>,
@@ -42,6 +65,8 @@ pub struct Themes {
     pub windows: bool,
     /// What became of the last theme added or saved: the words, and whether they are bad news.
     pub said: Option<(String, bool)>,
+    /// The file dialog that is open.
+    file: Option<Pending<Chosen>>,
 }
 
 impl Themes {
@@ -135,6 +160,40 @@ impl Themes {
     }
 }
 
+/// The desktop's file dialog: a theme's file to read, or where to write the `copy` (its name and
+/// its text).
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+fn dialog(requests: &Requests, copy: Option<(String, String)>) -> Option<Pending<Chosen>> {
+    let ask = rfd::AsyncFileDialog::new().add_filter("RustRadar theme", &["json"]);
+    Some(match copy {
+        Some((name, text)) => {
+            let chosen = ask.set_file_name(name).save_file();
+            requests.request(async move {
+                let file = chosen.await?;
+                let said = file.write(text.as_bytes()).await.map_err(|e| format!("The theme could not be saved: {e}."));
+                Some(said.map(|()| Added::Saved(file.file_name())))
+            })
+        }
+        None => {
+            let chosen = ask.pick_file();
+            requests.request(async move {
+                let file = chosen.await?;
+                // (not read into memory only to be refused)
+                if fs::metadata(file.path()).is_ok_and(|m| m.len() > MAX_BYTES as u64) {
+                    return Some(Err("The file is too large for a theme.".into()));
+                }
+                Some(Ok(Added::Text(String::from_utf8_lossy(&file.read().await).into_owned())))
+            })
+        }
+    })
+}
+
+/// Phones choose among the built-in themes.
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn dialog(_requests: &Requests, _copy: Option<(String, String)>) -> Option<Pending<Chosen>> {
+    None
+}
+
 fn is_built_in(id: &str) -> bool {
     THEMES.iter().any(|t| t.id == id)
 }
@@ -142,6 +201,52 @@ fn is_built_in(id: &str) -> bool {
 impl AppState {
     pub fn theme(&self) -> &Theme {
         self.themes.find(&self.persisted.settings.theme)
+    }
+
+    /// Carries out a button of the settings; returns whether anything changed.
+    pub fn theme_file(&mut self, what: File) -> bool {
+        self.themes.said = None;
+        match what {
+            File::Add | File::Copy => {
+                let (theme, own) = (self.theme(), self.themes.is_own(&self.theme().id));
+                let (id, name) = if own { (theme.id.clone(), theme.name.clone()) } else { (format!("my-{}", theme.id), format!("My {}", theme.name)) };
+                let copy = (what == File::Copy).then(|| (format!("{id}.json"), theme.copy(&id, &name)));
+                self.themes.file = self.requests.as_ref().and_then(|r| dialog(r, copy));
+            }
+            File::Remove => {
+                let id = self.theme().id.clone();
+                match self.themes.remove(&id) {
+                    Ok(()) => _ = self.put_on(DEFAULT),
+                    Err(e) => self.themes.said = Some((format!("The theme could not be removed: {e}."), true)),
+                }
+            }
+            File::Heard => {}
+        }
+        true
+    }
+
+    /// Takes the file dialog's answer.
+    pub fn poll_theme_file(&mut self) {
+        let Some(chosen) = self.themes.file.as_ref().and_then(Pending::poll) else { return };
+        self.themes.file = None;
+        let done = match chosen {
+            None => return,
+            Some(Ok(Added::Text(text))) => self.themes.add(&text).map(|id| {
+                self.put_on(&id);
+                format!("{} is added and in use.", self.theme().name)
+            }),
+            Some(Ok(Added::Saved(name))) => Ok(format!("Saved as {name}. Change it in any text editor, then choose Add theme.")),
+            Some(Err(e)) => Err(e),
+        };
+        self.themes.said = Some(match done {
+            Ok(said) => (said, false),
+            Err(said) => (said, true),
+        });
+    }
+
+    fn put_on(&mut self, id: &str) -> bool {
+        let at = self.themes.all().position(|t| t.id == id);
+        at.is_some_and(|n| self.set_setting(Setting::Theme(n)))
     }
 
     /// What the details are about, by its id.
@@ -200,8 +305,6 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
-    use rustradar_core::theme::DEFAULT;
-
     use super::*;
     use crate::persist::tests::TempDir;
 
@@ -224,5 +327,22 @@ mod tests {
         // never a built-in one
         themes.remove(DEFAULT).expect("nothing done");
         assert_eq!(themes.all().count(), 5);
+    }
+
+    #[test]
+    fn a_file_chosen_is_put_on_and_a_bad_one_said() {
+        let dir = TempDir::new("theme-file");
+        let mut s = AppState::new(crate::state::Startup::default(), None, None, None, rustradar_scene::camera::ViewState::INITIAL, [1200.0, 750.0]);
+        s.themes = Themes::open(Some(dir.0.clone()));
+        let choose = |s: &mut AppState, text: &str| {
+            s.themes.file = Some(Pending::ready(Some(Ok(Added::Text(text.into())))));
+            s.poll_theme_file();
+            (s.theme().id.clone(), s.themes.said.clone().expect("said").1)
+        };
+        let mine = built_in("journey").copy("mine", "Mine");
+        assert_eq!(choose(&mut s, &mine), ("mine".into(), false));
+        assert_eq!(choose(&mut s, "{ \"schema\": 1 }"), ("mine".into(), true), "the theme in use stays");
+        assert!(s.theme_file(File::Remove));
+        assert_eq!((s.theme().id.as_str(), s.themes.all().count(), &s.themes.said), (DEFAULT, 5, &None));
     }
 }

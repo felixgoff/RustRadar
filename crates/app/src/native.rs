@@ -33,7 +33,7 @@ use rustradar_scene::rail::{SPEED_LEGEND_UNIT, next_shown_zoom, rail_speeds, spe
 use serde_json::{Value, json};
 
 use self::detail::Details;
-use self::pages::Pages;
+use self::pages::{Pages, button};
 use crate::state::pick::HoverCard;
 use crate::state::search::{self, Row, flight_detail};
 use crate::state::shortcuts::{Open, Toggle};
@@ -652,7 +652,18 @@ fn settings_of(state: &AppState) -> Value {
         toggle("daylight", "Day and night", "Shades where the sun has set", s.daylight),
     ];
     let theme = choice_of("theme", "Theme", "How RustRadar looks", &state.theme().id, state.themes.all().map(|t| (t.id.clone(), t.name.clone())));
-    json!([{ "title": "Look", "items": [theme] }, { "title": "Map", "items": map }, { "title": "Aircraft", "items": aircraft }, { "title": "Sky", "items": sky }])
+    #[allow(unused_mut)]
+    let mut look = vec![theme];
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        look.push(button("addTheme", "Add theme…", true));
+        look.push(button("copyTheme", "Save a copy…", true));
+        if state.themes.is_own(&state.theme().id) {
+            look.push(button("removeTheme", "Remove this theme", true));
+        }
+    }
+    let said = state.themes.said.as_ref().map(|(said, _)| said);
+    json!([{ "title": "Look", "items": look, "note": said }, { "title": "Map", "items": map }, { "title": "Aircraft", "items": aircraft }, { "title": "Sky", "items": sky }])
 }
 
 #[cfg(test)]
@@ -712,6 +723,7 @@ mod tests {
                             assert_eq!(find(&model.document(&s, T0))["value"], option["id"], "{id}");
                         }
                     }
+                    "button" => assert!(model.action(&s, &json!({ "do": "press", "id": id }), T0).is_some(), "{id}"),
                     _ => {
                         assert!(tell(&mut model, &mut s, json!({ "do": "set", "id": id, "value": 99.0 })));
                         assert_eq!(find(&model.document(&s, T0))["number"], item["max"], "{id} is kept in its range");

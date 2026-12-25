@@ -172,7 +172,7 @@ struct SettingsView: View {
                 }
                 ForEach(document.settings, id: \.title) { group in
                     Section(group.title) {
-                        ForEach(group.items) { SettingRow(model: model, item: $0) }
+                        ForEach(group.items) { ItemView(model: model, item: $0) }
                     }
                 }
                 Section {

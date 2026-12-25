@@ -260,6 +260,8 @@ pub enum Action {
     Sheet(crate::ui::sheet::Detent),
     /// A part of the theme opened or closed ([`theme::Themes::show`]).
     Show(theme::Shown, bool),
+    /// The settings' buttons for the user's own themes ([`AppState::theme_file`]).
+    ThemeFile(theme::File),
 }
 
 /// A setting the layers and settings menus choose and no key toggles (U16).
@@ -455,6 +457,7 @@ impl AppState {
         let board_alone = self.airport.code().is_some() && self.flight.selected().is_none();
         self.sheet.follow(crate::ui::shell::detail_open(self), board_alone);
         self.themes.follow(self.picked());
+        self.poll_theme_file();
         wants
     }
 
@@ -631,6 +634,7 @@ impl AppState {
             }
             Action::Sheet(detent) => self.sheet.set(detent),
             Action::Show(what, on) => self.themes.show(what, on),
+            Action::ThemeFile(what) => self.theme_file(what),
         }
     }
 

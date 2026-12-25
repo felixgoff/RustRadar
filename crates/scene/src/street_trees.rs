@@ -24,9 +24,8 @@ pub struct RegisteredTree {
     pub crown: f64,
 }
 
-/// The kinds, as the format has them (`REGISTER_KINDS`).
+/// The kinds, as the format has them (`REGISTER_KINDS`); 0 is any other broadleaf.
 pub mod register_kinds {
-    pub const BROADLEAF: u8 = 0;
     pub const CONIFER: u8 = 1;
     pub const BEECH: u8 = 2;
     pub const LINDEN: u8 = 3;

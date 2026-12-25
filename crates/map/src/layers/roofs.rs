@@ -648,17 +648,6 @@ pub fn tile_roofs(tile: TileIndex, bytes: &[u8], adjust: &dyn Fn(usize, &mut Pro
     Ok(out)
 }
 
-/// The pitched roofs of Streets GL's tile `tile` as triangles in the tile's frame, three vertices
-/// each ([`tile_roofs`], [`TileRoofs::vertices`]).
-pub fn roof_vertices(
-    tile: TileIndex,
-    bytes: &[u8],
-    adjust: &dyn Fn(usize, &mut Properties),
-    cancelled: &dyn Fn() -> bool,
-) -> Result<Vec<RealisticVertex>, Cancelled> {
-    Ok(tile_roofs(tile, bytes, adjust, cancelled)?.vertices(tile))
-}
-
 /// A realistic tile's decode step (the buildings layer's, on the worker pool): Streets GL's tiles
 /// with Overture's heights (when `overture` is given; none without) and their pitched roofs, then
 /// `tess::tessellate_realistic_with`; OpenFreeMap's as R4 decodes them. `None` for a tile with no

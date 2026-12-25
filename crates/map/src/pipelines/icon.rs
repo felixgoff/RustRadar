@@ -473,12 +473,6 @@ impl Batch {
         })
     }
 
-    /// Draws from `atlas` (`atlas_size` texels) from now on: a loaded texture replacing a stand-in.
-    pub fn set_atlas(&mut self, pipeline: &IconPipeline, device: &wgpu::Device, atlas: &wgpu::TextureView, atlas_size: [u32; 2]) {
-        self.group = pipeline.group(device, &self.label, &self.uniform, atlas);
-        self.atlas_size = atlas_size;
-    }
-
     /// The layer's props for this frame's `view` (the focal depth and, on the globe, the centre a
     /// ground-plane icon's up is worked out from), written when they changed. Call it in every
     /// `prepare`.

@@ -313,26 +313,11 @@ pub fn station_ring(p: &Properties) -> Rgba {
 
 // --- OpenRailwayMap ---------------------------------------------------------
 
-/// OpenRailwayMap's "standard" style (track usage). Tiles are 512 px images for 256 px tiles.
-pub const OPENRAILWAYMAP_URL: &str = "https://tiles.openrailwaymap.org/standard/{z}/{x}/{y}.png";
-/// The attribution OpenRailwayMap's terms require (with the OpenStreetMap credit the map already
-/// gives).
-pub const OPENRAILWAYMAP_ATTRIBUTION: &str = "Rail overlay: © OpenStreetMap contributors, style CC-BY-SA 2.0 OpenRailwayMap";
 /// Requests time out after this long, as its terms ask (ms).
 pub const ORM_TIMEOUT_MS: i64 = 5_000;
 /// After an HTTP 429, or several failures in a row, no requests for this long (ms).
 pub const ORM_BACKOFF_MS: i64 = 15 * 60_000;
 const ORM_FAILURES_BEFORE_BACKOFF: u32 = 4;
-/// The raster's tiles go up to this zoom.
-pub const OPENRAILWAYMAP_MAX_ZOOM: f64 = 18.0;
-/// The raster's tile size, pixels.
-pub const OPENRAILWAYMAP_TILE_SIZE: u32 = 256;
-/// Light use: at most this many requests at a time.
-pub const OPENRAILWAYMAP_MAX_REQUESTS: usize = 4;
-/// And keep this many tiles once fetched.
-pub const OPENRAILWAYMAP_CACHE_TILES: usize = 200;
-/// The raster's opacity, so it sits in the dark map.
-pub const OPENRAILWAYMAP_OPACITY: f64 = 0.85;
 
 /// Keeps OpenRailwayMap's terms: a request in flight at most [`ORM_TIMEOUT_MS`]; after a 429 or a
 /// run of failures, a long pause with no requests at all.
@@ -1057,8 +1042,6 @@ pub fn rail_attribution(rail_map: bool) -> Option<&'static str> {
     rail_map.then_some(RAIL_SPEED_ATTRIBUTION)
 }
 
-/// The speed legend's accessible label (`aria-label`, G:3791).
-pub const SPEED_LEGEND_LABEL: &str = "Track speed limits, km/h";
 /// The unit written before the chips.
 pub const SPEED_LEGEND_UNIT: &str = "km/h";
 /// The last chip's text: a track whose limit isn't mapped.

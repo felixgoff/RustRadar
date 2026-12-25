@@ -9,7 +9,6 @@ mod icons;
 mod ios;
 mod manifest;
 mod package;
-mod rehearsal;
 mod sign;
 mod testflight;
 
@@ -26,16 +25,12 @@ release (run by CI):
   bump [patch|minor|major|x.y.z|--check]   show, change or check the app's version
   version        print the app's version
   latest-json    write the updater manifest for a folder of signed artifacts
-  package        build and pack the desktop packages (deb, rpm, appimage), unsigned
+  package        build and pack the desktop packages (appimage, nsis, app, dmg), unsigned
   sign           sign updater artifacts (TAURI_SIGNING_PRIVATE_KEY, ..._PASSWORD)
   testflight-age days since the newest TestFlight build (APPLE_API_*)
   android-release  build, check and name the release APK (ANDROID_KEYSTORE, ..._PASSWORD, ANDROID_KEY_ALIAS)
   android-assets DIR | --check APK   copy the files the Android app reads from its APK, or check an APK's
-  ios-release    build the unsigned IPA, or the App Store build and its TestFlight upload (APPLE_API_*)
-
-upgrade rehearsal (docs/port/upgrade-rehearsal.md; publishes nothing):
-  latest-json <dir> --rehearsal OWNER/REPO   the manifest of a test repository's pre-release
-  rehearsal-check <latest.json URL>          read a release as installed copies do and check every download";
+  ios-release    build the unsigned IPA, or the App Store build and its TestFlight upload (APPLE_API_*)";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -53,7 +48,6 @@ fn main() -> ExitCode {
         Some("android-release") => android::run(rest),
         Some("android-assets") => android_assets::run(rest),
         Some("ios-release") => ios::run(rest),
-        Some("rehearsal-check") => rehearsal::run_check(rest),
         Some("help" | "--help" | "-h") | None => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;

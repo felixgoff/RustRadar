@@ -14,11 +14,10 @@
 //! on the map (by number, a batch at a time) and kept; the delays come from
 //! a small query of the departures around now.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use serde_json::Value;
 
 use crate::rail_motion as motion;
@@ -364,20 +363,7 @@ pub fn parse_services(body: &str) -> Result<HashMap<String, Vec<Service>>, Strin
     Ok(with_aliases(services, aliases))
 }
 
-/// A product as the API names it, and the kind of train taken for it.
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProductSeen {
-    pub code: Option<String>,
-    pub name: Option<String>,
-    pub class: crate::train_class::TrainClass,
-    /// Whether the table knows it; else the default class is taken.
-    pub known: bool,
-    /// Runs seen with it.
-    pub runs: usize,
-}
-
-type Products = Mutex<HashMap<(Option<String>, Option<String>), usize>>;
+type Products = Mutex<HashSet<(Option<String>, Option<String>)>>;
 
 fn products() -> &'static Products {
     static P: OnceLock<Products> = OnceLock::new();
@@ -390,9 +376,7 @@ fn products_seen(run: &Service) {
         return;
     }
     let key = (run.product_code.clone(), run.product.clone());
-    let mut seen = products().lock().unwrap();
-    let count = seen.entry(key).or_insert(0);
-    if *count == 0 {
+    if products().lock().unwrap().insert(key) {
         let class = crate::train_class::class_of(run.product_code.as_deref(), run.product.as_deref());
         eprintln!(
             "[product] {} {:?} → {} ({} km/h, {:?}){}",
@@ -404,24 +388,6 @@ fn products_seen(run: &Service) {
             if crate::train_class::known(run.product_code.as_deref(), run.product.as_deref()) { "" } else { "  ← not in the table" },
         );
     }
-    *count += 1;
-}
-
-/// Dev builds: every product seen so far, with the class taken for it.
-pub fn product_codes() -> Vec<ProductSeen> {
-    let seen = products().lock().unwrap();
-    let mut out: Vec<ProductSeen> = seen
-        .iter()
-        .map(|((code, name), runs)| ProductSeen {
-            code: code.clone(),
-            name: name.clone(),
-            class: crate::train_class::class_of(code.as_deref(), name.as_deref()),
-            known: crate::train_class::known(code.as_deref(), name.as_deref()),
-            runs: *runs,
-        })
-        .collect();
-    out.sort_by(|a, b| a.code.cmp(&b.code).then(a.name.cmp(&b.name)));
-    out
 }
 
 /// How a train is drawn, kept per train so the next report carries it on

@@ -31,8 +31,8 @@
 //!    with today's key ([`RELEASE_CERT_SHA256`], the certificate of v0.3.16's APK): Android installs an
 //!    update only over a copy signed with the same key, so another key is refused unless `--any-key`.
 //! 4. **Native libraries**: `platform/android/build-rust.sh --release --locked <ABI>...` (cargo-ndk 4,
-//!    API level 24) for the four ABIs today's release has ([`ABIS`], `RustPlugin.kt`'s
-//!    `defaultAbiList`: one universal APK), after any `.so` left in `jniLibs` is removed. It also
+//!    API level 24) for the ABIs a release has ([`ABIS`]: one APK for every ARM
+//!    phone), after any `.so` left in `jniLibs` is removed. It also
 //!    copies the app's files into the project's assets (`cargo xtask android-assets`, risk K14):
 //!    the libraries no longer carry them, the APK does, once.
 //! 5. **Gradle**: `./gradlew assembleRelease --no-daemon -PversionName=<version>` in `platform/android`.
@@ -52,7 +52,7 @@
 //! `--abi` builds fewer ABIs (a local try; the checks then expect those). `--dry-run` prints the plan
 //! and builds nothing. Needs, as the phone shells' job: JDK 17, the Android SDK, NDK 27
 //! (`ANDROID_NDK_HOME`), cargo-ndk 4 and the Rust targets of the ABIs (`aarch64-linux-android`,
-//! `armv7-linux-androideabi`, `i686-linux-android`, `x86_64-linux-android`).
+//! `armv7-linux-androideabi`).
 //!
 //! What else keeps the native APK installable over today's and the user's data in place (doc 07
 //! §13.6, plan risk K10), carried over from the Tauri project and kept by the tests: the
@@ -75,8 +75,8 @@ pub const APPLICATION_ID: &str = "com.felix.rustradar";
 pub const ACTIVITY: &str = "com.felix.rustradar.MainActivity";
 /// minSdk (plan section 9, question 5).
 pub const MIN_SDK: u32 = 24;
-/// The ABIs of today's universal APK, in `RustPlugin.kt`'s order.
-pub const ABIS: [&str; 4] = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"];
+/// The ABIs of the release APK: 64-bit and 32-bit ARM (Android's Intel ones are no longer shipped).
+pub const ABIS: [&str; 2] = ["arm64-v8a", "armeabi-v7a"];
 /// The permissions today's APK asks for (besides androidx's own `DYNAMIC_RECEIVER_NOT_EXPORTED`).
 pub const PERMISSIONS: [&str; 1] = ["android.permission.INTERNET"];
 /// The Gradle project, relative to the repository root.
@@ -199,7 +199,7 @@ fn quoted(line: &str) -> Vec<(String, String)> {
     pair.captures_iter(line).map(|c| (c[1].to_owned(), c[2].to_owned())).collect()
 }
 
-/// The values of a line like `native-code: 'arm64-v8a' 'x86'`.
+/// The values of a line like `native-code: 'arm64-v8a' 'armeabi-v7a'`.
 fn listed(rest: &str) -> Vec<String> {
     rest.split('\'').skip(1).step_by(2).map(str::to_owned).collect()
 }
@@ -677,7 +677,7 @@ main
 supports-screens: 'small' 'normal' 'large' 'xlarge'
 supports-any-density: 'true'
 densities: '160' '240' '320' '480' '640'
-native-code: 'arm64-v8a' 'armeabi-v7a' 'x86' 'x86_64'
+native-code: 'arm64-v8a' 'armeabi-v7a'
 ";
 
     #[test]
@@ -699,7 +699,7 @@ native-code: 'arm64-v8a' 'armeabi-v7a' 'x86' 'x86_64'
         let b = parse_badging(BADGING).unwrap();
         assert_eq!(check_badging(&b, "0.3.16", 3016, &ABIS), Ok(()));
         // the order of the ABIs does not matter, their set does
-        assert_eq!(check_badging(&b, "0.3.16", 3016, &["x86_64", "x86", "armeabi-v7a", "arm64-v8a"]), Ok(()));
+        assert_eq!(check_badging(&b, "0.3.16", 3016, &["armeabi-v7a", "arm64-v8a"]), Ok(()));
         let err = check_badging(&b, "0.3.16", 3016, &["arm64-v8a"]).unwrap_err();
         assert!(err.contains("native-code"), "{err}");
         assert!(check_badging(&b, "0.3.17", 3017, &ABIS).unwrap_err().contains("versionCode is '3016', not '3017'"));
@@ -746,10 +746,10 @@ Signer #1 certificate SHA-1 digest: 0000000000000000000000000000000000000000
 
     #[test]
     fn the_command_line_is_read() {
-        let parsed = args(&strings(&["--version", "0.3.17", "--abi", "arm64-v8a", "--abi", "x86", "--abi", "x86", "--out", "dist", "--any-key", "--dry-run"])).unwrap();
+        let parsed = args(&strings(&["--version", "0.3.17", "--abi", "arm64-v8a", "--abi", "armeabi-v7a", "--abi", "armeabi-v7a", "--out", "dist", "--any-key", "--dry-run"])).unwrap();
         assert_eq!(
             parsed,
-            Args { version: Some("0.3.17".into()), abis: strings(&["arm64-v8a", "x86"]), out: Some(PathBuf::from("dist")), any_key: true, dry_run: true }
+            Args { version: Some("0.3.17".into()), abis: strings(&["arm64-v8a", "armeabi-v7a"]), out: Some(PathBuf::from("dist")), any_key: true, dry_run: true }
         );
         assert_eq!(args(&[]).unwrap(), Args::default());
         assert!(args(&strings(&["--abi", "mips"])).is_err());
@@ -876,7 +876,7 @@ fi
         let log = fs::read_to_string(dir.join("log")).unwrap();
         assert_eq!(
             log,
-            "rust --release --locked arm64-v8a armeabi-v7a x86 x86_64\n\
+            "rust --release --locked arm64-v8a armeabi-v7a\n\
              gradle assembleRelease --no-daemon -PversionName=0.3.17\n\
              keys storeFile password keyAlias \n\
              keystore of 3 bytes\n"

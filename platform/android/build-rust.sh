@@ -6,8 +6,8 @@
 # (ANDROID_NDK_HOME, or the newest under $ANDROID_HOME/ndk).
 #
 #   platform/android/build-rust.sh [--release] [--locked] [ABI ...]   ABIs: arm64-v8a (default),
-#                                                                       armeabi-v7a, x86, x86_64
-# then, in platform/android: ./gradlew assembleDebug. The release APK (all four ABIs, signed or
+#                                                                       armeabi-v7a
+# then, in platform/android: ./gradlew assembleDebug. The release APK (both ABIs, signed or
 # unsigned, checked and named) is `cargo xtask android-release` (crates/xtask/src/android.rs), which
 # runs this with --release --locked.
 set -euo pipefail

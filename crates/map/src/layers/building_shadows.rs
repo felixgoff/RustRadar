@@ -486,12 +486,6 @@ impl BuildingShadows {
     pub fn strength(&self) -> f64 {
         self.strength
     }
-
-    /// The shadows `tile` holds: their sun and alpha (tests).
-    pub fn cast_of(&self, tile: TileIndex) -> Option<([f64; 3], Option<f64>)> {
-        let cast = self.tiles.get(&tile)?.cast.as_ref()?;
-        Some((cast.sun, cast.shadows.as_ref().map(|s| s.alpha)))
-    }
 }
 
 #[cfg(test)]

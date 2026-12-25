@@ -176,8 +176,6 @@ pub const NONE: Rgba = [0, 0, 0, 0];
 /// The ground where nothing else is mapped, as in Streets GL: its terrain in its biome's colour (temperate),
 /// a dry olive (lighter than the woods, so they stand out on it).
 pub const LAND: Rgba = paint(0, [96, 98, 62]);
-/// The globe itself, showing only past the map's edge at the poles: ice (sRGB).
-pub const POLES: [u8; 3] = [226, 234, 240];
 
 /// The areas' paints (`AREAS`); tints multiply a texture's own colours.
 pub mod area {

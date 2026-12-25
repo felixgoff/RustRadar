@@ -11,11 +11,10 @@ name: Build
 # - Everywhere else (pushes to rust-port, pull requests, runs by hand) the same jobs are a dry run
 #   of that release: every package and both phone release builds are made at the version a release
 #   would carry and kept as workflow artifacts, the packages are signed with a throwaway key and
-#   latest.json is written and checked, the .deb is installed in ubuntu:22.04 and started, the
-#   AppImage started, the APK's badging read. Nothing is published: the publishing jobs run only for
-#   a push to main, and the signing and store secrets reach only those runs. (No v* tag trigger:
-#   a tag would publish its files' version, which lags the releases, so an older version as
-#   "latest". The release job creates the tags.)
+#   latest.json is written and checked, the AppImage started, the APK's badging read. Nothing is
+#   published: the publishing jobs run only for a push to main, and the signing and store secrets
+#   reach only those runs. (No v* tag trigger: a tag would publish its files' version, which lags
+#   the releases, so an older version as "latest". The release job creates the tags.)
 
 on:
   push:
@@ -328,30 +327,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # NSIS -setup.exe and MSI (WiX 3, Windows only); the C runtime linked statically, as
-          # the packaging requires (no Visual C++ Redistributable on the user's machine, P5)
+          # NSIS -setup.exe; the C runtime linked statically, as the packaging requires (no Visual
+          # C++ Redistributable on the user's machine, P5)
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            formats: nsis msi
+            formats: nsis
             rustflags: -C target-feature=+crt-static
             exe: .exe
-          # .app.tar.gz (the updater's) and .dmg per architecture, sealed ad hoc, macOS 11 (P6);
-          # both from the arm64 runner
+          # .app.tar.gz (the updater's) and .dmg for Apple silicon, sealed ad hoc, macOS 11 (P6)
           - name: macos-aarch64
             os: macos-latest
             target: aarch64-apple-darwin
             formats: app dmg
-          - name: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            formats: app dmg
-          # .deb, .rpm and AppImage (P7), on the oldest Ubuntu the packages support: the deb asks
-          # for the glibc the binary was linked against
+          # AppImage (P7), on the oldest Ubuntu it supports: it asks for the glibc the binary was
+          # linked against
           - name: linux-x86_64
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-            formats: deb rpm appimage
+            formats: appimage
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     defaults:
@@ -382,11 +376,9 @@ jobs:
           workspaces: ". -> target"
           key: package-${{ matrix.name }}
 
-      # the versions package.rs asks for (kept in ~/.cargo/bin by the cache)
-      - name: Packers
-        run: |
-          cargo install --locked cargo-packager@0.11.8
-          if [ "$RUNNER_OS" = Linux ]; then cargo install --locked cargo-generate-rpm@0.21.1; fi
+      # the version package.rs asks for (kept in ~/.cargo/bin by the cache)
+      - name: Packer
+        run: cargo install --locked cargo-packager@0.11.8
 
       # xtask built on its own, without the package step's RUSTFLAGS
       - name: xtask
@@ -499,11 +491,10 @@ jobs:
             dist/latest.json
           if-no-files-found: error
 
-  # The .deb installed in a fresh ubuntu:22.04 and its binary started headless (P7's acceptance,
-  # platform/linux/install-check.sh), and the AppImage started here, each drawing Europe from the
-  # committed fixtures on Mesa's lavapipe. A native release waits for this job.
+  # The AppImage started headless, drawing Europe from the committed fixtures on Mesa's lavapipe. A
+  # native release waits for this job.
   linux-install:
-    name: Linux packages installed and started
+    name: Linux AppImage started
     needs: [version, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -516,12 +507,6 @@ jobs:
         with:
           name: desktop-linux-x86_64
           path: dist
-
-      - name: The .deb in ubuntu:22.04
-        run: |
-          mkdir -p shots
-          docker run --rm -v "$PWD:/src" -w /src ubuntu:22.04 \
-            bash platform/linux/install-check.sh "dist/RustRadar_${VERSION}_amd64.deb" shots/deb-ubuntu-22.04.png
 
       - name: The AppImage
         run: |
@@ -588,7 +573,7 @@ jobs:
           fi
           echo "**Release:** [RustRadar v$VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
 
-  # Android: the release APK (P8, `cargo xtask android-release`): the four ABIs, Gradle's release
+  # Android: the release APK (P8, `cargo xtask android-release`): the two ARM ABIs, Gradle's release
   # build, checked with aapt2 and named RustRadar_<version>.apk. Signed with today's keystore
   # (ANDROID_KEYSTORE, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS) only on a run that publishes;
   # elsewhere unsigned, RustRadar_<version>_unsigned.apk, which a release never carries.
@@ -597,7 +582,7 @@ jobs:
     needs: [tree, version]
     if: ${{ needs.tree.outputs.native == 'true' }}
     runs-on: ubuntu-24.04
-    # four LTO release builds of the app
+    # two LTO release builds of the app
     timeout-minutes: 180
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -627,7 +612,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
         with:
           toolchain: "1.97.0"
-          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
 
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -675,7 +660,7 @@ jobs:
           if-no-files-found: error
 
   # The APK as Android reads it (P8's acceptance): `aapt dump badging` shows com.felix.rustradar, the
-  # version and versionCode major*1000000 + minor*1000 + patch, minSdk 24 and the four ABIs.
+  # version and versionCode major*1000000 + minor*1000 + patch, minSdk 24 and the two ABIs.
   apk-check:
     name: APK badging
     needs: [version, android-release]

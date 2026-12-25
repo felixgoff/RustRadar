@@ -186,11 +186,6 @@ impl Terrain {
     pub fn slots(&self) -> &[(FrameSlot, TileIndex)] {
         &self.slots
     }
-
-    /// The tiles' covers (Z2).
-    pub fn cover_textures(&self) -> &Covers {
-        &self.covers
-    }
 }
 
 impl Layer for Terrain {

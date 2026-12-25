@@ -673,17 +673,6 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         &self.options
     }
 
-    /// New limits or refinement; the next update selects again (`setOptions`).
-    pub fn set_options(&mut self, options: TileSetOptions) {
-        self.options = options;
-        self.reselect();
-    }
-
-    /// The selection strategy, to change its options (call [`Self::reselect`] after).
-    pub fn select_mut(&mut self) -> &mut dyn Select {
-        &mut *self.select
-    }
-
     /// The next update selects again, even for the same viewport.
     pub fn reselect(&mut self) {
         self.viewport = None;

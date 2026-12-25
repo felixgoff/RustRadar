@@ -133,11 +133,6 @@ impl BackendTiles {
         BackendTiles { tiles, sources, rt, wake }
     }
 
-    /// The app's sources ([`TileSources::app`]) through the cache in `<cache_dir>/tiles`.
-    pub fn in_cache(cache_dir: &Path, rt: Handle, wake: Wake) -> Result<Self, String> {
-        Ok(Self::new(Tiles::new(cache_dir)?, TileSources::app(), rt, wake))
-    }
-
     /// The source table (to set a source whose URL changes, as a radar frame's).
     pub fn sources(&self) -> &TileSources {
         &self.sources

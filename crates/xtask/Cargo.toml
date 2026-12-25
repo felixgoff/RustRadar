@@ -32,7 +32,7 @@ jiff = { workspace = true }
 base64 = "0.23"
 minisign = "0.10"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-# `cargo xtask package`: Packager.toml and platform/linux/rpm.toml, turned into the packers' input.
+# `cargo xtask package`: Packager.toml, turned into the packer's input.
 toml = "1"
 
 [dev-dependencies]

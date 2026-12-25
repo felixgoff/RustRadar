@@ -111,7 +111,7 @@ use std::cell::RefCell;
 use rustradar_core::geo::Basemap;
 use rustradar_scene::terrain::cover::tiles_meet;
 
-use crate::frame::{Bindings, FrameArena, FrameSlot, GLOBALS_GROUP, ViewFrame};
+use crate::frame::{Bindings, FrameArena, FrameSlot, ViewFrame};
 use crate::gpu::Gpu;
 use crate::jobs::Cancel;
 use crate::pipelines::mesh::{LightRig, MeshPipeline};
@@ -351,11 +351,6 @@ pub struct DrawCx<'a> {
 }
 
 impl DrawCx<'_> {
-    /// Binds the globals as group 0 (after a pipeline with a different group 0).
-    pub fn bind_globals(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_bind_group(GLOBALS_GROUP, self.globals, &[]);
-    }
-
     /// Binds a frame pushed in `prepare` as group 1.
     pub fn bind_frame(&self, pass: &mut wgpu::RenderPass<'_>, slot: FrameSlot) {
         self.frames.bind(pass, slot);

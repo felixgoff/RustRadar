@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # The desktop packages of a release, checked and signed for the updater (.github/workflows/rust.yml,
 # job `updater`). DIR holds the artifacts of the `package` jobs; it must hold exactly the packages
-# v0.3.16's release has, by their names (doc 07 §9.1, §13), and each one the updater installs gets
-# its .sig from `cargo xtask sign` (with TAURI_SIGNING_PRIVATE_KEY and
-# TAURI_SIGNING_PRIVATE_KEY_PASSWORD): the NSIS installer, the MSI, both .app.tar.gz, the AppImage,
-# the deb and the rpm, as today. The dmgs get none, as today.
+# below, by their names (doc 07 §9.1, §13), and each one the updater installs gets its .sig from
+# `cargo xtask sign` (with TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD): the
+# NSIS installer, the .app.tar.gz and the AppImage. The dmg gets none, as today.
 #
-# Each .app.tar.gz is signed under the name tauri-bundler gave it, RustRadar.app.tar.gz, which
+# The .app.tar.gz is signed under the name tauri-bundler gave it, RustRadar.app.tar.gz, which
 # v0.3.16's .sig files name in their trusted comment, and
 # its .sig is put beside it under its asset name.
 #
@@ -21,16 +20,11 @@ xtask="${XTASK:-target/debug/xtask}"
 
 signed=(
   "RustRadar_${version}_x64-setup.exe"
-  "RustRadar_${version}_x64_en-US.msi"
   "RustRadar_${version}_aarch64.app.tar.gz"
-  "RustRadar_${version}_x64.app.tar.gz"
   "RustRadar_${version}_amd64.AppImage"
-  "RustRadar_${version}_amd64.deb"
-  "RustRadar-${version}-1.x86_64.rpm"
 )
 unsigned=(
   "RustRadar_${version}_aarch64.dmg"
-  "RustRadar_${version}_x64.dmg"
 )
 
 status=0

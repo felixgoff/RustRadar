@@ -9,7 +9,7 @@
 //! starts without the Visual C++ Redistributable installed (doc 07 §13.1 asked to decide this; the
 //! answer is today's). The C++ dependencies (basisu) compiled `/MD` still import `msvcp140.dll` from
 //! the redistributable, so the release build is made with `-C target-feature=+crt-static`, which links
-//! every part's runtime statically; the hybrid is then left out (`cargo xtask package nsis msi`
+//! every part's runtime statically; the hybrid is then left out (`cargo xtask package nsis`
 //! refuses an executable that imports the redistributable's DLLs).
 //!
 //! On macOS it compiles the native interface (`platform/apple`, `platform/macos/Host.swift`) with the
@@ -19,7 +19,7 @@
 //! `embed-resource` (the crate tauri-winres compiles with) is a build dependency on Windows hosts only.
 //! A Windows target built from another host (a cross check) compiles the script with `llvm-rc` when
 //! there is one and the target is MSVC's, else leaves the resources out with a warning; the packages
-//! are made on Windows, and `cargo xtask package nsis msi` refuses an executable without them.
+//! are made on Windows, and `cargo xtask package nsis` refuses an executable without them.
 
 #[path = "../../platform/windows/resources.rs"]
 mod resources;

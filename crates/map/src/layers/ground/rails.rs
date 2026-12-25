@@ -502,21 +502,6 @@ impl GroundRails {
     pub fn shown(&self) -> Option<Shown> {
         self.shown
     }
-
-    /// `ground-rails-flat`'s tiles (tests).
-    pub fn flat_tiles(&self) -> &TileSet<Rails, LineMeshes> {
-        &self.flat
-    }
-
-    /// `ground-rails-globe`'s tiles (tests).
-    pub fn globe_tiles(&self) -> &TileSet<Rails, LineMeshes> {
-        &self.globe
-    }
-
-    /// `ground-platforms`' tiles (tests).
-    pub fn platform_tiles(&self) -> &TileSet<Platforms, PlatformMeshes> {
-        &self.platforms
-    }
 }
 
 /// Drops a tile set's tiles (deck drops a layer that leaves its list, and its tiles with it).

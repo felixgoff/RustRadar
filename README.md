@@ -106,8 +106,8 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb logcat -s rustradar
 ```
 
-`platform/android/build-rust.sh --release armeabi-v7a x86_64` builds other ABIs. The release APK
-(four ABIs, checked and named, signed when the keystore secrets are set) is
+`platform/android/build-rust.sh --release armeabi-v7a` builds the 32-bit ABI. The release APK
+(both ABIs, checked and named, signed when the keystore secrets are set) is
 `cargo xtask android-release --out dist`.
 
 ### iOS
@@ -158,8 +158,7 @@ set up the rest. Named views V1 to V8 are listed in `docs/port/reference/README.
 Everything is in `.github/workflows/`:
 
 - `rust.yml` ("Build") runs on every push and pull request: tests and clippy, cross checks for
-  Windows, macOS, iOS and Android, and every release package (deb, rpm, AppImage, NSIS, MSI, `.app`,
-  dmg, APK, IPA). On `rust-port`, pull requests and manual runs it is a dry run: packages are
+  Windows, macOS, iOS and Android, and every release package (AppImage, NSIS, `.app`, dmg, APK, IPA). On `rust-port`, pull requests and manual runs it is a dry run: packages are
   workflow artifacts, signed with a throwaway key. **A push to `main` or a `v*` tag publishes**: a
   GitHub release with the packages, signed updater files and `latest.json`, the APK, and the iOS
   build to TestFlight.

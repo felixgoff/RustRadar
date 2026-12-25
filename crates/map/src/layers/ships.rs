@@ -194,11 +194,6 @@ impl Ships {
     pub fn icons_drawn(&self) -> usize {
         self.icons.len()
     }
-
-    /// This frame's model draws: deck's layer ids and how many models each draws.
-    pub fn models_drawn(&self) -> Vec<(String, u32)> {
-        self.models.drawn()
-    }
 }
 
 impl Layer for Ships {

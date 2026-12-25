@@ -88,13 +88,6 @@ pub fn utc_label(minutes: i32) -> String {
     format!("UTC{sign}{}{rest}", abs / 60)
 }
 
-/// Each locale abbreviates only the zones its readers know (en-US: EDT, PDT; en-GB: BST, CEST;
-/// ja-JP: JST) and writes `GMT+1` for the rest, so the first alphabetic answer down this list is
-/// the zone's own name. Locales that would answer in another language (de-DE: MESZ) are left out.
-/// Asked by `scripts/port/zone-names.mjs`; its answers are [`zone_names::ZONE_NAMES`].
-pub const NAMING_LOCALES: [&str; 13] =
-    ["en-US", "en-GB", "en-CA", "en-AU", "en-NZ", "en-IE", "en-IN", "en-ZA", "en-SG", "en-HK", "ja-JP", "pt-BR", "es-AR"];
-
 /// Zones that keep another zone's clock and should carry its name. Locale data gives a name such
 /// as BST to Europe/London alone, so Jersey in summer would otherwise read `UTC+1` beside London's
 /// `BST` for the same clock. Old IANA names, which airport data still uses, point at their

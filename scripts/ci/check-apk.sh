@@ -4,7 +4,7 @@
 # id com.felix.rustradar (doc 07 §13.6), the release version and the versionCode
 # major * 1000000 + minor * 1000 + patch (the Tauri CLI's rule, so that Android installs the native
 # APK over today's: v0.3.16's has 3016), minSdk 24, the INTERNET permission, the launcher activity
-# and the four ABIs of today's universal APK.
+# and the two ARM ABIs.
 #
 #   scripts/ci/check-apk.sh APK VERSION
 #
@@ -40,6 +40,6 @@ expect "^package: name='com\\.felix\\.rustradar' versionCode='$code' versionName
 expect "^sdkVersion:'24'\$" "minSdk 24"
 expect "^uses-permission: name='android\\.permission\\.INTERNET'" "INTERNET permission"
 expect "^launchable-activity: name='com\\.felix\\.rustradar\\.MainActivity'" "launcher activity com.felix.rustradar.MainActivity"
-expect "^native-code: 'arm64-v8a' 'armeabi-v7a' 'x86' 'x86_64'\$" "native code for arm64-v8a, armeabi-v7a, x86 and x86_64"
+expect "^native-code: 'arm64-v8a' 'armeabi-v7a'\$" "native code for arm64-v8a and armeabi-v7a alone"
 [ "$status" = 0 ] || exit 1
 echo "APK check passed: $(basename "$apk") is com.felix.rustradar $version (versionCode $code), $(stat -c %s "$apk") bytes"

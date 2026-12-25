@@ -42,7 +42,7 @@ system where the native one cannot start use the interface egui draws (`crates/a
   puts it in a bottom sheet (a card at the side on iPad and in landscape); `platform/macos/Host.swift`
   in a card in the window. Xcode builds the first, `crates/app/build.rs` the second.
 - `platform/windows/native/Host.cpp` is WinUI in four XAML islands (pane, buttons, hover card, speed key). `build.ps1` builds it into a
-  `winui` folder with the Windows App SDK parts it needs; `cargo xtask package nsis msi` runs it.
+  `winui` folder with the Windows App SDK parts it needs; `cargo xtask package nsis` runs it.
 - egui then draws only the developers' panel, in debug builds.
 - None of it can be built on Linux. `.github/workflows/native-ui.yml` builds all three on each push to
   `dev` that touches them and uploads pictures. `RUSTRADAR_SHOW` (debug builds) picks what they show.

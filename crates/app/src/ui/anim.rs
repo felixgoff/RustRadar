@@ -70,10 +70,6 @@ pub const EYE_REVEAL: f32 = 0.150;
 pub const CHEVRON: f32 = 0.150;
 /// The compass needle turning.
 pub const COMPASS: f32 = 0.150;
-/// The airport board dimming to [`BOARD_BUSY_OPACITY`] while it loads.
-pub const BOARD_BUSY: f32 = 0.150;
-/// The busy board's opacity.
-pub const BOARD_BUSY_OPACITY: f32 = 0.75;
 /// The skeleton's shimmer: one sweep, linear, forever.
 pub const SKELETON_PERIOD: f32 = 1.4;
 /// The spinner: one turn, linear, forever.

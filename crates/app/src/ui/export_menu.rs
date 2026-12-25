@@ -75,8 +75,6 @@ pub const NOT_SAVED: &str = "Not saved";
 /// The trigger's tooltips without an outcome.
 pub const NOTHING_TO_EXPORT: &str = "Nothing to export until the aircraft has reported a few positions";
 pub const SAVE_PATH: &str = "Save this flight's path as a file";
-/// The menu's accessible name.
-pub const MENU_LABEL: &str = "Export the flight path";
 
 /// The menu's content width (`width: 240px`, content-box), padding, border, radius.
 pub const MENU_WIDTH: f32 = 240.0;
@@ -90,8 +88,7 @@ pub const ITEM_RADIUS: u8 = theme::RADIUS_SM - 2;
 /// The note's margins (`var(--space-1) var(--space-2)`) and its padding over the text.
 pub const NOTE_MARGIN: Vec2 = Vec2::new(theme::SPACE_2, theme::SPACE_1);
 pub const NOTE_PAD: f32 = theme::SPACE_2;
-/// The trigger's line box (12 px at 1.4) and the `.export` block round it (its 14 px strut).
-pub const TRIGGER_LINE: f32 = theme::TEXT_SM * theme::LINE_HEIGHT;
+/// The `.export` block round the trigger's line box (its 14 px strut).
 pub const BLOCK_LINE: f32 = theme::TEXT_BASE * theme::LINE_HEIGHT;
 /// The trigger's opacity while disabled.
 pub const DISABLED_OPACITY: f32 = 0.5;

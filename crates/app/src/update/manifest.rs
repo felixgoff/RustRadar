@@ -7,20 +7,20 @@
 //! the "dynamic" answer), `updater_os`, `updater_arch`, `Installer::name` and `get_urls`' order:
 //! `{os}-{arch}-{installer}` first when the installer is known, then `{os}-{arch}`.
 //!
-//! The published manifest (v0.3.15) has these keys, each with its own artifact and `.sig`:
-//! `darwin-aarch64`, `darwin-aarch64-app`, `darwin-x86_64`, `darwin-x86_64-app`, `linux-x86_64`,
-//! `linux-x86_64-appimage`, `linux-x86_64-deb`, `linux-x86_64-rpm`, `windows-x86_64`,
-//! `windows-x86_64-msi`, `windows-x86_64-nsis`. The URLs are GitHub API asset URLs, which answer
-//! the file only to `Accept: application/octet-stream` ([`super::Update::download`] sends it).
+//! The published manifest has these keys: `darwin-aarch64`, `darwin-aarch64-app`,
+//! `linux-x86_64-appimage` and `windows-x86_64-nsis` (`cargo xtask latest-json` says why the last
+//! two have no plain one; up to v1.0.9 there were also the MSI, the deb, the rpm and Intel Macs).
+//! Its URLs were GitHub API asset URLs until v0.3.16, which answer the file only to `Accept:
+//! application/octet-stream` ([`super::Update::download`] sends it).
 //!
 //! **Which installer this build came from.** Tauri's bundler writes it into the executable: the
 //! `&str` static `__TAURI_BUNDLE_TYPE` starts as `"__TAURI_BUNDLE_TYPE_VAR_UNK"` and the bundler
-//! overwrites those bytes, in place and at the same length, with `…_VAR_DEB`, `_RPM`, `_APP` (the
-//! AppImage), `_MSI` or `_NSS` (NSIS) for each package it makes. [`Installer::current`] reads a
-//! static of the same name and value, so the packaging items (P5–P7) patch the native binary the
-//! same way, once per package, before packing it. An unpatched build knows no installer and looks
-//! up `{os}-{arch}` alone, except on macOS where it is the `.app` (as `tauri-utils`'
-//! `bundle_type`). The marker's text appears nowhere else in the binary; keep it so.
+//! overwrites those bytes, in place and at the same length, with `…_VAR_APP` (the AppImage) or
+//! `_NSS` (NSIS) for each package it makes. [`Installer::current`] reads a static of the same name
+//! and value, so the packaging items (P5–P7) patch the native binary the same way, once per
+//! package, before packing it. An unpatched build knows no installer and looks up `{os}-{arch}`
+//! alone, except on macOS where it is the `.app` (as `tauri-utils`' `bundle_type`). The marker's
+//! text appears nowhere else in the binary; keep it so.
 
 use std::collections::HashMap;
 
@@ -191,14 +191,8 @@ pub fn arch() -> Option<&'static str> {
 pub enum Installer {
     /// Linux AppImage, `appimage`.
     AppImage,
-    /// Debian package, `deb`.
-    Deb,
-    /// RPM package, `rpm`.
-    Rpm,
     /// macOS application bundle (also from the `.dmg`), `app`.
     App,
-    /// Windows MSI, `msi`.
-    Msi,
     /// Windows NSIS installer, `nsis`.
     Nsis,
 }
@@ -213,10 +207,7 @@ impl Installer {
     pub fn name(self) -> &'static str {
         match self {
             Installer::AppImage => "appimage",
-            Installer::Deb => "deb",
-            Installer::Rpm => "rpm",
             Installer::App => "app",
-            Installer::Msi => "msi",
             Installer::Nsis => "nsis",
         }
     }
@@ -225,10 +216,7 @@ impl Installer {
     /// unknown marker is the `.app` on macOS and nothing elsewhere.
     pub fn from_marker(marker: &str) -> Option<Installer> {
         match marker {
-            "__TAURI_BUNDLE_TYPE_VAR_DEB" => Some(Installer::Deb),
-            "__TAURI_BUNDLE_TYPE_VAR_RPM" => Some(Installer::Rpm),
             "__TAURI_BUNDLE_TYPE_VAR_APP" => Some(Installer::AppImage),
-            "__TAURI_BUNDLE_TYPE_VAR_MSI" => Some(Installer::Msi),
             "__TAURI_BUNDLE_TYPE_VAR_NSS" => Some(Installer::Nsis),
             _ if cfg!(target_os = "macos") => Some(Installer::App),
             _ => None,
@@ -343,7 +331,7 @@ pub(super) mod tests {
         let (key, p) = m.entry(&k).unwrap();
         assert_eq!(key, "windows-x86_64-nsis");
         assert!(p.url.as_str().ends_with("/734720298"));
-        // no installer known: the plain key, which today is the MSI
+        // no installer known: the plain key, which was the MSI
         let k = keys("windows", "x86_64", None);
         assert_eq!(k, ["windows-x86_64"]);
         let (key, p) = m.entry(&k).unwrap();
@@ -353,7 +341,6 @@ pub(super) mod tests {
         let k = keys("darwin", "aarch64", Some(Installer::Nsis));
         assert_eq!(m.entry(&k).unwrap().0, "darwin-aarch64");
         assert_eq!(m.entry(&keys("linux", "x86_64", Some(Installer::AppImage))).unwrap().0, "linux-x86_64-appimage");
-        assert_eq!(m.entry(&keys("linux", "x86_64", Some(Installer::Deb))).unwrap().0, "linux-x86_64-deb");
     }
 
     #[test]
@@ -414,17 +401,12 @@ pub(super) mod tests {
     #[test]
     fn the_marker_names_the_installer() {
         assert_eq!(Installer::from_marker("__TAURI_BUNDLE_TYPE_VAR_NSS"), Some(Installer::Nsis));
-        assert_eq!(Installer::from_marker("__TAURI_BUNDLE_TYPE_VAR_MSI"), Some(Installer::Msi));
         assert_eq!(Installer::from_marker("__TAURI_BUNDLE_TYPE_VAR_APP"), Some(Installer::AppImage));
-        assert_eq!(Installer::from_marker("__TAURI_BUNDLE_TYPE_VAR_DEB"), Some(Installer::Deb));
-        assert_eq!(Installer::from_marker("__TAURI_BUNDLE_TYPE_VAR_RPM"), Some(Installer::Rpm));
         let unknown = if cfg!(target_os = "macos") { Some(Installer::App) } else { None };
         assert_eq!(Installer::from_marker("__TAURI_BUNDLE_TYPE_VAR_UNK"), unknown);
         // a test binary is not patched
         assert_eq!(Installer::current(), unknown);
-        let names: Vec<&str> =
-            [Installer::AppImage, Installer::Deb, Installer::Rpm, Installer::App, Installer::Msi, Installer::Nsis].map(Installer::name).to_vec();
-        assert_eq!(names, ["appimage", "deb", "rpm", "app", "msi", "nsis"]);
+        assert_eq!([Installer::AppImage, Installer::App, Installer::Nsis].map(Installer::name), ["appimage", "app", "nsis"]);
     }
 
     #[test]

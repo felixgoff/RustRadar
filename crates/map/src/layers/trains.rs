@@ -143,11 +143,6 @@ impl Trains {
     pub fn icons_drawn(&self) -> usize {
         self.icons.len()
     }
-
-    /// This frame's car draws: deck's layer ids and how many cars each draws.
-    pub fn cars_drawn(&self) -> Vec<(String, u32)> {
-        self.cars.drawn()
-    }
 }
 
 impl Layer for Trains {

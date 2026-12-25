@@ -3,7 +3,7 @@
 //! today's Tauri `rustradar.exe`, written by `crates/app/build.rs` (which includes this file) as a
 //! resource script for the Windows resource compiler. No dependencies, so that the build script stays a
 //! plain one; `cargo test -p xtask` runs the tests below (`crates/xtask/src/package.rs` includes this
-//! file too), and `cargo xtask package nsis msi` refuses an executable without these resources.
+//! file too), and `cargo xtask package nsis` refuses an executable without these resources.
 //!
 //! Today's `rustradar.exe` (v0.3.16's, out of its NSIS installer) holds, all in language 1033:
 //! - the icon group 32512 (`tauri_utils::platform::WINDOWS_APP_ICON_RESOURCE_ID`, the one Tauri's window

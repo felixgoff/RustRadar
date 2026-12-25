@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The AppImage starts and draws a picture headless (job `linux-install` of .github/workflows/rust.yml;
-# the .deb has platform/linux/install-check.sh): run as a user runs it, without FUSE
+# The AppImage starts and draws a picture headless (job `linux-install` of .github/workflows/rust.yml):
+# run as a user runs it, without FUSE
 # (--appimage-extract-and-run), on Mesa's lavapipe (mesa-vulkan-drivers) for a GPU, Europe (view V2)
 # from the committed fixtures, as every shot is (plan section 8), from the repository root.
 #

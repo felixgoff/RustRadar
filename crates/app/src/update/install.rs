@@ -5,11 +5,9 @@
 //!
 //! **What this build can update** ([`Target::current`]):
 //! - Windows: the downloaded installer is run ([`Target::Windows`]): an NSIS `-setup.exe` (bytes
-//!   starting `MZ`) with `/S /UPDATE /R /ARGS <this run's arguments>`, an MSI (an OLE compound
-//!   file) through `%SYSTEMROOT%\System32\msiexec.exe /i "<file>" /quiet /promptrestart
-//!   AUTOLAUNCHAPP=True LAUNCHAPPARGS="<arguments>"` (today's `installMode: "quiet"`, the plugin's
-//!   `restart_after_install`), both written to `%TEMP%\RustRadar-<version>-updater-XXXXXX\
-//!   RustRadar-<version>-installer.<ext>` and started with `ShellExecuteW("open")`, the arguments
+//!   starting `MZ`) with `/S /UPDATE /R /ARGS <this run's arguments>` (today's `installMode: "quiet"`,
+//!   the plugin's `restart_after_install`), written to `%TEMP%\RustRadar-<version>-updater-XXXXXX\
+//!   RustRadar-<version>-installer.exe` and started with `ShellExecuteW("open")`, the arguments
 //!   escaped as the plugin escapes them. The app then closes; the installer restarts it.
 //! - macOS: the `.app` the binary runs in (`…/RustRadar.app/Contents/MacOS/…`) is replaced by the
 //!   `.app.tar.gz`'s ([`Target::App`]): unpacked, its top folder dropped, into a temp folder on the
@@ -21,9 +19,7 @@
 //! - Linux: the AppImage at `$APPIMAGE` is rewritten ([`Target::AppImage`]): moved aside into a
 //!   0700 temp folder on its file system (the temp folder, the cache folder, beside it), the new
 //!   bytes written (or the `.AppImage` of a `.tar.gz`) with the old file's permissions, the old
-//!   one put back on failure. A `.deb` or `.rpm` install ([`Target::Deb`], [`Target::Rpm`], from
-//!   the bundle-type marker) writes the package to a temp folder and installs it with `pkexec
-//!   dpkg -i` (`rpm -U`), else `sudo -S` with the password from `zenity` or `kdialog`, else `sudo`.
+//!   one put back on failure.
 //!
 //! **Relaunch** ([`relaunch`]): the binary the process started from, cached at start
 //! ([`remember_binary`]; `current_exe` reads a deleted file once a package has replaced it), or
@@ -50,9 +46,9 @@
 //!
 //! Deviations:
 //! - Only builds an installer made update themselves: an unpatched bundle-type marker on Windows
-//!   and Linux (a developer's `cargo build --release`), a Linux binary outside an AppImage and not
-//!   from a package, or a macOS binary outside an `.app` look for no update ([`Target::detect`]).
-//!   The plugin would replace the binary (or the folder holding it) with the download.
+//!   (a developer's `cargo build --release`), a Linux binary outside an AppImage, or a macOS
+//!   binary outside an `.app` look for no update ([`Target::detect`]). The plugin would replace
+//!   the binary (or the folder holding it) with the download.
 //! - Windows `.zip` updater archives (Tauri 1's format; today's releases publish the installers
 //!   themselves) are refused as `invalid updater binary format`.
 //! - macOS: the administrator step runs `osascript` as a child process rather than through
@@ -153,14 +149,8 @@ pub enum Error {
     BinaryNotFoundInArchive,
     /// No temp folder on the app's file system, where the renames must happen.
     TempDirNotOnSameMountPoint,
-    /// No temp folder took the package.
-    TempDirNotFound,
     /// The install failed and the old app could not be put back; it was kept here.
     PreviousAppNotRestored(PathBuf),
-    /// The password prompt failed or was dismissed.
-    AuthenticationFailed,
-    /// The package manager failed.
-    PackageInstallFailed,
 }
 
 impl fmt::Display for Error {
@@ -171,12 +161,9 @@ impl fmt::Display for Error {
             Error::InvalidUpdaterFormat => f.write_str("invalid updater binary format"),
             Error::BinaryNotFoundInArchive => f.write_str("binary for the current target not found in the archive"),
             Error::TempDirNotOnSameMountPoint => f.write_str("temp directory is not on the same mount point as the app"),
-            Error::TempDirNotFound => f.write_str("failed to create temporary directory"),
             Error::PreviousAppNotRestored(path) => {
                 write!(f, "failed to install the update and to restore the previous app, which was left at {}", path.display())
             }
-            Error::AuthenticationFailed => f.write_str("Authentication failed or was cancelled"),
-            Error::PackageInstallFailed => f.write_str("Failed to install package"),
         }
     }
 }
@@ -195,16 +182,12 @@ impl From<io::Error> for Error {
 /// What an install replaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// Windows: the downloaded installer is run (NSIS or MSI, told apart by its bytes).
+    /// Windows: the downloaded installer is run.
     Windows,
     /// macOS: this `.app` bundle.
     App(PathBuf),
     /// Linux: this AppImage (`$APPIMAGE`).
     AppImage(PathBuf),
-    /// Linux, installed from the `.deb`: the binary's path.
-    Deb(PathBuf),
-    /// Linux, installed from the `.rpm`: the binary's path.
-    Rpm(PathBuf),
 }
 
 /// What [`Target::install`] leaves to do.
@@ -229,7 +212,7 @@ impl Target {
     pub fn detect(os: &str, installer: Option<Installer>, exe: &Path, appimage: Option<&std::ffi::OsStr>) -> Result<Target, String> {
         match os {
             "windows" => match installer {
-                Some(Installer::Nsis | Installer::Msi) => Ok(Target::Windows),
+                Some(Installer::Nsis) => Ok(Target::Windows),
                 _ => Err("this build was not made by an installer (its bundle-type marker is not patched)".into()),
             },
             "darwin" => {
@@ -244,11 +227,9 @@ impl Target {
                     .map(|bundle| Target::App(bundle.to_path_buf()))
                     .ok_or_else(|| Error::FailedToDetermineExtractPath.to_string())
             }
-            "linux" => match (installer, appimage) {
-                (Some(Installer::Deb), _) => Ok(Target::Deb(exe.to_path_buf())),
-                (Some(Installer::Rpm), _) => Ok(Target::Rpm(exe.to_path_buf())),
-                (_, Some(path)) => Ok(Target::AppImage(PathBuf::from(path))),
-                (_, None) => Err("not run from an AppImage ($APPIMAGE is unset) and not installed from a package".into()),
+            "linux" => match appimage {
+                Some(path) => Ok(Target::AppImage(PathBuf::from(path))),
+                None => Err("not run from an AppImage ($APPIMAGE is unset)".into()),
             },
             _ => Err("this system has no self-update".into()),
         }
@@ -271,16 +252,6 @@ impl Target {
             #[cfg(target_os = "linux")]
             Target::AppImage(path) => {
                 linux::install_appimage(path, bytes, &linux::tmp_locations(path))?;
-                Ok(Handover::Relaunch)
-            }
-            #[cfg(target_os = "linux")]
-            Target::Deb(exe) => {
-                linux::install_package(bytes, &linux::tmp_locations(exe), linux::Package::Deb, linux::install_with_privileges)?;
-                Ok(Handover::Relaunch)
-            }
-            #[cfg(target_os = "linux")]
-            Target::Rpm(exe) => {
-                linux::install_package(bytes, &linux::tmp_locations(exe), linux::Package::Rpm, linux::install_with_privileges)?;
                 Ok(Handover::Relaunch)
             }
             #[allow(unreachable_patterns)]
@@ -358,20 +329,8 @@ mod magic {
         buf.len() > 1 && buf[0] == 0x4D && buf[1] == 0x5A
     }
 
-    pub fn is_msi(buf: &[u8]) -> bool {
-        buf.len() > 7 && buf[..8] == [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]
-    }
-
     pub fn is_gz(buf: &[u8]) -> bool {
         buf.len() > 2 && buf[0] == 0x1F && buf[1] == 0x8B && buf[2] == 0x8
-    }
-
-    pub fn is_deb(buf: &[u8]) -> bool {
-        buf.len() > 20 && &buf[..21] == b"!<arch>\ndebian-binary"
-    }
-
-    pub fn is_rpm(buf: &[u8]) -> bool {
-        buf.len() > 96 && buf[..4] == [0xED, 0xAB, 0xEE, 0xDB]
     }
 }
 
@@ -381,53 +340,11 @@ mod magic {
 /// The installer's command line, as the plugin builds it (pure, so it is tested everywhere).
 #[cfg(any(windows, test))]
 mod windows_args {
-    /// The two installers a Windows release ships.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Kind {
-        Nsis,
-        Msi,
-    }
-
-    /// Which installer `bytes` are.
-    pub fn kind(bytes: &[u8]) -> Option<Kind> {
-        if super::magic::is_exe(bytes) {
-            Some(Kind::Nsis)
-        } else if super::magic::is_msi(bytes) {
-            Some(Kind::Msi)
-        } else {
-            None
-        }
-    }
-
-    /// `installMode: "quiet"`: NSIS's `/S` and `/R` (restart), msiexec's `/quiet` and
-    /// `AUTOLAUNCHAPP=True`.
-    const NSIS_ARGS: &[&str] = &["/S"];
-    const NSIS_RESTART: &[&str] = &["/R"];
-    const MSIEXEC_ARGS: &[&str] = &["/quiet"];
-    const MSI_RESTART: &[&str] = &["AUTOLAUNCHAPP=True"];
-
-    /// The installer's parameters (`updater_parameters`, with `restart_after_install`): `path` is
-    /// the installer's file, `current` this run's arguments after the program.
-    pub fn parameters(kind: Kind, path: &str, current: &[String]) -> String {
-        let mut args: Vec<String> = Vec::new();
-        match kind {
-            Kind::Nsis => {
-                args.extend(NSIS_ARGS.iter().map(|a| (*a).to_owned()));
-                args.push("/UPDATE".into());
-                args.extend(NSIS_RESTART.iter().map(|a| (*a).to_owned()));
-                args.push("/ARGS".into());
-                args.extend(current.iter().map(|a| escape_nsis_current_exe_arg(a)));
-            }
-            Kind::Msi => {
-                args.push("/i".into());
-                args.push(format!("\"{path}\""));
-                args.extend(MSIEXEC_ARGS.iter().map(|a| (*a).to_owned()));
-                args.push("/promptrestart".into());
-                args.extend(MSI_RESTART.iter().map(|a| (*a).to_owned()));
-                let launch: Vec<String> = current.iter().map(|a| escape_msi_property_arg(a)).collect();
-                args.push(format!("LAUNCHAPPARGS=\"{}\"", launch.join(" ")));
-            }
-        }
+    /// The installer's parameters (`updater_parameters` with `installMode: "quiet"` and
+    /// `restart_after_install`): `current` is this run's arguments after the program.
+    pub fn parameters(current: &[String]) -> String {
+        let mut args: Vec<String> = ["/S", "/UPDATE", "/R", "/ARGS"].map(String::from).to_vec();
+        args.extend(current.iter().map(|a| escape_nsis_current_exe_arg(a)));
         args.join(" ")
     }
 
@@ -459,25 +376,6 @@ mod windows_args {
         }
         cmd
     }
-
-    /// One argument inside `LAUNCHAPPARGS="…"`.
-    pub fn escape_msi_property_arg(arg: &str) -> String {
-        let mut arg = arg.to_owned();
-        // otherwise it is lost in ShellExecute
-        if arg.is_empty() {
-            return "\"\"\"\"".to_owned();
-        } else if !arg.contains(' ') && !arg.contains('"') {
-            return arg;
-        }
-        if arg.contains('"') {
-            arg = arg.replace('"', r#""""""#);
-        }
-        if arg.starts_with('-') {
-            if let Some((a1, a2)) = arg.split_once('=') { format!("{a1}=\"\"{a2}\"\"") } else { format!("\"\"{arg}\"\"") }
-        } else {
-            format!("\"\"{arg}\"\"")
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -487,8 +385,7 @@ mod windows {
     use std::io;
     use std::os::windows::ffi::OsStrExt;
 
-    use super::windows_args::{self, Kind};
-    use super::{APP_NAME, Error, TempDir};
+    use super::{APP_NAME, Error, TempDir, magic, windows_args};
 
     #[link(name = "shell32")]
     unsafe extern "system" {
@@ -510,23 +407,16 @@ mod windows {
 
     /// Writes the installer to a temp folder of its own (kept) and starts it.
     pub fn install(version: &str, bytes: &[u8], args: &[OsString]) -> Result<(), Error> {
-        let kind = windows_args::kind(bytes).ok_or(Error::InvalidUpdaterFormat)?;
+        if !magic::is_exe(bytes) {
+            return Err(Error::InvalidUpdaterFormat);
+        }
         let dir = TempDir::new_in(&std::env::temp_dir(), &format!("{APP_NAME}-{version}-updater-"))?.keep();
-        let ext = match kind {
-            Kind::Nsis => ".exe",
-            Kind::Msi => ".msi",
-        };
-        let path = dir.join(format!("{APP_NAME}-{version}-installer{ext}"));
-        fs::write(&path, bytes)?;
+        let file = dir.join(format!("{APP_NAME}-{version}-installer.exe"));
+        fs::write(&file, bytes)?;
         let current: Vec<String> = args.iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
-        let parameters = windows_args::parameters(kind, &path.to_string_lossy(), &current);
-        let file: OsString = match kind {
-            Kind::Nsis => path.into_os_string(),
-            Kind::Msi => std::env::var("SYSTEMROOT")
-                .map_or_else(|_| OsString::from("msiexec.exe"), |p| OsString::from(format!("{p}\\System32\\msiexec.exe"))),
-        };
+        let parameters = windows_args::parameters(&current);
         log::debug!("Executing updater {file:?} with parameters: {parameters:?}");
-        let (open, file, parameters) = (wide(OsStr::new("open")), wide(&file), wide(OsStr::new(&parameters)));
+        let (open, file, parameters) = (wide(OsStr::new("open")), wide(file.as_os_str()), wide(OsStr::new(&parameters)));
         // SAFETY: the three strings are NUL-terminated UTF-16 that outlive the call; the window
         // and the folder may be null
         let result = unsafe {
@@ -757,10 +647,8 @@ mod bundle {
 mod linux {
     use std::ffi::OsStr;
     use std::fs;
-    use std::io::Write;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
 
     use super::{Error, TempDir, magic};
 
@@ -819,110 +707,6 @@ mod linux {
             return Ok(());
         }
         Err(Error::TempDirNotOnSameMountPoint)
-    }
-
-    /// A Linux package and how it is installed.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Package {
-        Deb,
-        Rpm,
-    }
-
-    impl Package {
-        /// The installer, its argument and the file's extension.
-        pub fn command(self) -> (&'static str, &'static str, &'static str) {
-            match self {
-                Package::Deb => ("dpkg", "-i", "deb"),
-                Package::Rpm => ("rpm", "-U", "rpm"),
-            }
-        }
-    }
-
-    /// Writes the package to the first temp folder that takes it and installs it with `install`
-    /// (package, command, argument); the folder goes once the install has ended.
-    pub fn install_package(
-        bytes: &[u8],
-        locations: &[Option<PathBuf>],
-        package: Package,
-        install: impl Fn(&Path, &str, &str) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        let valid = match package {
-            Package::Deb => magic::is_deb(bytes),
-            Package::Rpm => magic::is_rpm(bytes),
-        };
-        if !valid {
-            if package == Package::Deb {
-                log::warn!("update is not a valid deb package");
-            }
-            return Err(Error::InvalidUpdaterFormat);
-        }
-        let (command, arg, ext) = package.command();
-        for location in locations.iter().flatten() {
-            if let Ok(tmp_dir) = TempDir::new_in(location, &format!("tauri_{ext}_update")) {
-                let pkg_path = tmp_dir.path().join(format!("package.{ext}"));
-                if fs::write(&pkg_path, bytes).is_ok() {
-                    return install(&pkg_path, command, arg);
-                }
-            }
-        }
-        Err(Error::TempDirNotFound)
-    }
-
-    /// `pkexec`, else `sudo -S` with the password from `zenity` or `kdialog`, else `sudo`.
-    pub fn install_with_privileges(pkg_path: &Path, command: &str, arg: &str) -> Result<(), Error> {
-        if let Ok(status) = Command::new("pkexec").arg(command).arg(arg).arg(pkg_path).status()
-            && status.success()
-        {
-            log::debug!("installed {pkg_path:?} with pkexec");
-            return Ok(());
-        }
-        if let Ok(password) = password_graphically()
-            && install_with_sudo(pkg_path, &password, command, arg)?
-        {
-            log::debug!("installed {pkg_path:?} with GUI sudo");
-            return Ok(());
-        }
-        let status = Command::new("sudo").arg(command).arg(arg).arg(pkg_path).status()?;
-        if status.success() {
-            log::debug!("installed {pkg_path:?} with sudo");
-            Ok(())
-        } else {
-            Err(Error::PackageInstallFailed)
-        }
-    }
-
-    fn password_graphically() -> Result<String, Error> {
-        let zenity = Command::new("zenity")
-            .args(["--password", "--title=Authentication Required", "--text=Enter your password to install the update:"])
-            .output();
-        if let Ok(output) = zenity
-            && output.status.success()
-        {
-            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
-        }
-        let kdialog = Command::new("kdialog").args(["--password", "Enter your password to install the update:"]).output();
-        if let Ok(output) = kdialog
-            && output.status.success()
-        {
-            return Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned());
-        }
-        Err(Error::AuthenticationFailed)
-    }
-
-    fn install_with_sudo(pkg_path: &Path, password: &str, command: &str, arg: &str) -> Result<bool, Error> {
-        let mut child = Command::new("sudo")
-            .arg("-S")
-            .arg(command)
-            .arg(arg)
-            .arg(pkg_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            writeln!(stdin, "{password}")?;
-        }
-        Ok(child.wait()?.success())
     }
 }
 
@@ -1160,17 +944,14 @@ pub(super) mod tests {
         let detect = |os, installer, exe: &Path, appimage: Option<&str>| {
             Target::detect(os, installer, exe, appimage.map(std::ffi::OsStr::new))
         };
-        // Windows: the NSIS or MSI build; an unpatched one does not
+        // Windows: the installer's build; an unpatched one does not
         assert_eq!(detect("windows", Some(Installer::Nsis), exe, None), Ok(Target::Windows));
-        assert_eq!(detect("windows", Some(Installer::Msi), exe, None), Ok(Target::Windows));
         assert!(detect("windows", None, exe, None).is_err());
         // macOS: the bundle three levels up, only inside one
         let in_bundle = Path::new("/Applications/RustRadar.app/Contents/MacOS/rustradar");
         assert_eq!(detect("darwin", Some(Installer::App), in_bundle, None), Ok(Target::App("/Applications/RustRadar.app".into())));
         assert!(detect("darwin", Some(Installer::App), Path::new("/Users/me/target/release/rustradar-app"), None).is_err());
-        // Linux: the package's marker, else only an AppImage
-        assert_eq!(detect("linux", Some(Installer::Deb), exe, None), Ok(Target::Deb(exe.into())));
-        assert_eq!(detect("linux", Some(Installer::Rpm), exe, Some("/x")), Ok(Target::Rpm(exe.into())));
+        // Linux: only an AppImage
         assert_eq!(
             detect("linux", Some(Installer::AppImage), exe, Some("/home/me/RustRadar.AppImage")),
             Ok(Target::AppImage("/home/me/RustRadar.AppImage".into()))
@@ -1205,66 +986,18 @@ pub(super) mod tests {
 
     #[test]
     fn downloads_are_told_apart_by_their_first_bytes() {
-        use windows_args::{Kind, kind};
-        assert_eq!(kind(b"MZ\x90\x00"), Some(Kind::Nsis));
-        assert_eq!(kind(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0]), Some(Kind::Msi));
-        assert_eq!(kind(b"PK\x03\x04 a zip"), None, "Tauri 1's zips are not taken");
+        assert!(magic::is_exe(b"MZ\x90\x00"));
+        assert!(!magic::is_exe(b"PK\x03\x04 a zip"), "Tauri 1's zips are not taken");
         assert!(magic::is_gz(&[0x1F, 0x8B, 0x08, 0]));
         assert!(!magic::is_gz(b"\x7FELF"));
-        let mut deb = b"!<arch>\ndebian-binary   ".to_vec();
-        assert!(magic::is_deb(&deb));
-        deb[9] = b'x';
-        assert!(!magic::is_deb(&deb));
-        let mut rpm = vec![0u8; 100];
-        rpm[..4].copy_from_slice(&[0xED, 0xAB, 0xEE, 0xDB]);
-        assert!(magic::is_rpm(&rpm));
-        assert!(!magic::is_rpm(&rpm[..96]));
     }
 
     #[test]
-    fn the_installers_command_lines() {
-        use windows_args::{Kind, parameters};
+    fn the_installers_command_line() {
+        use windows_args::parameters;
         let args: Vec<String> = ["--view", "59,18,9", "C:\\Users\\Some User\\x"].map(String::from).to_vec();
-        assert_eq!(parameters(Kind::Nsis, "C:\\T\\RustRadar-0.4.0-installer.exe", &[]), "/S /UPDATE /R /ARGS");
-        assert_eq!(parameters(Kind::Nsis, "ignored", &args), "/S /UPDATE /R /ARGS --view 59,18,9 \"C:\\Users\\Some User\\x\"");
-        assert_eq!(
-            parameters(Kind::Msi, "C:\\Users\\Some User\\T\\RustRadar-0.4.0-installer.msi", &args),
-            "/i \"C:\\Users\\Some User\\T\\RustRadar-0.4.0-installer.msi\" /quiet /promptrestart AUTOLAUNCHAPP=True LAUNCHAPPARGS=\"--view 59,18,9 \"\"C:\\Users\\Some User\\x\"\"\""
-        );
-    }
-
-    /// The plugin's `it_escapes_correctly_for_msi`.
-    #[test]
-    fn it_escapes_correctly_for_msi() {
-        let cases = [
-            "something",
-            "--flag",
-            "--empty=",
-            "--arg=value",
-            "some space",
-            "--arg value",
-            "--arg=unwrapped space",
-            "--arg=\"wrapped\"",
-            "--arg=\"wrapped space\"",
-            "--arg=midword\"wrapped space\"",
-            "",
-        ];
-        let escaped = [
-            "something",
-            "--flag",
-            "--empty=",
-            "--arg=value",
-            "\"\"some space\"\"",
-            "\"\"--arg value\"\"",
-            "--arg=\"\"unwrapped space\"\"",
-            r#"--arg=""""""wrapped"""""""#,
-            r#"--arg=""""""wrapped space"""""""#,
-            r#"--arg=""midword""""wrapped space"""""""#,
-            "\"\"\"\"",
-        ];
-        for (orig, escaped) in cases.iter().zip(escaped) {
-            assert_eq!(windows_args::escape_msi_property_arg(orig), escaped, "{orig:?}");
-        }
+        assert_eq!(parameters(&[]), "/S /UPDATE /R /ARGS");
+        assert_eq!(parameters(&args), "/S /UPDATE /R /ARGS --view 59,18,9 \"C:\\Users\\Some User\\x\"");
     }
 
     /// The plugin's `it_escapes_correctly_for_nsis`.
@@ -1560,13 +1293,13 @@ pub(super) mod tests {
         }
     }
 
-    // ---- the AppImage and the packages, on temp folders ------------------------------------------
+    // ---- the AppImage, on temp folders ------------------------------------------------------------
 
     #[cfg(target_os = "linux")]
     mod appimages {
         use std::os::unix::fs::PermissionsExt;
 
-        use super::super::linux::{self, Package};
+        use super::super::linux;
         use super::*;
 
         fn installed(dir: &Path) -> PathBuf {
@@ -1640,37 +1373,6 @@ pub(super) mod tests {
             // a missing AppImage is an error, not a write somewhere
             assert!(linux::install_appimage(&dir.path().join("gone.AppImage"), b"new", &locations).is_err());
             assert!(!dir.path().join("gone.AppImage").exists());
-        }
-
-        #[test]
-        fn a_package_is_written_to_a_temp_folder_and_installed() {
-            let dir = scratch();
-            let mut deb = b"!<arch>\ndebian-binary   2.0\n".to_vec();
-            deb.extend_from_slice(&[7; 64]);
-            let seen = Mutex::new(Vec::new());
-            let install = |pkg: &Path, command: &str, arg: &str| {
-                seen.lock().unwrap().push((pkg.to_path_buf(), fs::read(pkg).unwrap(), command.to_owned(), arg.to_owned()));
-                Ok(())
-            };
-            linux::install_package(&deb, &[None, Some(dir.path().to_path_buf())], Package::Deb, install).unwrap();
-            let seen = seen.into_inner().unwrap();
-            assert_eq!(seen.len(), 1);
-            let (pkg, bytes, command, arg) = &seen[0];
-            assert_eq!(pkg.file_name().unwrap(), "package.deb");
-            assert!(pkg.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("tauri_deb_update"));
-            assert_eq!((bytes, command.as_str(), arg.as_str()), (&deb, "dpkg", "-i"));
-            assert!(!pkg.exists(), "removed after the install");
-
-            // not a package: refused without asking anyone
-            let never = |_: &Path, _: &str, _: &str| -> Result<(), Error> { panic!("not installed") };
-            assert!(matches!(linux::install_package(b"not a deb", &[Some(dir.path().into())], Package::Deb, never), Err(Error::InvalidUpdaterFormat)));
-            assert!(matches!(linux::install_package(&deb, &[Some(dir.path().into())], Package::Rpm, never), Err(Error::InvalidUpdaterFormat)));
-            assert!(matches!(linux::install_package(&deb, &[None], Package::Deb, never), Err(Error::TempDirNotFound)));
-            assert_eq!(Package::Rpm.command(), ("rpm", "-U", "rpm"));
-            // the package manager's failure comes back
-            let failing = |_: &Path, _: &str, _: &str| Err(Error::PackageInstallFailed);
-            let err = linux::install_package(&deb, &[Some(dir.path().into())], Package::Deb, failing).unwrap_err();
-            assert_eq!(err.to_string(), "Failed to install package");
         }
     }
 
@@ -1948,7 +1650,6 @@ pub(super) mod tests {
             "failed to install the update and to restore the previous app, which was left at /Applications/RustRadar (previous version).app"
         );
         assert_eq!(Error::BinaryNotFoundInArchive.to_string(), "binary for the current target not found in the archive");
-        assert_eq!(Error::AuthenticationFailed.to_string(), "Authentication failed or was cancelled");
         assert_eq!(Error::from(io::Error::other("disk full")).to_string(), "disk full");
     }
 }

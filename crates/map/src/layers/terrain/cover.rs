@@ -428,12 +428,6 @@ impl Scratch {
         });
         Scratch { colour_view: colour.create_view(&Default::default()), colour, depth: depth.create_view(&Default::default()), resolve }
     }
-
-    fn bytes(samples: u32) -> usize {
-        let texels = CHUNK as usize * CHUNK as usize;
-        // colour and depth/stencil at the sample count, 4 bytes each, and the resolve
-        texels * 4 * 2 * samples as usize + if samples > 1 { texels * 4 } else { 0 }
-    }
 }
 
 /// Where one chunk's pass ends up.
@@ -614,12 +608,6 @@ impl Covers {
     /// The cover textures on the GPU now.
     pub fn textures(&self) -> usize {
         self.textures.len()
-    }
-
-    /// The bytes the cover passes' scratch holds while the terrain is drawn (outside the budget, as
-    /// the map target's attachments are).
-    pub fn scratch_bytes(&self) -> usize {
-        if self.scratch.is_some() { Scratch::bytes(self.samples) } else { 0 }
     }
 
     /// Covers drawn since made.

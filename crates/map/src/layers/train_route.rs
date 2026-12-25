@@ -416,13 +416,6 @@ impl SelectedTrain {
         self.update(cx, &scene.trains.route);
     }
 
-    /// Row 13: `train-route-dashes`, `train-route-head-dashes`, `train-route-to-stop`,
-    /// `train-route-stop-spot`, `train-route-stops`.
-    pub fn draw_route(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-        self.draw_route_lines(pass, cx);
-        self.draw_route_stops(pass);
-    }
-
     /// Row 13's lines (`train-route-dashes`, `train-route-head-dashes`, `train-route-to-stop`):
     /// what deck drapes over the 3D terrain (item G3), drawn into its covers while it is shown.
     pub fn draw_route_lines(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {

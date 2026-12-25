@@ -117,8 +117,6 @@ pub const TEXT_BASE: f32 = 14.0;
 pub const TEXT_LG: f32 = 17.0;
 /// `--text-xl`, 22 px: callsigns, airport codes.
 pub const TEXT_XL: f32 = 22.0;
-/// The root's font size (`:root { font-size: 16px }`): text that sets none.
-pub const TEXT_ROOT: f32 = 16.0;
 /// The attribution strip's text (+page:1920); [`TEXT_ATTRIBUTION_PHONE`] on phones.
 pub const TEXT_ATTRIBUTION: f32 = 8.0;
 /// The attribution strip's text on phones (+page:1983).

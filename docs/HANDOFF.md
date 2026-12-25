@@ -44,7 +44,7 @@ system where the native one cannot start use the interface egui draws (`crates/a
 - `platform/apple/{Theme,Pieces}.swift` place the panels and draw their pieces, `{Model,Views,Pages}.swift`
   the rest, for iPhone and Mac. `platform/{ios/Sources,macos}/Host.swift` put them over the map.
   Xcode builds the first, `crates/app/build.rs` the second.
-- `platform/windows/native/Host.cpp` is WinUI, one XAML island for each panel, the title bar, the hover card and the speed key. `build.ps1` builds it into a
+- `platform/windows/native/Host.cpp` is WinUI, one XAML island for each panel, the title bar, the hover card and the speed key. Each is a layered window (`Island::fill`), or Windows paints white where XAML draws nothing. `build.ps1` builds it into a
   `winui` folder with the Windows App SDK parts it needs; `cargo xtask package nsis msi` runs it.
 - Where egui draws the interface, `crates/app/src/ui/themed.rs` is its side. Under a native one egui
   draws only the developers' panel, in debug builds.

@@ -42,6 +42,7 @@ pub mod shortcuts;
 pub mod sidebar;
 pub mod speed_legend;
 pub mod text;
+pub mod themed;
 pub mod theme;
 pub mod toast;
 pub mod tooltip;

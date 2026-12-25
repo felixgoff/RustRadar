@@ -165,7 +165,7 @@ impl Native {
         let _ = WAKE.set(wake);
         attach(view, send).then(|| Native {
             update,
-            model: Model { pages: Pages::new(toast), ..Model::default() },
+            model: Model::new(toast),
             last: String::new(),
             due_ms: 0.0,
             covered: false,
@@ -204,15 +204,7 @@ impl Native {
             }
         }
         let mut actions = Vec::new();
-        // something else picked, on the map perhaps: its details take the filters' place
-        let picked = state.picked();
-        if picked != self.model.picked {
-            if picked.is_some() && state.shortcuts.filters_open() {
-                actions.push(Action::Open(Open::Filters, false));
-            }
-            self.model.picked = picked;
-        }
-        if self.model.pages.poll(state, &mut actions) | self.model.details.poll(local_ms) {
+        if self.model.poll(state, local_ms, &mut actions) {
             self.due_ms = 0.0;
         }
         for action in actions {
@@ -330,6 +322,22 @@ fn mode_title(mode: Mode) -> &'static str {
 }
 
 impl Model {
+    pub fn new(toast: Arc<Mutex<Toast>>) -> Model {
+        Model { pages: Pages::new(toast), ..Model::default() }
+    }
+
+    /// What arrived or was picked on the map since the last frame; whether the document has changed.
+    pub fn poll(&mut self, state: &AppState, now_ms: f64, actions: &mut Vec<Action>) -> bool {
+        let picked = state.picked();
+        let other = picked != self.picked;
+        // the details of something else picked take the filters' place
+        if other && picked.is_some() && state.shortcuts.filters_open() {
+            actions.push(Action::Open(Open::Filters, false));
+        }
+        self.picked = picked;
+        other | self.pages.poll(state, actions) | self.details.poll(now_ms)
+    }
+
     /// Everything the interface shows for `state` at local time `now_ms`.
     pub fn document(&mut self, state: &AppState, now_ms: f64) -> Value {
         let s = &state.persisted.settings;

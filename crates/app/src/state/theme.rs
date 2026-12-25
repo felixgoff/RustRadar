@@ -38,6 +38,8 @@ pub struct Themes {
     map_only: bool,
     /// What the details were last about.
     picked: Option<String>,
+    /// Windows's own interface draws them, with the theme's changes for it.
+    pub windows: bool,
     /// What became of the last theme added or saved: the words, and whether they are bad news.
     pub said: Option<(String, bool)>,
 }
@@ -160,7 +162,7 @@ impl AppState {
         let [w, h] = self.controller.size();
         let phone = w < PHONE_WIDTH || h <= PHONE_HEIGHT;
         Case {
-            windows: cfg!(windows),
+            windows: self.themes.windows,
             phone,
             none: self.picked().is_none(),
             details: self.details_open(),

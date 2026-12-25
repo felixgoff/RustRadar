@@ -38,7 +38,8 @@ use crate::native::Native;
 use crate::requests::{self, Requests, WakeLatch};
 use crate::scene_builder::{Pacer, SceneBuilder};
 use crate::state::{Action, AppState, Clock};
-use crate::ui::{attribution, dev_panel, export_menu, hover_card, keys_dialog, map_controls, map_error, modebar, phone, shell, shortcuts, speed_legend, theme, toast, tooltip};
+use crate::ui::themed::{self, Themed};
+use crate::ui::{dev_panel, hover_card, keys_dialog, map_error, shell, shortcuts, speed_legend, theme, toast, tooltip};
 use crate::{Options, images, platform, tile_fetcher};
 
 type Error = Box<dyn std::error::Error>;
@@ -153,6 +154,8 @@ pub struct Engine {
     pub shell: bool,
     /// The platform's own interface, drawn over the window in the shell's place (`native`).
     pub native: Option<Native>,
+    /// The theme drawn by egui where there is no native interface.
+    themed: Themed,
     middle: Middle,
 }
 
@@ -196,6 +199,7 @@ impl Engine {
     pub fn new(gpu: &Gpu, surface_format: wgpu::TextureFormat, mut state: AppState) -> Self {
         let egui = egui::Context::default();
         theme::apply(&egui);
+        let themed = Themed::new(&egui);
         let map = MapRenderer::new(gpu, surface_format);
         // the ground under the camera with the terrain on: Mapterhorn's tiles through the map's
         // fetcher (whichever it is handed later) and worker pool (Z4)
@@ -216,6 +220,7 @@ impl Engine {
             behind: false,
             shell: false,
             native: None,
+            themed,
             middle: Middle::default(),
         }
     }
@@ -244,6 +249,7 @@ impl Engine {
         self.egui_renderer = egui_wgpu::Renderer::new(&gpu.device, surface_format, egui_wgpu::RendererOptions::default());
         self.egui = egui::Context::default();
         theme::apply(&self.egui);
+        self.themed = Themed::new(&self.egui);
         self.pacer.force();
     }
 
@@ -348,11 +354,19 @@ impl Engine {
         // the hovered aircraft's card with the shell (U18), read before the pass: reading the
         // hover loader's cache refreshes its recency
         let card = if draw_shell { self.state.hover_card(local_ms) } else { None };
-        let output = self.egui.run_ui(raw_input, |ui| {
+        let picked_at = if draw_shell && self.state.layout().panels.iter().any(|p| p.at.beside.is_some()) {
+            let clocks = self.state.clocks(local_ms);
+            self.scene.picked_at(&mut self.state, clocks)
+        } else {
+            None
+        };
+        let themed = &mut self.themed;
+        themed.at = picked_at;
+        let mut output = self.egui.run_ui(raw_input, |ui| {
             if draw_shell && native {
                 native_pass(ui, &self.state, local_ms, &mut actions);
             } else if draw_shell {
-                ui_pass(ui, &self.state, local_ms, &mut actions);
+                ui_pass(ui, &self.state, themed, local_ms, &mut actions);
             }
             // the native interface says all this itself
             if native {
@@ -366,6 +380,9 @@ impl Engine {
             // over everything else: the card while an error stops the map (B9)
             retry = map_error::ui(ui.ctx(), map, Some(&adapter));
         });
+        if draw_shell && !native {
+            themed::recolour(&mut output.shapes, &self.state.look());
+        }
         let mut applied = false;
         for action in actions {
             applied |= self.state.apply(action, local_ms);
@@ -381,9 +398,6 @@ impl Engine {
         if retry == Some(Retry::Rebuild) {
             self.rebuild = true;
         }
-        let beside = self.native.is_some() && self.state.layout().panels.iter().any(|p| p.at.beside.is_some());
-        let clocks = self.state.clocks(local_ms);
-        let picked_at = if beside { self.scene.picked_at(&mut self.state, clocks) } else { None };
         let native_at = self.native.as_mut().map(|n| {
             if shell::take_focus_search(&self.egui) {
                 n.focus_search();
@@ -504,31 +518,9 @@ impl Engine {
 
 /// The UI pass: what egui draws over the map (the shell and the page's keys, U6) at local time
 /// `local_ms`, and the actions it asks for.
-fn ui_pass(ui: &mut egui::Ui, state: &AppState, local_ms: f64, actions: &mut Vec<Action>) {
-    // a phone-sized window: the top bar, the bottom sheet and the rail instead (U19)
-    let phone = phone::Layout::of(ui.ctx()).is_some();
-    // the mode bar, before the sidebar in the page (and in the tab order: U7)
-    if !phone {
-        modebar::ui(ui.ctx(), state, actions);
-    }
-    // Escape closes the map controls' menu before the page's keys see it (U16)
-    map_controls::escape(ui.ctx(), state, actions);
-    // and the altitude chart's export menu, before the page's Escape closes the panel (U12)
-    export_menu::escape(ui.ctx());
-    // `--sheet-h`: the phone's sheet's height, 0 on the desktop
-    let mut sheet_height = 0.0;
-    if phone {
-        // the page's keys, the top bar, the sheet with the list or the details, the rail, the
-        // credits on the sheet (U19)
-        let placed = phone::ui(ui.ctx(), state, local_ms, actions);
-        sheet_height = placed.and_then(|p| p.sheet).map_or(0.0, |s| s.height);
-    } else {
-        shell::ui(ui.ctx(), state, local_ms, actions);
-        // the map controls and their menu, after the panels (U16)
-        map_controls::ui(ui.ctx(), state, actions);
-        // the credits along the bottom, and the view's readout in debug builds (U7)
-        attribution::ui(ui.ctx(), state, local_ms);
-    }
+fn ui_pass(ui: &mut egui::Ui, state: &AppState, themed: &mut Themed, local_ms: f64, actions: &mut Vec<Action>) {
+    // the page's keys and the theme's panels
+    let sheet_height = themed.ui(ui.ctx(), state, local_ms, actions);
     // the speed map's legend along the bottom of the map, under the panels (T4's data)
     speed_legend::ui(ui.ctx(), state, sheet_height);
     // the update offer at the bottom left, over the panels (U20)
@@ -668,6 +660,7 @@ impl View {
         engine.shell = true;
         // or the platform's own interface does, where there is one
         engine.native = engine.state.requests.as_ref().map(|r| r.wake()).and_then(|wake| Native::attach(native_view(&window), wake, toast::toast(&engine.egui)));
+        engine.state.themes.windows = cfg!(windows) && engine.native.is_some();
         // the map's tiles: the --fixture folder's, else the network through the backend's cache (T1)
         tile_fetcher::connect(&mut engine.map, &engine.state);
         // remote pictures (photos, logos) through the backend's picture cache (U18)

@@ -20,9 +20,13 @@ pub const FLAG: &str = "--watch-crash";
 const GOODBYE: &str = "\u{4}goodbye";
 /// Starts the error that ended the app.
 const FATAL: &str = "fatal: ";
-/// How much of the log is kept, and how much of its end the dialog shows.
+/// How much of the log is kept, and how much of its end the GitHub form gets.
 const KEPT_LINES: usize = 500;
-const SHOWN_LINES: usize = 12;
+const SENT_LINES: usize = 12;
+/// How much of the error and of the log's end the dialog shows, and of each line: the system doesn't
+/// scroll it, and a taller one has its buttons below the screen.
+const SHOWN_LINES: usize = 4;
+const SHOWN_CHARS: usize = 60;
 /// Windows opens no longer address than 2083 characters.
 const MAX_URL: usize = 2000;
 const NEW_ISSUE: &str = "https://github.com/felixgoff/RustRadar/issues/new";
@@ -92,8 +96,8 @@ pub fn watch() {
         .set_title("RustRadar crashed")
         .set_description(format!(
             "RustRadar stopped working.\n\n{}\n\nThe end of its log:\n{}{place}\n\nReport it on GitHub? You can read the report before you send it.",
-            report.error,
-            report.tail(SHOWN_LINES)
+            short(&report.error),
+            short(&report.tail(SHOWN_LINES))
         ))
         .set_buttons(rfd::MessageButtons::YesNo)
         .show();
@@ -113,6 +117,15 @@ pub fn watch() {
         }
         _ => {}
     }
+}
+
+/// The start of `text`, as much as the dialog has room for.
+fn short(text: &str) -> String {
+    let line = |l: &str| match l.char_indices().nth(SHOWN_CHARS) {
+        Some((end, _)) => format!("{}…", &l[..end]),
+        None => l.to_owned(),
+    };
+    text.lines().filter(|l| !l.trim().is_empty()).take(SHOWN_LINES).map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// Reads the app's log until it ends: its last lines if the app crashed, `None` if it said goodbye.
@@ -183,7 +196,7 @@ impl Report {
             );
             reqwest::Url::parse_with_params(NEW_ISSUE, [("title", &title), ("body", &body)]).map_or(NEW_ISSUE.to_owned(), String::from)
         };
-        (0..=SHOWN_LINES).rev().map(url).find(|u| u.len() <= MAX_URL).unwrap_or_else(|| NEW_ISSUE.to_owned())
+        (0..=SENT_LINES).rev().map(url).find(|u| u.len() <= MAX_URL).unwrap_or_else(|| NEW_ISSUE.to_owned())
     }
 }
 
@@ -198,6 +211,14 @@ mod tests {
         assert_eq!(crashed("".as_bytes()).as_deref(), Some(""), "died before it logged anything");
         let long: String = (0..KEPT_LINES + 10).map(|i| format!("{i}\n")).collect();
         assert!(crashed(long.as_bytes()).unwrap().starts_with("10\n"));
+    }
+
+    #[test]
+    fn the_dialog_stays_small_enough_for_its_buttons() {
+        let long = short(&format!("{}\n\n", "é".repeat(400)).repeat(40));
+        assert_eq!(long.lines().count(), SHOWN_LINES);
+        assert!(long.lines().all(|l| l.chars().count() == SHOWN_CHARS + 1 && l.ends_with('…')), "{long}");
+        assert_eq!(short("panicked at src/x.rs:1:2:\nboom"), "panicked at src/x.rs:1:2:\nboom");
     }
 
     #[test]

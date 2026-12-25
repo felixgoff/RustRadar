@@ -262,7 +262,7 @@ fn from_logo(colors: &LogoColors) -> Livery {
 }
 
 /// The airline IATA code from a flight number such as `LH26` or `U25634`: `/^([A-Z0-9]{2})\d/`.
-fn iata_of_flight_number(flight: &str) -> Option<&str> {
+pub fn iata_of_flight_number(flight: &str) -> Option<&str> {
     let b = flight.as_bytes();
     let code = |c: &u8| c.is_ascii_uppercase() || c.is_ascii_digit();
     (b.len() >= 3 && b[..2].iter().all(code) && b[2].is_ascii_digit()).then(|| &flight[..2])

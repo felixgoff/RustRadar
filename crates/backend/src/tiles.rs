@@ -270,6 +270,19 @@ impl Tiles {
         }
     }
 
+    /// [`Self::get`] of a file that never changes (its URL names a commit): once kept, the server is
+    /// not asked again, however short a time it says the answer is good for.
+    pub async fn get_fixed(&self, path: &str, url: &str) -> Result<Option<Vec<u8>>, String> {
+        let file = self.file(path)?;
+        if let Some(Entry { body: Some(body), url_hash, .. }) = fs::read(&file).ok().and_then(decode)
+            && url_hash == fnv1a(url.as_bytes())
+        {
+            touch(&file);
+            return Ok(Some(body));
+        }
+        self.get(path, url, DEFAULT_FRESH).await
+    }
+
     /// The TileJSON at `url`, kept in `<name>/tilejson.json`.
     pub async fn tilejson(&self, name: &str, url: &str) -> Result<TileJson, String> {
         let body = self.get(&format!("{name}/tilejson.json"), url, TILEJSON_FRESH).await?;
@@ -642,6 +655,19 @@ mod tests {
         // another tile is asked for
         root.tiles().tile(&source(&server), 3, 4, 6).await.unwrap();
         assert_eq!(server.hits(), 2);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_fixed_file_is_asked_for_once_however_soon_it_expires() {
+        let root = TempRoot::new("fixed");
+        let server = Server::start(|path| Reply::ok(path.as_bytes()).header("Cache-Control", "max-age=0")).await;
+        for _ in 0..3 {
+            assert_eq!(root.tiles().get_fixed("paint/0", &server.url("/v1.png")).await.unwrap().as_deref(), Some(&b"/v1.png"[..]));
+        }
+        assert_eq!(server.hits(), 1);
+        // another version of it is another URL
+        assert_eq!(root.tiles().get_fixed("paint/0", &server.url("/v2.png")).await.unwrap().as_deref(), Some(&b"/v2.png"[..]));
         server.stop().await;
     }
 

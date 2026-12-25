@@ -98,6 +98,9 @@ const rotate = (m, x, y, z) => {
  * derived from the winding, which is inconsistent across these models and
  * would light most of the airframe from the inside.
  *
+ * `skins` has five numbers a corner: u and v on its material's picture (-1 where it has none) and
+ * the material's colour, 0-255 (white where it has a picture).
+ *
  * `nodes` maps each node's name (its id when unnamed) to the scene-space
  * bounds `{ lo, hi }` of every triangle in it and its children, so named parts
  * such as wheel wells can be located on the flattened airframe. Nodes sharing
@@ -118,6 +121,7 @@ export function readTriangles(bytes, externalBuffers = {}) {
 
   const positions = [];
   const normals = [];
+  const skins = [];
   const nodes = {};
   const walk = (id, parent) => {
     const node = gltf.nodes[id];
@@ -136,9 +140,18 @@ export function readTriangles(bytes, externalBuffers = {}) {
           : null;
         const index = primitive.indices ? readAccessor(gltf, buffers, primitive.indices) : null;
         const count = index ? index.length : points.length / 3;
+        // a corner's place on its material's picture and white, or no place (-1) and the colour
+        const diffuse = gltf.materials?.[primitive.material]?.values?.diffuse;
+        const textured = typeof diffuse === "string";
+        const uvs = textured && primitive.attributes.TEXCOORD_0 ? readAccessor(gltf, buffers, primitive.attributes.TEXCOORD_0) : null;
+        const color = (Array.isArray(diffuse) ? diffuse : [1, 1, 1]).slice(0, 3).map((c) => Math.round(255 * c));
         for (let i = 0; i + 2 < count; i += 3) {
           const corners = [0, 1, 2].map((c) => (index ? index[i + c] : i + c) * 3);
-          for (const v of corners) positions.push(...transform(world, points[v], points[v + 1], points[v + 2]));
+          for (const v of corners) {
+            positions.push(...transform(world, points[v], points[v + 1], points[v + 2]));
+            const at = (v / 3) * 2;
+            skins.push(...(textured ? [uvs?.[at] ?? 0, uvs?.[at + 1] ?? 0] : [-1, -1]), ...color);
+          }
           if (authored) {
             for (const v of corners) normals.push(...rotate(world, authored[v], authored[v + 1], authored[v + 2]));
           } else {
@@ -169,5 +182,5 @@ export function readTriangles(bytes, externalBuffers = {}) {
   const identity = Float64Array.from([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
   const scene = gltf.scenes?.[gltf.scene] ?? Object.values(gltf.scenes ?? {})[0];
   for (const id of scene?.nodes ?? Object.keys(gltf.nodes)) walk(id, identity);
-  return { positions: Float32Array.from(positions), normals: Float32Array.from(normals), nodes };
+  return { positions: Float32Array.from(positions), normals: Float32Array.from(normals), skins: Float32Array.from(skins), nodes };
 }

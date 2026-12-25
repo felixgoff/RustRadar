@@ -18,7 +18,8 @@ use super::assets::AircraftShape;
 use crate::frame::ViewFrame;
 use crate::jobs::{Job, JobPoll};
 use crate::layers::PrepareCx;
-use crate::pipelines::mesh::{Shape, Vertex};
+use super::paint;
+use crate::pipelines::mesh::{Places, Shape, Vertex};
 
 /// An aircraft nearer to the camera than this many of its own lengths is drawn in full: from there
 /// on it is at least a quarter of the window's height, and only a few can be.
@@ -37,13 +38,34 @@ pub fn close(view: &ViewFrame, aircraft: &MeshInstance) -> bool {
 /// A model unpacked.
 struct Unpacked {
     vertices: Vec<Vertex>,
+    /// Each vertex's place on the paint ([`Places`]).
+    places: Vec<[f32; 2]>,
     indices: Vec<u32>,
     parts: Vec<(Part, Range<u32>)>,
+    facts: Facts,
+}
+
+/// What a model's index says beside its triangles.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    /// The windows its cabin has none of: how high, from where aft to where fore.
+    pub windows: Option<[f32; 3]>,
+    /// Where a logo fits on the fin: its middle, along and up, and its side.
+    pub fin: Option<[f32; 3]>,
+    /// The painted A320's triangles as a ceo and as a neo.
+    pub builds: Option<[Range<u32>; 2]>,
+}
+
+/// A full model on the GPU.
+pub struct FullShape {
+    pub shape: AircraftShape,
+    pub places: Places,
+    pub facts: Facts,
 }
 
 enum State {
     Unpacking(Job<Option<Unpacked>>),
-    Ready(AircraftShape),
+    Ready(FullShape),
     /// The file has no such model, or it could not be read.
     None,
 }
@@ -62,29 +84,36 @@ impl Full {
             *state = match job.poll() {
                 JobPoll::Pending => continue,
                 JobPoll::Done(Some(m)) => {
-                    let shape = Shape::new(&cx.gpu.device, &format!("aircraft {name} full"), &m.vertices, Some(&m.indices));
-                    State::Ready(AircraftShape { shape, parts: m.parts })
+                    let label = format!("aircraft {name} full");
+                    let shape = Shape::new(&cx.gpu.device, &label, &m.vertices, Some(&m.indices));
+                    let places = Places::new(&cx.gpu.device, &label, &m.places);
+                    State::Ready(FullShape { shape: AircraftShape { shape, parts: m.parts }, places, facts: m.facts })
                 }
                 JobPoll::Done(None) | JobPoll::Cancelled | JobPoll::Lost => State::None,
             };
         }
         for group in &scene.groups {
             let GroupModel::Published { name, .. } = &group.model else { continue };
-            if !self.models.contains_key(name) && group.instances.iter().any(|a| close(cx.view, a)) {
-                let wanted = name.clone();
-                let job = cx.tiles.pool.spawn(0.0, move |_| unpack(assets::AIRCRAFT_FULL.bytes(), &wanted));
-                self.models.insert(name.clone(), State::Unpacking(job));
+            for aircraft in group.instances.iter().filter(|a| close(cx.view, a)) {
+                let painted = paint::of(name, &aircraft.airline).map(|_| paint::mesh(name));
+                for wanted in [Some(name.as_str()), painted].into_iter().flatten() {
+                    if !self.models.contains_key(wanted) {
+                        let model = wanted.to_owned();
+                        let job = cx.tiles.pool.spawn(0.0, move |_| unpack(assets::AIRCRAFT_FULL.bytes(), &model));
+                        self.models.insert(wanted.to_owned(), State::Unpacking(job));
+                    }
+                }
             }
         }
     }
 
     /// The full model of `group`, once it is ready.
-    pub fn of(&self, group: &Group) -> Option<&AircraftShape> {
+    pub fn of(&self, group: &Group) -> Option<&FullShape> {
         let GroupModel::Published { name, .. } = &group.model else { return None };
         self.get(name)
     }
 
-    pub fn get(&self, name: &str) -> Option<&AircraftShape> {
+    pub fn get(&self, name: &str) -> Option<&FullShape> {
         match self.models.get(name)? {
             State::Ready(shape) => Some(shape),
             _ => None,
@@ -112,28 +141,44 @@ fn unpack(file: &[u8], name: &str) -> Option<Unpacked> {
     let (lo, size) = (triple("lo")?.to_array(), triple("size")?.to_array());
     let mut raw = Vec::new();
     flate2::read::ZlibDecoder::new(streams.get(at..at + bytes)?).read_to_end(&mut raw).ok()?;
-    if raw.len() != vertices * 9 + corners * 4 {
+    if raw.len() != vertices * 16 + corners * 4 {
         return None;
     }
     let (points, rest) = raw.split_at(vertices * 6);
-    let (normals, indices) = rest.split_at(vertices * 3);
+    let (normals, rest) = rest.split_at(vertices * 3);
+    let (indices, rest) = rest.split_at(corners * 4);
+    let (places, colors) = rest.split_at(vertices * 4);
     let positions: Vec<f32> =
         undo(points, 3, 2).enumerate().map(|(i, v)| (lo[i % 3] + f64::from(v as u16) / 65535.0 * size[i % 3]) as f32).collect();
     let normals: Vec<f32> = undo(normals, 3, 1).map(|v| f32::from(v as u8 as i8) / 127.0).collect();
     let indices: Vec<u32> = undo(indices, 1, 4).collect();
+    let places: Vec<u32> = undo(places, 2, 2).map(|v| v & 0xffff).collect();
+    let places = places
+        .chunks_exact(2)
+        .map(|p| match p[0] {
+            65535 => [-1.0, 0.0],
+            65534 => [-2.0, 0.0],
+            _ => [p[0], p[1]].map(|v| v as f32 / 65533.0),
+        })
+        .collect();
+    let colors: Vec<f32> = undo(colors, 3, 1).map(|v| f32::from(v as u8) / 255.0).collect();
     if indices.iter().any(|&i| i as usize >= vertices) {
         return None;
     }
-    let parts = model
-        .get("parts")?
-        .as_object()?
-        .iter()
-        .filter_map(|(part, run)| {
-            let at = |k: usize| Some((3 * run.get(k)?.as_u64()? as usize).min(corners) as u32);
-            Some((Part::from_name(part)?, at(0)?..(at(0)? + at(1)?).min(corners as u32)))
-        })
-        .collect();
-    Some(Unpacked { vertices: Vertex::from_arrays(&positions, &normals, None), indices, parts })
+    let runs = model.get("parts")?.as_object()?;
+    let run = |name: &str| {
+        let at = |k: usize| Some((3 * runs.get(name)?.get(k)?.as_u64()? as usize).min(corners) as u32);
+        Some(at(0)?..(at(0)? + at(1)?).min(corners as u32))
+    };
+    let parts = runs.keys().filter_map(|name| Some((Part::from_name(name)?, run(name)?))).collect();
+    let fact = |key: &str, k: usize| Some(model.get(key)?.get(k)?.as_f64()? as f32);
+    let facts = Facts {
+        windows: (|| Some([fact("windows", 0)?, fact("windows", 1)?, fact("windows", 2)?]))(),
+        fin: (|| Some([fact("fin", 0)?, fact("fin", 1)?, fact("fin", 2)?]))(),
+        // (what both have lies between what only the one and only the other has)
+        builds: (|| Some([0..run("both")?.end, run("both")?.start..corners as u32]))(),
+    };
+    Some(Unpacked { vertices: Vertex::from_arrays(&positions, &normals, Some(&colors)), places, indices, parts, facts })
 }
 
 /// The elements written as `bytes` byte planes of differences from the element `stride` before (in
@@ -180,6 +225,16 @@ mod tests {
             }
         }
         assert_eq!(found, 40);
+        // the two that take paint have their places on it; the painted A320 is one run of triangles
+        // as a ceo and another as a neo, sharing the airframe
+        for (name, builds) in [("b738", false), ("a320 paint", true)] {
+            let model = unpack(file, name).unwrap();
+            let on_paint = model.places.iter().filter(|p| p[0] > 0.0 && p[1] > 0.0).count();
+            assert!(on_paint > 3000 && model.places.len() == model.vertices.len(), "{name}: {on_paint}");
+            assert_eq!(model.facts.builds.is_some(), builds, "{name}");
+        }
+        let [ceo, neo] = unpack(file, "a320 paint").unwrap().facts.builds.unwrap();
+        assert!(ceo.start == 0 && ceo.start < neo.start && neo.start < ceo.end && ceo.end < neo.end);
         assert!(unpack(file, "no such model").is_none());
         assert!(unpack(&file[..5000], "a320").is_none(), "a cut file");
         assert!(unpack(&[], "a320").is_none());

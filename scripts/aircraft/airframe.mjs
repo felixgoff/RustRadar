@@ -68,7 +68,9 @@ export function orient(positions, sourceNormals) {
     normals[i + 1] = sourceNormals[i + length] * nose;
     normals[i + 2] = sourceNormals[i + up];
   }
-  return { positions: out, normals, place };
+  // (whether this mirrored the model, as an odd swap of axes does: only lettering shows it)
+  const mirrored = (length - span + 3) % 3 !== 1;
+  return { positions: out, normals, place, mirrored };
 }
 
 /**

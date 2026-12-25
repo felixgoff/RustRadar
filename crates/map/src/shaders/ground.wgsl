@@ -432,7 +432,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         gy = duvdy * 0.5;
     }
     if (layer < 0.0) {
-        // water: Streets GL's ripples under a mirror of the sky
+        // water: waves under a mirror of the sky
         let water = vec3<f32>(0.014, 0.026, 0.03) * tint * 2.0;
         if (draped) {
             // its own colour alone, marked as water: the surface adds what it mirrors
@@ -440,7 +440,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
             let own = water_light(rl, water, still, v, rough) - water_light(rl, vec3<f32>(0.0), still, v, rough);
             return vec4<f32>(rl_display(max(own, vec3<f32>(0.0))), WATER_COVER);
         }
-        let waves = water_waves(water_normal, repeat_sampler, g.t, dtdx, dtdy);
+        let waves = water_waves(water_normal, repeat_sampler, g.t, dtdx, dtdy, night_picture(earth_night, globe_sampler, g.e, dedx, dedy).a);
         lit = water_light(rl, water, waves, v, rough) + water_night(rl, waves.normal, v);
     } else {
         // Fields: the land round points scattered over it (40 to the clouds' period), so each
@@ -583,7 +583,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     // surface adds it)
     if (!draped) {
         lamps += built_lights(built, night.rgb, g.e, dedx, dedy);
-        lamps += city_glow(rl, night_picture(earth_night, globe_sampler, g.e, dedx, dedy), g.e, dedx, dedy, select(0.0, 1.0, layer < 0.0)) * select(1.0, rlight.globe, line);
+        lamps += city_glow(rl, night_picture(earth_night, globe_sampler, g.e, dedx, dedy).rgb, g.e, dedx, dedy, select(0.0, 1.0, layer < 0.0)) * select(1.0, rlight.globe, line);
     }
     let alpha = select(1.0, mix(1.0, BUILT_COVER, built), draped);
     return vec4<f32>(seen_ground(rl, lit, lamps * far_lamps(rl) * lamps_through(rl, v), rlight.cover > 0.5), alpha);

@@ -181,7 +181,6 @@ pub const LAND: Rgba = paint(0, [96, 98, 62]);
 pub mod area {
     use super::{FARMLAND as FARMLAND_ID, Rgba, WATER_ID, WHITE, paint};
 
-    pub const OCEAN: Rgba = paint(WATER_ID, [200, 214, 222]);
     pub const WATER: Rgba = paint(WATER_ID, WHITE);
     pub const POOL: Rgba = paint(WATER_ID, [150, 255, 255]);
     pub const WOOD: Rgba = paint(2, WHITE);
@@ -323,7 +322,6 @@ pub fn area_paint(p: &Properties) -> Rgba {
     let (cls, sub) = (&*cls, &*sub);
     match p.get("layerName").and_then(Value::as_str) {
         Some("water") => match cls {
-            "ocean" => area::OCEAN,
             "swimming_pool" => area::POOL,
             _ => area::WATER,
         },
@@ -811,7 +809,7 @@ mod tests {
     #[test]
     fn area_paints_match_the_typescript() {
         let cases = [
-            (json!({"layerName": "water", "class": "ocean"}), [200, 214, 222, 244]),
+            (json!({"layerName": "water", "class": "ocean"}), [255, 255, 255, 244]),
             (json!({"layerName": "water", "class": "swimming_pool"}), [150, 255, 255, 244]),
             (json!({"layerName": "water"}), [255, 255, 255, 244]),
             (json!({"layerName": "landcover", "class": "farmland", "subclass": "vineyard"}), [232, 240, 214, 250]),

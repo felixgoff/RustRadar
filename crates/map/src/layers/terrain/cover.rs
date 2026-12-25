@@ -103,10 +103,10 @@ use crate::gpu::{DEPTH_FORMAT, Gpu};
 use crate::layers::{DrawCx, Init, PrepareCx, TileIndex, TileSet, ground, hillshade, night, sky};
 use crate::look::{RLight, light_origin};
 use crate::pipelines::mesh::LightsUniform;
-use crate::pipelines::{Desc, build};
+use crate::pipelines::{Desc, build, build_blended};
 use crate::renderer::SceneInput;
 use crate::shaders;
-use crate::state::DrawState;
+use crate::state::{DrawState, WATER_STENCIL};
 use crate::target::MAP_FORMAT;
 use crate::textures::Sampling;
 
@@ -841,12 +841,26 @@ fn cover_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, view: &wgp
     })
 }
 
-/// `shaders/terrain.wgsl`'s two pipelines (`fs`, and `fs_air` for the realistic map) with the
-/// light, the rig, the style, how much of its relief it has ([`super::rise`]) and the pictures the
+/// At night, the stencil's water bit set where the surface's cover is water, for the lights'
+/// reflections on it (`pipelines::glow`), as `ground::city::WATER_MARK` does on the flat map.
+const WATER_MARK: DrawState = DrawState {
+    stencil: Some(wgpu::StencilFaceState {
+        compare: wgpu::CompareFunction::Always,
+        fail_op: wgpu::StencilOperation::Keep,
+        depth_fail_op: wgpu::StencilOperation::Keep,
+        pass_op: wgpu::StencilOperation::Replace,
+    }),
+    stencil_masks: [WATER_STENCIL; 2],
+    ..DrawState::SURFACE_NO_CULL
+};
+
+/// `shaders/terrain.wgsl`'s pipelines (`fs`, `fs_air` for the realistic map and `fs_water` for the
+/// stencil of its water) with the light, the rig, the style, how much of its relief it has ([`super::rise`]) and the pictures the
 /// realistic map's water and towns take.
 pub struct TerrainPipeline {
     plain: wgpu::RenderPipeline,
     air: wgpu::RenderPipeline,
+    water: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     rlight: wgpu::Buffer,
     lights: wgpu::Buffer,
@@ -902,21 +916,21 @@ impl TerrainPipeline {
         });
         let covers = cover_layout(device);
         let module = shaders::module(device, "terrain", SHADER);
-        let pipeline = |label, fragment_entry| {
-            build(
-                init,
-                &Desc {
-                    label,
-                    module: &module,
-                    vertex_entry: "vs",
-                    fragment_entry,
-                    buffers: &[Some(VERTEX_LAYOUT)],
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    state: DrawState::NO_CULL,
-                    groups: &[&layout, &covers],
-                },
-            )
+        let groups = [&layout, &covers];
+        let desc = |label, fragment_entry, state| Desc {
+            label,
+            module: &module,
+            vertex_entry: "vs",
+            fragment_entry,
+            buffers: &[Some(VERTEX_LAYOUT)],
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            state,
+            groups: &groups,
         };
+        let no_colour = wgpu::ColorTargetState { format: init.color_format, blend: None, write_mask: wgpu::ColorWrites::empty() };
+        let plain = build(init, &desc("terrain", "fs", DrawState::NO_CULL));
+        let air = build(init, &desc("terrain air", "fs_air", DrawState::NO_CULL));
+        let water = build_blended(init, &desc("terrain water", "fs_water", WATER_MARK), no_colour);
         let buffer = |label, contents: &[u8]| {
             wgpu::util::DeviceExt::create_buffer_init(
                 device,
@@ -927,8 +941,9 @@ impl TerrainPipeline {
         let lights = buffer("terrain rig", bytemuck::bytes_of(&LightsUniform::zeroed()));
         let style = buffer("terrain style", bytemuck::bytes_of(&style_uniform()));
         TerrainPipeline {
-            plain: pipeline("terrain", "fs"),
-            air: pipeline("terrain air", "fs_air"),
+            plain,
+            air,
+            water,
             layout,
             rlight,
             lights,
@@ -968,15 +983,20 @@ impl TerrainPipeline {
         queue.write_buffer(&self.rlight, 0, bytemuck::bytes_of(&RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]))));
     }
 
-    /// Draws each tile in its frame with its cover; with the air over it on the realistic map.
-    pub fn draw<'t>(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, covers: &Covers, tiles: impl IntoIterator<Item = (FrameSlot, TileIndex, &'t SurfaceGpu)>) {
-        pass.set_pipeline(if cx.scene.basemap == Basemap::Realistic { &self.air } else { &self.plain });
+    /// Draws each tile in its frame with its cover; with the air over it on the realistic map, and
+    /// its water marked in the stencil while lights are mirrored in it.
+    pub fn draw<'t>(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, covers: &Covers, tiles: impl IntoIterator<Item = (FrameSlot, TileIndex, &'t SurfaceGpu)> + Clone) {
+        let realistic = cx.scene.basemap == Basemap::Realistic;
         let Some((_, group)) = &self.group else { return };
         pass.set_bind_group(STYLE_GROUP, group, &[]);
-        for (slot, tile, gpu) in tiles {
-            cx.bind_frame(pass, slot);
-            pass.set_bind_group(COVER_GROUP, covers.group(tile), &[]);
-            gpu.draw(pass);
+        let water = (realistic && cx.water).then_some(&self.water);
+        for pipeline in std::iter::once(if realistic { &self.air } else { &self.plain }).chain(water) {
+            pass.set_pipeline(pipeline);
+            for (slot, tile, gpu) in tiles.clone() {
+                cx.bind_frame(pass, slot);
+                pass.set_bind_group(COVER_GROUP, covers.group(tile), &[]);
+                gpu.draw(pass);
+            }
         }
     }
 }

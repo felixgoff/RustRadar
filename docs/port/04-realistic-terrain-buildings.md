@@ -680,7 +680,7 @@ Measured from the KTX2 headers in the repo:
 | `tree.color.ktx2` | 2D array | 512×512 | 5 | 10 | UASTC + Zstd | yes | repeat |
 | `tree.normal.ktx2` | 2D array | 512×512 | 5 | 10 | UASTC + Zstd | no | repeat |
 | `tree.mask.ktx2` | 2D array | 512×512 | 5 | 10 | UASTC + Zstd | no | repeat |
-| `water.normal.ktx2` | 2D | 256×256 | – | 9 | UASTC + Zstd | no | repeat |
+| `water.normal.ktx2` | 2D | 512×512 | – | 10 | UASTC + Zstd | no | repeat |
 | `tree-volume.normal.ktx2` | 2D | 512×512 | – | 10 | UASTC + Zstd | no | clamp-to-edge both |
 | `earth.color.ktx2` | 2D | 4096×2048 | – | 13 | ETC1S (BasisLZ), quality 255, compression 2 | yes | repeat U, clamp V |
 | `earth.night.ktx2` | 2D | 4096×2048 | – | 13 | ETC1S (BasisLZ) | yes | repeat U, clamp V |

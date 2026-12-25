@@ -12,6 +12,8 @@ Only the lights are kept: the picture's moonlit land and sea, dark blue, are
 taken away (the map lights its night side itself), the lights brought out a
 little and warmed towards a sodium lamp's colour.
 
+Run sea-texture.py after it: the picture's alpha is how open the sea is.
+
 Equirectangular, north at the top, 4096 × 2048 (about 10 km a pixel). Needs
 Pillow and NumPy.
 """

@@ -795,6 +795,8 @@ impl Trains {
             return;
         }
         self.settle_due = Some(now + TRAINS_SETTLE_MS);
+        // (nothing asked for yet: a camera that never stands, following an aircraft, gets them too)
+        self.refresh_due.get_or_insert(now + TRAINS_SETTLE_MS);
     }
 
     /// `loadTrains()`.
@@ -935,7 +937,7 @@ impl Trains {
     }
 
     /// The selected train's stream: its reports and its stops.
-    fn take_stream(&mut self) -> bool {
+    pub(super) fn take_stream(&mut self) -> bool {
         let mut any = false;
         while let Some(event) = self.stream.as_mut().and_then(TrainStream::try_recv) {
             match event {
@@ -1341,6 +1343,18 @@ mod tests {
         s.poll(T0);
         assert!(s.trains.offered());
         (s, tx)
+    }
+
+    #[test]
+    fn a_camera_that_never_stands_gets_its_trains_too() {
+        let canned = Canned::default();
+        let (mut s, _tx) = started(&canned);
+        let (lat, lon, zoom) = V3;
+        for i in 0..50 {
+            s.controller.set_view(view((lat, lon + f64::from(i) * 1e-4, zoom)));
+            s.poll(T0 + f64::from(i) * 100.0);
+        }
+        assert_eq!(canned.requests(), 1, "the next one with the 10 s refresh");
     }
 
     #[test]

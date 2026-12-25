@@ -692,6 +692,7 @@ mod tests {
             server_time_ms: now as u64,
             requests: 1,
             errors: Vec::new(),
+            missing: Vec::new(),
             elapsed_ms: 120,
             authenticated: false,
         };

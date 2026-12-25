@@ -738,7 +738,7 @@ impl Flight {
     }
 
     /// The follow stream's events since the last frame, in order.
-    fn take_events(&mut self, controller: &mut Controller, now: f64) -> bool {
+    pub(super) fn take_events(&mut self, controller: &mut Controller, now: f64) -> bool {
         let mut any = false;
         while let Some(event) = self.stream.as_mut().and_then(FollowStream::try_recv) {
             any = true;
@@ -1303,6 +1303,15 @@ mod tests {
         assert_eq!(w.flight().follow_state(), FollowState::Ended);
         assert_eq!(w.flight().last_seen_ms(), T0 + 200.0, "the newest report shown then");
         assert_eq!(w.stream().1, 1, "no resume: the feed has nothing newer");
+    }
+
+    #[test]
+    fn a_hidden_window_takes_what_the_stream_sends() {
+        let mut w = World::new();
+        w.state.select_flight(Some(ID), SelectOptions::default(), T0 + 100.0);
+        w.log.lock().unwrap().follows[0].1.send(FollowEvent::Details(Box::new(details(T0 - 500.0)))).unwrap();
+        w.state.take_streams(T0 + 200.0);
+        assert_eq!(w.flight().follow_state(), FollowState::Live, "without a frame");
     }
 
     #[test]

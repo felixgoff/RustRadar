@@ -15,7 +15,8 @@ use serde_json::Value;
 
 pub(crate) const USER_AGENT: &str =
     concat!("RustRadar/", env!("CARGO_PKG_VERSION"), " (+https://github.com/felixgoff/RustRadar; train pictures)");
-const PHOTO_WIDTH: u32 = 640;
+/// (Wikimedia serves thumbnails of its standard widths only)
+const PHOTO_WIDTH: u32 = 500;
 const LOGO_WIDTH: u32 = 240;
 /// Words in a Wikidata description that say it's about railways, not a namesake.
 const RAIL_WORDS: &[&str] =
@@ -208,7 +209,7 @@ mod tests {
         let s = parse_summary(body).unwrap();
         assert_eq!(s.title, "Öresundståg");
         assert_eq!(s.item.as_deref(), Some("Q1061993"));
-        assert!(s.image.unwrap().ends_with("/640px-Tj%C3%B6rnarp_station.jpg"));
+        assert!(s.image.unwrap().ends_with("/500px-Tj%C3%B6rnarp_station.jpg"));
         assert!(parse_summary(r#"{"type":"disambiguation","title":"SJ"}"#).is_none());
     }
 

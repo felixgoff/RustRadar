@@ -11,7 +11,7 @@ pub struct RadarBounds {
     pub north: f64,
 }
 
-/// One source's current 3D radar scan: NOAA MRMS, or DWD over central Europe (`api.ts:373`,
+/// One source's current 3D radar scan: NOAA MRMS (`api.ts:373`,
 /// `RS:radar.rs:61` `VolumeInfo`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

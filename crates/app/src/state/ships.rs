@@ -520,6 +520,8 @@ impl Ships {
             return had;
         }
         self.settle_due = Some(now + SHIPS_SETTLE_MS);
+        // (nothing asked for yet: a camera that never stands, following an aircraft, gets them too)
+        self.refresh_due.get_or_insert(now + SHIPS_SETTLE_MS);
         false
     }
 
@@ -945,6 +947,18 @@ mod tests {
         }
         assert!(!sizes_known(5.99), "step 6");
         assert!(sizes_known(6.0), "step 7");
+    }
+
+    #[test]
+    fn a_camera_that_never_stands_gets_its_ships_too() {
+        let canned = Canned::default();
+        let mut s = app(&canned, V6);
+        let (lat, lon, zoom) = V6;
+        for i in 0..100 {
+            s.controller.set_view(view((lat, lon + f64::from(i) * 1e-4, zoom)));
+            s.poll(T0 + f64::from(i) * 100.0);
+        }
+        assert_eq!(canned.requests(), 1, "the next one with the 60 s refresh");
     }
 
     #[test]

@@ -4,9 +4,8 @@
 //! (Microsoft's) to OpenStreetMap's, read a zoom-[`ZOOM`] tile at a time with HTTP range requests.
 //!
 //! What today's `buildings()` and `tileBuildings` do, and so this module:
-//! - **The release** is the one the catalogue at [`CATALOG`] names as `latest`, asked once; where
-//!   the catalogue can't be read (no answer, a status that is not ok, no JSON) it is
-//!   [`KNOWN_RELEASE`] ([`release_of`]). The archive is [`archive_url`] of it.
+//! - **The release** is the one the catalogue at [`CATALOG`] names as `latest`, read once
+//!   ([`release_of`]). The archive is [`archive_url`] of it.
 //! - **A tile** ([`Archive::tile`]): the archive's header and root directory read once (the first
 //!   16 KiB), a leaf directory where the root points to one, then the tile's bytes, gunzipped (the
 //!   archive's tiles are gzip'd MVT with the layers `building` and `building_part`). `None` where
@@ -24,8 +23,9 @@
 //! `overture.ts` in stage 1; this module cannot see it (the backend depends on `core` only), so
 //! the two are kept equal by hand (the app's tests compare them).
 //!
-//! Deviations: an archive whose header could not be read is tried again at the next ask
-//! (pmtiles.js keeps the failed header's promise, so today one failure at the first ask leaves the
+//! Deviations: a catalogue that can't be read is asked again at the next ask (today's app takes a
+//! release written in it instead, which Overture deletes after some months), as is an archive
+//! whose header could not be read (pmtiles.js keeps the failed header's promise, so today one failure at the first ask leaves the
 //! buildings without Overture's heights until the page is reloaded); every ask gives up after
 //! [`TIMEOUT`] (a `fetch` has no time limit); the release is asked for at the first tile, not at
 //! the first building tile's load (the same moment in practice).
@@ -46,8 +46,6 @@ use crate::CmdResult;
 pub const NAME: &str = "overture";
 /// The catalogue naming the latest release (`CATALOG`).
 pub const CATALOG: &str = "https://stac.overturemaps.org/catalog.json";
-/// The release asked for when the catalogue can't be read (`KNOWN_RELEASE`).
-pub const KNOWN_RELEASE: &str = "2026-09-23.1";
 /// A release's archive of buildings; `{release}` is the release.
 pub const ARCHIVE: &str = "https://tiles.overturemaps.org/{release}/buildings.pmtiles";
 /// The zoom of the tiles read (`ZOOM`).
@@ -62,13 +60,9 @@ pub const DIRECTORIES_KEPT: usize = 100;
 /// How long an ask (the catalogue, or one range of the archive) may take.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// The release the catalogue names (`c?.latest ?? KNOWN_RELEASE`, `latest` as JavaScript's
-/// `String` has it; none where it can't be read).
-pub fn release_of(catalog: Option<&Value>) -> String {
-    match catalog.and_then(|c| c.as_object()).and_then(|c| c.get("latest")) {
-        None | Some(Value::Null) => KNOWN_RELEASE.to_owned(),
-        Some(latest) => js_string(latest),
-    }
+/// The release the catalogue names (`latest` as JavaScript's `String` has it), if it names one.
+pub fn release_of(catalog: &Value) -> Option<String> {
+    catalog.get("latest").filter(|latest| !latest.is_null()).map(js_string)
 }
 
 /// JavaScript's `String(v)` of a JSON value.
@@ -89,17 +83,11 @@ pub fn archive_url(archive: &str, release: &str) -> String {
     archive.replace("{release}", release)
 }
 
-/// The release the catalogue at `url` names, asked with `http`: [`KNOWN_RELEASE`] where it
-/// can't be read.
-pub async fn release(http: &reqwest::Client, url: &str) -> String {
-    let json = async {
-        let response = http.get(url).send().await.ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        response.json::<Value>().await.ok()
-    };
-    release_of(json.await.as_ref())
+/// The release the catalogue at `url` names, asked with `http`.
+pub async fn release(http: &reqwest::Client, url: &str) -> CmdResult<String> {
+    let response = http.get(url).send().await.and_then(reqwest::Response::error_for_status).map_err(|e| e.to_string())?;
+    let catalog: Value = response.json().await.map_err(|e| e.to_string())?;
+    release_of(&catalog).ok_or_else(|| format!("{url}: no latest release"))
 }
 
 /// The directories an archive keeps (pmtiles.js's `SharedPromiseCache`): by offset, the
@@ -226,11 +214,11 @@ impl Archive {
         let coord = TileCoord::new(ZOOM as u8, x, y).map_err(|e| e.to_string())?;
         match &self.source {
             Source::Network { http, catalog, archive, release, reader } => {
-                let release = release
-                    .get_or_init(|| async { tokio::time::timeout(TIMEOUT, self::release(http, catalog)).await.unwrap_or_else(|_| KNOWN_RELEASE.to_owned()) })
-                    .await;
+                // (a failure leaves the cells empty: the next ask reads the catalogue or the header again)
+                let release = tokio::time::timeout(TIMEOUT, release.get_or_try_init(|| self::release(http, catalog)))
+                    .await
+                    .map_err(|_| format!("{catalog}: no answer"))??;
                 let url = archive_url(archive, release);
-                // (a failure leaves the cell empty: the next ask reads the header again)
                 let reader = reader
                     .get_or_try_init(|| async {
                         let read = HttpReader::new_with_url_and_cache(http.clone(), url.as_str(), Directories::default());
@@ -331,20 +319,20 @@ mod tests {
     }
 
     #[test]
-    fn the_latest_release_else_the_known_one() {
-        assert_eq!(release_of(Some(&json!({"latest": "2027-01-01.0"}))), "2027-01-01.0");
-        assert_eq!(release_of(Some(&json!({"latest": null}))), KNOWN_RELEASE);
-        assert_eq!(release_of(Some(&json!({}))), KNOWN_RELEASE);
-        assert_eq!(release_of(Some(&json!(["x"]))), KNOWN_RELEASE);
-        assert_eq!(release_of(None), KNOWN_RELEASE);
+    fn the_latest_release_if_the_catalogue_names_one() {
+        let of = |catalog: Value| release_of(&catalog);
+        assert_eq!(of(json!({"latest": "2027-01-01.0"})).as_deref(), Some("2027-01-01.0"));
+        for none in [json!({"latest": null}), json!({}), json!(["x"]), json!(null)] {
+            assert_eq!(release_of(&none), None, "{none}");
+        }
         // `${release}` of what is not a string
-        assert_eq!(release_of(Some(&json!({"latest": 2026.5}))), "2026.5");
-        assert_eq!(release_of(Some(&json!({"latest": true}))), "true");
-        assert_eq!(release_of(Some(&json!({"latest": [1, null, "a"]}))), "1,,a");
-        assert_eq!(archive_url(ARCHIVE, KNOWN_RELEASE), "https://tiles.overturemaps.org/2026-09-23.1/buildings.pmtiles");
+        assert_eq!(of(json!({"latest": 2026.5})).as_deref(), Some("2026.5"));
+        assert_eq!(of(json!({"latest": true})).as_deref(), Some("true"));
+        assert_eq!(of(json!({"latest": [1, null, "a"]})).as_deref(), Some("1,,a"));
+        assert_eq!(archive_url(ARCHIVE, "2026-09-23.1"), "https://tiles.overturemaps.org/2026-09-23.1/buildings.pmtiles");
         // the catalogue the fixtures were picked by names the fixtures' release
         let catalog: Value = serde_json::from_slice(&std::fs::read(fixture().with_file_name("catalog.json")).unwrap()).unwrap();
-        assert_eq!(release_of(Some(&catalog)), "2026-10-21.0");
+        assert_eq!(release_of(&catalog).as_deref(), Some("2026-10-21.0"));
     }
 
     /// The fixture file's four tiles are MVT with Overture's two layers; every other tile is
@@ -437,19 +425,17 @@ mod tests {
         assert_eq!(tile(13, 4506, 2408).await, Ok(None));
     }
 
-    /// Where the catalogue can't be read the known release is asked for (and, the server not
-    /// having it, every tile fails); a failed header is read again at the next ask.
+    /// Where the catalogue can't be read the tile fails and no archive is asked for; the next ask
+    /// reads the catalogue again.
     #[tokio::test]
-    async fn without_a_catalogue_the_known_release() {
+    async fn without_a_catalogue_it_is_asked_again() {
         let bytes = std::fs::read(fixture()).unwrap();
         let (base, asked) = server(bytes, None).await;
         let archive = Archive::network(client(), &format!("{base}/catalog.json"), &format!("{base}/{{release}}/buildings.pmtiles"));
         assert!(archive.tile(9013, 4817).await.is_err());
         assert!(archive.tile(9013, 4817).await.is_err());
-        assert_eq!(archive.release(), Some(KNOWN_RELEASE));
-        let asked = asked.lock().unwrap().clone();
-        let headers = asked.iter().filter(|a| a.starts_with(&format!("/{KNOWN_RELEASE}/"))).count();
-        assert_eq!((asked.iter().filter(|a| a.starts_with("/catalog.json")).count(), headers), (1, 2), "{asked:?}");
+        assert_eq!(archive.release(), None);
+        assert_eq!(*asked.lock().unwrap(), ["/catalog.json None", "/catalog.json None"]);
     }
 
     /// The directories kept: the last used, at most [`DIRECTORIES_KEPT`] with the header.

@@ -1020,7 +1020,8 @@ pub fn start_watch(rt: &Handle, notifier: Notifier) -> bool {
 }
 
 /// `restart_to_update`: the waiting download taken out and installed with `install`, then
-/// `relaunch` unless an installer took over. The caller closes the app on `Ok`.
+/// `relaunch` unless an installer took over. A download that did not install (the user said no, say)
+/// waits on for another try. The caller closes the app on `Ok`.
 pub fn restart_to_update(
     ready: &Ready,
     install: impl FnOnce(&Update, &[u8]) -> Result<Handover, Error>,
@@ -1029,10 +1030,13 @@ pub fn restart_to_update(
     let Some(Waiting { update, bytes }) = ready.take()? else {
         return Err(NOTHING_WAITING.into());
     };
-    let handover = install(&update, &bytes).map_err(|e| format!("Couldn't install the update: {e}"))?;
-    match handover {
-        Handover::Relaunch => relaunch().map_err(|e| e.to_string()),
-        Handover::Installer => Ok(()),
+    match install(&update, &bytes) {
+        Ok(Handover::Relaunch) => relaunch().map_err(|e| e.to_string()),
+        Ok(Handover::Installer) => Ok(()),
+        Err(e) => {
+            ready.set(update, bytes);
+            Err(format!("Couldn't install the update: {e}"))
+        }
     }
 }
 
@@ -1890,7 +1894,8 @@ pub(super) mod tests {
         let ready = waiting(&server).await;
         let result = restart_to_update(&ready, |_, _| Err(Error::InvalidUpdaterFormat), || Ok(()));
         assert_eq!(result, Err("Couldn't install the update: invalid updater binary format".into()));
-        assert_eq!(ready.pending_update(), None, "taken even so, as today");
+        assert_eq!(ready.pending_update().as_deref(), Some("9.0.0"), "kept for another try");
+        assert_eq!(restart_to_update(&ready, |_, bytes| { assert_eq!(bytes, payload()); Ok(Handover::Relaunch) }, || Ok(())), Ok(()));
         let ready = waiting(&server).await;
         let result = restart_to_update(&ready, |_, _| Ok(Handover::Relaunch), || Err(io::Error::other("no binary")));
         assert_eq!(result, Err("no binary".into()));

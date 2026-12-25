@@ -1,7 +1,5 @@
-// The pages (filters, API keys, keyboard shortcuts), the notices, the altitude chart, and what lies
-// over the map. Shared by the iPhone and the Mac app.
+// The pages (filters, API keys, keyboard shortcuts), the notices, and what lies over the map. Shared by the iPhone and the Mac app.
 
-import Charts
 import SwiftUI
 
 /// The sheet over the panel: the open page, or a phone's settings.
@@ -12,7 +10,7 @@ struct SheetView: View {
     @State private var last: Page?
 
     var body: some View {
-        let page = model.document?.page ?? (model.settingsOpen ? nil : last)
+        let page = model.document?.page ?? (model.settingsAt != nil ? nil : last)
         Group {
             #if os(iOS)
             NavigationStack {
@@ -327,24 +325,14 @@ struct NoticeView: View {
     }
 }
 
-/// The altitude over the flight, read by pointing at it.
+/// The altitude chart's numbers as a table, and as a file.
 @available(iOS 16.0, macOS 13.0, *)
-struct ChartView: View {
+struct ChartExtras: View {
     let model: Model
     let chart: AltitudeChart
-    @State private var at: Double?
 
     var body: some View {
-        if let empty = chart.empty {
-            Text(empty).foregroundStyle(.secondary)
-        } else {
-            VStack(alignment: .leading, spacing: 8) {
-                let point = at.flatMap { at in chart.points.min { abs($0.t - at) < abs($1.t - at) } }
-                Text(point?.text ?? chart.zone).font(.footnote).monospacedDigit().foregroundStyle(.secondary)
-                plot(point).frame(height: 150)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(chart.summary)
+        if chart.empty == nil {
             DisclosureGroup("Table") {
                 Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 4) {
                     ForEach(Array(([chart.columns] + chart.rows).enumerated()), id: \.offset) { row in
@@ -364,46 +352,6 @@ struct ChartView: View {
             .fixedSize()
             .disabled(!export.enabled)
             .help(export.hint)
-        }
-    }
-
-    private func plot(_ point: AltitudeChart.Point?) -> some View {
-        Chart {
-            ForEach(chart.points) { p in
-                AreaMark(x: .value("Time", p.t), y: .value("Altitude", p.altitude))
-                    .foregroundStyle(LinearGradient(colors: [.accentColor.opacity(0.35), .accentColor.opacity(0.03)], startPoint: .top, endPoint: .bottom))
-                LineMark(x: .value("Time", p.t), y: .value("Altitude", p.altitude)).foregroundStyle(Color.accentColor)
-            }
-            if let point {
-                RuleMark(x: .value("Time", point.t)).foregroundStyle(.secondary)
-                PointMark(x: .value("Time", point.t), y: .value("Altitude", point.altitude)).foregroundStyle(Color.accentColor)
-            }
-        }
-        .chartXScale(domain: (chart.points.first?.t ?? 0)...(chart.points.last?.t ?? 1))
-        .chartYScale(domain: 0...chart.top)
-        .chartXAxis { marks(chart.xTicks) }
-        .chartYAxis { marks(chart.yTicks) }
-        .chartOverlay { proxy in
-            GeometryReader { space in
-                let read = { (x: CGFloat) in at = proxy.value(atX: x - space[proxy.plotAreaFrame].minX) }
-                Rectangle().fill(.clear).contentShape(Rectangle())
-                    .onContinuousHover { phase in
-                        if case .active(let place) = phase { read(place.x) } else { at = nil }
-                    }
-                    #if os(iOS)
-                    // held first, or the list under the finger would not scroll
-                    .gesture(LongPressGesture(minimumDuration: 0.15).sequenced(before: DragGesture(minimumDistance: 0)).onChanged { value in
-                        if case .second(true, let drag?) = value { read(drag.location.x) }
-                    }.onEnded { _ in at = nil })
-                    #endif
-            }
-        }
-    }
-
-    private func marks(_ ticks: [AltitudeChart.Tick]) -> some AxisContent {
-        AxisMarks(values: ticks.map(\.at)) { mark in
-            AxisGridLine()
-            AxisValueLabel { Text(ticks.indices.contains(mark.index) ? ticks[mark.index].text : "") }
         }
     }
 }
@@ -427,6 +375,8 @@ struct SwatchView: View {
 @available(iOS 16.0, macOS 13.0, *)
 struct OverMapView: View {
     @ObservedObject var model: Model
+    /// The part of the window the panels leave free.
+    let free: Free
     @ObservedObject private var pointer = Pointer.shared
 
     var body: some View {
@@ -456,12 +406,13 @@ struct OverMapView: View {
         .padding(.vertical, 7)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
         #if os(iOS)
-        // above the sheet at its lower two heights
+        // above the sheets
         .frame(maxHeight: .infinity, alignment: .top)
         .padding(.top, 170)
         #else
-        .padding(.leading, 352)
-        .padding(.bottom, 32)
+        .padding(.leading, free.left)
+        .padding(.trailing, free.right)
+        .padding(.bottom, free.bottom + 44)
         #endif
     }
 }

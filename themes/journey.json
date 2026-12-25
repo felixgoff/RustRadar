@@ -37,7 +37,7 @@
     "mapOnly": { "window": null, "map": {} },
     "panels": [
       { "id": "credits", "at": { "left": 20, "bottom": 20, "none": { "left": 18, "top": 56, "bottom": null }, "mapOnly": { "left": 18, "top": 110, "bottom": null } }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
-      { "id": "map", "at": { "right": 14, "top": 52 }, "hide": true, "none": { "hide": false }, "mapOnly": { "hide": false }, "radius": 26, "pieces": [{ "piece": "mapButtons", "style": "tall", "most": 3 }] },
+      { "id": "map", "at": { "right": 14, "top": 52 }, "hide": true, "none": { "hide": false, "browsing": { "hide": true } }, "mapOnly": { "hide": false }, "radius": 26, "pieces": [{ "piece": "mapButtons", "style": "tall", "most": 3 }] },
       { "id": "list", "at": { "left": 8, "right": 8, "bottom": 8, "height": 500, "browsing": { "height": 700 } }, "hide": true, "none": { "hide": false }, "peek": 92, "padding": [22, 14], "gap": 12, "pieces": [
         { "piece": "row", "gap": 6, "items": [{ "piece": "search", "grow": true }, "filters"] },
         "modes",

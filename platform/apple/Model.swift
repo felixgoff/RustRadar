@@ -22,6 +22,18 @@ struct Document: Decodable {
     /// How many filters are on.
     var filters: Int
     var credits: String
+    /// The theme's colours, and its panels as they stand now.
+    var look: Look
+    var layout: Arrangement
+    /// A phone on its side: how wide the column with the panels is.
+    var column: CGFloat?
+    var folded: Bool
+    var mapOnly: Bool
+    var browsing: Bool
+    var details: Bool
+    /// The few filters a theme may have in sight.
+    var quick: [Setting]
+    var modeTitle: String
 }
 
 /// What opens over the interface: the filters, the API keys or the keyboard shortcuts.
@@ -67,6 +79,7 @@ struct ModeItem: Decodable, Identifiable {
 struct SearchDoc: Decodable {
     var query: String
     var placeholder: String
+    var placeholderAll: String
     var searching: Bool
     var results: [SearchResult]
     /// Grows each time the search should take the keyboard.
@@ -90,6 +103,9 @@ struct ListDoc: Decodable {
     var showAll: String?
     var sort: Setting?
     var rows: [ListRow]
+    /// The values count who is watching.
+    var watched: Bool
+    var columns: [String]
 }
 
 struct ListRow: Decodable, Identifiable {
@@ -99,6 +115,9 @@ struct ListRow: Decodable, Identifiable {
     var value: String
     var badge: Badge?
     var selected: Bool
+    var letters: String
+    /// The table's columns between the title and the value.
+    var cells: [String]
 }
 
 struct Badge: Decodable {
@@ -134,12 +153,48 @@ struct Detail: Decodable {
     var link: Link?
     var sections: [DetailSection]
     var board: Board?
+    var short: String?
+    var registration: String?
+    var letters: String?
+    /// How long to go.
+    var left: String?
+    var numbers: [Number]?
+    /// More to say beside the numbers, in rows.
+    var facts: [Number]?
+    var timeline: [Step]?
+    var earlier: [Earlier]?
 
     struct Progress: Decodable {
         var value: Double
         var text: String
     }
+}
 
+struct Number: Decodable {
+    var title: String
+    var text: String
+    var value: String
+    var unit: String
+    /// How far round its dial it is, or the way its needle points.
+    var share: Double
+    var turn: Double?
+}
+
+struct Step: Decodable {
+    var title: String
+    var value: String
+    var note: String?
+    var tone: String?
+    var rest: String
+    /// `done`, `now` or `ahead`.
+    var state: String
+}
+
+struct Earlier: Decodable {
+    var title: String
+    var note: String
+    var value: String
+    var tone: String?
 }
 
 struct Link: Decodable {
@@ -302,11 +357,17 @@ private struct HoverMessage: Decodable {
     var hover: Hover?
 }
 
-/// Apart from the model: it changes with every move of the pointer.
+private struct AtMessage: Decodable {
+    var at: [CGFloat]?
+}
+
+/// Apart from the model: it changes with every move of the pointer or the map.
 @available(iOS 16.0, macOS 13.0, *)
 final class Pointer: ObservableObject {
     static let shared = Pointer()
     @Published var hover: Hover?
+    /// Where what is picked is on the map; nothing while it is out of sight.
+    @Published var at: CGPoint?
 }
 
 @available(iOS 16.0, macOS 13.0, *)
@@ -314,7 +375,13 @@ final class Model: ObservableObject {
     static let shared = Model()
 
     @Published var document: Document?
-    @Published var settingsOpen = false
+    /// The button the settings were opened from.
+    @Published var settingsAt: String?
+    /// How much of a phone's screen the keyboard takes.
+    @Published var keyboard: CGFloat = 0
+    /// Which parts of the window the panels cover, and the only part that shows the map, if there is one.
+    var covered: [String: CGRect] = [:]
+    var hole: CGRect?
     var sendToRust: Send?
 
     func take(_ json: UnsafePointer<CChar>) {
@@ -327,6 +394,10 @@ final class Model: ObservableObject {
                 Pointer.shared.hover = try JSONDecoder().decode(HoverMessage.self, from: data).hover
                 return
             }
+            if data.starts(with: Data(#"{"at""#.utf8)) {
+                Pointer.shared.at = try JSONDecoder().decode(AtMessage.self, from: data).at.map { CGPoint(x: $0[0], y: $0[1]) }
+                return
+            }
             document = try JSONDecoder().decode(Document.self, from: data)
         } catch {
             NSLog("RustRadar: the native interface cannot read its document: \(error)")
@@ -336,10 +407,15 @@ final class Model: ObservableObject {
         #endif
     }
 
+    /// Whether the interface is at `point`, and not the map.
+    func covers(_ point: CGPoint) -> Bool {
+        covered.values.contains { $0.contains(point) } || hole.map { !$0.contains(point) } ?? false
+    }
+
     /// Closes the page and, on a phone, the settings under it.
     func closeSheet() {
         #if os(iOS)
-        settingsOpen = false
+        settingsAt = nil
         #endif
         if let page = document?.page { send("closePage", page.id) }
     }
@@ -369,7 +445,7 @@ final class Model: ObservableObject {
         case "": show = []
         case "settings":
             show = []
-            settingsOpen = true
+            settingsAt = "map"
         case "filters", "keys", "help":
             show = []
             send(what)

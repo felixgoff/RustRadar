@@ -110,6 +110,8 @@ pub struct Look {
     pub bad: Color,
     /// Behind a map that does not fill the window.
     pub page: Color,
+    /// Around the globe (the realistic map has a sky of its own).
+    pub space: Color,
     /// The corners of panels, of the buttons and fields in them, and of tiles, px.
     pub radius: f32,
     pub control: f32,
@@ -141,6 +143,7 @@ impl Default for Look {
             warn: Color([0xff, 0xc4, 0x6b, 255]),
             bad: Color([0xff, 0x8a, 0x80, 255]),
             page: Color([0x0c, 0x12, 0x24, 255]),
+            space: Color([0x0c, 0x12, 0x24, 255]),
             radius: 20.0,
             control: 99.0,
             tile: 14.0,
@@ -450,7 +453,7 @@ fn trim(all: &mut Vec<Node>, size: [f32; 2], count: &mut usize) {
         *count += 1;
         held(&mut n.width, 1.0, 2000.0);
         held(&mut n.height, 1.0, 2000.0);
-        held(&mut n.size, 9.0, 60.0);
+        held(&mut n.size, 9.0, 160.0);
         held(&mut n.gap, 0.0, 100.0);
         n.most = n.most.map(|m| m.clamp(1, 200));
         trim(&mut n.items, size, count);
@@ -534,7 +537,10 @@ impl Theme {
             if case.none && !case.folded && !case.map_only && !case.details && !case.browsing {
                 // each at once, or where the search or the map's own page has it
                 let open = [case, Case { browsing: true, ..case }, Case { map_only: true, ..case }].map(|c| self.try_layout(&c));
-                for (kind, name) in [(Kind::Search, "search"), (Kind::Filters, "filters"), (Kind::MapButtons, "mapButtons"), (Kind::Modes, "modes")] {
+                if !open.iter().flatten().any(|l| l.has(&[Kind::Filters, Kind::QuickFilters])) {
+                    return Err(format!("{form}: \"filters\" is missing."));
+                }
+                for (kind, name) in [(Kind::Search, "search"), (Kind::MapButtons, "mapButtons"), (Kind::Modes, "modes")] {
                     if !open.iter().flatten().any(|l| l.has(&[kind])) {
                         return Err(format!("{form}: \"{name}\" is missing."));
                     }
@@ -676,8 +682,8 @@ mod tests {
     fn numbers_are_held_and_small_windows_drop_pieces() {
         let theme = changed("\"radius\": 20", "\"radius\": 1e9").expect("held, not refused");
         assert_eq!(theme.look(&WIDE).radius, 60.0);
-        let has_chart = |w| built_in("flight-deck").layout(&Case { size: [w, 750.0], ..WIDE }).has(&[Kind::Chart]);
-        assert!(has_chart(1200.0) && !has_chart(900.0));
+        let has_dials = |w| built_in("flight-deck").layout(&Case { size: [w, 750.0], ..WIDE }).has(&[Kind::Numbers]);
+        assert!(has_dials(1200.0) && !has_dials(900.0));
     }
 
     #[test]

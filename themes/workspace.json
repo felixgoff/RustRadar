@@ -22,13 +22,13 @@
         "settings"
       ] },
       { "id": "tools", "at": { "left": 212, "right": 0, "top": 0, "height": 52 }, "edge": "bottom", "padding": [0, 14], "pieces": [
-        { "piece": "row", "grow": true, "gap": 10, "items": [{ "piece": "heading", "style": "text", "size": 16, "grow": true }, { "piece": "search", "width": 270 }, "filters", { "piece": "mapButtons", "most": 2, "bare": true }, "fold"] }
+        { "piece": "row", "grow": true, "gap": 10, "items": [{ "piece": "heading", "style": "text", "size": 16, "grow": true }, { "piece": "search", "width": 270 }, { "piece": "mapButtons", "most": 2, "gap": 10, "bare": true }, "fold"] }
       ] },
       { "id": "card", "at": { "right": 0, "top": 52, "bottom": 0, "width": 276 }, "none": { "hide": true }, "folded": { "hide": true }, "edge": "left", "padding": [14, 16], "gap": 13, "pieces": [
         { "piece": "title", "size": 18, "windows": { "size": 19 } },
         { "piece": "photo", "height": 118, "windows": { "height": 104 } },
         { "piece": "route", "size": 22 },
-        { "piece": "numbers", "style": "rows", "most": 3, "windows": { "most": 2 } },
+        { "piece": "numbers", "style": "rows", "most": 7, "windows": { "most": 6 } },
         { "piece": "chart", "height": 46 },
         "follow",
         "sections"
@@ -42,14 +42,14 @@
     "panels": [
       { "id": "credits", "at": { "left": 30, "top": 110, "mapOnly": { "left": 18, "top": 56 } }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
       { "id": "head", "at": { "left": 18, "right": 18, "top": 44, "height": 44 }, "mapOnly": { "hide": true }, "browsing": { "hide": true }, "bare": true, "padding": [0, 0], "pieces": [[{ "piece": "heading", "style": "text", "size": 34, "grow": true }, "filters"]] },
-      { "id": "now", "at": { "left": 32, "right": 32, "top": 212, "height": 50, "mapOnly": { "top": null, "bottom": 96 } }, "none": { "hide": true }, "browsing": { "hide": true }, "bare": true, "padding": [0, 0], "pieces": [{ "piece": "route", "style": "text", "size": 18 }] },
+      { "id": "now", "at": { "left": 32, "right": 32, "top": 219, "height": 43, "mapOnly": { "top": null, "bottom": 96 } }, "none": { "hide": true }, "browsing": { "hide": true }, "bare": true, "padding": [0, 0], "pieces": [{ "piece": "route", "style": "text", "size": 18 }] },
       { "id": "map", "at": { "right": 14, "top": 52 }, "hide": true, "mapOnly": { "hide": false, "browsing": { "hide": true } }, "radius": 26, "pieces": [{ "piece": "mapButtons", "style": "tall", "most": 3 }] },
       { "id": "list", "at": { "left": 12, "right": 12, "top": 288, "bottom": 92 }, "mapOnly": { "hide": true }, "browsing": { "hide": true }, "bare": true, "padding": [4, 0], "gap": 14, "pieces": ["heading", { "piece": "list", "gap": 9, "grow": true, "bare": true }] },
       { "id": "find", "at": { "left": 14, "right": 14, "top": 44 }, "hide": true, "browsing": { "hide": false }, "radius": 32, "padding": [5, 5], "pieces": [{ "piece": "row", "gap": 0, "items": [{ "piece": "search", "grow": true, "bare": true }, "filters"] }] },
       { "id": "found", "at": { "left": 14, "right": 14, "top": 112, "bottom": 92 }, "hide": true, "browsing": { "hide": false }, "fill": "#1b212c", "padding": [14, 8], "pieces": [{ "piece": "list", "gap": 9, "grow": true }] },
       { "id": "tabs", "at": { "left": 14, "right": 78, "bottom": 18, "height": 62 }, "pieces": ["modes:tabs"] },
       { "id": "search", "at": { "right": 14, "bottom": 18, "width": 58, "height": 62 }, "padding": [0, 0], "pieces": ["search:tabs"] },
-      { "id": "card", "at": { "left": 8, "right": 8, "bottom": 8, "height": 640 }, "hide": true, "details": { "hide": false }, "browsing": { "hide": true }, "radius": 34, "peek": 170, "padding": [22, 18], "gap": 14, "pieces": [
+      { "id": "card", "at": { "left": 8, "right": 8, "bottom": 8, "height": 640 }, "hide": true, "details": { "hide": false }, "browsing": { "hide": true }, "fill": "#1b212cf5", "radius": 34, "peek": 170, "padding": [22, 18], "gap": 14, "pieces": [
         [{ "piece": "title", "size": 21, "grow": true }, "close"],
         { "piece": "route", "size": 26 },
         { "piece": "numbers", "style": "tiles", "size": 19 },

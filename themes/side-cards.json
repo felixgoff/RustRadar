@@ -38,7 +38,7 @@
     "map": { "bottom": 394 },
     "panels": [
       { "id": "credits", "at": { "left": 18, "top": 56 }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
-      { "id": "map", "at": { "right": 14, "top": 52 }, "radius": 26, "pieces": [{ "piece": "mapButtons", "style": "tall", "most": 3 }] },
+      { "id": "map", "at": { "right": 14, "top": 52 }, "none": { "browsing": { "hide": true } }, "radius": 26, "pieces": [{ "piece": "mapButtons", "style": "tall", "most": 3 }] },
       { "id": "list", "at": { "left": 8, "right": 8, "bottom": 8, "height": 500, "browsing": { "height": 700 } }, "hide": true, "none": { "hide": false }, "peek": 92, "padding": [22, 14], "gap": 12, "pieces": [
         { "piece": "row", "gap": 6, "items": [{ "piece": "search", "grow": true }, "filters"] },
         "modes",

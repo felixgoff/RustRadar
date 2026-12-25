@@ -28,10 +28,10 @@
         "actions",
         "sections"
       ] },
-      { "id": "search", "at": { "top": 14, "centre": true, "width": 460 }, "windows": { "hide": true }, "radius": 99, "padding": [5, 5], "gap": 0, "pieces": [
+      { "id": "search", "at": { "top": 14, "centre": true, "width": 460, "details": { "centre": false, "left": 88 } }, "windows": { "hide": true }, "radius": 99, "padding": [5, 5], "gap": 0, "pieces": [
         { "piece": "row", "gap": 0, "items": [{ "piece": "search", "style": "everything", "grow": true, "bare": true }, "filters"] }
       ] },
-      { "id": "found", "at": { "top": 66, "centre": true, "width": 460, "height": 480, "windows": { "top": 12 } }, "hide": true, "browsing": { "hide": false }, "padding": [12, 12], "gap": 12, "pieces": [
+      { "id": "found", "at": { "top": 66, "centre": true, "width": 460, "height": 480, "windows": { "top": 12 }, "details": { "centre": false, "left": 88 } }, "hide": true, "browsing": { "hide": false }, "padding": [12, 12], "gap": 12, "pieces": [
         [{ "piece": "modes", "grow": true }, { "piece": "filters", "hide": true, "windows": { "hide": false } }],
         "heading",
         { "piece": "list", "grow": true }
@@ -41,7 +41,7 @@
   "phone": {
     "map": { "top": 222, "none": { "top": 0 }, "details": { "top": 0, "bottom": 600 } },
     "panels": [
-      { "id": "credits", "at": { "left": 18, "top": 56 }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
+      { "id": "credits", "at": { "left": 18, "top": 56, "browsing": { "top": null, "bottom": 14 } }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
       { "id": "map", "at": { "right": 14, "bottom": 96, "details": { "bottom": null, "top": 52 } }, "radius": 26, "browsing": { "hide": true }, "pieces": [{ "piece": "mapButtons", "style": "tall", "most": 3 }] },
       { "id": "callout", "at": { "beside": "above", "left": 14, "right": 14 }, "none": { "hide": true }, "details": { "hide": true }, "browsing": { "hide": true }, "radius": 28, "padding": [16, 16], "gap": 13, "pieces": [
         [{ "piece": "title", "size": 21, "grow": true }, "close"],
@@ -51,7 +51,7 @@
       { "id": "search", "at": { "left": 14, "right": 14, "bottom": 22, "browsing": { "bottom": null, "top": 52 } }, "details": { "hide": true }, "browsing": { "hide": false }, "radius": 32, "padding": [5, 5], "gap": 0, "pieces": [
         { "piece": "row", "gap": 0, "items": [{ "piece": "search", "style": "everything", "grow": true, "bare": true }, "filters"] }
       ] },
-      { "id": "found", "at": { "left": 14, "right": 14, "top": 120, "bottom": 22 }, "hide": true, "browsing": { "hide": false }, "radius": 28, "padding": [14, 12], "gap": 12, "pieces": ["modes", "heading", { "piece": "list", "gap": 9, "grow": true }] },
+      { "id": "found", "at": { "left": 14, "right": 14, "top": 120, "bottom": 38 }, "hide": true, "browsing": { "hide": false }, "radius": 28, "padding": [14, 12], "gap": 12, "pieces": ["modes", "heading", { "piece": "list", "gap": 9, "grow": true }] },
       { "id": "card", "at": { "left": 8, "right": 8, "bottom": 8, "height": 600 }, "hide": true, "details": { "hide": false, "browsing": { "hide": true } }, "peek": 170, "padding": [22, 18], "gap": 14, "pieces": [
         [{ "piece": "title", "size": 21, "grow": true }, "close"],
         { "piece": "route", "size": 26 },

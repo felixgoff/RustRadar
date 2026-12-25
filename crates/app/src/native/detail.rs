@@ -178,6 +178,7 @@ impl Details {
             "letters": super::letters(&view.flight.flight, &view.flight.callsign),
             "left": view.progress().filter(|p| p.remaining_time > 0 && !view.ended()).map(|p| hours(p.remaining_time)),
             "numbers": if overview { numbers(view) } else { vec![] },
+            "facts": aircraft::facts(view).into_iter().filter(|i| ["Registration", "Mode S", "Owner"].contains(&i.label) && i.value != "—").map(|i| number(i.label, i.value, "", "", 0.0, None)).collect::<Vec<_>>(),
             "timeline": if overview { timeline(view) } else { vec![] },
             "earlier": if overview && layout.has(&[Kind::Earlier]) { self.earlier(state, view) } else { Value::Null },
             "badges": badges, "following": view.following, "loading": view.loading(), "back": view.back,

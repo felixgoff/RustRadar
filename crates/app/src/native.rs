@@ -760,6 +760,32 @@ mod tests {
         assert!(!tell(&mut Model::default(), &mut state(), json!({ "do": "set", "id": "theme", "value": "none such" })));
     }
 
+    /// The documents of the drawings' content, one for each theme, window and case, into the folder
+    /// RUSTRADAR_POSES (with RUSTRADAR_POSE=1): a platform's pieces drawn from them stand beside the drawings.
+    #[test]
+    #[ignore = "writes files, to compare by eye"]
+    fn writes_the_poses() {
+        let folder = std::path::PathBuf::from(std::env::var_os("RUSTRADAR_POSES").expect("RUSTRADAR_POSES"));
+        for n in 0..5 {
+            for (window, size) in [("wide", [1200.0, 750.0]), ("small", [900.0, 600.0]), ("phone", [390.0, 844.0])] {
+                for case in ["picked", "none", "details", "browse", "fold", "mapOnly"] {
+                    let (mut model, mut s) = (Model::default(), state());
+                    s.controller.set_size(size);
+                    let id = s.themes.all().nth(n).expect("a theme").id.clone();
+                    tell(&mut model, &mut s, json!({ "do": "set", "id": "theme", "value": id }));
+                    if case != "none" && case != "browse" {
+                        let hint = LiveFlight { id: 7, callsign: "KLM794".into(), origin: "GRU".into(), destination: "AMS".into(), alt: 37_000, speed: 522, ..Default::default() };
+                        s.select_flight(Some(7), SelectOptions { hint: Some(hint), ..Default::default() }, T0);
+                        s.sync_flight(T0);
+                        s.themes.follow(s.picked());
+                    }
+                    tell(&mut model, &mut s, json!({ "do": case, "on": true }));
+                    std::fs::write(folder.join(format!("{id}-{window}-{case}.json")), model.document(&s, T0).to_string()).expect("written");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_train_shows_its_card() {
         let (mut model, mut s) = (Model::default(), state());

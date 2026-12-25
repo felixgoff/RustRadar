@@ -167,6 +167,8 @@ struct Middle {
     from: [f64; 2],
     to: [f64; 2],
     since_ms: f64,
+    /// The theme's colour around the globe.
+    space: [u8; 3],
 }
 
 impl Middle {
@@ -179,6 +181,8 @@ impl Middle {
             self.of = Some(of);
             self.from = middle();
             self.to = state.map_middle();
+            let [r, g, b, _] = state.look().space.0;
+            self.space = [r, g, b];
             self.since_ms = if resized { f64::NEG_INFINITY } else { now_ms };
         }
         let left = (1.0 - (now_ms - self.since_ms) / MIDDLE_MS).clamp(0.0, 1.0).powi(3);
@@ -326,7 +330,10 @@ impl Engine {
         self.map.set_camera(view, size);
         if self.pacer.due(local_ms, view.zoom, locked) || self.map.needs_refresh() {
             let clocks = self.state.clocks(local_ms);
-            let scene = self.scene.build(&mut self.state, clocks, scale_factor);
+            let mut scene = self.scene.build(&mut self.state, clocks, scale_factor);
+            if self.shell {
+                scene.space = self.middle.space;
+            }
             self.map.update(scene);
             self.built_for = Some(built_for);
         }

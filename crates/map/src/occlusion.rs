@@ -242,7 +242,7 @@ mod tests {
         for (samples, pitch) in [(gpu.msaa_samples(MAP_FORMAT), 0.0), (gpu.msaa_samples(MAP_FORMAT), 75.0), (1, 60.0)] {
             let map = MapTarget::new(&gpu.device, [401, 301], samples, gpu.reads_depth());
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            drop(map.begin_pass(&mut encoder, crate::target::CLEAR, true));
+            drop(map.begin_pass(&mut encoder, crate::target::clear(crate::target::CLEAR_RGB), true));
             Occlusion::new(&gpu.device, samples).draw(&gpu, &mut encoder, &map, &Uniform::new(&view(16.0, pitch), 1.0).unwrap());
             gpu.queue.submit([encoder.finish()]);
             let image = crate::headless::read_texture(&gpu, map.texture(), map.size()).expect("read");

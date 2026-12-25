@@ -96,6 +96,8 @@ pub struct SceneInput {
     pub airport_paint: layers::airport_paint::Input,
     /// Every airport there is, the largest first, for the realistic map's lights from far off.
     pub airports: std::sync::Arc<Vec<layers::airfield_lights::Airport>>,
+    /// The runways of those near the view, for the lines of light they are nearer.
+    pub airfields: std::sync::Arc<Vec<layers::airfield_lights::Field>>,
     /// The OSM bundles of the airports near the view (their floodlights).
     pub airport_osm: layers::apron_lights::Input,
     pub hillshade: layers::hillshade::Input,
@@ -144,6 +146,7 @@ impl SceneInput {
             ground: Default::default(),
             airport_paint: Default::default(),
             airports: Default::default(),
+            airfields: Default::default(),
             airport_osm: Default::default(),
             hillshade: Default::default(),
             clouds: Default::default(),

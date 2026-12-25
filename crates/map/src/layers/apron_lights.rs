@@ -36,6 +36,7 @@ use rustradar_core::geo::Basemap;
 use rustradar_core::model::AirportFeature;
 use rustradar_scene::apron_lights::{ApronLights as Built, LightMap, MAX_TEXELS, Mast, build};
 
+use super::airfield_lights::full_share;
 use super::street_lights;
 use super::{DrawCx, Drape, Init, Layer, PrepareCx};
 use crate::frame::FrameSlot;
@@ -52,8 +53,8 @@ pub const SHADER: &str = include_str!("../shaders/apron_light.wgsl");
 /// The light map's bind group.
 const MAP_GROUP: u32 = 3;
 
-/// Drawn from this zoom on (an apron a few dozen pixels across).
-pub const MIN_ZOOM: f64 = 11.0;
+/// Drawn from this zoom on, coming in with the runways' lights.
+pub const MIN_ZOOM: f64 = super::airfield_lights::MIN_ZOOM;
 /// When the lights are made among the pool's jobs: after the tiles in view.
 const BUILD_PRIORITY: f64 = 10.0;
 /// A light map's grid on the ground: cells a side.
@@ -367,7 +368,7 @@ impl Layer for ApronLightMaps {
             self.off();
             return;
         }
-        let gain = map_gain(&cx.look);
+        let gain = map_gain(&cx.look) * full_share(scene.view.zoom);
         self.floodlit.set(Lit { lights: Some(self.lights.clone()), gain });
         let uploaded = self.upload_maps(cx);
         // (standing on the 3D terrain's ground, again when that changes)
@@ -464,7 +465,7 @@ impl Layer for ApronLights {
             self.written = Some((lights, ground.version()));
         }
         let params = Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT);
-        self.heads.set_params(&cx.gpu.queue, &Params { gain: street_lights::lamp_gain(&cx.look) as f32, ..params });
+        self.heads.set_params(&cx.gpu.queue, &Params { gain: (street_lights::lamp_gain(&cx.look) * full_share(cx.scene.view.zoom)) as f32, ..params });
         self.slot = Some(cx.frames.push(&self.anchor.frame(cx.view)));
     }
 

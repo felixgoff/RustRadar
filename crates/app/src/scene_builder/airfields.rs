@@ -8,7 +8,9 @@
 //! `map::layers::apron_lights`), joined in their codes' order with what two bundles both hold
 //! (airports a few kilometres apart) only once. The inputs keep their `Arc`s while what they are
 //! made from is the same (the same airports in any order), so the map makes its paint and lights
-//! again only when something arrived or the airports in view changed.
+//! again only when something arrived or the airports in view changed. From [`LINES_MIN_ZOOM`] on the
+//! [`MAX_LINES`] largest in view hand over where their runways are, for the lines of light they are
+//! from further off.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -28,6 +30,10 @@ use crate::state::AppState;
 pub const MAX_AIRPORTS: usize = 4;
 /// The nearest this many also want their taxiways and OSM bundles.
 pub const TAXI_AIRPORTS: usize = 2;
+/// The runways of the largest airports in view are asked for from this zoom on (a long runway some
+/// ten pixels), at most this many.
+pub const LINES_MIN_ZOOM: f64 = 7.0;
+pub const MAX_LINES: usize = 60;
 /// An airport's runways reach this far from its reference point, metres.
 const AIRPORT_REACH_M: f64 = 5000.0;
 
@@ -44,6 +50,9 @@ pub struct Airfields {
     /// Every airport, for their lights from far off, and the reference list they are of.
     all: Arc<Vec<airfield_lights::Airport>>,
     all_of: (usize, usize),
+    /// The largest in view with their runways: code, runways' place and count, whether lit in full.
+    lines_key: Vec<(String, usize, usize, bool)>,
+    lines: Arc<Vec<airfield_lights::Field>>,
 }
 
 /// The furthest ground whose airports are lit in a view towards the horizon, metres (as far as the
@@ -106,6 +115,35 @@ pub fn join_bundles<'a>(bundles: impl IntoIterator<Item = &'a [AirportFeature]>)
 }
 
 impl Airfields {
+    /// Fills `scene.airfields`; `full`: the nearest are lit in full.
+    fn build_lines(&mut self, state: &mut AppState, scene: &mut SceneInput, full: bool) {
+        let view = scene.view;
+        if scene.basemap != Basemap::Realistic || view.zoom < LINES_MIN_ZOOM {
+            return;
+        }
+        let AppState { aircraft, flight, .. } = state;
+        let radius = reach_m(&view, scene.size) + AIRPORT_REACH_M;
+        let mut near: Vec<(usize, &Airport)> = airports_near(aircraft.reference_airports(), [view.longitude, view.latitude], radius, usize::MAX).into_iter().enumerate().collect();
+        // (the nearest are lit in full whatever their size)
+        near.sort_by(|a, b| (b.0 < MAX_AIRPORTS).cmp(&(a.0 < MAX_AIRPORTS)).then(b.1.size.cmp(&a.1.size)));
+        near.truncate(MAX_LINES);
+        let mut key = Vec::with_capacity(near.len());
+        for (i, airport) in &near {
+            if let Some(r) = flight.field_runways(airport, scene.local_now_ms) {
+                key.push((airport.icao.clone(), r.as_ptr() as usize, r.len(), full && *i < MAX_AIRPORTS));
+            }
+        }
+        if key != self.lines_key {
+            let field = |(i, a): &(usize, &Airport)| {
+                let runways = airfield_lights::lit_ends(flight.field_runways(a, scene.local_now_ms)?);
+                Some(airfield_lights::Field { at: [a.lon, a.lat], runways, full: full && *i < MAX_AIRPORTS })
+            };
+            self.lines = Arc::new(near.iter().filter_map(field).collect());
+            self.lines_key = key;
+        }
+        scene.airfields = self.lines.clone();
+    }
+
     /// Fills `scene.airport_paint` from `state`.
     pub fn build(&mut self, state: &mut AppState, scene: &mut SceneInput) {
         let view = scene.view;
@@ -118,6 +156,7 @@ impl Airfields {
             (self.all, self.all_of) = (Arc::new(all), of);
         }
         scene.airports = self.all.clone();
+        self.build_lines(state, scene, runways);
         if !runways {
             scene.airport_paint = Input::default();
             scene.airport_osm = apron_lights::Input::default();
@@ -185,7 +224,7 @@ mod tests {
     /// for from the paint's; on the realistic map only.
     #[test]
     fn runways_from_the_lights_zoom_and_taxi_lines_from_the_paints() {
-        assert_eq!(wanted(Basemap::Realistic, 10.9), (false, false, false));
+        assert_eq!(wanted(Basemap::Realistic, 9.4), (false, false, false));
         assert_eq!(wanted(Basemap::Realistic, 11.5), (true, false, true), "the bundles from the floodlights' zoom");
         assert_eq!(wanted(Basemap::Realistic, 12.0), (true, true, true));
         assert_eq!(wanted(Basemap::Dark, 15.0), (false, false, false));

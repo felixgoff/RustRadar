@@ -30,7 +30,6 @@ pub fn snapshot(tr: &mut Track) {
         field_elev: tr.field_elev,
         liftoff_ms: tr.liftoff_ms,
         touchdown_ms: tr.touchdown_ms,
-        touchdown_pitch: tr.touchdown_pitch,
         cap_alt: tr.cap_alt,
     });
     if s.len() > MAX_STATES {
@@ -202,7 +201,6 @@ mod tests {
             field_elev: 0.0,
             liftoff_ms: f64::NAN,
             touchdown_ms: f64::NAN,
-            touchdown_pitch: 0.0,
             cap_alt: f64::NAN,
         }
     }

@@ -96,14 +96,15 @@ pub const HEADING_MIN_SPEED_MS: f64 = 1.0;
 pub const BLEND_RATE: f64 = 2.2;
 /// After k·t this large the correction is gone (< 0.01%): 6 s at the full rate.
 pub const BLEND_END_KT: f64 = 13.2;
-/// Small corrections (the smoothed curve moving by metres as a new sample comes in) are blended
-/// out more slowly, so that their acceleration stays under this (m/s², a gentle turn's worth)...
-pub const GENTLE_ACCEL: f64 = 3.0;
-/// ...but no slower than this rate, 1/s (~1% after 13 s)...
-pub const MIN_BLEND_RATE: f64 = 0.5;
-/// ...and only below this size (m), back to the full rate by twice it (a real jump in the data is
-/// resolved quickly).
-pub const GENTLE_MAX_M: f64 = 40.0;
+/// A correction of position or height is spread over as long as keeps its acceleration under this
+/// (m/s², a gentle turn's worth)...
+pub const BLEND_ACCEL: f64 = 3.0;
+/// ...and under this for height (ft/s²)...
+pub const ALT_BLEND_ACCEL: f64 = 5.0;
+/// ...but no shorter than this, and no longer than these, s.
+pub const MIN_BLEND_S: f64 = 3.0;
+pub const MAX_BLEND_S: f64 = 12.0;
+pub const MAX_ALT_BLEND_S: f64 = 17.0;
 /// Larger corrections than this are a different aircraft position altogether: snap.
 pub const SNAP_DISTANCE_M: f64 = 5_000.0;
 /// If the previous data was older than this, its extrapolation means little: snap.
@@ -244,13 +245,11 @@ pub const FLARE_SPAN_FT: f64 = (2.0 * FLARE_HEIGHT_FT) / (1.0 + TOUCHDOWN_SINK);
 /// Raw height above the field (ft, negative) at which the flared height reaches the ground.
 pub const FLARE_FLOOR_FT: f64 = FLARE_HEIGHT_FT - FLARE_SPAN_FT;
 pub const FLARE_A: f64 = (1.0 - TOUCHDOWN_SINK) / (2.0 * FLARE_SPAN_FT);
-/// A correction of a whole altitude reference (a QNH learned) is blended out at this rate, 1/s,
-/// not snapped...
-pub const REFERENCE_BLEND_RATE: f64 = 0.8;
-/// ...or more slowly, so that it moves the drawn height by no more than this (ft/s, ~1800 fpm) at
-/// its peak: a QNH learned on the runway can move an aircraft still drawn on short final by a few
-/// hundred feet.
-pub const REFERENCE_MAX_FT_S: f64 = 30.0;
+/// A correction moves the drawn height by no more than this (ft/s, ~1800 fpm) at its peak: a QNH
+/// learned on the runway can move an aircraft still drawn on short final by a few hundred feet...
+pub const ALT_BLEND_FT_S: f64 = 30.0;
+/// ...and by no more than this in a climb, which must not stop while it is eased in.
+pub const CLIMB_BLEND_FT_S: f64 = 10.0;
 /// Height left above the flare's floor at a predicted touchdown is eased out over this long
 /// before it, ms.
 pub const TOUCHDOWN_FIT_MS: f64 = 2_000.0;
@@ -292,10 +291,14 @@ pub const TAKEOFF_ACCEL_KTS: f64 = 2.5;
 /// After rotation the aircraft keeps accelerating up to this much past rotation speed.
 pub const TAKEOFF_OVERSPEED_KT: f64 = 20.0;
 pub const TAKEOFF_CLIMB_FPM: f64 = 1_800.0;
+/// The climb rate grows to that over this long after lift-off, s.
+pub const LIFTOFF_S: f64 = 5.0;
 /// Rotation raises the nose over this long before lift-off...
 pub const ROTATION_S: f64 = 3.0;
 /// ...to this pitch, degrees.
 pub const ROTATION_PITCH: f64 = 8.0;
+/// Drawn this low (ft) or lower, the wheels are on the runway.
+pub const WHEELS_DOWN_FT: f64 = 1.0;
 /// After touchdown the nose comes down over this long.
 pub const TOUCHDOWN_EASE_S: f64 = 4.0;
 

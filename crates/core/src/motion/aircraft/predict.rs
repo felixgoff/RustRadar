@@ -9,13 +9,13 @@
 //! field at a predicted touchdown, after which it rolls out. Fresh measured autopilot targets end
 //! a turn at the selected heading and level a climb off at the selected altitude.
 
-use super::altitude::{fit_altitude, vertical_integral_inverse, vertical_weight};
+use super::altitude::{fit_altitude, vertical_integral_inverse};
 use super::consts::*;
 use super::delay::snapshot;
 use super::evaluate::measured_attitude;
 use super::fit::{fit_track, turn_nodes};
 use super::track::{Track, profile, ramp};
-use super::{Phase, World, air_pitch, clamp, meas_fresh, sign0, wrap180};
+use super::{Phase, World, clamp, meas_fresh, sign0, wrap180};
 use crate::num::{js_max, js_min};
 
 /// Extrapolation start (`v0`, `h0`, `kappa`), speed profile and touchdown / lift-off predictions,
@@ -92,10 +92,6 @@ pub fn predict(tr: &mut Track) {
                 if tr.prof_end_v > ROLLOUT_KT * KNOTS_TO_MS {
                     ramp(tr, -LANDING_DECEL_KTS * KNOTS_TO_MS, ROLLOUT_KT * KNOTS_TO_MS, f64::INFINITY);
                 }
-                // the attitude at touchdown, which the rollout eases down from
-                let (_, prof_v) = profile(tr, until_touchdown);
-                let vs = TOUCHDOWN_SINK * tr.vrate * vertical_weight((tr.touchdown_ms - tr.report_ms) / 1000.0);
-                tr.touchdown_pitch = js_max(0.0, air_pitch(vs, prof_v, Phase::Flare, 0.0));
             }
         }
     }
@@ -340,7 +336,6 @@ mod tests {
         assert_eq!(tr.seg_a.len(), 3);
         assert_eq!(tr.seg_a[2], -LANDING_DECEL_KTS * KNOTS_TO_MS);
         assert!((tr.seg_dur[0] + tr.seg_dur[1] - t).abs() < 1e-6);
-        assert!(tr.touchdown_pitch > 0.0);
         // climbing: no touchdown
         tr.vrate = 100.0;
         predict(&mut tr);

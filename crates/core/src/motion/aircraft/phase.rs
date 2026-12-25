@@ -224,7 +224,6 @@ impl World {
 
         // --- on the ground or in the air: Flightradar24's flag lags, so an aircraft rolling on the
         // runway, which reads the runway's pressure altitude, is on the ground (and tells its QNH)
-        let old_qnh = tr.qnh;
         if !same_airport(tr.field.as_ref(), tr.qnh_own_field.as_ref()) {
             tr.qnh_own = f64::NAN;
         }
@@ -237,7 +236,7 @@ impl World {
             self.touched_down(tr, prev_raw, level_dt, prev_phase);
         }
         tr.on_ground = on_ground;
-        self.set_qnh(tr, t, old_qnh);
+        self.set_qnh(tr, t);
         tr.raw_alt = if on_ground || alt_known { raw_alt } else { 0.0 };
         tr.raw_alt_ms = t;
         let mut alt_estimated = false;

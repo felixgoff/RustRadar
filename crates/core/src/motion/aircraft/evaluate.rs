@@ -148,16 +148,19 @@ pub fn evaluate(tr: &Track, t: f64, state: Option<&State>) -> Raw {
             if t < lo {
                 out.pitch = ROTATION_PITCH * smoothstep(1.0 - (lo - t) / (ROTATION_S * 1000.0));
             } else {
-                // predicted lift-off and initial climb, leaving the ground through the flare's curve
+                // predicted lift-off and initial climb, its rate growing from none (the integral
+                // of the smoothstep, half LIFTOFF_S behind the full rate from its end on)
                 let u = (t - lo) / 1000.0;
-                let raw = FLARE_FLOOR_FT + (TAKEOFF_CLIMB_FPM * vertical_integral(u)) / 60.0;
-                let vs = TAKEOFF_CLIMB_FPM * vertical_weight(u);
+                let k = js_min(1.0, u / LIFTOFF_S);
+                let behind = js_min(u, LIFTOFF_S) - LIFTOFF_S * k * k * k * (1.0 - k / 2.0);
+                // (the full rate is what a report without an altitude carries on with)
+                out.vs_raw = TAKEOFF_CLIMB_FPM * vertical_weight(u);
+                let vs = out.vs_raw * smoothstep(k);
                 out.ground = false;
-                out.agl = flare(raw);
-                out.alt_raw = out.alt_msl + raw;
-                out.vs_raw = vs;
-                out.alt_msl = js_min(out.alt_msl + out.agl, MAX_ALT_FT);
-                out.vs_fpm = vs * flare_slope(raw);
+                out.agl = (TAKEOFF_CLIMB_FPM * (vertical_integral(u) - behind)) / 60.0;
+                out.alt_raw = out.alt_msl + out.agl;
+                out.alt_msl = js_min(out.alt_raw, MAX_ALT_FT);
+                out.vs_fpm = vs;
                 phase = if out.agl < APPROACH_MAX_AGL_FT { Phase::InitialClimb } else { Phase::Climb };
                 let settled = air_pitch(vs, speed, phase, out.agl);
                 out.pitch = ROTATION_PITCH + (settled - ROTATION_PITCH) * smoothstep(u / ROTATION_S);
@@ -173,7 +176,7 @@ pub fn evaluate(tr: &Track, t: f64, state: Option<&State>) -> Raw {
             out.vs_raw = 0.0;
             out.agl = 0.0;
             phase = if speed < TAXI_MAX_KT * KNOTS_TO_MS { Phase::Taxi } else { Phase::LandingRoll };
-            out.pitch = s.touchdown_pitch * (1.0 - smoothstep((t - td) / (TOUCHDOWN_EASE_S * 1000.0)));
+            out.pitch = 0.0; // (the nose is eased down as it is drawn: `blend::drawn`)
         } else {
             let (mut alt, mut vs) = air_altitude(tr, s, t);
             if field && td.is_finite() && t > td - TOUCHDOWN_FIT_MS {

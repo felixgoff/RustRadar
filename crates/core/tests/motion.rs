@@ -1,6 +1,6 @@
-//! The golden poses of S1.17 (`tests/data/golden/motion-*.json`, written by
-//! `scripts/port/golden.ts` from the TypeScript `Motion`) replayed through the public API of
-//! `rustradar_core::motion::aircraft::Motion`, as the script describes: reports, measured data
+//! The golden poses (`tests/data/golden/motion-*.json`, their events from the TypeScript's tests,
+//! their poses written by `examples/motion_golden.rs`) replayed through the public API of
+//! `rustradar_core::motion::aircraft::Motion`: reports, measured data
 //! and taxiway networks applied at their times, then every aircraft posed each frame. Every
 //! column matches, gear included: positions to 1e-9 degrees, the drawn time to 1e-3 ms (its
 //! values are ~1.8e12 ms, whose doubles are 2.4e-4 ms apart) and the rest to 1e-6.
@@ -73,7 +73,7 @@ fn signed(deg: f64) -> f64 {
 }
 
 #[test]
-fn the_golden_poses_match_the_typescript() {
+fn the_golden_poses_match() {
     for (name, text) in CASES {
         let golden: Value = serde_json::from_str(text).unwrap();
         let about = golden["about"].as_str().unwrap();

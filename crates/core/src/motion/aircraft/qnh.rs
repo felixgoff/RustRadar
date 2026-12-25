@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use super::altitude::{correct_alt, corrected, valid_qnh};
+use super::altitude::{corrected, valid_qnh};
 use super::consts::*;
 use super::track::Track;
 use super::{AirportKey, Motion, QnhAround, QnhReading, World, distance_km, meas_fresh, same_airport};
@@ -94,21 +94,11 @@ impl World {
         self.field_qnh(field, t)
     }
 
-    /// The track's QNH at `t`; a change from `old_qnh` that moves its altitudes is eased in rather
-    /// than snapped (see [`set_offsets`](super::blend::set_offsets)).
-    pub fn set_qnh(&mut self, tr: &mut Track, t: f64, old_qnh: f64) {
+    /// The track's QNH at `t`, and its altitude corrected with it.
+    pub fn set_qnh(&mut self, tr: &mut Track, t: f64) {
         tr.qnh = self.track_qnh(tr, t);
         if !tr.on_ground && tr.raw_alt > 0.0 {
             tr.alt = corrected(tr, tr.raw_alt, tr.raw_w);
-        }
-        let na = tr.ats.len();
-        if na == 0 {
-            return;
-        }
-        let raw = tr.aps[na - 1];
-        let w = tr.aws[na - 1];
-        if (correct_alt(raw, w, tr.qnh) - correct_alt(raw, w, old_qnh)).abs() > 2.0 * LEVEL_FT {
-            tr.alt_blend_rate = REFERENCE_BLEND_RATE;
         }
     }
 }
@@ -298,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn a_qnh_change_that_moves_the_altitude_is_eased() {
+    fn a_qnh_corrects_the_altitude_in_the_air() {
         let mut w = World::default();
         let field = airport("FLD", 45.0, 10.0, 0);
         let mut tr = Track::new(1);
@@ -306,27 +296,18 @@ mod tests {
         tr.raw_alt = 2_000.0;
         tr.raw_w = 1.0;
         tr.alt = 2_000.0;
-        tr.ats = vec![0.0];
-        tr.aps = vec![2_000.0];
-        tr.aws = vec![1.0];
         // nothing known: nothing changes
-        w.set_qnh(&mut tr, 0.0, f64::NAN);
-        assert!(tr.qnh.is_nan() && tr.alt_blend_rate.is_nan());
+        w.set_qnh(&mut tr, 0.0);
+        assert!(tr.qnh.is_nan());
         assert_eq!(tr.alt, 2_000.0);
-        // 1 hPa (~27 ft): within the step, not eased
         w.learn_qnh(&field, 1_014.25, 0.0);
-        w.set_qnh(&mut tr, 0.0, f64::NAN);
+        w.set_qnh(&mut tr, 0.0);
         assert_eq!(tr.qnh, 1_014.25);
-        assert_eq!(tr.alt, correct_alt(2_000.0, 1.0, 1_014.25));
-        assert!(tr.alt_blend_rate.is_nan());
-        // 10 hPa (~270 ft): eased at REFERENCE_BLEND_RATE
-        w.qnhs.get_mut(&AirportKey(field.clone())).unwrap().hpa = 1_004.25;
-        w.set_qnh(&mut tr, 0.0, 1_014.25);
-        assert_eq!(tr.alt_blend_rate, REFERENCE_BLEND_RATE);
+        assert_eq!(tr.alt, super::super::altitude::correct_alt(2_000.0, 1.0, 1_014.25));
         // on the ground the altitude stays as it is
         tr.on_ground = true;
         tr.alt = 0.0;
-        w.set_qnh(&mut tr, 0.0, 1_014.25);
+        w.set_qnh(&mut tr, 0.0);
         assert_eq!(tr.alt, 0.0);
     }
 }

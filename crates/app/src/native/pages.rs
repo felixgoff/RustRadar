@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use super::{choice, id_of, toggle};
 use crate::state::ships::sizes_known;
 use crate::state::shortcuts::Open;
+use crate::state::theme::File;
 use crate::state::{Action, AppState};
 use crate::ui::filters::aircraft::{self as planes, Tallies};
 use crate::ui::filters::{ships, trains};
@@ -42,7 +43,7 @@ pub fn hex(c: Color32) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
 }
 
-fn button(id: &str, title: &str, enabled: bool) -> Value {
+pub fn button(id: &str, title: &str, enabled: bool) -> Value {
     json!({ "kind": "button", "id": id, "title": title, "hint": "", "enabled": enabled })
 }
 
@@ -119,6 +120,25 @@ impl Pages {
         } else {
             Value::Null
         }
+    }
+
+    /// The first few filters, for a theme that keeps them in sight: checks, and the highest altitude.
+    pub fn quick(&mut self, state: &AppState) -> Vec<Value> {
+        let groups = match state.persisted.settings.mode {
+            Mode::Aircraft => self.aircraft_filters(state),
+            Mode::Trains => train_filters(state),
+            Mode::Ships => ship_filters(state),
+        };
+        let mut items: Vec<Value> = groups.into_iter().flat_map(|mut g| g["items"].as_array_mut().map(std::mem::take).unwrap_or_default()).filter(|i| i["kind"] == "checks" || i["kind"] == "range").collect();
+        // the checks first, few enough for a sidebar
+        items.sort_by_key(|i| i["kind"] == "range");
+        items.truncate(2);
+        for item in &mut items {
+            if let Some(options) = item["options"].as_array_mut() {
+                options.truncate(5);
+            }
+        }
+        items
     }
 
     fn keys_page(&mut self, state: &AppState) -> Value {
@@ -295,6 +315,10 @@ impl Pages {
                     self.toast.lock().unwrap_or_else(PoisonError::into_inner).dismiss(version);
                 }
             }
+            "addTheme" => return Some(vec![Action::ThemeFile(File::Add)]),
+            "copyTheme" => return Some(vec![Action::ThemeFile(File::Copy)]),
+            "removeTheme" => return Some(vec![Action::ThemeFile(File::Remove)]),
+            "heard" => return Some(vec![Action::ThemeFile(File::Heard)]),
             "resetFilters" => return Some(vec![reset(state)]),
             _ => return None,
         }
@@ -309,6 +333,12 @@ impl Pages {
             notices.push(json!({
                 "id": "map", "tone": "bad", "title": map_error::TITLE, "text": message, "button": button("retryMap", map_error::RETRY, true),
                 "copy": details, "copyTitle": map_error::COPY_DETAILS, "close": null,
+            }));
+        }
+        if let Some((said, bad)) = &state.themes.said {
+            notices.push(json!({
+                "id": "theme", "tone": if *bad { "bad" } else { "good" }, "title": "Themes", "text": said,
+                "button": button("heard", "OK", true), "copy": null, "copyTitle": "", "close": null,
             }));
         }
         let toast = self.toast.lock().unwrap_or_else(PoisonError::into_inner);

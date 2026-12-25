@@ -145,11 +145,29 @@ pub fn cos_angle(lon1: f64, lat1: f64, lon2: f64, lat2: f64) -> f64 {
     a.sin() * b.sin() + a.cos() * b.cos() * ((lon1 - lon2) * DEG).cos()
 }
 
+thread_local! {
+    static MIDDLE: std::cell::Cell<[f64; 2]> = const { std::cell::Cell::new([0.0; 2]) };
+}
+
+/// Where the map's centre is drawn, CSS pixels right of and below the canvas's middle: the open
+/// space beside a theme's panels. One for the thread's one canvas, as every projection, the sky and
+/// what is fetched must agree on it.
+pub fn middle() -> [f64; 2] {
+    MIDDLE.get()
+}
+
+/// Moves [`middle`]; returns whether it moved.
+pub fn set_middle(at: [f64; 2]) -> bool {
+    MIDDLE.replace(at) != at
+}
+
 /// Angular radius (degrees, at most 100) around the view centre that covers a screen of the given
 /// size, with some margin. At zoom z the globe is 512·2^z px around; tilting the camera pulls the
 /// horizon much further out.
 pub fn visible_radius(zoom: f64, pitch: f64, width_px: f64, height_px: f64) -> f64 {
-    let half_diagonal = width_px.hypot(height_px) / 2.0;
+    // to the corner furthest from the centre
+    let [x, y] = middle();
+    let half_diagonal = (width_px + 2.0 * x.abs()).hypot(height_px + 2.0 * y.abs()) / 2.0;
     let degrees_per_pixel = 360.0 / (512.0 * 2f64.powf(zoom));
     let tilt = 1.0 + 4.0 * (pitch * DEG).sin();
     // slightly past the horizon so elevated aircraft on the limb stay visible

@@ -365,7 +365,7 @@ mod tests {
             s,
             &[
                 "mode", "alsoShow", "basemap", "labels", "labelSize", "buildings", "aircraftLabels", "daylight", "weather", "adsb",
-                "railMap", "railShows", "sky", "tiltShift", "terrain", "exaggeration",
+                "railMap", "railShows", "sky", "tiltShift", "terrain", "exaggeration", "theme",
             ],
             "settings",
         );
@@ -511,7 +511,7 @@ mod tests {
                             "mode": "aircraft", "alsoShow": [], "basemap": "dark", "labels": true, "labelSize": 1,
                             "buildings": true, "aircraftLabels": false, "daylight": true, "weather": false, "adsb": true,
                             "railMap": false, "railShows": "speeds", "sky": "live", "tiltShift": false, "terrain": false,
-                            "exaggeration": 10
+                            "exaggeration": 10, "theme": "callout"
                         },
                         "filters": {
                             "categories": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "altitude": [0, 50000], "airborne": true,

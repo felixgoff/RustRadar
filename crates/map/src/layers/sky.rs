@@ -20,7 +20,7 @@
 //! deck's blending either way). The dark and satellite basemaps keep the clear colour, the page's
 //! own `--ink` today.
 
-use rustradar_core::geo::Basemap;
+use rustradar_core::geo::{Basemap, middle};
 use rustradar_core::weather::Conditions;
 use rustradar_scene::camera::ViewState;
 use rustradar_scene::look::{NightSky, SkyGradient, night_sky, sky_gradient, sky_view};
@@ -66,6 +66,8 @@ pub struct SkyUniform {
     /// The night sky: the stars' brightness, the towns' glow; the camera's longitude and latitude
     /// (degrees), where the towns' lights are looked up.
     pub night: [f32; 4],
+    /// Where the camera looks: CSS pixels right of and below the canvas's middle.
+    pub middle: [f32; 4],
 }
 
 /// `sky.wgsl`'s `CITY_GLOW`, `CITY_GLOW_MIX` and `CITY_GLOW_DEG`: the towns' light in the haze over
@@ -122,7 +124,8 @@ impl SkyUniform {
         let mut camera = camera(view, height);
         camera[3] = night.sun_azimuth as f32;
         let top = [plain.top[0], plain.top[1], plain.top[2], night.afterglow as f32];
-        SkyUniform { camera, night: stars, top, ..plain }
+        let [x, y] = middle();
+        SkyUniform { camera, night: stars, top, middle: [x as f32, y as f32, 0.0, 0.0], ..plain }
     }
 }
 
@@ -134,7 +137,7 @@ impl From<&SkyGradient> for SkyUniform {
             Some(glow) => ([glow.at[0] as f32, glow.at[1] as f32, glow.stops[0].alpha as f32, glow.stops[2].alpha as f32], c(glow.stops[2].rgb, 1.0)),
             None => ([0.0; 4], [0.0; 4]),
         };
-        SkyUniform { top: c(g.top, 0.0), horizon: c(g.horizon, g.horizon_percent / 100.0), glow_at, glow, camera: [0.0; 4], night: [0.0; 4] }
+        SkyUniform { top: c(g.top, 0.0), horizon: c(g.horizon, g.horizon_percent / 100.0), glow_at, glow, camera: [0.0; 4], night: [0.0; 4], middle: [0.0; 4] }
     }
 }
 
@@ -171,7 +174,8 @@ pub fn direction(view: &ViewState, size: [f64; 2], xy: [f64; 2]) -> [f64; 3] {
     let [b, p] = [view.bearing.to_radians(), view.pitch.to_radians()];
     let (sb, cb, sp, cp) = (b.sin(), b.cos(), p.sin(), p.cos());
     let f = 1.5 * size[1];
-    let (r, u) = ((xy[0] - 0.5 * size[0]) / f, (0.5 * size[1] - xy[1]) / f);
+    let [x, y] = middle();
+    let (r, u) = ((xy[0] - 0.5 * size[0] - x) / f, (0.5 * size[1] + y - xy[1]) / f);
     [sb * sp + cb * r + sb * cp * u, cb * sp - sb * r + cb * cp * u, -cp + sp * u]
 }
 
@@ -513,10 +517,10 @@ mod tests {
 
     #[test]
     fn the_uniform_is_the_shaders() {
-        let names = ["top", "horizon", "glow_at", "glow", "camera", "night"];
+        let names = ["top", "horizon", "glow_at", "glow", "camera", "night", "middle"];
         let wgsl: Vec<(String, u32)> = names.iter().enumerate().map(|(i, n)| (n.to_string(), 16 * i as u32)).collect();
-        assert_eq!(wgsl_members(SHADER, "Sky"), (96, wgsl));
-        assert_eq!(size_of::<SkyUniform>(), 96);
+        assert_eq!(wgsl_members(SHADER, "Sky"), (112, wgsl));
+        assert_eq!(size_of::<SkyUniform>(), 112);
     }
 
     /// The sky alone (the scene has no earth or ground on it), on the realistic basemap only.
@@ -740,6 +744,18 @@ mod tests {
         // (and the afterglow is there, on the land's haze too: warm under the horizon)
         let under = image.pixel(550, horizon + 6);
         assert!(i32::from(under[0]) > i32::from(under[2]) + 10, "{under:?}");
+    }
+
+    /// With the map's centre off the canvas's middle the shader still puts every star and the
+    /// horizon where the twin does.
+    #[test]
+    fn the_sky_moves_with_the_maps_middle() {
+        rustradar_core::geo::set_middle([-150.0, 60.0]);
+        let view = stockholm(85.0, 20.0);
+        if let Some((image, sky, night)) = sky_shot(view, MIDWINTER_NIGHT, Input { shown: true, weather: None, daylight: true }, Basemap::Realistic) {
+            assert_twin(&image, &sky, &night, &view, 1.0);
+        }
+        rustradar_core::geo::set_middle([0.0; 2]);
     }
 
     /// On a clear night, tilted up as far as following a vehicle lets it (85°, 13° of sky over the

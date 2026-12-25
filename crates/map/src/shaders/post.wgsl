@@ -28,7 +28,8 @@ struct Blur {
     target_size: vec2<f32>,
     // bit 0: the surface is sRGB, linearise (fs_final)
     flags: u32,
-    pad: u32,
+    // how far below the middle the sharp band is, of the height
+    shift: f32,
 }
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -63,7 +64,8 @@ fn blurred(uv: vec2<f32>, direction: vec2<f32>) -> vec3<f32> {
 
 // The mask's alpha at `y` (0 at the top, 1 at the bottom, at the pixel's centre): the linear
 // gradient black (1) at the edges, transparent (0) from `reach` in.
-fn mask(y: f32) -> f32 {
+fn mask(at: f32) -> f32 {
+    let y = at - blur.shift;
     let edge = min(y, 1.0 - y);
     return clamp(1.0 - edge / blur.reach, 0.0, 1.0);
 }

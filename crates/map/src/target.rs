@@ -16,13 +16,16 @@ use crate::shaders;
 /// The map texture's format.
 pub const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
-/// The map's clear colour, `--ink` `#1e1e1e`: the "space" around the globe on dark and satellite;
+/// The map's clear colour, `--ink` `#1e1e1e`: the "space" around the globe on dark and satellite,
+/// unless a scene has another ([`crate::renderer::SceneInput::space`]);
 /// on realistic the sky layer paints over it (doc 04 §3.6).
 pub const CLEAR_RGB: [u8; 3] = [30, 30, 30];
 
-/// [`CLEAR_RGB`] as a clear value for the gamma-space map texture.
-pub const CLEAR: wgpu::Color =
-    wgpu::Color { r: CLEAR_RGB[0] as f64 / 255.0, g: CLEAR_RGB[1] as f64 / 255.0, b: CLEAR_RGB[2] as f64 / 255.0, a: 1.0 };
+/// A colour as a clear value for the gamma-space map texture.
+pub fn clear([r, g, b]: [u8; 3]) -> wgpu::Color {
+    let part = |v: u8| f64::from(v) / 255.0;
+    wgpu::Color { r: part(r), g: part(g), b: part(b), a: 1.0 }
+}
 
 /// The map's attachments at one size.
 pub struct MapTarget {

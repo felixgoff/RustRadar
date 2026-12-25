@@ -16,6 +16,8 @@
 
 pub mod detail;
 pub mod pages;
+#[cfg(debug_assertions)]
+mod pose;
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -26,14 +28,16 @@ use rustradar_core::model::{BoardMode, airline_logo_url};
 use rustradar_core::places::place_detail;
 use rustradar_core::settings::{EXAGGERATION_RANGE, MODES, Mode};
 use rustradar_core::ship_list::{ShipSort, ship_title};
+use rustradar_core::text::group_thousands;
 use rustradar_scene::rail::{SPEED_LEGEND_UNIT, next_shown_zoom, rail_speeds, speed_legend, speed_legend_shown};
 use serde_json::{Value, json};
 
 use self::detail::Details;
-use self::pages::Pages;
+use self::pages::{Pages, button};
 use crate::state::pick::HoverCard;
 use crate::state::search::{self, Row, flight_detail};
 use crate::state::shortcuts::{Open, Toggle};
+use crate::state::theme::Shown;
 use crate::state::{Action, AppState, Setting, airport, ships};
 use crate::ui::lists::{flights as flight_list, ships as ship_list, trains as train_list};
 use crate::ui::sidebar::{self, Notice};
@@ -143,6 +147,7 @@ pub struct Native {
     /// Retry was pressed on the notice of a stopped map.
     pub retry_map: bool,
     hover: String,
+    at: String,
 }
 
 impl Native {
@@ -160,12 +165,13 @@ impl Native {
         let _ = WAKE.set(wake);
         attach(view, send).then(|| Native {
             update,
-            model: Model { pages: Pages::new(toast), ..Model::default() },
+            model: Model::new(toast),
             last: String::new(),
             due_ms: 0.0,
             covered: false,
             retry_map: false,
             hover: String::new(),
+            at: String::new(),
         })
     }
 
@@ -198,15 +204,7 @@ impl Native {
             }
         }
         let mut actions = Vec::new();
-        // something else picked, on the map perhaps: its details take the filters' place
-        let picked = picked(state);
-        if picked != self.model.picked {
-            if picked.is_some() && state.shortcuts.filters_open() {
-                actions.push(Action::Open(Open::Filters, false));
-            }
-            self.model.picked = picked;
-        }
-        if self.model.pages.poll(state, &mut actions) | self.model.details.poll(local_ms) {
+        if self.model.poll(state, local_ms, &mut actions) {
             self.due_ms = 0.0;
         }
         for action in actions {
@@ -223,7 +221,7 @@ impl Native {
 
     /// Hands over what is under the pointer now, and the document when it is due, each if it has
     /// changed; `error`: the map stopped ([`Model::error`]). Returns when to look again.
-    pub fn show(&mut self, state: &AppState, local_ms: f64, card: Option<&HoverCard>, error: Option<(String, String)>) -> f64 {
+    pub fn show(&mut self, state: &AppState, local_ms: f64, card: Option<&HoverCard>, at: Option<[f64; 2]>, error: Option<(String, String)>) -> f64 {
         let hand = |json: String, last: &mut String| {
             if json != *last
                 && let Ok(text) = CString::new(json.as_str())
@@ -233,6 +231,8 @@ impl Native {
             }
         };
         hand(json!({ "hover": hover_of(card, state.pick.tooltip()) }).to_string(), &mut self.hover);
+        // where what is picked is on the map, to a tenth of a pixel
+        hand(json!({ "at": at.map(|at| at.map(|v| (v * 10.0).round() / 10.0)) }).to_string(), &mut self.at);
         if self.model.error != error {
             self.model.error = error;
             self.due_ms = 0.0;
@@ -287,17 +287,15 @@ pub struct Model {
     picked: Option<String>,
 }
 
-/// What the details are about.
-fn picked(state: &AppState) -> Option<String> {
-    let flight = state.flight.selected_id().map(|id| id.to_string());
-    flight.or_else(|| state.airport.code().map(str::to_owned)).or_else(|| state.ships.selected().map(|s| s.id.to_string())).or_else(|| state.trains.selected_id().map(str::to_owned))
-}
-
 fn toggle(id: &str, title: &str, hint: &str, on: bool) -> Value {
     json!({ "kind": "toggle", "id": id, "title": title, "hint": hint, "on": on })
 }
 
 fn choice(id: &str, title: &str, hint: &str, value: &str, options: impl IntoIterator<Item = (String, &'static str)>) -> Value {
+    choice_of(id, title, hint, value, options.into_iter().map(|(id, title)| (id, title.to_owned())))
+}
+
+fn choice_of(id: &str, title: &str, hint: &str, value: &str, options: impl IntoIterator<Item = (String, String)>) -> Value {
     let options: Vec<Value> = options.into_iter().map(|(id, title)| json!({ "id": id, "title": title })).collect();
     json!({ "kind": "choice", "id": id, "title": title, "hint": hint, "value": value, "options": options })
 }
@@ -324,6 +322,22 @@ fn mode_title(mode: Mode) -> &'static str {
 }
 
 impl Model {
+    pub fn new(toast: Arc<Mutex<Toast>>) -> Model {
+        Model { pages: Pages::new(toast), ..Model::default() }
+    }
+
+    /// What arrived or was picked on the map since the last frame; whether the document has changed.
+    pub fn poll(&mut self, state: &AppState, now_ms: f64, actions: &mut Vec<Action>) -> bool {
+        let picked = state.picked();
+        let other = picked != self.picked;
+        // the details of something else picked take the filters' place
+        if other && picked.is_some() && state.shortcuts.filters_open() {
+            actions.push(Action::Open(Open::Filters, false));
+        }
+        self.picked = picked;
+        other | self.pages.poll(state, actions) | self.details.poll(now_ms)
+    }
+
     /// Everything the interface shows for `state` at local time `now_ms`.
     pub fn document(&mut self, state: &AppState, now_ms: f64) -> Value {
         let s = &state.persisted.settings;
@@ -333,8 +347,15 @@ impl Model {
             .filter(|m| *m != Mode::Trains || state.trains.offered())
             .map(|m| json!({ "id": m.as_str(), "title": mode_title(m), "shown": m == s.mode || s.also_show.contains(&m) }))
             .collect();
-        json!({
+        #[allow(unused_mut)]
+        let mut document = json!({
+            "look": state.look(),
+            "layout": state.layout(),
+            "column": state.column(),
+            "folded": state.themes.shows(Shown::Folded), "mapOnly": state.themes.shows(Shown::MapOnly), "browsing": state.themes.shows(Shown::Browsing), "details": state.details_open(),
+            "quick": self.pages.quick(state),
             "mode": s.mode.as_str(),
+            "modeTitle": mode_title(s.mode),
             "modes": modes,
             "search": search_of(state, now_ms, self.focus),
             "list": list_of(state, now_ms),
@@ -349,7 +370,10 @@ impl Model {
             "tilted": view.pitch > map_controls::TILTED_ABOVE,
             "bearing": view.bearing.round(),
             "error": sidebar::notice(state, now_ms).map(|n| if let Notice::Failed { error, .. } = n { error } else { n.text() }),
-        })
+        });
+        #[cfg(debug_assertions)]
+        pose::strike(&mut document);
+        document
     }
 
     /// The colours of the map's speed limits, while it shows them.
@@ -410,6 +434,10 @@ impl Model {
             },
             "retryFeed" => Action::RetryFeed,
             "close" => Action::CloseTop,
+            "browse" => Action::Show(Shown::Browsing, on?),
+            "details" => Action::Show(Shown::Details, on?),
+            "fold" => Action::Show(Shown::Folded, on?),
+            "mapOnly" => Action::Show(Shown::MapOnly, on?),
             "follow" => Action::ToggleFollow,
             "reload" => Action::ReloadTrain,
             "origin" => Action::OpenAirportOf { destination: false },
@@ -434,6 +462,7 @@ impl Model {
                 Mode::Ships => Action::HoverShip(id.parse().ok()),
             },
             "set" => match id {
+                "theme" => Action::Set(Setting::Theme(state.themes.all().position(|t| Some(t.id.as_str()) == command["value"].as_str())?)),
                 "basemap" => Action::SetBasemap(menus::BASEMAPS.into_iter().find(|(b, ..)| Some(basemap_id(*b)) == command["value"].as_str())?.0),
                 "sky" => Action::Set(Setting::Sky(menus::SKIES.into_iter().find(|(v, _)| Some(id_of(v).as_str()) == command["value"].as_str())?.0)),
                 "railShows" => Action::Set(Setting::RailShows(menus::RAIL_SHOWS.into_iter().find(|(v, _)| Some(v.as_str()) == command["value"].as_str())?.0)),
@@ -476,6 +505,13 @@ fn results(state: &AppState, now_ms: f64) -> Vec<(Row, String, &'static str, Str
     for (n, l) in search::local_rows(state, state.search.query(mode), now_ms).into_iter().enumerate() {
         rows.push((Row::Local(n), format!("l:{}", l.key), mode.as_str(), l.label, l.detail, group));
     }
+    // the other kinds on the map, for a search that names them all
+    for kind in [Mode::Trains, Mode::Ships].into_iter().filter(|k| *k != mode && state.persisted.settings.also_show.contains(k)) {
+        let group = search::local_words(kind).map_or("", |(heading, _)| heading);
+        for (n, l) in search::rows_of(state, kind, state.search.query(mode), now_ms).into_iter().enumerate() {
+            rows.push((Row::Also(kind, n), format!("{}:{}", kind.as_str(), l.key), kind.as_str(), l.label, l.detail, group));
+        }
+    }
     for (n, p) in state.search.places().results().iter().enumerate() {
         rows.push((Row::Place(n), format!("p:{}:{},{}", p.label, p.lat, p.lon), "place", p.name.clone(), place_detail(p), "Places"));
     }
@@ -490,6 +526,7 @@ fn search_of(state: &AppState, now_ms: f64, focus: u32) -> Value {
         .collect();
     json!({
         "query": state.search.query(mode), "placeholder": search::placeholder(mode, cfg!(any(target_os = "ios", target_os = "android"))),
+        "placeholderAll": if cfg!(any(target_os = "ios", target_os = "android")) { "Flight, train, ship, place" } else { "Search flights, trains, ships, places" },
         "searching": state.search.searching(), "results": rows, "focus": focus,
     })
 }
@@ -511,7 +548,8 @@ fn list_of(state: &AppState, now_ms: f64) -> Value {
                     let sub = [route.as_str(), flight_list::type_text(f)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
                     json!({
                         "id": f.flight_id.to_string(), "title": flight_list::callsign_text(f), "subtitle": sub,
-                        "value": flight_list::watchers_text(f.live_clicks), "selected": state.flight.selected_id() == Some(f.flight_id),
+                        "value": group_thousands(f64::from(f.live_clicks)), "letters": letters(&f.flight_number, &f.callsign),
+                        "cells": [f.from_iata, f.to_iata, flight_list::type_text(f)], "selected": state.flight.selected_id() == Some(f.flight_id),
                     })
                 })
                 .collect();
@@ -520,7 +558,7 @@ fn list_of(state: &AppState, now_ms: f64) -> Value {
                 flight_list::Body::Loading => ("loading", ""),
                 flight_list::Body::Rows => ("rows", ""),
             };
-            json!({ "title": flight_list::TITLE, "total": rows.len(), "rows": rows, "phase": phase, "message": message, "canRetry": true })
+            json!({ "title": flight_list::TITLE, "watched": true, "columns": ["Flight", "From", "To", "Aircraft", "Watching"], "total": rows.len(), "rows": rows, "phase": phase, "message": message, "canRetry": true })
         }
         Mode::Trains => {
             let sort = state.persisted.train_filters.sort;
@@ -532,7 +570,8 @@ fn list_of(state: &AppState, now_ms: f64) -> Value {
                     let badge = train_list::delay_badge(t).map(|(text, tone)| json!({ "text": text, "tone": format!("{tone:?}").to_lowercase() }));
                     json!({
                         "id": t.id, "title": t.name, "subtitle": t.destination.as_deref().unwrap_or_default(),
-                        "value": train_list::measure_text(t, sort, centre).unwrap_or_default(), "badge": badge,
+                        "value": train_list::measure_text(t, sort, centre).unwrap_or_default(), "badge": badge, "letters": "",
+                        "cells": [t.destination.as_deref().unwrap_or_default(), t.operator.as_deref().unwrap_or_default(), rustradar_core::trains::train_label(t.kind)],
                         "selected": state.trains.selected_id() == Some(t.id.as_str()),
                     })
                 })
@@ -540,7 +579,7 @@ fn list_of(state: &AppState, now_ms: f64) -> Value {
             let all = train_list::SORTS.into_iter().map(|(v, t)| (id_of(&v), t)).collect();
             let (phase, message) = words(state.trains.loaded(), state.trains.failed(), state.trains.trains().is_empty(), rows.is_empty(), [train_list::FAILED, train_list::NONE_IN_VIEW, train_list::NO_MATCH]);
             let show_all = (message == train_list::NO_MATCH).then_some(train_list::SHOW_ALL);
-            json!({ "title": train_list::TITLE, "total": listed.len(), "rows": rows, "phase": phase, "message": message, "sort": sorts(id_of(&sort), all), "showAll": show_all })
+            json!({ "title": train_list::TITLE, "watched": false, "columns": ["Train", "To", "Operator", "Kind", ""], "total": listed.len(), "rows": rows, "phase": phase, "message": message, "sort": sorts(id_of(&sort), all), "showAll": show_all })
         }
         Mode::Ships => {
             let sort: ShipSort = state.persisted.ship_filters.sort;
@@ -553,7 +592,7 @@ fn list_of(state: &AppState, now_ms: f64) -> Value {
                     let subtitle = [ship_list::kind_text(ship), ship_list::motion_text(ship)].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" · ");
                     json!({
                         "id": ship.id.to_string(), "title": ship_title(ship),
-                        "subtitle": subtitle,
+                        "subtitle": subtitle, "letters": "", "cells": [ship_list::kind_text(ship), ship_list::motion_text(ship), String::new()],
                         "value": ship_list::measure_text(ship, sort, centre, sizes), "selected": state.ships.selected_ship_id() == Some(ship.id),
                     })
                 })
@@ -561,9 +600,15 @@ fn list_of(state: &AppState, now_ms: f64) -> Value {
             let all = ship_list::SORTS.into_iter().map(|(v, t)| (id_of(&v), t)).collect();
             let (phase, message) = words(state.ships.loaded(), state.ships.failed(), state.ships.ships().is_empty(), rows.is_empty(), [ship_list::FAILED, ship_list::NONE_IN_VIEW, ship_list::NO_MATCH]);
             let show_all = (message == ship_list::NO_MATCH).then_some(ship_list::SHOW_ALL);
-            json!({ "title": ship_list::TITLE, "total": listed.len(), "rows": rows, "phase": phase, "message": message, "sort": sorts(id_of(&sort), all), "showAll": show_all })
+            json!({ "title": ship_list::TITLE, "watched": false, "columns": ["Ship", "Kind", "Moving", "", ""], "total": listed.len(), "rows": rows, "phase": phase, "message": message, "sort": sorts(id_of(&sort), all), "showAll": show_all })
         }
     }
+}
+
+/// An airline's two letters, from the flight's number, else its callsign's first two.
+pub fn letters(number: &str, callsign: &str) -> String {
+    let of = |t: &str| t.chars().take(2).collect::<String>();
+    if number.chars().count() > 2 { of(number) } else { of(callsign) }
 }
 
 /// A list's phase and what it says without rows: `[failed, none in view, no match]`.
@@ -606,7 +651,19 @@ fn settings_of(state: &AppState) -> Value {
         toggle("weather", "Weather radar", "Rain and snow, every 10 min", s.weather),
         toggle("daylight", "Day and night", "Shades where the sun has set", s.daylight),
     ];
-    json!([{ "title": "Map", "items": map }, { "title": "Aircraft", "items": aircraft }, { "title": "Sky", "items": sky }])
+    let theme = choice_of("theme", "Theme", "How RustRadar looks", &state.theme().id, state.themes.all().map(|t| (t.id.clone(), t.name.clone())));
+    #[allow(unused_mut)]
+    let mut look = vec![theme];
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    {
+        look.push(button("addTheme", "Add theme…", true));
+        look.push(button("copyTheme", "Save a copy…", true));
+        if state.themes.is_own(&state.theme().id) {
+            look.push(button("removeTheme", "Remove this theme", true));
+        }
+    }
+    let said = state.themes.said.as_ref().map(|(said, _)| said);
+    json!([{ "title": "Look", "items": look, "note": said }, { "title": "Map", "items": map }, { "title": "Aircraft", "items": aircraft }, { "title": "Sky", "items": sky }])
 }
 
 #[cfg(test)]
@@ -666,6 +723,7 @@ mod tests {
                             assert_eq!(find(&model.document(&s, T0))["value"], option["id"], "{id}");
                         }
                     }
+                    "button" => assert!(model.action(&s, &json!({ "do": "press", "id": id }), T0).is_some(), "{id}"),
                     _ => {
                         assert!(tell(&mut model, &mut s, json!({ "do": "set", "id": id, "value": 99.0 })));
                         assert_eq!(find(&model.document(&s, T0))["number"], item["max"], "{id} is kept in its range");
@@ -686,12 +744,66 @@ mod tests {
         s.sync_flight(T0);
         let detail = model.document(&s, T0)["detail"].clone();
         assert_eq!((&detail["kind"], &detail["title"], &detail["origin"]["code"]), (&json!("flight"), &json!("SAS123"), &json!("ARN")));
-        assert_eq!(detail["sections"][0]["rows"][1], json!({ "label": "Speed", "value": "300 kt" }));
+        assert_eq!((&detail["numbers"][1]["text"], &detail["numbers"][0]["text"]), (&json!("300 kt"), &json!("12,000 ft")));
+        assert_eq!((&detail["timeline"][0]["title"], &detail["letters"]), (&json!("Left ARN"), &json!("SA")));
+        // the rest only once the whole details are open
+        assert_eq!(detail["sections"], json!([]));
+        assert!(tell(&mut model, &mut s, json!({ "do": "details", "on": true })));
+        assert_eq!(model.document(&s, T0)["detail"]["sections"][0]["rows"][1], json!({ "label": "Speed", "value": "300 kt" }));
+        // closed first, then the flight
+        assert!(tell(&mut model, &mut s, json!({ "do": "close" })));
+        assert_eq!(model.document(&s, T0)["detail"]["title"], "SAS123");
         let following = detail["following"].as_bool().expect("following");
         assert!(tell(&mut model, &mut s, json!({ "do": "follow" })));
         assert_eq!(model.document(&s, T0)["detail"]["following"], !following);
         assert!(tell(&mut model, &mut s, json!({ "do": "close" })));
         assert_eq!(model.document(&s, T0)["detail"], Value::Null);
+    }
+
+    #[test]
+    fn every_theme_shows_everything_that_can_be_picked() {
+        let panels = |model: &mut Model, s: &AppState| model.document(s, T0)["layout"]["panels"].as_array().expect("panels").len();
+        for n in 0..5 {
+            let (mut model, mut s) = (Model::default(), state());
+            let id = s.themes.all().nth(n).expect("a theme").id.clone();
+            assert!(tell(&mut model, &mut s, json!({ "do": "set", "id": "theme", "value": id })));
+            assert_eq!(s.theme().id, id);
+            for size in [[390.0, 844.0], [844.0, 390.0], [900.0, 600.0], [1440.0, 900.0]] {
+                s.controller.set_size(size);
+                for what in ["details", "browse", "fold", "mapOnly"] {
+                    assert!(tell(&mut model, &mut s, json!({ "do": what, "on": true })));
+                    assert!(panels(&mut model, &s) > 1, "{id} {what} {size:?}");
+                    assert!(tell(&mut model, &mut s, json!({ "do": what, "on": false })));
+                }
+            }
+        }
+        assert!(!tell(&mut Model::default(), &mut state(), json!({ "do": "set", "id": "theme", "value": "none such" })));
+    }
+
+    /// The documents of the drawings' content, one for each theme, window and case, into the folder
+    /// RUSTRADAR_POSES (with RUSTRADAR_POSE=1): a platform's pieces drawn from them stand beside the drawings.
+    #[test]
+    #[ignore = "writes files, to compare by eye"]
+    fn writes_the_poses() {
+        let folder = std::path::PathBuf::from(std::env::var_os("RUSTRADAR_POSES").expect("RUSTRADAR_POSES"));
+        for n in 0..5 {
+            for (window, size) in [("wide", [1200.0, 750.0]), ("small", [900.0, 600.0]), ("phone", [390.0, 844.0])] {
+                for case in ["picked", "none", "details", "browse", "fold", "mapOnly"] {
+                    let (mut model, mut s) = (Model::default(), state());
+                    s.controller.set_size(size);
+                    let id = s.themes.all().nth(n).expect("a theme").id.clone();
+                    tell(&mut model, &mut s, json!({ "do": "set", "id": "theme", "value": id }));
+                    if case != "none" && case != "browse" {
+                        let hint = LiveFlight { id: 7, callsign: "KLM794".into(), origin: "GRU".into(), destination: "AMS".into(), alt: 37_000, speed: 522, ..Default::default() };
+                        s.select_flight(Some(7), SelectOptions { hint: Some(hint), ..Default::default() }, T0);
+                        s.sync_flight(T0);
+                        s.themes.follow(s.picked());
+                    }
+                    tell(&mut model, &mut s, json!({ "do": case, "on": true }));
+                    std::fs::write(folder.join(format!("{id}-{window}-{case}.json")), model.document(&s, T0).to_string()).expect("written");
+                }
+            }
+        }
     }
 
     #[test]

@@ -620,7 +620,7 @@ impl GlobeState {
 
     /// `GlobeState._panFromCenter(offset)`: a pan from the middle of the canvas (the arrow keys).
     fn pan_from_center(&self, offset: [f64; 2]) -> Self {
-        let center = [self.props.width / 2.0, self.props.height / 2.0];
+        let center = self.props.viewport().middle;
         let started = self.pan_start(center);
         started.pan([center[0] + offset[0], center[1] + offset[1]], None).unwrap_or(started).pan_end()
     }
@@ -1417,8 +1417,8 @@ impl Controller {
         if self.locked || now_ms < self.transition_until {
             return;
         }
-        let centre = [self.props.width / 2.0 + dx, self.props.height / 2.0 + dy];
-        if let Some(p) = map_at(&self.props.view, self.size(), centre) {
+        let [x, y] = self.viewport().middle;
+        if let Some(p) = map_at(&self.props.view, self.size(), [x + dx, y + dy]) {
             self.move_view(ViewState { longitude: p[0], latitude: p[1], ..self.props.view });
         }
     }
@@ -1437,7 +1437,7 @@ impl Controller {
             return;
         };
         let ZoomBearing { zoom, bearing } = pinched(pinch.start, scale, rotation);
-        let at = if self.locked { [self.props.width / 2.0, self.props.height / 2.0] } else { pinch.at };
+        let at = if self.locked { self.viewport().middle } else { pinch.at };
         self.zoom_about(zoom, bearing, at);
     }
 

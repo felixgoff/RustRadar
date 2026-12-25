@@ -1,8 +1,8 @@
-// Puts the shared SwiftUI interface (platform/apple) over the map in the Mac app's window: a card
-// along the left, the map's buttons and the credits at the right. Built and linked by
-// crates/app/build.rs.
+// Puts the shared SwiftUI interface (platform/apple) over the map in the Mac app's window, which the map
+// fills up to its top edge. Built and linked by crates/app/build.rs.
 
 import AppKit
+import Combine
 import SwiftUI
 
 @_cdecl("rustradar_native_attach")
@@ -31,53 +31,53 @@ func rustradarNativeActive() -> Bool {
 @MainActor
 final class Host {
     static let shared = Host()
+    private weak var window: NSWindow?
+    private var watching: [AnyCancellable] = []
 
     func start(over map: NSView) {
-        let panel = Shield(NSHostingView(rootView: PanelView(model: Model.shared).background(Backdrop())), sized: false)
-        panel.layer?.cornerRadius = 12
-        panel.layer?.masksToBounds = true
-        let controls = Shield(NSHostingView(rootView: ControlsView(model: Model.shared)), sized: true)
-        let credits = NSHostingView(rootView: CreditsView(model: Model.shared))
-        credits.sizingOptions = .intrinsicContentSize
-        let over = Unclickable(rootView: OverMapView(model: Model.shared))
-        over.sizingOptions = []
-        for piece in [over, panel, controls, credits] {
-            piece.translatesAutoresizingMaskIntoConstraints = false
-            piece.wantsLayer = true
-            map.addSubview(piece)
-            // over the map's own layer, which is not a view's
-            piece.layer?.zPosition = 1
-        }
-        NSLayoutConstraint.activate([
-            over.leadingAnchor.constraint(equalTo: map.leadingAnchor),
-            over.trailingAnchor.constraint(equalTo: map.trailingAnchor),
-            over.topAnchor.constraint(equalTo: map.topAnchor),
-            over.bottomAnchor.constraint(equalTo: map.bottomAnchor),
-            panel.leadingAnchor.constraint(equalTo: map.leadingAnchor, constant: 12),
-            panel.topAnchor.constraint(equalTo: map.topAnchor, constant: 12),
-            panel.bottomAnchor.constraint(equalTo: map.bottomAnchor, constant: -12),
-            panel.widthAnchor.constraint(equalToConstant: 340),
-            controls.trailingAnchor.constraint(equalTo: map.trailingAnchor, constant: -16),
-            controls.bottomAnchor.constraint(equalTo: map.bottomAnchor, constant: -32),
-            credits.trailingAnchor.constraint(equalTo: map.trailingAnchor, constant: -16),
-            credits.bottomAnchor.constraint(equalTo: map.bottomAnchor, constant: -8),
-            credits.leadingAnchor.constraint(greaterThanOrEqualTo: panel.trailingAnchor, constant: 12),
-        ])
-    }
-}
+        let shield = Shield(NSHostingView(rootView: ThemeView(model: Model.shared)))
+        shield.frame = map.bounds
+        shield.autoresizingMask = [.width, .height]
+        map.addSubview(shield)
+        // over the map's own layer, which is not a view's
+        shield.layer?.zPosition = 1
 
-/// What lies over the map without being in the mouse's way.
-@available(macOS 13.0, *)
-private final class Unclickable<Content: View>: NSHostingView<Content> {
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        guard let window = map.window else { return }
+        self.window = window
+        let size = map.frame.size
+        window.styleMask.insert(.fullSizeContentView)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.appearance = NSAppearance(named: .darkAqua)
+        // the title bar's height went to the map
+        if !window.isZoomed { window.setContentSize(size) }
+        for name in [NSWindow.didResizeNotification, NSWindow.didExitFullScreenNotification, NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.publisher(for: name, object: window).sink { [weak self] _ in self?.placeLights() }.store(in: &watching)
+        }
+        Model.shared.$document.map { $0?.layout.lights }.removeDuplicates().receive(on: RunLoop.main).sink { [weak self] _ in self?.placeLights() }.store(in: &watching)
+    }
+
+    /// Moves the window's three buttons to where the theme has them. AppKit puts them back whenever it lays its title bar out.
+    private func placeLights() {
+        guard let window, !window.styleMask.contains(.fullScreen), let at = Model.shared.document?.layout.lights, at.count == 2 else { return }
+        let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap(window.standardWindowButton)
+        guard let bar = buttons.first?.superview, let holder = bar.superview, let button = buttons.first?.frame.size else { return }
+        let height = at[1] * 2 + 12
+        holder.frame = NSRect(x: 0, y: window.frame.height - height, width: window.frame.width, height: height)
+        bar.frame = holder.bounds
+        for (n, light) in buttons.enumerated() {
+            // each is drawn 12 px wide in the middle of its button
+            light.setFrameOrigin(NSPoint(x: at[0] + CGFloat(n) * 20 + 6 - button.width / 2, y: (height - button.height) / 2))
+        }
+    }
 }
 
 /// The system's translucent sidebar, blended with the map behind it.
 @available(macOS 13.0, *)
-private struct Backdrop: NSViewRepresentable {
+struct Backdrop: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        view.material = .sidebar
+        view.material = .hudWindow
         view.blendingMode = .withinWindow
         view.state = .active
         return view
@@ -86,31 +86,44 @@ private struct Backdrop: NSViewRepresentable {
     func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
-/// Holds a piece of the interface and keeps the mouse there from the map: AppKit passes an event no
-/// control takes on to the view under it, which is the map's.
+/// Holds the interface and keeps the mouse on its panels from the map: AppKit passes an event no
+/// control takes on to the view under it, which is the map's. Between the panels the map has it.
 @available(macOS 13.0, *)
 private final class Shield: NSView {
-    init<Content: View>(_ content: NSHostingView<Content>, sized: Bool) {
+    private var covered = false
+
+    init<Content: View>(_ content: NSHostingView<Content>) {
         super.init(frame: .zero)
         wantsLayer = true
-        // the panel takes the height it is given; its content must not size the window
-        content.sizingOptions = sized ? .intrinsicContentSize : []
-        content.translatesAutoresizingMaskIntoConstraints = false
+        // its content must not size the window, nor keep clear of the title bar
+        content.sizingOptions = []
+        if #available(macOS 13.3, *) { content.safeAreaRegions = [] }
+        content.autoresizingMask = [.width, .height]
         addSubview(content)
-        NSLayoutConstraint.activate([
-            content.leadingAnchor.constraint(equalTo: leadingAnchor),
-            content.trailingAnchor.constraint(equalTo: trailingAnchor),
-            content.topAnchor.constraint(equalTo: topAnchor),
-            content.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
-    override func mouseEntered(with event: NSEvent) { Model.shared.send("covered", nil, ["on": true]) }
-    override func mouseExited(with event: NSEvent) { Model.shared.send("covered", nil, ["on": false]) }
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let at = superview.map { convert(point, from: $0) } ?? point
+        return Model.shared.covers(at) ? super.hitTest(point) ?? self : nil
+    }
+
+    private func moved(_ event: NSEvent, inside: Bool = true) {
+        let now = inside && Model.shared.covers(convert(event.locationInWindow, from: nil))
+        if now != covered {
+            covered = now
+            Model.shared.send("covered", nil, ["on": now])
+        }
+    }
+
+    override func mouseMoved(with event: NSEvent) { moved(event) }
+    override func mouseEntered(with event: NSEvent) { moved(event) }
+    override func mouseExited(with event: NSEvent) { moved(event, inside: false) }
     override func mouseDown(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) {}
     override func mouseDragged(with event: NSEvent) {}

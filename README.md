@@ -61,6 +61,7 @@ platform/        SwiftUI (apple, ios, macos) and WinUI (windows/native) interfac
                  iOS (xcodegen), Linux/macOS/Windows packaging, app icons
 scripts/         asset pipelines, release version, CI helpers
 docs/port/       architecture and port notes
+docs/THEMES.md   how to make a theme
 ```
 
 Picking up development: `AGENTS.md` (rules and checks) and `docs/HANDOFF.md` (current state).

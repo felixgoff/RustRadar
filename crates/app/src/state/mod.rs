@@ -28,6 +28,7 @@
 //! | [`ships`] | ships in view, the selected ship | H1 |
 //! | [`weather`] | live weather for the realistic sky | R11 |
 //! | [`radar`] | weather radar frames | W5 |
+//! | [`theme`] | the interface's theme and what of it is open | — |
 //! | [`search`] | the search box's remote search and geocoding | U8 |
 
 pub mod aircraft;
@@ -45,6 +46,7 @@ pub mod settings;
 pub mod ships;
 pub mod shortcuts;
 pub mod taxiways;
+pub mod theme;
 pub mod trains;
 pub mod weather;
 
@@ -256,6 +258,10 @@ pub enum Action {
     Session(rustradar_core::model::SessionInfo),
     /// The phone's bottom sheet dragged, tapped or keyed to a detent (U19): [`AppState::sheet`].
     Sheet(crate::ui::sheet::Detent),
+    /// A part of the theme opened or closed ([`theme::Themes::show`]).
+    Show(theme::Shown, bool),
+    /// The settings' buttons for the user's own themes ([`AppState::theme_file`]).
+    ThemeFile(theme::File),
 }
 
 /// A setting the layers and settings menus choose and no key toggles (U16).
@@ -272,6 +278,8 @@ pub enum Setting {
     Exaggeration(f64),
     /// Aircraft-reported data from adsb.lol.
     Adsb(bool),
+    /// The theme at this place of [`theme::Themes::all`].
+    Theme(usize),
 }
 
 /// The app's state: the camera, the clocks' sync, settings, and one part per feed.
@@ -322,6 +330,7 @@ pub struct AppState {
     pub hovered_ship: Option<u64>,
     /// The phone's bottom sheet: how far up it is (`sheetDetent`, U19).
     pub sheet: crate::ui::sheet::Sheet,
+    pub themes: theme::Themes,
     /// The viewer's clocks: a time without a zone reads in the viewer's own (the browser's in
     /// today's app). UTC from [`AppState::new`], as tests and shots keep it; the window sets the
     /// system's ([`crate::platform::time_zone`]; item F1).
@@ -342,6 +351,7 @@ impl AppState {
     ) -> Self {
         // the saved settings from the backend's config folder, `--basemap` over them (U5)
         let (settings, persisted) = settings::Store::open(backend.as_ref().map(Backend::dirs), &startup);
+        let themes = theme::Themes::open(backend.as_ref().map(|b| b.dirs().config_file("")));
         let clouds = rustradar_backend::clouds::Feed::new(startup.fixture.as_deref(), requests.as_ref().map(|r| (r.rt().clone(), r.wake())));
         let mut controller = Controller::new(view, size);
         // `createDeck` starts free (`controllerFor(false)`) with the basemap's limits
@@ -378,6 +388,7 @@ impl AppState {
             ship_filters_handed: Cell::new(None),
             hovered_ship: None,
             sheet: Default::default(),
+            themes,
             viewer_clocks: Default::default(),
         }
     }
@@ -445,6 +456,8 @@ impl AppState {
         // the phone's sheet lowers as a detail opens and rises again as the details close (U19)
         let board_alone = self.airport.code().is_some() && self.flight.selected().is_none();
         self.sheet.follow(crate::ui::shell::detail_open(self), board_alone);
+        self.themes.follow(self.picked());
+        self.poll_theme_file();
         wants
     }
 
@@ -620,6 +633,8 @@ impl AppState {
                 true
             }
             Action::Sheet(detent) => self.sheet.set(detent),
+            Action::Show(what, on) => self.themes.show(what, on),
+            Action::ThemeFile(what) => self.theme_file(what),
         }
     }
 
@@ -633,6 +648,12 @@ impl AppState {
             Setting::LabelSize(v) => std::mem::replace(&mut s.label_size, v) != v,
             Setting::Exaggeration(v) => std::mem::replace(&mut s.exaggeration, v) != v,
             Setting::Adsb(v) => std::mem::replace(&mut s.adsb, v) != v,
+            Setting::Theme(n) => {
+                let Some(theme) = self.themes.all().nth(n) else { return false };
+                let changed = theme.id != s.theme;
+                s.theme = theme.id.clone().into();
+                changed
+            }
         }
     }
 }

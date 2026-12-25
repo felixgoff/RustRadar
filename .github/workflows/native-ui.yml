@@ -3,12 +3,13 @@
 name: Native UI
 on:
   push:
-    branches: [dev]
+    branches: [dev, themes]
     paths:
       - "platform/apple/**"
       - "platform/ios/**"
       - "platform/macos/**"
       - "platform/windows/native/**"
+      - "themes/**"
       - "crates/app/src/native.rs"
       - "crates/app/src/native/**"
       - "crates/app/build.rs"
@@ -19,8 +20,10 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_OPT_LEVEL: "1"
-  # what the pictures show (RUSTRADAR_SHOW)
-  SHOWS: aircraft aircraft-detail aircraft-route aircraft-aircraft aircraft-history aircraft-settings aircraft-filters aircraft-keys aircraft-help aircraft-over ships-filters ships-detail
+  # the drawings' own flight in place of a live one (crates/app/src/native/pose.rs)
+  RUSTRADAR_POSE: "1"
+  # what the pictures show: the theme and RUSTRADAR_SHOW
+  SHOWS: callout.aircraft-detail side-cards.aircraft-detail flight-deck.aircraft-detail workspace.aircraft-detail journey.aircraft-detail callout.aircraft callout.aircraft-whole callout.aircraft-settings callout.aircraft-filters callout.aircraft-over callout.ships-detail workspace.aircraft
 
 jobs:
   iphone:
@@ -57,13 +60,15 @@ jobs:
             xcrun simctl boot "$id"; xcrun simctl bootstatus "$id" -b
             xcrun simctl install "$id" "$app"
             for show in $SHOWS; do
-              SIMCTL_CHILD_RUSTRADAR_SHOW=$show xcrun simctl launch --terminate-running-process \
-                --stderr="$PWD/shots/$kind-$show.log" "$id" com.felix.rustradar
-              sleep 30
+              SIMCTL_CHILD_RUSTRADAR_POSE=1 SIMCTL_CHILD_RUSTRADAR_SHOW=${show#*.} xcrun simctl launch --terminate-running-process \
+                --stderr="$PWD/shots/$kind-$show.log" "$id" com.felix.rustradar --set theme=${show%%.*} --basemap satellite
+              sleep 20
               xcrun simctl io "$id" screenshot "shots/$kind-$show.png"
             done
             xcrun simctl shutdown "$id"
           done
+          # a tenth of the size to download
+          sips -s format jpeg -s formatOptions 80 -Z 1700 shots/*.png --out shots >/dev/null && rm shots/*.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -93,13 +98,14 @@ jobs:
         run: |
           mkdir -p shots
           for show in $SHOWS; do
-            RUSTRADAR_SHOW=$show target/debug/rustradar 2> "shots/mac-$show.log" &
-            sleep 30
+            RUSTRADAR_SHOW=${show#*.} target/debug/rustradar --size 1200x750 --set theme=${show%%.*} --basemap satellite 2> "shots/mac-$show.log" &
+            sleep 20
             screencapture -x "shots/mac-$show.png" || true
             # the app and its crash watcher together, or the watcher reports it
             killall -9 rustradar || true
           done
           otool -L target/debug/rustradar > shots/mac-libraries.txt
+          sips -s format jpeg -s formatOptions 80 shots/*.png --out shots >/dev/null && rm shots/*.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -128,18 +134,29 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force shots | Out-Null
+          # its screen is smaller than the window the pictures show
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Continue
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           foreach ($show in $env:SHOWS -split " ") {
-            $env:RUSTRADAR_SHOW = $show
-            $app = Start-Process target/debug/rustradar.exe -PassThru -RedirectStandardError "shots/windows-$show.log"
-            Start-Sleep 30
+            $theme, $env:RUSTRADAR_SHOW = $show -split "\.", 2
+            $app = Start-Process target/debug/rustradar.exe -ArgumentList "--size", "1200x750", "--set", "theme=$theme", "--basemap", "satellite" -PassThru -RedirectStandardError "shots/windows-$show.log"
+            Start-Sleep 45  # (it has no graphics card)
             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $image = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            $image.Save("$PWD/shots/windows-$show.png")
+            $image.Save("$PWD/shots/windows-$show.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
             "exited: $($app.HasExited) $($app.ExitCode)"
             if ($app.HasExited) { Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2 } -MaxEvents 3 | Format-List TimeCreated, ProviderName, Message }
             taskkill /F /IM rustradar.exe
+            # where it stopped, once
+            $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+            if ($app.HasExited -and -not $traced -and (Test-Path $cdb)) {
+              $traced = $true
+              $debugger = Start-Process $cdb -ArgumentList "-o", "-g", "-G", "-c", "`".lines;kn 40;q`"", "target/debug/rustradar.exe", "--size", "1200x750", "--set", "theme=$theme" -PassThru -RedirectStandardOutput shots/windows-crash.log
+              if (-not $debugger.WaitForExit(60000)) { $debugger.Kill() }
+              taskkill /F /IM rustradar.exe
+              Get-Content shots/windows-crash.log -Tail 60
+            }
           }
           Get-Content shots/*.log | Select-Object -First 60
       - uses: actions/upload-artifact@v4

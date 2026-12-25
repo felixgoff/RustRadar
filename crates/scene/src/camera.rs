@@ -31,7 +31,7 @@
 //! [`meters_per_pixel`].
 
 use glam::{DMat4, DVec3};
-use rustradar_core::geo::Basemap;
+use rustradar_core::geo::{Basemap, middle};
 
 use crate::screen::Projector;
 
@@ -340,6 +340,8 @@ pub struct ViewportBase {
     /// Canvas size in CSS pixels (deck's `width || 1`, `height || 1`).
     pub width: f64,
     pub height: f64,
+    /// Where the centre is on the canvas, CSS pixels from its top left.
+    pub middle: [f64; 2],
     pub longitude: f64,
     /// On the globe clamped to ±90 (deck clamps it there).
     pub latitude: f64,
@@ -406,7 +408,11 @@ impl ViewportBase {
         ];
         // _initMatrices
         let view_matrix = translate(&multiply(&IDENTITY, &view_matrix_uncentered), [-center[0], -center[1], -center[2]]);
-        let projection_matrix = perspective(fovy * DEG, width / height, near, far);
+        let mut projection_matrix = perspective(fovy * DEG, width / height, near, far);
+        // the centre drawn off the canvas's middle (the app's own): the lens shifted, not turned
+        let middle = middle();
+        projection_matrix[8] = -2.0 * middle[0] / width;
+        projection_matrix[9] = 2.0 * middle[1] / height;
         let vpm = multiply(&multiply(&IDENTITY, &projection_matrix), &view_matrix);
         let view_matrix_inverse = invert(&view_matrix).unwrap_or(view_matrix);
         let camera_position = [view_matrix_inverse[12], view_matrix_inverse[13], view_matrix_inverse[14]];
@@ -417,6 +423,7 @@ impl ViewportBase {
         ViewportBase {
             width,
             height,
+            middle: [width / 2.0 + middle[0], height / 2.0 + middle[1]],
             longitude: view.longitude,
             latitude,
             zoom,
@@ -1617,6 +1624,27 @@ mod tests {
         assert_eq!(vp.zoom_anchor_strength([720.0, 450.0]), 1.0);
         let flat = viewport_for(&view(0.0, 0.0, 15.0, 70.0, 0.0), DESK);
         assert_eq!(flat.zoom_anchor_strength([0.0, 0.0]), 1.0);
+    }
+
+    /// The centre drawn elsewhere on the canvas moves the whole picture as it is, and a click finds
+    /// the place that is drawn under it.
+    #[test]
+    fn a_moved_middle_shifts_the_picture() {
+        for v in [view(10.0, 35.0, 1.9, 0.0, 0.0), view(18.07, 59.33, 9.0, 40.0, 25.0), view(18.0686, 59.3293, 15.5, 60.0, 20.0)] {
+            rustradar_core::geo::set_middle([0.0; 2]);
+            let still = viewport_for(&v, DESK);
+            rustradar_core::geo::set_middle([-150.0, 60.0]);
+            let moved = viewport_for(&v, DESK);
+            assert_eq!(moved.middle, [DESK[0] / 2.0 - 150.0, DESK[1] / 2.0 + 60.0]);
+            for pixel in [[720.0, 450.0], [800.0, 520.0], [650.0, 400.0]] {
+                let [lon, lat] = still.unproject(pixel, 0.0);
+                let [x, y, _] = moved.project([lon, lat, 0.0]);
+                assert!((x - pixel[0] + 150.0).hypot(y - pixel[1] - 60.0) < 1e-6, "{v:?} {pixel:?}: {x}, {y}");
+                let back = moved.unproject([x, y], 0.0);
+                assert!((back[0] - lon).hypot(back[1] - lat) < 1e-6, "{v:?} {pixel:?}: {back:?}");
+            }
+        }
+        rustradar_core::geo::set_middle([0.0; 2]);
     }
 
     #[test]

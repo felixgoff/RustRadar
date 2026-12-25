@@ -7,12 +7,15 @@ use rustradar_core::readings::{Reading, aircraft_readings, degrees, listing};
 use rustradar_core::routes::RouteKind;
 use rustradar_core::ship_details::{lat_lon, nav_tone};
 use rustradar_core::signin::sign_in_note;
+use rustradar_core::text::group_thousands;
+use rustradar_core::theme::Kind;
 use rustradar_core::trains::{heading_at, position_at, stop_view, train_credit, train_label, train_position_age, train_source_name};
 use serde_json::{Value, json};
 
 use super::pages::hex;
 use crate::state::airport::LOCATE_ZOOM;
 use crate::state::flight::FollowState;
+use crate::state::theme::Shown;
 use crate::state::{Action, AppState};
 use crate::ui::export_menu::{self, Menu};
 use crate::ui::flight_panel::{self, View, aircraft, footer, history, overview, route};
@@ -98,7 +101,10 @@ impl Details {
         let id = command["id"].as_str().unwrap_or_default();
         let view = View::of(state, now_ms);
         match command["do"].as_str()? {
-            "tab" => self.tab = ["", "route", "aircraft", "history"].into_iter().find(|t| *t == id)?,
+            "tab" => {
+                self.tab = ["", "route", "aircraft", "history"].into_iter().find(|t| *t == id)?;
+                return Some(vec![Action::Show(Shown::Details, true)]);
+            }
             "photo" => self.photo.1 = self.photo.1.saturating_add_signed(command["value"].as_i64()?.signum() as isize),
             "flight" => return Some(vec![Action::PickFlight(id.parse().ok()?)]),
             "historyRetry" => self.history.load(view?.registration()),
@@ -119,6 +125,11 @@ impl Details {
     }
 
     fn flight(&mut self, state: &AppState, view: &View<'_>) -> Value {
+        // the first tab again once the whole details are closed
+        let whole = state.themes.shows(Shown::Details);
+        if !whole {
+            self.tab = "";
+        }
         let title = [view.flight.callsign.as_str(), view.flight.flight.as_str()].into_iter().find(|t| !t.is_empty()).unwrap_or(flight_panel::NO_CALLSIGN);
         let live = match view.status {
             FollowState::Live => "good",
@@ -143,9 +154,14 @@ impl Details {
             "route" => route_tab(view),
             "aircraft" => vec![section("Aircraft", aircraft::facts(view).into_iter().map(|f| row(f.label, f.value)).collect())],
             "history" => vec![self.history(state, view)],
-            _ => overview_tab(view),
+            _ if whole => overview_tab(view),
+            _ => vec![],
         };
-        let subtitle: Vec<&str> = [view.airline.map_or("", |a| a.name.as_str()), &view.flight.flight].into_iter().filter(|t| !t.is_empty() && *t != title).collect();
+        let kind = view.aircraft().map(|a| a.full_description.as_str()).filter(|d| !d.is_empty()).unwrap_or(view.typecode());
+        let airline = view.airline.map_or("", |a| a.name.as_str());
+        let joined = |parts: &[&str]| parts.iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" · ");
+        let layout = state.layout();
+        let overview = self.tab.is_empty();
         let images = view.aircraft().map_or(&[][..], |a| &a.images);
         if self.photo.0 != view.flight.id {
             self.photo = (view.flight.id, 0);
@@ -156,7 +172,15 @@ impl Details {
         let image = images.get(at);
         let logo = view.logo_id();
         json!({
-            "kind": "flight", "id": view.flight.id.to_string(), "title": title, "subtitle": subtitle.join(" · "),
+            "kind": "flight", "id": view.flight.id.to_string(), "title": title, "subtitle": joined(&[airline, kind]),
+            // the type without its maker, where there is little room
+            "short": joined(&[airline, kind.split_once(' ').map_or(kind, |(_, model)| model)]), "registration": view.registration(),
+            "letters": super::letters(&view.flight.flight, &view.flight.callsign),
+            "left": view.progress().filter(|p| p.remaining_time > 0 && !view.ended()).map(|p| hours(p.remaining_time)),
+            "numbers": if overview { numbers(view) } else { vec![] },
+            "facts": aircraft::facts(view).into_iter().filter(|i| ["Registration", "Mode S", "Owner"].contains(&i.label) && i.value != "—").map(|i| number(i.label, i.value, "", "", 0.0, None)).collect::<Vec<_>>(),
+            "timeline": if overview { timeline(view) } else { vec![] },
+            "earlier": if overview && layout.has(&[Kind::Earlier]) { self.earlier(state, view) } else { Value::Null },
             "badges": badges, "following": view.following, "loading": view.loading(), "back": view.back,
             "logo": (logo != 0).then(|| airline_logo_url(logo)),
             "photo": image.map(|i| if i.medium.is_empty() { &i.thumbnail } else { &i.medium }),
@@ -166,7 +190,7 @@ impl Details {
             "progress": view.progress().map(|p| json!({ "value": view.pct() / 100.0, "text": flight_panel::distances(p) })),
             "link": { "title": "Flightradar24", "url": view.fr24_url() },
             "tab": self.tab,
-            "tabs": flight_panel::TABS.iter().zip(["", "route", "aircraft", "history"]).map(|(t, id)| json!({ "id": id, "title": t.label })).collect::<Vec<_>>(),
+            "tabs": if whole { flight_panel::TABS.iter().zip(["", "route", "aircraft", "history"]).map(|(t, id)| json!({ "id": id, "title": t.label })).collect::<Vec<_>>() } else { vec![] },
             "chart": if self.tab.is_empty() { self.chart(view) } else { Value::Null },
             "sections": sections,
         })
@@ -237,6 +261,20 @@ impl Details {
         explained("Recent flights", lines, history::LIVE_NOTE)
     }
 
+    /// The flights the aircraft made before this one, newest first.
+    fn earlier(&mut self, state: &AppState, view: &View<'_>) -> Value {
+        let reg = view.registration();
+        self.history.update(state, reg, u64::from(view.flight.id));
+        let rows = self.history.history().and_then(|h| h.rows.as_deref()).unwrap_or_default();
+        let reference = state.aircraft.reference().map(|r| r.as_ref());
+        let now = (view.now_ms / 1000.0) as i64;
+        rows.iter()
+            .map(|r| history::row_view(r, view.flight.id, reference, &view.clocks, view.now_ms))
+            .filter(|v| !v.current && v.dep.0 < now)
+            .map(|v| json!({ "title": v.number, "note": v.legs.replace(" – ", " → "), "value": v.status, "tone": v.tone.map(|t| t.as_str()) }))
+            .collect()
+    }
+
     fn train(&mut self, state: &AppState, now_ms: f64) -> Value {
         let Some(train) = state.trains.selected() else { return Value::Null };
         self.pass += 1;
@@ -277,6 +315,25 @@ impl Details {
             None if self.train.stops_failed() => vec![row(train_panel::STOPS_FAILED, "")],
             None => vec![row(train_panel::STOPS_LOADING, "")],
         };
+        let heading = heading_at(train, now_ms as i64);
+        let numbers: Vec<Value> = [
+            Some(spoken("Speed", train_panel::speed_text(train), 300.0)),
+            heading.map(|h| spoken("Direction", degrees(h), 0.0)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        // where the train is: after the stops it has passed
+        let passed = stops.iter().filter(|s| s["dim"] == true).count();
+        let timeline: Vec<Value> = stops
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s["dim"].is_boolean())
+            .map(|(n, s)| {
+                let state = if n < passed { "done" } else if n == passed { "now" } else { "ahead" };
+                json!({ "title": s["label"], "value": s["value"], "note": s["note"], "tone": s["tone"], "rest": "", "state": state })
+            })
+            .collect();
         let credit = train_credit(train.source);
         let about = vec![
             row("Operator", train.operator.as_deref().unwrap_or(train_panel::NOT_GIVEN)),
@@ -287,13 +344,86 @@ impl Details {
         let media = self.train.media();
         let photo = media.and_then(|m| m.photo.as_ref());
         json!({
-            "kind": "train", "id": train.id, "title": train.name, "subtitle": train_label(train.kind),
+            "kind": "train", "id": train.id, "title": train.name, "subtitle": train_label(train.kind), "letters": "", "numbers": numbers, "timeline": timeline,
             "badges": badges, "following": state.trains.following(), "canReload": true, "reloading": state.trains.reloading(now_ms),
             "logo": media.and_then(|m| m.logo.as_ref()),
             "photo": photo.map(|p| &p.url), "photoCredit": photo.map(|p| format!("Photo: Wikipedia, {}", p.title)), "photoLink": photo.map(|p| &p.page_url),
             "sections": [section("Now", now), section(train_panel::STOPS, stops), section("About", about)],
         })
     }
+}
+
+/// One of the numbers in sight: `text` whole, `value` and `unit` apart for a dial, `share` of the
+/// dial's way round, `turn` for one that points.
+fn number(title: &str, text: String, value: &str, unit: &str, share: f64, turn: Option<f64>) -> Value {
+    json!({ "title": title, "text": text, "value": value, "unit": unit, "share": share.clamp(0.0, 1.0), "turn": turn })
+}
+
+/// A number from its words, `60 km/h`; `full` is the dial's full round, 0 for none.
+fn spoken(title: &str, text: String, full: f64) -> Value {
+    let (value, unit) = text.split_once(' ').unwrap_or((&text, ""));
+    let share = if full > 0.0 { value.parse::<f64>().unwrap_or(0.0) / full } else { 0.0 };
+    number(title, text.clone(), value, unit, share, None)
+}
+
+/// Altitude, speed, heading and climb, each dial's full round what an airliner reaches.
+fn numbers(view: &View<'_>) -> Vec<Value> {
+    let altitude = f64::from(view.altitude().max(0));
+    let speed = view.info().map_or(view.flight.speed, |i| i.ground_speed);
+    let track = f64::from(view.info().map_or(view.flight.track, |i| i.track));
+    let values = overview::Values::of(view);
+    let feet = group_thousands(altitude);
+    let heading = format!("{:03}°", track.round() as i64 % 360);
+    let mut all = vec![
+        number("Altitude", if view.on_ground() { "On the ground".into() } else { format!("{feet} ft") }, &feet, "ft", altitude / 45_000.0, None),
+        number("Speed", view.speed(), &speed.to_string(), "kt", f64::from(speed) / 650.0, None),
+        number("Heading", heading.clone(), &heading, "", 0.0, Some(track)),
+    ];
+    if let Some(climb) = values.fr24_vs.or(values.measured_vs) {
+        let level = climb.abs() < 200;
+        let value = if level { "0".to_owned() } else { format!("{}{}", if climb > 0 { "+" } else { "−" }, group_thousands(f64::from(climb.abs()))) };
+        let text = if level { "Level".to_owned() } else { format!("{value} ft/min") };
+        all.push(number("Climb", text, &value, "ft/min", 0.5 + f64::from(climb) / 12_000.0, None));
+    }
+    all
+}
+
+/// `3 h 19 min`.
+fn hours(seconds: u32) -> String {
+    let minutes = seconds / 60;
+    if minutes < 60 { format!("{minutes} min") } else { format!("{} h {} min", minutes / 60, minutes % 60) }
+}
+
+/// Where the flight left, where it is, where it lands.
+fn timeline(view: &View<'_>) -> Vec<Value> {
+    let place = |destination: bool| {
+        let airport = if destination { view.destination() } else { view.origin() };
+        airport.map(|a| a.city.as_str()).filter(|c| !c.is_empty()).unwrap_or(view.code(destination)).to_owned()
+    };
+    let end = |destination: bool, title: String, state: &str, rest: String| {
+        let (airport, when) = if destination { (view.destination(), view.arrival()) } else { (view.origin(), view.departure()) };
+        let zone = airport.map(|a| a.timezone.as_str()).filter(|z| !z.is_empty());
+        let time = if when.time == 0 { String::new() } else { view.clocks.clock_at(f64::from(when.time), zone) };
+        json!({ "title": title, "value": time, "note": when.delay.as_ref().map_or("", |d| d.label.as_str()), "tone": when.delay.as_ref().map(|d| d.tone.as_str()), "rest": rest, "state": state })
+    };
+    let (from, to) = (place(false), place(true));
+    let mut steps = Vec::new();
+    let landed = view.schedule().is_some_and(|s| s.actual_arrival != 0);
+    if !from.is_empty() {
+        steps.push(end(false, format!("Left {from}"), "done", String::new()));
+    }
+    let now = numbers(view);
+    let text = |n: usize| now.get(n).and_then(|v| v["text"].as_str()).unwrap_or_default().to_owned();
+    if !landed {
+        let flown = view.progress().filter(|p| p.traversed_distance > 0).map_or("On its way".to_owned(), |p| format!("{} flown", flight_panel::km(p.traversed_distance)));
+        let climb = Some(text(3).to_lowercase()).filter(|c| !c.is_empty()).map(|c| format!(", {c}")).unwrap_or_default();
+        steps.push(json!({ "title": flown, "value": text(0), "note": "", "tone": null, "rest": format!("{}, heading {}{climb}", text(1), text(2)), "state": "now" }));
+    }
+    if !to.is_empty() {
+        let rest = view.progress().filter(|p| p.remaining_distance > 0 && !landed).map_or(String::new(), |p| format!("{} to go", flight_panel::km(p.remaining_distance)));
+        steps.push(end(true, format!("{} {to}", if landed { "Landed in" } else { "Lands in" }), if landed { "done" } else { "ahead" }, rest));
+    }
+    steps
 }
 
 /// The flight as it is now, what signing in would add, and what the aircraft itself reports.
@@ -310,6 +440,9 @@ fn overview_tab(view: &View<'_>) -> Vec<Value> {
         now.push(row("Squawk", overview::squawk(values.fr24_squawk)));
     } else if let Some(m) = view.measured.filter(|m| !m.squawk.is_empty()) {
         now.push(noted("Squawk", m.squawk.as_str(), overview::VIA_TOOLTIP));
+    }
+    if !view.flight.flight.is_empty() {
+        now.push(row("Flight number", view.flight.flight.as_str()));
     }
     if let Some(p) = view.progress() {
         now.push(row("Phase", overview::sentence(&p.flight_stage)));
@@ -419,7 +552,8 @@ fn ship(state: &AppState, now_ms: f64) -> Value {
     sections.push(explained("Voyage", voyage, &view.crew_note().unwrap_or_default()));
     sections.push(explained("Ship", facts, if view.details.is_some() { ship_panel::DATA_CREDIT } else { "" }));
     json!({
-        "kind": "ship", "id": ship.id.to_string(), "title": view.name(), "subtitle": view.subtitle(), "badges": badges,
+        "kind": "ship", "id": ship.id.to_string(), "title": view.name(), "subtitle": view.subtitle(), "letters": "",
+        "numbers": if view.moving() { vec![spoken("Speed", view.speed(), 30.0), spoken("Course", view.course(), 0.0)] } else { vec![] }, "badges": badges,
         "following": view.following, "loading": view.loading(),
         "photo": view.photo_id().map(|id| ship_photo_url(id, false)), "photoCredit": view.photo_id().map(|_| ship_panel::PHOTO_CREDIT), "photoLink": view.page_url(),
         "link": view.page_url().map(|url| json!({ "title": ship_panel::VESSELFINDER, "url": url })),
@@ -458,7 +592,7 @@ fn board(state: &AppState, code: &str, now_ms: f64) -> Value {
         airport_panel::Body::Rows => "rows",
     };
     json!({
-        "kind": "airport", "id": code, "title": airport.map_or(airport_panel::NO_NAME, |a| a.name.as_str()),
+        "kind": "airport", "id": code, "letters": code.chars().take(3).collect::<String>(), "title": airport.map_or(airport_panel::NO_NAME, |a| a.name.as_str()),
         "subtitle": subtitle,
         "sections": [], "badges": [], "canShow": airport.is_some(),
         "board": {

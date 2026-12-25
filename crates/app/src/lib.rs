@@ -65,6 +65,8 @@ pub const USAGE: &str = "usage: rustradar [--view LAT,LON,ZOOM[,PITCH[,BEARING]]
                   railShows                             speeds or blocks
                   labelSize                             0.85, 1, 1.25 or 1.5
                   exaggeration                          a whole number from 1 to 40
+                  theme                                 callout, side-cards, flight-deck, workspace
+                                                        or journey
                 e.g. --set terrain=true --set sky=rain. A shot's live sky never asks the network:
                 it reads the --fixture folder's forecast, else it is a fine day
   --screenshot  draw one frame without a window into this PNG, and exit
@@ -290,7 +292,9 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rustradar_ios_main() {
     platform::ios::init();
-    if let Err(e) = app::run(Options::default()) {
+    // `simctl launch`'s own, for the pictures CI takes
+    let args = if cfg!(debug_assertions) { std::env::args().skip(1).collect() } else { Vec::new() };
+    if let Err(e) = app::run(Options::parse(args).unwrap_or_default()) {
         log::error!("rustradar: {e}");
     }
 }

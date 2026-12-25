@@ -58,7 +58,7 @@ use crate::layers::{self, DrawCx, Drape, Init, Layer, Pass, PrepareCx, TileIndex
 use crate::pipelines::mesh::LightRig;
 use crate::post::Post;
 use crate::state::SHADOW_STENCIL_REFERENCE;
-use crate::target::{CLEAR, Composite, MAP_FORMAT, MapTarget};
+use crate::target::{CLEAR_RGB, Composite, MAP_FORMAT, MapTarget, clear};
 use crate::textures::RealisticTextures;
 use crate::tiles::{TileRuntime, UploadBudget};
 
@@ -74,6 +74,8 @@ pub struct SceneInput {
     /// Map pixels per CSS pixel ([`map_scale`]).
     pub map_scale: f64,
     pub basemap: Basemap,
+    /// What shows around the globe.
+    pub space: [u8; 3],
     /// The local clock (ships, trains, camera, sky), Unix ms.
     pub local_now_ms: f64,
     /// The feed clock (aircraft, their shadows, night), Unix ms.
@@ -128,6 +130,7 @@ impl SceneInput {
             size,
             map_scale,
             basemap,
+            space: CLEAR_RGB,
             local_now_ms: 0.0,
             feed_now_ms: 0.0,
             lights: scene_lights(&view, 0.0, false),
@@ -766,7 +769,7 @@ impl MapRenderer {
             None => {}
         }
         {
-            let mut pass = self.target.begin_pass(encoder, CLEAR, self.post.occlusion().is_some());
+            let mut pass = self.target.begin_pass(encoder, clear(self.scene.space), self.post.occlusion().is_some());
             pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);
             pass.set_bind_group(GLOBALS_GROUP, self.bindings.globals_group(), &[]);
             self.frames.bind(&mut pass, FrameArena::DEFAULT);

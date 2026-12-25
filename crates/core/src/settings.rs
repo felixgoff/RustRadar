@@ -8,6 +8,7 @@
 //! touching the disk. Stored values are read through `serde_json::Value` by the merge functions,
 //! never with a plain `Deserialize`, so that every loading rule of doc 06 §23 holds.
 
+use std::borrow::Cow;
 use std::io;
 
 use serde::Serialize;
@@ -113,6 +114,8 @@ pub struct Settings {
     pub terrain: bool,
     /// Vertical exaggeration of altitudes when zoomed out, 1 = true scale (1 to 40).
     pub exaggeration: f64,
+    /// The interface's theme by its id ([`crate::theme`]); one that is gone shows as the default.
+    pub theme: Cow<'static, str>,
 }
 
 /// The place-name sizes the menu offers (`Settings::label_size`); a stored size not among them
@@ -139,6 +142,7 @@ pub const DEFAULT_SETTINGS: Settings = Settings {
     tilt_shift: false,
     terrain: false,
     exaggeration: 10.0,
+    theme: Cow::Borrowed(crate::theme::DEFAULT),
 };
 
 impl Default for Settings {
@@ -195,6 +199,9 @@ pub fn merge_settings(saved: Option<&Value>) -> Settings {
     let name = |key: &str| old.get(key).and_then(Value::as_str);
     if let Some(basemap) = name("basemap").and_then(basemap_named) {
         merged.basemap = basemap;
+    }
+    if let Some(theme) = name("theme") {
+        merged.theme = Cow::Owned(theme.to_owned());
     }
     // an array is an object to typeof: anything but an array of known kinds is none
     merged.also_show = match old.get("alsoShow").and_then(Value::as_array) {
@@ -479,7 +486,7 @@ mod tests {
                 "mode": "aircraft", "alsoShow": [], "basemap": "dark", "labels": true, "labelSize": 1,
                 "buildings": true, "aircraftLabels": false, "daylight": true, "weather": false, "adsb": true,
                 "railMap": false, "railShows": "speeds", "sky": "live", "tiltShift": false, "terrain": false,
-                "exaggeration": 10
+                "exaggeration": 10, "theme": "callout"
             },
             "filters": {
                 "categories": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "altitude": [0, 50000], "airborne": true,
@@ -497,7 +504,7 @@ mod tests {
         // is what `persist(loadPersisted())` stored, taken from the TypeScript under bun
         let settings = |label_size: &str, exaggeration: &str| {
             format!(
-                r#"{{"settings":{{"mode":"aircraft","alsoShow":[],"basemap":"dark","labels":true,"labelSize":{label_size},"buildings":true,"aircraftLabels":false,"daylight":true,"weather":false,"adsb":true,"railMap":false,"railShows":"speeds","sky":"live","tiltShift":false,"terrain":false,"exaggeration":{exaggeration}}},"filters":{{"categories":[0,1,2,3,4,5,6,7,8,9,10,11],"altitude":[0,50000],"airborne":true,"onGround":true,"airlines":[],"types":[],"airports":[],"text":""}},"trainFilters":{{"hiddenKinds":[],"hiddenOperators":[],"delayedOnly":false,"sort":"delay"}},"shipFilters":{{"hiddenKinds":[],"motion":"all","hiddenSizes":[],"hideOld":false,"sort":"size"}}}}"#
+                r#"{{"settings":{{"mode":"aircraft","alsoShow":[],"basemap":"dark","labels":true,"labelSize":{label_size},"buildings":true,"aircraftLabels":false,"daylight":true,"weather":false,"adsb":true,"railMap":false,"railShows":"speeds","sky":"live","tiltShift":false,"terrain":false,"exaggeration":{exaggeration},"theme":"callout"}},"filters":{{"categories":[0,1,2,3,4,5,6,7,8,9,10,11],"altitude":[0,50000],"airborne":true,"onGround":true,"airlines":[],"types":[],"airports":[],"text":""}},"trainFilters":{{"hiddenKinds":[],"hiddenOperators":[],"delayedOnly":false,"sort":"delay"}},"shipFilters":{{"hiddenKinds":[],"motion":"all","hiddenSizes":[],"hideOld":false,"sort":"size"}}}}"#
             )
         };
         assert_eq!(persisted_json(&Persisted::default()), settings("1", "10"));
@@ -527,6 +534,7 @@ mod tests {
                 tilt_shift: true,
                 terrain: true,
                 exaggeration: 3.0,
+                theme: "one-of-mine".into(),
             },
             filters: Filters {
                 categories: vec![0, 3],

@@ -36,6 +36,8 @@ pub struct Uniform {
     radius: f32,
     strength: f32,
     texels: f32,
+    centre: [f32; 2],
+    _pad: [f32; 2],
 }
 
 impl Uniform {
@@ -60,6 +62,8 @@ impl Uniform {
             radius: RADIUS_M as f32,
             strength: (STRENGTH * day) as f32,
             texels: (0.5 * y * base.height * view.map_scale) as f32,
+            centre: [base.projection_matrix.z_axis.x, base.projection_matrix.z_axis.y].map(|v| v as f32),
+            _pad: [0.0; 2],
         })
     }
 }
@@ -208,7 +212,7 @@ mod tests {
     fn the_uniform_is_the_shader_s() {
         let (size, members) = wgsl_members(SHADER, "Occlusion");
         assert_eq!(size as usize, size_of::<Uniform>());
-        assert_eq!(members.iter().map(|m| m.1).collect::<Vec<_>>(), [0, 8, 12, 16, 32, 36, 40, 44]);
+        assert_eq!(members.iter().map(|m| m.1).collect::<Vec<_>>(), [0, 8, 12, 16, 32, 36, 40, 44, 48]);
     }
 
     #[test]
@@ -238,7 +242,7 @@ mod tests {
         for (samples, pitch) in [(gpu.msaa_samples(MAP_FORMAT), 0.0), (gpu.msaa_samples(MAP_FORMAT), 75.0), (1, 60.0)] {
             let map = MapTarget::new(&gpu.device, [401, 301], samples, gpu.reads_depth());
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            drop(map.begin_pass(&mut encoder, crate::target::CLEAR, true));
+            drop(map.begin_pass(&mut encoder, crate::target::clear(crate::target::CLEAR_RGB), true));
             Occlusion::new(&gpu.device, samples).draw(&gpu, &mut encoder, &map, &Uniform::new(&view(16.0, pitch), 1.0).unwrap());
             gpu.queue.submit([encoder.finish()]);
             let image = crate::headless::read_texture(&gpu, map.texture(), map.size()).expect("read");

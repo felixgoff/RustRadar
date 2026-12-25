@@ -26,9 +26,11 @@ pub mod realistic;
 pub mod ships;
 pub mod trains;
 
+use rustradar_core::geo::{effective_exaggeration, elevation};
 use rustradar_map::layers::{earth, rail};
 use rustradar_map::renderer::map_scale;
 use rustradar_map::SceneInput;
+use rustradar_scene::camera::Viewport;
 
 use crate::state::{AppState, Clocks};
 
@@ -157,11 +159,39 @@ impl SceneBuilder {
         if state.camera.following() {
             return None;
         }
-        if let Some(train) = state.trains.selected().filter(|_| state.trains.following()) {
+        self.drawn_at(state, true)
+    }
+
+    /// Where on the canvas (CSS pixels) what is picked is drawn; none when nothing is, or behind the
+    /// globe.
+    pub fn picked_at(&self, state: &mut AppState, clocks: Clocks) -> Option<[f64; 2]> {
+        let view = state.controller.view();
+        let [lon, lat, z] = if let Some(flight) = state.flight.selected().cloned() {
+            let pose = state.motion.pose(&flight, clocks.feed_ms);
+            [pose.lon, pose.lat, elevation(pose.alt_ft, effective_exaggeration(state.persisted.settings.exaggeration, view.zoom))]
+        } else {
+            let [lon, lat] = self.drawn_at(state, false)?;
+            [lon, lat, 0.0]
+        };
+        let viewport = state.controller.viewport();
+        // over the horizon: the camera is `CAMERA_HEIGHTS` screens from the globe's face
+        if let Viewport::Globe(globe) = &viewport {
+            let [ground, camera] = [globe.project_position([lon, lat, 0.0]), globe.camera_position];
+            if ground.dot(camera) < ground.length_squared() {
+                return None;
+            }
+        }
+        let [x, y, _] = viewport.project([lon, lat, z]);
+        (x.is_finite() && y.is_finite()).then_some([x, y])
+    }
+
+    /// Where the picked train or ship is drawn now; `followed`: only one the camera follows.
+    fn drawn_at(&self, state: &AppState, followed: bool) -> Option<[f64; 2]> {
+        if let Some(train) = state.trains.selected().filter(|_| !followed || state.trains.following()) {
             let drawn = self.trains.builder().drawn();
             return Some(drawn.index_of(&train.id).map_or([train.lon, train.lat], |i| [drawn.positions[i][0], drawn.positions[i][1]]));
         }
-        if let Some(ship) = state.ships.selected().filter(|_| state.ships.following()) {
+        if let Some(ship) = state.ships.selected().filter(|_| !followed || state.ships.following()) {
             let drawn = self.ships.builder().drawn();
             return Some(drawn.index_of(ship.id).map_or([ship.lon, ship.lat], |i| [drawn.positions[i][0], drawn.positions[i][1]]));
         }

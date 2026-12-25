@@ -52,6 +52,7 @@ use rustradar_core::geo::Basemap;
 use rustradar_core::settings::{Mode, shown_kinds};
 
 use super::flight::SelectOptions;
+use super::theme::Shown;
 use super::{Action, AppState, Cx};
 use crate::input::Modifiers;
 
@@ -284,6 +285,10 @@ impl AppState {
             self.shortcuts.help_open = false;
         } else if self.shortcuts.menu.is_some() {
             self.shortcuts.menu = None;
+        } else if self.shortcuts.filters_open {
+            self.shortcuts.filters_open = false;
+        } else if self.themes.show(Shown::Browsing, false) || self.themes.show(Shown::MapOnly, false) || self.themes.show(Shown::Details, false) {
+            // (closed by the asking)
         } else if self.flight.place().is_some() {
             self.flight.set_place(None);
         } else if self.flight.selected_id().is_some() {
@@ -294,8 +299,6 @@ impl AppState {
             self.select_train(None, now_ms);
         } else if self.airport.code().is_some() {
             self.airport.close();
-        } else if self.shortcuts.filters_open {
-            self.shortcuts.filters_open = false;
         } else if crate::ui::phone::sheet_raised(self) {
             self.sheet.lower();
         } else {
@@ -311,6 +314,9 @@ impl AppState {
         s.keys_open
             || s.help_open
             || s.menu.is_some()
+            || self.themes.shows(Shown::Browsing)
+            || self.themes.shows(Shown::MapOnly)
+            || self.themes.shows(Shown::Details)
             || self.flight.place().is_some()
             || self.flight.selected_id().is_some()
             || self.ships.selected_ship_id().is_some()
@@ -626,8 +632,8 @@ mod tests {
         let mut s = state();
         assert!(!s.closable());
         assert!(!s.close_top(T0), "nothing open");
-        // everything open at once, bottom to top: the filters, the board, a flight opened from it
-        // (the board stays under it), the searched place, a menu, the help and the keys dialog
+        // everything open at once, bottom to top: the board, a flight opened from it (the board
+        // stays under it), the searched place, the filters, a menu, the help and the keys dialog
         assert!(s.apply(Action::ToggleOpen(Open::Filters), T0));
         s.airport.open("arn", T0);
         s.select_flight(Some(42), SelectOptions { hint: Some(flight(42)), from_board: true, ..Default::default() }, T0);
@@ -654,13 +660,13 @@ mod tests {
                 (true, ..) => "keys",
                 (_, true, ..) => "help",
                 (_, _, true, ..) => "menu",
+                (.., true) => "filters",
                 (_, _, _, true, ..) => "place",
                 (_, _, _, _, true, ..) => "flight",
-                (_, _, _, _, _, true, _) => "board",
-                _ => "filters",
+                _ => "board",
             });
         }
-        assert_eq!(closed, ["keys", "help", "menu", "place", "flight", "board", "filters"]);
+        assert_eq!(closed, ["keys", "help", "menu", "filters", "place", "flight", "board"]);
         assert!(!s.apply(Action::CloseTop, T0), "then nothing");
     }
 

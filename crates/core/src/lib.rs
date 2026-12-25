@@ -33,6 +33,7 @@ pub mod sun;
 pub mod taxinet;
 pub mod testing;
 pub mod text;
+pub mod theme;
 pub mod time;
 pub mod train_cars;
 pub mod train_list;

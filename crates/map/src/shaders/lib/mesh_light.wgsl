@@ -64,8 +64,10 @@ fn shade(lights: Lights, style: Style, surface: vec3<f32>, camera: vec3<f32>, po
         return surface;
     }
     let view_direction = unit(camera - position);
+    // (interpolated past a sliver's edge it grows long, and the glint is a high power of it)
+    let n = normal / max(length(normal), 1.0);
     var color = style.ambient * surface * lights.ambient;
-    color += light_one(style, surface, view_direction, view_direction, normal, lights.camera);
-    color += light_one(style, surface, -key_direction, view_direction, normal, lights.key);
+    color += light_one(style, surface, view_direction, view_direction, n, lights.camera);
+    color += light_one(style, surface, -key_direction, view_direction, n, lights.key);
     return color;
 }

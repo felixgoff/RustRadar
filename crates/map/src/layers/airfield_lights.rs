@@ -13,6 +13,10 @@
 //! from [`FLASH_FRAMES_MIN_ZOOM`] ([`Flashes`], [`Layer::next_frame_ms`]); by day in clear air
 //! nothing is made or drawn and the loop sleeps.
 //!
+//! **From far off** ([`far`]), where the lights are too small to see or not made at all, each airport
+//! is one bright white light where it is night there: the large ones from far out over the globe,
+//! smaller ones nearer, fading as its own runways' lights come to show.
+//!
 //! **Made** on the worker pool from each new input (the airports near the view change as it pans,
 //! their taxi lines come in), only while the lights are on: the lights drawn stay until the new
 //! ones are in.
@@ -23,15 +27,17 @@
 
 use std::sync::Arc;
 
-use rustradar_core::geo::Basemap;
+use rustradar_core::geo::{Basemap, meters_per_pixel};
 use rustradar_core::model::{Runway, TaxiLine};
 use rustradar_core::num::clamp01;
+use rustradar_core::sun::{local_sun, sun_direction};
 use rustradar_core::weather::Conditions;
-use rustradar_scene::airfield_lights::{Beam, Light, build};
+use rustradar_scene::airfield_lights::{Beam, FLASH_WHITE, Light, build};
 
 use super::{DrawCx, Drape, Init, Layer, PrepareCx};
-use crate::frame::FrameSlot;
+use crate::frame::{FrameSlot, ViewFrame};
 use crate::jobs::{Job, JobPoll};
+use crate::look::CAMERA_HEIGHTS;
 use crate::pipelines::glow::{Anchor, Glow, GlowStyle, Instance, Params, Sprites, next_flash_ms};
 
 /// Drawn from this zoom on (an airport's runways a hundred pixels long or so).
@@ -51,6 +57,63 @@ pub const LOW_VISIBILITY_DAY: f64 = 0.45;
 /// counts as low (rain's, about 15 km), and at which it is at its lowest (fog's is 4.5e-3: under a
 /// kilometre).
 pub const LOW_VISIBILITY_HAZE: [f64; 2] = [1.5e-4, 1.5e-3];
+
+/// An airport as [`far`] lights it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Airport {
+    /// `[lon, lat]`.
+    pub at: [f64; 2],
+    /// Flightradar24's score: Heathrow 211 000, Malmö 8 000, an airfield a few hundred.
+    pub size: f64,
+}
+
+/// The least [`Airport::size`] lit from so far off that the map is at zoom 5 there; from each zoom
+/// nearer, one [`FAR_SIZE_STEP`]th of it.
+pub const FAR_SIZE: f64 = 20_000.0;
+pub const FAR_SIZE_STEP: f64 = 2.7;
+/// The zooms the light of an airport fades out over, its runways' own lights showing by then.
+pub const FAR_FADE: [f64; 2] = [11.0, 12.5];
+/// Its glow on the screen, CSS pixels round: a small airport's and a large one's.
+pub const FAR_PIXELS: [f64; 2] = [9.0, 20.0];
+/// How far round the ground it lights, metres, which also lifts it clear of the ground near it.
+const FAR_SIZE_M: f64 = 400.0;
+
+/// The zoom a level map shows its middle at from as far off as `at` is from the camera of `view`.
+fn zoom_there(view: &ViewFrame, at: [f64; 2]) -> f64 {
+    let eye = view.viewport.camera_position - view.common_centre;
+    let metres = (view.common_offset(at, 0.0).as_dvec3() - eye).length() / view.viewport.distance_scales.units_per_meter[2];
+    let metres_a_pixel = metres / (CAMERA_HEIGHTS * view.viewport.height);
+    (meters_per_pixel(0.0, at[1]) / metres_a_pixel).log2()
+}
+
+/// The lights `airports` (the largest first) are from far off in `view` at `now_ms`: where, how
+/// large (0 to 1) and how bright.
+pub fn far(airports: &[Airport], view: &ViewFrame, now_ms: f64) -> Vec<([f64; 2], f64, f64)> {
+    let sun = sun_direction(now_ms);
+    let least = |zoom: f64| FAR_SIZE / FAR_SIZE_STEP.powf(zoom - 5.0);
+    let centre = view.view;
+    // (what can be in view: tilted, as far as the horizon)
+    let span = (2000.0 / centre.zoom.exp2()).max(3.0);
+    let near = |[lon, lat]: [f64; 2]| {
+        let east = (lon - centre.longitude + 180.0).rem_euclid(360.0) - 180.0;
+        (lat - centre.latitude).abs() < span && east.abs() * lat.to_radians().cos() < span
+    };
+    airports
+        .iter()
+        // (nothing in view is nearer than a zoom or so more than its middle)
+        .take_while(|a| a.size >= least(centre.zoom + 2.0))
+        .filter(|a| near(a.at))
+        .filter_map(|a| {
+            let zoom = zoom_there(view, a.at);
+            let large = clamp01((a.size / least(zoom)).log2());
+            let far = 1.0 - clamp01((zoom - FAR_FADE[0]) / (FAR_FADE[1] - FAR_FADE[0]));
+            // (from the sun on the horizon to the end of the blue hour)
+            let dark = clamp01(-local_sun(sun, a.at[1], a.at[0])[2] / 0.12);
+            let light = large * far * dark;
+            (light > 0.01).then(|| (a.at, clamp01((a.size / 500.0).log10() / 2.0), light))
+        })
+        .collect()
+}
 
 /// How much of the night's light the airfield lights show by day in `weather` (none: clear air):
 /// none in clear air, a little in rain, [`LOW_VISIBILITY_DAY`] in fog.
@@ -147,6 +210,9 @@ pub struct AirfieldLights {
     glow: Glow,
     steady: Sprites,
     flashing: Sprites,
+    /// The airports far off, and their frame.
+    far: Sprites,
+    far_slot: Option<FrameSlot>,
     anchor: Anchor,
     lights: Vec<Light>,
     /// What `lights` were made from.
@@ -172,6 +238,8 @@ impl AirfieldLights {
         AirfieldLights {
             steady: Sprites::new(device, &glow, "airfield lights"),
             flashing: Sprites::new(device, &glow, "airfield flashers"),
+            far: Sprites::new(device, &glow, "far airports"),
+            far_slot: None,
             glow,
             anchor: Anchor::at([0.0, 0.0]),
             lights: Vec::new(),
@@ -184,12 +252,40 @@ impl AirfieldLights {
     }
 }
 
+impl AirfieldLights {
+    fn prepare_far(&mut self, cx: &mut PrepareCx<'_>) {
+        let scene = cx.scene;
+        self.far_slot = None;
+        if !scene.ground.shown || scene.basemap != Basemap::Realistic || !scene.sky.daylight {
+            return;
+        }
+        let lights = far(&scene.airports, cx.view, scene.local_now_ms);
+        if lights.is_empty() {
+            return;
+        }
+        let anchor = Anchor::at([cx.view.view.longitude, cx.view.view.latitude]);
+        let instances: Vec<Instance> = lights
+            .iter()
+            .map(|&(at, large, light)| {
+                let pixels = FAR_PIXELS[0] + (FAR_PIXELS[1] - FAR_PIXELS[0]) * large;
+                Instance::new(anchor.local(at, scene.stands_on.at(at)), FLASH_WHITE, FAR_SIZE_M, 1.6 * light).pixels(pixels, pixels)
+            })
+            .collect();
+        self.far.write(&cx.gpu.device, &cx.gpu.queue, &instances);
+        // (each has its own night; the haze would hide them from any distance, so only thick weather does)
+        let gain = 1.0 - day_weight(scene.sky.weather.as_ref()) / LOW_VISIBILITY_DAY;
+        self.far.set_params(&cx.gpu.queue, &Params { gain: gain as f32, ..bytemuck::Zeroable::zeroed() });
+        self.far_slot = Some(cx.frames.push(&anchor.frame(cx.view)));
+    }
+}
+
 impl Layer for AirfieldLights {
     fn name(&self) -> &'static str {
         "airfield-lights"
     }
 
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
+        self.prepare_far(cx);
         let scene = cx.scene;
         let input = &scene.airport_paint;
         let shown = scene.ground.shown && scene.basemap == Basemap::Realistic && scene.view.zoom >= MIN_ZOOM && !input.runways.is_empty();
@@ -252,10 +348,13 @@ impl Layer for AirfieldLights {
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-        let Some(slot) = self.slot else { return };
         if !cx.pass.draws(self.drape()) {
             return;
         }
+        if let Some(slot) = self.far_slot {
+            self.far.draw(pass, &self.glow, cx, slot);
+        }
+        let Some(slot) = self.slot else { return };
         self.steady.draw(pass, &self.glow, cx, slot);
         self.flashing.draw(pass, &self.glow, cx, slot);
     }
@@ -353,6 +452,25 @@ mod tests {
         let image = render_with(&gpu, &mut renderer, &scene(view, now), 1.0).expect("rendered");
         image.save_png(&shots_dir().join(name)).expect("png");
         Some((image, renderer.next_frame_ms(now)))
+    }
+
+    /// From far out only large airports are lit, and only where it is night; nearer a small one is
+    /// too; over an airport its own lights are enough.
+    #[test]
+    fn airports_far_off_are_lit_by_size_and_night() {
+        let airports = [Airport { at: [17.9186, 59.6519], size: 82_895.0 }, Airport { at: [13.37, 55.53], size: 8_134.0 }, Airport { at: [14.73, 56.93], size: 181.0 }];
+        let lit = |zoom: f64, [longitude, latitude]: [f64; 2], pitch: f64, now: f64| {
+            let view = ViewFrame::new(&ViewState { latitude, longitude, zoom, pitch, bearing: 0.0, position: None }, SIZE, 1.0, 0.0);
+            far(&airports, &view, now).into_iter().map(|(at, ..)| at).collect::<Vec<_>>()
+        };
+        let [arlanda, malmo, small] = airports.map(|a| a.at);
+        assert_eq!(lit(5.0, malmo, 0.0, NIGHT), [arlanda]);
+        assert_eq!(lit(7.5, malmo, 0.0, NIGHT), [arlanda, malmo]);
+        assert!(!lit(8.0, small, 0.0, NIGHT).contains(&small) && lit(11.0, small, 0.0, NIGHT).contains(&small));
+        assert_eq!(lit(13.5, arlanda, 0.0, NIGHT), [[0.0; 2]; 0]);
+        // (25 km south of it, looking north)
+        assert_eq!(lit(13.5, [17.92, 59.43], 70.0, NIGHT), [arlanda]);
+        assert_eq!(lit(5.0, malmo, 0.0, NOON), [[0.0; 2]; 0]);
     }
 
     /// Only the flashing lights in view ask for frames, from `FLASH_FRAMES_MIN_ZOOM`: Arlanda's

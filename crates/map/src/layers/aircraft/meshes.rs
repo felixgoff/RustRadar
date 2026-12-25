@@ -621,6 +621,32 @@ mod tests {
         assert!(!of(16.0, near) && !of(13.5, near) && !of(11.0, near));
     }
 
+    /// Close up, the full model's many small triangles have no specks of glint along their edges: no
+    /// pixel of a dark aircraft far lighter than all those round it.
+    #[test]
+    fn a_full_model_has_no_white_specks() {
+        let Some(gpu) = gpu() else { return };
+        let mut row = ROWS[0];
+        (row.1, row.2, row.6, row.7) = ("CRJ9", "CRJ9", 0.0, [240.0, 170.0]);
+        let paint = [40, 44, 60];
+        let dark = Livery { top: paint, belly: paint, wings: paint, tail: paint, engines: paint };
+        let mut specks = 0;
+        for bearing in [0.0, 70.0, 140.0, 250.0] {
+            let view = ViewState { zoom: 18.6, bearing, pitch: 60.0, ..V4 };
+            let (image, _) = shoot_only(&gpu, &view, aircraft(&view, &[row], None, None, |_| dark));
+            save(&image, &format!("a5-full-specks-{bearing}.png"));
+            let light = |x: u32, y: u32| image.rgba[(4 * (y * image.width + x)) as usize..][..3].iter().map(|c| i32::from(*c)).sum::<i32>();
+            for (x, y) in (3..image.height - 3).flat_map(|y| (3..image.width - 3).map(move |x| (x, y))) {
+                let round = [(x - 3, y), (x + 3, y), (x, y - 3), (x, y + 3)].map(|(x, y)| light(x, y)).into_iter().max().unwrap();
+                if light(x, y) > round + 200 {
+                    eprintln!("bearing {bearing}: a speck at {x}, {y}: {} against {round}", light(x, y));
+                    specks += 1;
+                }
+            }
+        }
+        assert_eq!(specks, 0);
+    }
+
     /// The deviation of the module's documentation is invisible: deck's globe frame (east and north
     /// turned half a turn about up) with the yaw offset of 180° places every vertex, and the gear's
     /// lift, where the true east, north, up frame does without it.
@@ -643,6 +669,7 @@ mod tests {
     struct Only {
         assets: AircraftAssets,
         meshes: Meshes,
+        full: Full,
         paint: Paint,
         scene: AircraftScene,
         drawn: Rc<RefCell<Vec<(Elements, u32)>>>,
@@ -655,12 +682,18 @@ mod tests {
 
         fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
             self.assets.poll(cx.gpu);
-            self.meshes.prepare(cx, &self.assets, &Full::default(), &self.paint, &self.scene, &Lit::default());
+            self.full.prepare(cx, &self.scene);
+            self.paint.prepare(cx, &self.full, &self.scene);
+            self.meshes.prepare(cx, &self.assets, &self.full, &self.paint, &self.scene, &Lit::default());
             *self.drawn.borrow_mut() = self.meshes.drawn();
         }
 
         fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-            self.meshes.draw(pass, cx, &self.assets, &Full::default(), &self.paint);
+            self.meshes.draw(pass, cx, &self.assets, &self.full, &self.paint);
+        }
+
+        fn pending(&self) -> bool {
+            self.full.pending()
         }
     }
 
@@ -676,7 +709,7 @@ mod tests {
         let mut renderer = MapRenderer::new(gpu, FORMAT);
         let drawn = Rc::new(RefCell::new(Vec::new()));
         let init = renderer.init(gpu);
-        let layer = Only { assets: AircraftAssets::new(&init), meshes: Meshes::new(&init), paint: Paint::new(&init), scene, drawn: drawn.clone() };
+        let layer = Only { assets: AircraftAssets::new(&init), meshes: Meshes::new(&init), full: Full::default(), paint: Paint::new(&init), scene, drawn: drawn.clone() };
         renderer.add_layer(Box::new(layer));
         let image = render_with(gpu, &mut renderer, &input(view), SCALE).expect("rendered");
         let drawn = drawn.borrow().clone();

@@ -30,15 +30,9 @@
 //! colour, so a shadow at its darkest is 0 to 5 levels darker than `[4, 8, 16]` would make it. Not
 //! pickable, no highlight.
 //!
-//! Specks. On the multisampled map target a pixel is shaded once, at its centre, even when the
-//! triangle covers only some of its samples; a wall of the fuselage laid flat by the shadow matrix
-//! is a sliver, and its normal (interpolated, not renormalised per fragment, as deck's) can then be
-//! extrapolated far past unit length and blow up the specular term, so a few samples come out
-//! light. On SwiftShader that is 8 of 1364 pixels well inside the test's shadows on the flat map
-//! and 1 of 1346 on the globe (test `shadows_land_where_the_sun_casts_them_on_the_flat_map`).
-//! deck's shaders interpolate the same way on today's (multisampled) canvas, so this is kept as
-//! deck draws it; centroid interpolation of the normal in `mesh.wgsl` would remove the specks for
-//! every lit mesh, and [`Material::UNLIT`] here would too, at most 5 levels lighter.
+//! Specks. A wall of the fuselage laid flat by the shadow matrix is a sliver, which covers few of a
+//! pixel's samples; its normal is interpolated at one of those (`mesh.wgsl`'s `centroid`), where
+//! deck's, at the pixel's middle, can be extrapolated far past unit length and glint white.
 //!
 //! Instances are rebuilt in each `prepare` from the scene and this frame's view (common offsets
 //! from the scene refresh's centre, plan 1.4.2) and written to the GPU only when they change.

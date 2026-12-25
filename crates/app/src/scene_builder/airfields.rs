@@ -16,9 +16,11 @@ use std::sync::Arc;
 use rustradar_core::geo::{Basemap, meters_per_pixel};
 use rustradar_core::model::{Airport, AirportFeature, Runway, TaxiLine};
 use rustradar_map::SceneInput;
-use rustradar_map::layers::airfield_lights::MIN_ZOOM as LIGHTS_MIN_ZOOM;
+use rustradar_map::layers::airfield_lights::{self, MIN_ZOOM as LIGHTS_MIN_ZOOM};
 use rustradar_map::layers::airport_paint::{Input, MIN_ZOOM};
 use rustradar_map::layers::apron_lights;
+use rustradar_map::look::CAMERA_HEIGHTS;
+use rustradar_scene::camera::ViewState;
 
 use crate::state::AppState;
 
@@ -39,6 +41,25 @@ pub struct Airfields {
     key: Vec<Key>,
     input: Input,
     osm: apron_lights::Input,
+    /// Every airport, for their lights from far off, and the reference list they are of.
+    all: Arc<Vec<airfield_lights::Airport>>,
+    all_of: (usize, usize),
+}
+
+/// The furthest ground whose airports are lit in a view towards the horizon, metres (as far as the
+/// street lamps are).
+const HORIZON_M: f64 = 40_000.0;
+
+/// How far from the middle of `view` the ground a canvas of `[w, h]` CSS pixels sees reaches, metres.
+fn reach_m(view: &ViewState, [w, h]: [f64; 2]) -> f64 {
+    let metres_a_pixel = meters_per_pixel(view.zoom, view.latitude);
+    // to the canvas's corners, and tilted, to where the ray through its top edge meets the ground
+    let level = 0.5 * w.hypot(h) * metres_a_pixel;
+    let camera = CAMERA_HEIGHTS * h * metres_a_pixel;
+    let pitch = view.pitch.to_radians();
+    let top = pitch + (0.5 / CAMERA_HEIGHTS).atan();
+    let ahead = if top < std::f64::consts::FRAC_PI_2 { camera * (pitch.cos() * top.tan() - pitch.sin()) } else { f64::INFINITY };
+    level.max(ahead.min(HORIZON_M))
 }
 
 /// Metres between two points, roughly (equirectangular).
@@ -89,16 +110,21 @@ impl Airfields {
     pub fn build(&mut self, state: &mut AppState, scene: &mut SceneInput) {
         let view = scene.view;
         let (runways, taxi, osm_wanted) = wanted(scene.basemap, view.zoom);
+        let airports = state.aircraft.reference_airports();
+        let of = (airports.as_ptr() as usize, airports.len());
+        if of != self.all_of {
+            let mut all: Vec<_> = airports.iter().map(|a| airfield_lights::Airport { at: [a.lon, a.lat], size: a.size as f64 }).collect();
+            all.sort_by(|a, b| b.size.total_cmp(&a.size));
+            (self.all, self.all_of) = (Arc::new(all), of);
+        }
+        scene.airports = self.all.clone();
         if !runways {
             scene.airport_paint = Input::default();
             scene.airport_osm = apron_lights::Input::default();
             return;
         }
         let now = scene.local_now_ms;
-        // the ground the canvas sees, pitched views further
-        let [w, h] = scene.size;
-        let stretch = (1.0 / view.pitch.to_radians().cos().max(0.25)).min(4.0);
-        let radius = meters_per_pixel(view.zoom, view.latitude) * 0.5 * w.hypot(h) * stretch + AIRPORT_REACH_M;
+        let radius = reach_m(&view, scene.size) + AIRPORT_REACH_M;
         let AppState { aircraft, flight, taxiways, airport_osm, .. } = state;
         let near = airports_near(aircraft.reference_airports(), [view.longitude, view.latitude], radius, MAX_AIRPORTS);
         let mut key = Vec::with_capacity(near.len());
@@ -165,6 +191,18 @@ mod tests {
         assert_eq!(wanted(Basemap::Dark, 15.0), (false, false, false));
         const { assert!(LIGHTS_MIN_ZOOM < MIN_ZOOM) };
         const { assert!(apron_lights::MIN_ZOOM <= LIGHTS_MIN_ZOOM) };
+    }
+
+    /// Zoomed in on a landing aircraft and looking ahead of it, the airport 8 km on is still lit;
+    /// from straight above only what the canvas shows is.
+    #[test]
+    fn a_view_towards_the_horizon_reaches_the_airport_ahead() {
+        let reach = |zoom: f64, pitch: f64| reach_m(&ViewState { latitude: 55.7, longitude: 12.75, zoom, pitch, bearing: 221.0, position: None }, [1470.0, 890.0]);
+        for zoom in [12.5, 14.0, 16.0, 18.0] {
+            assert_eq!(reach(zoom, 75.0), HORIZON_M, "zoom {zoom}");
+            assert!(reach(zoom, 0.0) < 5.0e6 / zoom.exp2() * 10.0, "zoom {zoom}");
+        }
+        assert!(reach(14.0, 45.0) < reach(14.0, 65.0) && reach(14.0, 65.0) < HORIZON_M);
     }
 
     /// Two airports' overlapping bundles: what both hold once, in the order given.

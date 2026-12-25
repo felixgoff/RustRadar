@@ -52,8 +52,9 @@ struct Varyings {
     @builtin(position) clip: vec4<f32>,
     // the fragment's common offset
     @location(0) position: vec3<f32>,
-    // unit, common space (deck's `normals_commonspace`, not renormalised per fragment)
-    @location(1) normal: vec3<f32>,
+    // unit, common space (deck's `normals_commonspace`, not renormalised per fragment); inside the
+    // triangle, not at the middle of a pixel it only touches, where it grows long and glints white
+    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     @location(3) highlight: vec4<f32>,
     @location(4) flood: vec3<f32>,
@@ -114,7 +115,8 @@ struct Skin {
 struct SkinVaryings {
     @builtin(position) clip: vec4<f32>,
     @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
+    // (as `Varyings`')
+    @location(1) @interpolate(perspective, centroid) normal: vec3<f32>,
     // the instance's colour
     @location(2) color: vec4<f32>,
     @location(3) highlight: vec4<f32>,

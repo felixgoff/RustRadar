@@ -19,6 +19,7 @@ image = { workspace = true }
 contour = { workspace = true }
 pmtiles = { workspace = true }
 indexmap = { workspace = true }
+jiff = { workspace = true }
 dirs = { workspace = true }
 log = { workspace = true }
 

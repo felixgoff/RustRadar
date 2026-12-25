@@ -30,6 +30,7 @@ use basisu_c_sys::extra::basisu_transcoder_init;
 use basisu_c_sys::transcoder as bt;
 use wgpu::util::DeviceExt as _;
 
+use crate::layers::ground::Snow;
 use crate::jobs::{Cancel, Job, JobPoll, Pool};
 
 /// A file's bytes: embedded (`include_bytes!`) or read at run time.
@@ -444,6 +445,8 @@ pub enum StandIn {
     Earth,
     /// Black.
     Night,
+    /// No snow, no ice.
+    Snow,
 }
 
 impl StandIn {
@@ -454,8 +457,7 @@ impl StandIn {
             StandIn::GroundNormal => [128, 128, 128, 255],
             StandIn::Mask => [235, 0, 255, 255],
             StandIn::Glow => [0, 0, 0, 255],
-            StandIn::TreeMask => [0, 0, 0, 0],
-            StandIn::Earth => [0, 0, 0, 0],
+            StandIn::TreeMask | StandIn::Earth | StandIn::Snow => [0, 0, 0, 0],
             StandIn::Night => [0, 0, 0, 255],
         }
     }
@@ -724,6 +726,10 @@ pub struct RealisticTextures {
     pub earth: Texture,
     /// Its lights at night, for the globe's night side (black until it loads).
     pub night: Texture,
+    /// Where snow lies (red) and the sea is frozen (green), from the North Pole to the equator, and the
+    /// map it is made from ([`Self::set_snow`]).
+    pub snow: Texture,
+    pub snow_shown: Option<Snow>,
     /// The real textures are in.
     pub ready: bool,
     loading: Vec<Ktx2Texture>,
@@ -753,10 +759,62 @@ impl RealisticTextures {
             water: plain(StandIn::Normal),
             earth: plain(StandIn::Earth),
             night: plain(StandIn::Night),
+            snow: plain(StandIn::Snow),
+            snow_shown: None,
             ready: false,
             loading: Vec::new(),
             started: false,
         }
+    }
+
+    /// The day's snow and ice as the scene has them, when they changed.
+    pub fn set_snow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, snow: Option<&Snow>) {
+        if self.snow_shown.as_ref() == snow {
+            return;
+        }
+        self.snow_shown = snow.cloned();
+        let [mut w, mut h] = Snow::SIZE;
+        let Some(map) = snow.filter(|s| s.0.len() == (2 * w * h) as usize) else {
+            self.snow = stand_in(device, queue, StandIn::Snow, false);
+            return;
+        };
+        // its levels, each the mean of the one above; the first ones left out if the device can't hold them
+        let (mut level, mut data) = (map.0.to_vec(), Vec::new());
+        let mut size = None;
+        loop {
+            if w <= device.limits().max_texture_dimension_2d {
+                size.get_or_insert([w, h]);
+                data.extend_from_slice(&level);
+            }
+            if h == 1 {
+                break;
+            }
+            let row = 2 * w as usize;
+            level = (0..level.len() / 4).map(|i| {
+                // (a texel is two bytes, so a level's byte `i` is of the four texels from here)
+                let (y, x) = (i / (row / 2), i % (row / 2));
+                let at = 2 * y * row + (x / 2) * 4 + x % 2;
+                ([at, at + 2, at + row, at + row + 2].iter().map(|&j| u32::from(level[j])).sum::<u32>() / 4) as u8
+            }).collect();
+            (w, h) = (w / 2, h / 2);
+        }
+        let [width, height] = size.unwrap_or([w, h]);
+        let texture = device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("snow and sea ice"),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: height.ilog2() + 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &data,
+        );
+        self.snow = Texture::new(texture, false);
     }
 
     /// Starts loading every file of [`REALISTIC_FILES`] on `pool` (the first time only), its bytes

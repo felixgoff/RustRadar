@@ -36,11 +36,36 @@ const SURFACE_COUNT: u32 = 42u;
 const NOWHERE: vec4<f32> = vec4<f32>(2.0, 2.0, 2.0, 1.0);
 const FARMLAND: u32 = 3u;
 const FIELD: u32 = 17u;
+const CROP: u32 = 21u;
 const ICE: u32 = 14u;
 const GRASS: u32 = 4u;
 // `scene::ground::LAND`, and how far the grass and the unmapped land are drawn to one another
 const OLIVE: vec3<f32> = vec3<f32>(96.0, 98.0, 62.0) / 255.0;
 const GRASS_DRIFT: f32 = 0.65;
+// The crops' colours (linear) in the middle of January, March, May, July, September and November,
+// for each `scene::crop_fields::kind_of`.
+const CROPS: array<vec3<f32>, 36> = array<vec3<f32>, 36>(
+    // grain sown in the autumn: green over the winter, ripe in July, then ploughed
+    vec3<f32>(0.08, 0.09, 0.04), vec3<f32>(0.08, 0.11, 0.04), vec3<f32>(0.06, 0.14, 0.03),
+    vec3<f32>(0.36, 0.26, 0.10), vec3<f32>(0.17, 0.13, 0.08), vec3<f32>(0.09, 0.10, 0.045),
+    // other grain: bare soil until May, ripe in August, stubble
+    vec3<f32>(0.12, 0.09, 0.06), vec3<f32>(0.12, 0.09, 0.06), vec3<f32>(0.11, 0.12, 0.05),
+    vec3<f32>(0.24, 0.24, 0.09), vec3<f32>(0.27, 0.21, 0.12), vec3<f32>(0.13, 0.10, 0.065),
+    // oilseed: in flower in May
+    vec3<f32>(0.07, 0.10, 0.04), vec3<f32>(0.08, 0.12, 0.04), vec3<f32>(0.55, 0.46, 0.03),
+    vec3<f32>(0.16, 0.17, 0.07), vec3<f32>(0.20, 0.16, 0.09), vec3<f32>(0.07, 0.11, 0.04),
+    // grass
+    vec3<f32>(0.11, 0.12, 0.05), vec3<f32>(0.10, 0.12, 0.045), vec3<f32>(0.07, 0.15, 0.035),
+    vec3<f32>(0.11, 0.16, 0.05), vec3<f32>(0.09, 0.15, 0.045), vec3<f32>(0.10, 0.13, 0.05),
+    // crops in rows: soil until they close in June
+    vec3<f32>(0.12, 0.09, 0.06), vec3<f32>(0.12, 0.09, 0.06), vec3<f32>(0.13, 0.105, 0.065),
+    vec3<f32>(0.05, 0.12, 0.03), vec3<f32>(0.06, 0.11, 0.03), vec3<f32>(0.13, 0.10, 0.065),
+    // fallow
+    vec3<f32>(0.15, 0.13, 0.08), vec3<f32>(0.15, 0.13, 0.08), vec3<f32>(0.11, 0.14, 0.05),
+    vec3<f32>(0.19, 0.18, 0.09), vec3<f32>(0.19, 0.16, 0.09), vec3<f32>(0.15, 0.13, 0.08),
+);
+// the sea's ice under its snow
+const ICE_COLOUR: vec3<f32> = vec3<f32>(0.62, 0.68, 0.74);
 const UP: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
 const LUM: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 // At night (the port's own): what is paved takes a little of the towns' light besides the sky's,
@@ -72,6 +97,9 @@ struct Ground {
 // repeat both ways (the ground's arrays, the water); round the world, not over the poles (the Earth)
 @group(3) @binding(6) var repeat_sampler: sampler;
 @group(3) @binding(7) var globe_sampler: sampler;
+// where snow lies (red) and the sea is frozen (green), from the North Pole to the equator (no more south
+// of it: the last row is bare)
+@group(3) @binding(8) var snow_map: texture_2d<f32>;
 
 struct GroundOut {
     @builtin(position) clip: vec4<f32>,
@@ -397,6 +425,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     let earth = textureSample(earth_color, globe_sampler, g.e);
     let dedx = dpdx(g.e);
     let dedy = dpdy(g.e);
+    let lying = textureSample(snow_map, globe_sampler, vec2<f32>(g.e.x, 2.0 * g.e.y)).rg;
     let night = textureSampleBias(earth_night, globe_sampler, g.e, -1.0);
 
     let id = g.paint.w;
@@ -434,6 +463,12 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     if (layer < 0.0) {
         // water: waves under a mirror of the sky
         let water = vec3<f32>(0.014, 0.026, 0.03) * tint * 2.0;
+        // frozen: snowy ice, no waves and no mirror
+        let ice = smoothstep(0.3, 0.7, lying.g);
+        let frozen = rl_shade(rl, ICE_COLOUR, UP, v, 0.7, 0.0, 1.0, rl_sun_visible(rl), LAND_GLINT);
+        if (draped && ice > 0.5) {
+            return vec4<f32>(seen_ground(rl, frozen, vec3<f32>(0.0), rlight.cover > 0.5), 1.0);
+        }
         if (draped) {
             // its own colour alone, marked as water: the surface adds what it mirrors
             let still = Waves(UP, 1.0);
@@ -442,24 +477,26 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         }
         let waves = water_waves(water_normal, repeat_sampler, g.t, dtdx, dtdy, night_picture(earth_night, globe_sampler, g.e, dedx, dedy).a);
         lit = water_light(rl, water, waves, v, rough) + water_night(rl, waves.normal, v);
+        lit = mix(lit, frozen, ice);
     } else {
         // Fields: the land round points scattered over it (40 to the clouds' period), so each
         // field has straight edges and its own shape, size and lie; to each its crop (one of
         // Streets GL's three) and its rows turned its own way; the crops' colours drawn closer
         // together the smaller the fields look, and fields too small to see take the crops' mean.
-        // A field mapped as one (Streets GL's tiles) has its crop, rows and shade in its colour.
+        // A field mapped as one (Streets GL's tiles) has its crop, rows and shade in its colour, as one
+        // of Jordbruksverket's has, whose crop is known (CROP).
         var c3 = vec3<f32>(0.0);
         var crops = 0.0;
         var even = 0.0;
         var shade = 1.0;
-        let field = id == FARMLAND || id == FIELD;
+        let field = id == FARMLAND || id == FIELD || id == CROP;
         if (field) {
             let p = g.c * 40.0;
             var seed: f32;
             var a: f32;
-            if (id == FIELD) {
+            if (id == FIELD || id == CROP) {
                 seed = paint.b;
-                layer += floor(paint.g * 2.999);
+                layer += floor(select(paint.g, paint.b, id == CROP) * 2.999);
                 a = 3.14159 * paint.r;
                 tint = vec3<f32>(1.0);
             } else {
@@ -490,6 +527,16 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
             even = mix(0.5, 0.85, smoothstep(0.004, 0.04, 40.0 * cells_c));
             shade = 0.93 + 0.14 * fract(seed * 3.7);
             crops = smoothstep(0.35, 0.9, 3.0 * cells_t);
+            if (id == CROP) {
+                // the crop's own colour this time of the year, however small the field looks
+                var colours = CROPS;
+                let month = fract(rlight.tone.y - 1.0 / 24.0) * 6.0;
+                let from_ = min(u32(month), 5u);
+                let kind = 6u * min(g.paint.y, 5u);
+                c3 = mix(colours[kind + from_], colours[kind + (from_ + 1u) % 6u], fract(month)) * shade;
+                even = 1.0;
+                shade = 1.0;
+            }
         }
         // (the images are stored top row first: v runs up them)
         let at = vec2<f32>(uv.x, -uv.y);
@@ -554,13 +601,15 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         if (id != ICE) {
             albedo = mix(albedo, earth.rgb, far);
         }
-        // snow lies on the land, slush on the roads; rain darkens what is paved and makes it shine
+        // snow lies on the land, slush on the roads: what falls, and what lies there today (from far out
+        // less of it over dark land, forest, whose trees shed it); rain darkens what is paved and makes it shine
         // (the weather where the camera is: not the whole world's, zoomed out)
-        let snow = select(rlight.snow * row.w * (1.0 - far), 1.0, id == ICE);
+        let shed = mix(1.0, mix(0.35, 1.0, smoothstep(0.015, 0.14, dot(earth.rgb, LUM))), far);
+        let snow = select(max(rlight.tone.z * (1.0 - far), lying.r * shed) * row.w, 1.0, id == ICE);
         albedo = mix(albedo, vec3<f32>(0.82, 0.84, 0.88) * mix(0.75, 1.0, row.w), snow);
         let wet = rlight.wet * mix(0.35, 1.0, more.x) * (1.0 - far);
         albedo *= 1.0 - 0.45 * wet;
-        rough = mix(rough, 0.12, wet * more.x * (1.0 - rlight.snow));
+        rough = mix(rough, 0.12, wet * more.x * (1.0 - rlight.tone.z));
         n = normalize(mix(n, UP, wet * 0.6));
         lit = rl_shade(rl, albedo, n, v, rough, 0.0, 1.0, rl_sun_visible(rl), mix(LAND_GLINT, 1.0, wet * more.x));
         lit += max(albedo, vec3<f32>(PAVED_NIGHT_FLOOR)) * PAVED_NIGHT_LIGHT * (more.x * rlight.night);

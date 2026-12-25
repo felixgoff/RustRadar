@@ -93,6 +93,11 @@ pub struct Look {
     /// halls: [`crate::night_windows::rooms_lit`]); [`look_for`] has no clock and gives the
     /// evening's, the map's frame light the hour's.
     pub rooms_lit: [f64; 4],
+    /// How far through the year the place's date is, 0 to 1 (the crops' colours; [`look_for`], with no
+    /// clock, gives midsummer).
+    pub season: f64,
+    /// How much of the land in the middle of the view is under snow, whatever the weather, 0 to 1.
+    pub lying: f64,
 }
 
 /// The sun's light above the air, as the shading's units go.
@@ -273,6 +278,8 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
         shoulder: up * (1.0 - globe),
         globe,
         rooms_lit: crate::night_windows::rooms_lit(crate::night_windows::EVENING_HOUR),
+        season: 0.5,
+        lying: 0.0,
     }
 }
 

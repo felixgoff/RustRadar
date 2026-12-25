@@ -87,7 +87,7 @@ pub struct LineStyle {
 /// The paint of apt.dat's line type `code` (1 to 32; 51 to 82 the same with a black border), none
 /// for one the app does not know. 1 to 9 and 20 to 22 are the specification's; the others are
 /// newer than its text, told from what the airports use them for (10 and 11 along the taxiways, 12
-/// to 14 across them as 4 to 6, 23 to 25 along roads, 30 to 32 red).
+/// to 14 across them as 4 to 6, 23 along roads, 24 and 25 the wide ones of 20 and 23, 30 to 32 red).
 pub fn line_style(code: u32) -> Option<LineStyle> {
     let border = code > 50;
     let one = |colour, half_m: f64, dash| LineStyle { pattern: ONE, colour, half_m, dash, border, centre: false };
@@ -102,7 +102,10 @@ pub fn line_style(code: u32) -> Option<LineStyle> {
         7 => LineStyle { pattern: DASHED_SIDES, centre: true, ..one(YELLOW, 0.6, [6.0, 3.0]) },
         8 => one(YELLOW, 0.075, [6.0, 2.0]),
         9 => LineStyle { pattern: TWO, ..one(YELLOW, 0.225, [6.0, 2.0]) },
-        20 | 24 | 25 => one(WHITE, 0.075, [0.0; 2]),
+        20 => one(WHITE, 0.075, [0.0; 2]),
+        // (as wide as the yellow 10: Heathrow's stand lines are the two in turns)
+        24 => one(WHITE, 0.5 * TAXI_LINE_WIDTH_M, [0.0; 2]),
+        25 => one(WHITE, 0.5 * TAXI_LINE_WIDTH_M, [2.0, 1.0]),
         21 => LineStyle { pattern: CHEQUERED, ..one(WHITE, 0.3, [1.2, 0.6]) },
         22 | 23 => one(WHITE, 0.075, [2.0, 1.0]),
         30 => one(RED, 0.1, [0.0; 2]),

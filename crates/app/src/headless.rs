@@ -24,7 +24,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use rustradar_backend::Dirs;
+use rustradar_backend::clouds::{self, Feed};
+use rustradar_backend::{Dirs, lightning, snow};
 use rustradar_map::Gpu;
 pub use rustradar_map::headless::{FORMAT, Image, MAX_WAIT, Offscreen, max_wait};
 use rustradar_map::io::{self, TileFetcher};
@@ -148,7 +149,9 @@ pub fn render_on_with(gpu: &Gpu, options: &Options, setup: impl FnOnce(&mut AppS
         // nor RainViewer's frame list and the measured volumes (W5)
         state.radar = crate::state::radar::Radar::with_feeds(None);
         // nor EUMETSAT's cloud picture (R10)
-        state.clouds = rustradar_backend::clouds::Feed::none();
+        state.clouds = Feed::new(clouds::CLOUDS, None, None);
+        state.snow = Feed::new(snow::FEED, None, None);
+        state.lightning = Feed::new(lightning::FEED, None, None);
         // nor MET Norway's weather for the live sky (R11): a fine day
         state.weather = crate::state::weather::Weather::with_feed(None);
     }

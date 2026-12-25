@@ -447,6 +447,92 @@ pub fn with_layer(mut pbf: Vec<u8>, from: &[u8], name: &str) -> Vec<u8> {
     pbf
 }
 
+/// An area to write into a tile ([`with_areas`]): its whole numbers' tags, its outline and holes
+/// (tile units, closed).
+pub struct Area {
+    pub tags: Vec<(&'static str, u64)>,
+    pub rings: Vec<Vec<[f64; 2]>>,
+}
+
+/// The tile `pbf` with `areas` after its own layers, as the layer `name` of `extent` units.
+pub fn with_areas(mut pbf: Vec<u8>, name: &str, extent: u64, areas: &[Area]) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn number(out: &mut Vec<u8>, field: u64, v: u64) {
+        varint(out, field << 3);
+        varint(out, v);
+    }
+    fn message(out: &mut Vec<u8>, field: u64, b: &[u8]) {
+        varint(out, field << 3 | 2);
+        varint(out, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+    let mut layer = Vec::new();
+    number(&mut layer, 15, 2);
+    message(&mut layer, 1, name.as_bytes());
+    let (mut keys, mut values): (Vec<&str>, Vec<u64>) = (Vec::new(), Vec::new());
+    for area in areas {
+        let mut tags = Vec::new();
+        for &(k, v) in &area.tags {
+            let key = keys.iter().position(|x| *x == k).unwrap_or_else(|| (keys.push(k), keys.len() - 1).1);
+            let value = values.iter().position(|x| *x == v).unwrap_or_else(|| (values.push(v), values.len() - 1).1);
+            varint(&mut tags, key as u64);
+            varint(&mut tags, value as u64);
+        }
+        let mut geometry = Vec::new();
+        let mut pen = [0i64; 2];
+        for (i, ring) in area.rings.iter().enumerate() {
+            let mut points: Vec<[i64; 2]> = ring.iter().map(|p| p.map(|v| v.round() as i64)).collect();
+            points.dedup();
+            // (the last is the first again)
+            points.pop();
+            if points.len() < 3 {
+                // (an outline too small to see, and its holes with it)
+                if i == 0 { break } else { continue }
+            }
+            // an outline runs clockwise on the screen, a hole the other way
+            let twice: i64 = (0..points.len()).map(|k| (points[k], points[(k + 1) % points.len()])).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+            if (twice > 0) != (i == 0) {
+                points.reverse();
+            }
+            for (k, p) in points.iter().enumerate() {
+                match k {
+                    0 => varint(&mut geometry, 1 << 3 | 1),
+                    1 => varint(&mut geometry, (points.len() as u64 - 1) << 3 | 2),
+                    _ => {}
+                }
+                for a in 0..2 {
+                    let d = p[a] - pen[a];
+                    varint(&mut geometry, ((d << 1) ^ (d >> 63)) as u64);
+                }
+                pen = *p;
+            }
+            varint(&mut geometry, 1 << 3 | 7);
+        }
+        let mut feature = Vec::new();
+        message(&mut feature, 2, &tags);
+        number(&mut feature, 3, 3);
+        message(&mut feature, 4, &geometry);
+        message(&mut layer, 2, &feature);
+    }
+    for k in keys {
+        message(&mut layer, 3, k.as_bytes());
+    }
+    for v in values {
+        let mut value = Vec::new();
+        number(&mut value, 5, v);
+        message(&mut layer, 4, &value);
+    }
+    number(&mut layer, 5, extent);
+    message(&mut pbf, 3, &layer);
+    pbf
+}
+
 /// A tile's layers, in the tile's order (empty ones too).
 pub fn layers(pbf: &[u8]) -> impl Iterator<Item = Layer<'_>> {
     layer_messages(pbf).map(Layer::parse)

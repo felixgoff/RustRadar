@@ -268,7 +268,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "sky", "earth", "terrain", "imagery", "ground-land", "ground-land-cover", "ground", "airport-paint", "ground-rails", "land", "hillshade", "apron-light-maps", "clouds", "vector-map", "rail", "radar",
+                "sky", "earth", "terrain", "imagery", "ground-land", "ground-land-cover", "ground", "airport-paint", "ground-rails", "land", "hillshade", "apron-light-maps", "clouds", "lightning", "vector-map", "rail", "radar",
                 "night", "air",
                 "buildings", "airport-models", "buildings-realistic", "trees", "objects",
                 "traffic", "airfield-lights", "apron-lights", "street-lights", "airport-model-lights", "ships", "blocks", "trains", "labels", "route", "markers", "aircraft", "selection-ring"

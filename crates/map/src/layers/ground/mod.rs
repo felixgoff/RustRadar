@@ -45,6 +45,7 @@ pub mod roads;
 pub mod vector;
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use rustradar_core::geo::Basemap;
@@ -66,6 +67,31 @@ pub const SHADER: &str = include_str!("../../shaders/ground.wgsl");
 /// The bind group of the ground's table and textures (after the light's, group 2).
 pub const GROUND_GROUP: u32 = 3;
 
+/// Where snow lies and the sea is frozen, for the ground (`backend::snow::Map`): [`Snow::SIZE`] texels
+/// from 180° W and the North Pole to 180° E and the equator, two bytes each: how much of the land there
+/// is under snow, and how much of the water is ice.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Snow(pub Arc<[u8]>);
+
+impl Snow {
+    pub const SIZE: [u32; 2] = [4096, 1024];
+
+    /// How much of the land at a place is under snow, 0 to 1.
+    pub fn at(&self, longitude: f64, latitude: f64) -> f64 {
+        let [w, h] = Self::SIZE.map(f64::from);
+        let (x, y) = (((longitude + 180.0) / 360.0).rem_euclid(1.0) * w, (90.0 - latitude) / 90.0 * h);
+        // (the south has none)
+        let texel = if y < h { 2 * (y.max(0.0) as usize * w as usize + x as usize) } else { usize::MAX };
+        self.0.get(texel).map_or(0.0, |&b| f64::from(b) / 255.0)
+    }
+}
+
+impl std::fmt::Debug for Snow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Snow({} bytes)", self.0.len())
+    }
+}
+
 /// What the scene builder hands the ground (`SceneInput`'s field of the same name).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Input {
@@ -73,11 +99,13 @@ pub struct Input {
     /// on the realistic basemap, where the app's realistic scene builder sets it. Off in a scene
     /// made with `SceneInput::new`.
     pub shown: bool,
+    /// The day's snow and sea ice, on the ground whatever the weather.
+    pub snow: Option<Snow>,
 }
 
 impl Input {
-    /// The ground drawn.
-    pub const SHOWN: Input = Input { shown: true };
+    /// The ground drawn, no snow lying.
+    pub const SHOWN: Input = Input { shown: true, snow: None };
 }
 
 // ------------------------------------------------------------------ the surface table
@@ -251,7 +279,7 @@ pub struct GroundShader {
     globe: wgpu::Sampler,
     /// Group 3 for each [`LineWidth`], made from the textures as they were (`bound`).
     groups: Option<[wgpu::BindGroup; 2]>,
-    bound: Option<bool>,
+    bound: Option<(bool, Option<Snow>)>,
     corners: wgpu::Buffer,
     corner_indices: wgpu::Buffer,
 }
@@ -297,6 +325,7 @@ impl GroundShader {
                 texture(5, wgpu::TextureViewDimension::D2),
                 sampler(6),
                 sampler(7),
+                texture(8, wgpu::TextureViewDimension::D2),
             ],
         });
         let uniform = |width| {
@@ -409,8 +438,7 @@ impl GroundShader {
     /// This frame's light (written, and returned for what the layer works out on the CPU), and
     /// group 3 made again if the textures have swapped since.
     pub fn prepare(&mut self, cx: &PrepareCx<'_>) -> Look {
-        let ready = cx.textures.ready;
-        if self.bound != Some(ready) {
+        if self.bound.as_ref().is_none_or(|(ready, snow)| (*ready, snow) != (cx.textures.ready, &cx.textures.snow_shown)) {
             let device = &cx.gpu.device;
             let t = &*cx.textures;
             let group = |uniform: &wgpu::Buffer| {
@@ -426,11 +454,12 @@ impl GroundShader {
                         wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&t.night.view) },
                         wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.repeat) },
                         wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.globe) },
+                        wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&t.snow.view) },
                     ],
                 })
             };
             self.groups = Some([group(&self.uniforms[0]), group(&self.uniforms[1])]);
-            self.bound = Some(ready);
+            self.bound = Some((cx.textures.ready, cx.textures.snow_shown.clone()));
         }
         self.light.prepare(cx)
     }
@@ -656,7 +685,7 @@ pub mod twin {
     }
 
     /// The colour (0–255, unrounded) of `f` where the light's varyings are `rl`, under `look`
-    /// (no clouds' shadows: `cloud_shadow` 0, as in every preset).
+    /// (no clouds' shadows: `cloud_shadow` 0, as in every preset; no snow lying but what falls).
     pub fn colour(look: &Look, rl: &Vary, f: &Fragment) -> [f64; 3] {
         let s = surface(f.id).or(surface(0)).expect("surface 0");
         let tint = light::linear(f.tint);
@@ -882,7 +911,7 @@ mod tests {
         assert_eq!(rows[2 * 32 + 1], [1.0, 0.075, 0.075, 0.08]);
         assert_eq!(rows[2 * 35], [15.0, 0.0, 0.8, 0.5]);
         assert_eq!(rows[2 * 35 + 1], [0.0, -1.0, -1.0, -1.0]);
-        assert_eq!((rows[2 * 21], rows[2 * 21 + 1]), (rows[0], rows[1]));
+        assert_eq!((rows[2 * 22], rows[2 * 22 + 1]), (rows[0], rows[1]));
         assert_eq!(GROUND_TEXTURES[22], "terrain");
         let (size, members) = wgsl_members(SHADER, "Ground");
         assert_eq!((size as usize, size_of::<GroundUniform>()), (1360, 1360));

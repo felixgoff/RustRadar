@@ -38,12 +38,17 @@ system where the native one cannot start use the interface egui draws (`crates/a
   JSON; `Model::action` turns a command (`{"do": "pick", "id": "…"}`) into one of the app's actions.
   A platform's side only lays the document out, so a new row, setting or filter usually needs
   Rust alone. What is under the pointer is handed over apart (`hover_of`), on every frame it moves.
-- `platform/apple/{Model,Views,Pages}.swift` is shared by iPhone and Mac. `platform/ios/Sources/Host.swift`
-  puts it in a bottom sheet (a card at the side on iPad and in landscape); `platform/macos/Host.swift`
-  in a card in the window. Xcode builds the first, `crates/app/build.rs` the second.
-- `platform/windows/native/Host.cpp` is WinUI in four XAML islands (pane, buttons, hover card, speed key). `build.ps1` builds it into a
+- What stands where is the theme's (`docs/THEMES.md`). `crates/core/src/theme.rs` reads and checks a
+  theme and works out its `layout` and `look` for the moment; `crates/app/src/state/theme.rs` keeps
+  the user's own and what is open. Every platform draws the same finished layout, egui too.
+- `platform/apple/{Theme,Pieces}.swift` place the panels and draw their pieces, `{Model,Views,Pages}.swift`
+  the rest, for iPhone and Mac. `platform/{ios/Sources,macos}/Host.swift` put them over the map.
+  Xcode builds the first, `crates/app/build.rs` the second.
+- `platform/windows/native/Host.cpp` is WinUI, one XAML island for each panel, the title bar, the hover card and the speed key. `build.ps1` builds it into a
   `winui` folder with the Windows App SDK parts it needs; `cargo xtask package nsis msi` runs it.
-- egui then draws only the developers' panel, in debug builds.
+- Where egui draws the interface, `crates/app/src/ui/themed.rs` is its side. Under a native one egui
+  draws only the developers' panel, in debug builds.
+- `RUSTRADAR_POSE=1` (debug builds) fills any of them with one made-up flight, to hold beside a drawing.
 - None of it can be built on Linux. `.github/workflows/native-ui.yml` builds all three on each push to
   `dev` that touches them and uploads pictures. `RUSTRADAR_SHOW` (debug builds) picks what they show.
 

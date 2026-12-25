@@ -631,6 +631,13 @@ mod tests {
     const WIDE: Case = Case { windows: false, phone: false, none: false, details: false, browsing: false, folded: false, map_only: false, size: [1200.0, 750.0] };
 
     #[test]
+    fn the_guide_s_theme_reads_well() {
+        let guide = include_str!("../../../docs/THEMES.md");
+        let example = guide.split("```json").nth(1).and_then(|t| t.split("```").next()).expect("an example");
+        assert_eq!(Theme::parse(example).map(|t| t.id), Ok("my-theme".into()));
+    }
+
+    #[test]
     fn the_built_in_themes_read_well() {
         for (id, text) in BUILT_IN {
             let theme = Theme::parse(text).unwrap_or_else(|e| panic!("{id}: {e}"));

@@ -55,7 +55,7 @@ const MAX_LAG_MS: i64 = 180_000;
 const STEP_MS: i64 = 1000;
 const DT: f64 = STEP_MS as f64 / 1000.0;
 /// A frame every this many steps while moving (and at every stop and start).
-const FRAME_EVERY: i64 = 3;
+const FRAME_EVERY: i64 = 1;
 
 /// The predicted train, as a passenger train runs: m/s².
 const ACCEL: f64 = 0.4;
@@ -64,11 +64,11 @@ const BRAKE: f64 = 0.5;
 const DRAWN_ACCEL: f64 = 0.5;
 const DRAWN_BRAKE: f64 = 0.8;
 /// The hardest the drawn train brakes, only when it must to stop in time, m/s².
-const HARD_BRAKE: f64 = 1.2;
+const HARD_BRAKE: f64 = 2.0;
 /// The drawn train runs up to this far behind the predicted one (where it
-/// was this long before: about 55 m at 100 km/h), so a new report moving the
+/// was this long before: about 14 m at 100 km/h), so a new report moving the
 /// predicted train back a little seldom leaves it ahead, ms.
-const LAG_MS: i64 = 2_000;
+const LAG_MS: i64 = 500;
 /// Within that, it drifts back by its distance from there over this long, seconds.
 const DRIFT_S: f64 = 30.0;
 /// It closes the gap to there over about this long, seconds (far off,
@@ -77,10 +77,11 @@ const FOLLOW_S: f64 = 5.0;
 const EASE: f64 = 0.4;
 /// Behind, the drawn train may run this much faster than the track allows to catch up,
 const CATCH_UP: f64 = 1.4;
-/// and accelerate this much harder (m/s²), all of it 300 m behind.
-const CATCH_UP_ACCEL: f64 = 0.5;
+/// and accelerate this much harder (m/s²), all of it `CATCH_UP_M` behind.
+const CATCH_UP_ACCEL: f64 = 1.0;
+const CATCH_UP_M: f64 = 100.0;
 /// Ahead, it slows to no less than this share of the predicted train's speed.
-const AHEAD_FLOOR: f64 = 0.6;
+const AHEAD_FLOOR: f64 = 0.4;
 /// Further behind than this the drawn train may run faster than the track
 /// allows (by the rest of the gap over `FOLLOW_S`), to catch up, metres.
 const CATCH_FREE_M: f64 = 300.0;
@@ -88,16 +89,18 @@ const CATCH_FREE_M: f64 = 300.0;
 const CATCH_LAG_S: f64 = 3.0;
 /// and changes no faster than this, m/s².
 const CATCH_ACCEL: f64 = 3.0;
-/// Further behind than this it is put where the predicted train is, metres.
-const RESET_M: f64 = 3_000.0;
+/// Further behind than this (or standing further ahead) it is put where the predicted train is, metres.
+const RESET_M: f64 = 1_000.0;
 /// Drawn standing this far from the real train with no way between them, it has lost it: it is
 /// worked out anew from the report instead of waiting where it is drawn, metres.
 const LOST_M: f64 = 500.0;
 
 /// Close enough to the station to have arrived, metres.
 const ARRIVED_M: f64 = 3.0;
+/// The drawn train rolls up to its stop as near as this, metres.
+const AT_M: f64 = 0.1;
 /// Standing this near a stop: it is at it, metres.
-const AT_STOP_M: f64 = 400.0;
+pub const AT_STOP_M: f64 = 400.0;
 /// The slowest it rolls up to a station, m/s, so it gets there.
 const CREEP: f64 = 1.5;
 /// Slower than this, m/s, a train is standing.
@@ -516,6 +519,12 @@ pub fn drawn_at(frames: &[Frame], now_ms: i64) -> Option<Drawn> {
     Some(Drawn { at, v, heading, still_since, came })
 }
 
+/// Where a train drawn along `frames` last stood, by `now_ms`; none if it moved all the way.
+pub fn last_stood(frames: &[Frame], now_ms: i64) -> Option<(f64, f64)> {
+    let stand = |w: &&[Frame]| w[0].2 < now_ms && (w[0].0, w[0].1) == (w[1].0, w[1].1);
+    frames.windows(2).rev().find(stand).map(|w| (w[0].0, w[0].1))
+}
+
 /// Frames for a ship: straight on along its heading at its speed, from a
 /// report at `t0_ms` up to `now_ms` plus the horizon. Empty when it isn't
 /// moving, or the report is too old.
@@ -552,6 +561,31 @@ impl Sim {
     fn still(at: (f64, f64), from: i64, until: i64) -> Sim {
         Sim { frames: vec![(at.0, at.1, from), (at.0, at.1, until)], predicted: Vec::new() }
     }
+}
+
+/// A place stamped this much later than the train got there is still taken for one, seconds.
+const MAX_LATE_S: f64 = 15.0;
+/// How much of that lateness is taken off, so a wrong guess wears off within a few reports.
+const LATE_SHARE: f64 = 0.8;
+
+/// `latest` at the time the train was there, and its speed then (m/s): the feed stamps many places
+/// some seconds late, a few or many from one report to the next, but never early. `prev` (its own
+/// time put right) and the train's `pace` there tell when it got here. A speed `latest` doesn't
+/// say is that pace, as far as the way and the time bear it out.
+pub fn on_time(prev: &Fix, pace: Option<f64>, latest: &Fix) -> (Fix, Option<f64>) {
+    let way = distance((prev.lat, prev.lon), (latest.lat, latest.lon));
+    let secs = (latest.t_ms - prev.t_ms) as f64 / 1000.0;
+    let seen = (secs > 0.0 && way >= SEEN_M).then(|| way / secs);
+    let Some(before) = pace else { return (*latest, latest.speed.or(seen)) };
+    let speed = latest.speed.unwrap_or(before);
+    let late = secs - way / ((before + speed) / 2.0);
+    if before.min(speed) >= STILL && late > 0.0 && late <= MAX_LATE_S {
+        let late = late * LATE_SHARE;
+        let fix = Fix { t_ms: latest.t_ms - (late * 1000.0) as i64, ..*latest };
+        return (fix, latest.speed.or(Some(way / (secs - late))));
+    }
+    // (faster than before: half of it may be the place before stamped late)
+    (*latest, latest.speed.or(seen.map(|v| if v > before { (v + before) / 2.0 } else { v })))
 }
 
 /// Whether `latest` puts the train back from `prev`, against the way both reports
@@ -1078,6 +1112,7 @@ fn follow(
     layout: &Layout,
     pred: &Predicted,
     drawn: Option<&Drawn>,
+    stood: Option<(f64, f64)>,
     real: &Real,
     stops: &[Stop],
     now_ms: i64,
@@ -1097,6 +1132,8 @@ fn follow(
     };
     // calls at every station its timetable stops at on its way, whatever the
     // live data says (a train seen running through one has stood there briefly too)
+    // (but not again at one it has just stood at, on its way out past the station's point)
+    let done = |s: &Stop| stood.is_some_and(|p| distance(p, (s.lat, s.lon)) < SAME_STATION_M);
     let calls = |i: usize| stops.get(i).is_some_and(|s| !s.pass);
     // (but not one the real train is reported well past: it is done with that one)
     let left_behind = |at: f64| !real.standing && layout.p0 - at > LEFT_BEHIND_M;
@@ -1105,7 +1142,7 @@ fn follow(
     let mut dwells: Vec<(f64, i64)> = layout
         .marks
         .iter()
-        .filter(|m| calls(m.stop) && m.at > s + ARRIVED_M && !left_behind(m.at) && !stood_on(m.at))
+        .filter(|m| calls(m.stop) && !done(&stops[m.stop]) && m.at > s + ARRIVED_M && !left_behind(m.at) && !stood_on(m.at))
         .map(|m| (m.at, dwell_of(&stops[m.stop])))
         .collect();
     // and those its way passes it hasn't been sent through (one the real train
@@ -1114,7 +1151,7 @@ fn follow(
     let unmarked = |i: usize| !layout.marks.iter().any(|m| m.stop == i);
     // (not the one it is at already, where the real train stopped, its point a little on)
     let away = |stop: &Stop| distance(here, (stop.lat, stop.lon)) >= PULLED_IN_M;
-    for (_, stop) in stops.iter().enumerate().filter(|(i, st)| calls(*i) && unmarked(*i) && away(st)) {
+    for (_, stop) in stops.iter().enumerate().filter(|(i, st)| calls(*i) && !done(st) && unmarked(*i) && away(st)) {
         // (where the way passes nearest it: one behind it is not ahead just because the way goes on)
         if let Some(at) =
             path.locate((stop.lat, stop.lon), STATION_OFF_M, None, 0.0).filter(|at| *at > s + ARRIVED_M && !left_behind(*at) && !stood_on(*at))
@@ -1154,6 +1191,8 @@ fn follow(
         (p.0, p.1, first_t)
     });
     let mut was_still = still_at_start;
+    // told to stop nearer than it can, it stops as soon as it can (past that), not dead
+    let soonest = if still_at_start { s } else { s + v * v / (2.0 * HARD_BRAKE) + ARRIVED_M };
     // how far along the last frame is
     let mut pushed = s;
     let mut t = now_ms;
@@ -1172,7 +1211,8 @@ fn follow(
             let (front, v_front) = pred.at(t - STEP_MS);
             // where the predicted train stands; at a station's point, short of it (unless there already)
             let held = pred.hold.map(|h| if s <= h - pred.short + ARRIVED_M { h - pred.short } else { h });
-            let stop_at = dwells.first().map(|d| d.0).into_iter().chain(held).fold(path.len(), f64::min);
+            let stop_at = dwells.first().map(|d| d.0).into_iter().chain(held).fold(f64::INFINITY, f64::min);
+            let stop_at = stop_at.max(soonest).min(path.len());
             let room = stop_at - s;
             let gap = back - s;
             let slack = if gap > 0.0 { CATCH_UP } else { 1.0 };
@@ -1181,7 +1221,8 @@ fn follow(
             let extra = (gap - CATCH_FREE_M).max(0.0) / FOLLOW_S;
             let stop = stop_cap(room);
             let cap = (line + extra).min(stop);
-            let want = if room <= ARRIVED_M {
+            // (standing already, the last metres aren't worth setting off for)
+            let want = if room <= if v < 0.05 { ARRIVED_M } else { AT_M } {
                 0.0
             } else if pred.stood(t) {
                 // the predicted train stands ahead: in at a train's pace
@@ -1210,7 +1251,7 @@ fn follow(
                 // livelier the further behind it is; far behind, up to speed in a second or two
                 let far = ((gap - CATCH_FREE_M) / CATCH_FREE_M).clamp(0.0, 1.0);
                 let accel =
-                    (DRAWN_ACCEL + CATCH_UP_ACCEL * (gap / 300.0).clamp(0.0, 1.0) + far * (want - v) / CATCH_LAG_S)
+                    (DRAWN_ACCEL + CATCH_UP_ACCEL * (gap / CATCH_UP_M).clamp(0.0, 1.0) + far * (want - v) / CATCH_LAG_S)
                         .min(CATCH_ACCEL);
                 (v + accel * DT).min(want)
             } else {
@@ -1221,7 +1262,7 @@ fn follow(
                 (v - brake * DT).max(want)
             };
             s += v * DT;
-            if before < stop_at - ARRIVED_M + 1e-9 && s >= stop_at - ARRIVED_M {
+            if before < stop_at - AT_M && s >= stop_at - AT_M {
                 // in: at a station the real train has left, a while; where the predicted train stands, for good
                 s = stop_at.max(before);
                 v = 0.0;
@@ -1291,10 +1332,20 @@ fn predicted_frames(path: &Path, pred: &Predicted, now_ms: i64, until: i64) -> V
     }
 }
 
+/// What a train did before its last two reports.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Past {
+    /// Where it was last drawn standing (`last_stood`).
+    pub stood: Option<(f64, f64)>,
+    /// Its speed at the latest report, m/s, also when that doesn't say (`on_time`).
+    pub pace: Option<f64>,
+}
+
 /// A train's frames: where it is drawn from now to the horizon, along the
 /// track, following where the real train most likely is (see the module).
 /// `drawn` is how it was drawn so far, which it carries on from; `latest`
-/// and `prev` its newest report and the one before (at another place).
+/// and `prev` its newest report and the one before (at another place);
+/// `past` what is known of it from before those.
 pub fn simulate(
     drawn: Option<&[Frame]>,
     latest: &Fix,
@@ -1302,6 +1353,7 @@ pub fn simulate(
     stops: &[Stop],
     now_ms: i64,
     track: Option<&dyn Track>,
+    past: Past,
 ) -> Sim {
     let until = now_ms + HORIZON_MS;
     let d = drawn.and_then(|f| drawn_at(f, now_ms));
@@ -1324,7 +1376,10 @@ pub fn simulate(
         Some(p) if resent(latest, p) => (p, None),
         _ => (latest, prev),
     };
-    let real = read(latest, prev, stops);
+    let mut real = read(latest, prev, stops);
+    if !real.said && !real.standing {
+        real.speed = past.pace.or(real.speed);
+    }
     let seen = real.speed.unwrap_or(0.0);
     let top = track.top().unwrap_or((seen * 1.1).max(UNKNOWN_TOP)).min(TOP);
     let reach = (top * (until - real.t_ms.min(now_ms)) as f64 / 1000.0 + 1_000.0).min(MAX_REACH_M);
@@ -1356,18 +1411,21 @@ pub fn simulate(
         .min(top);
     // running steadily below the limit: on at the same share of the limits ahead
     let limit_here = layout.path.limit(layout.p0).1;
-    let share = match (real.speed, prev.and_then(|p| p.speed), limit_here) {
+    let before = prev.and_then(|p| p.speed).or(past.pace.filter(|_| !real.said));
+    let share = match (real.speed, before, limit_here) {
         (Some(v), Some(before), Some(limit)) if v > 3.0 && v <= before + 1.0 && limit > 0.0 => {
             (v / limit.min(top)).clamp(MIN_SHARE, 1.0)
         }
         _ => 1.0,
     };
     let pred = predict(&layout, &real, stops, until, top, cruise, share);
-    // far behind: put where the predicted train is
-    if layout.d0.is_some_and(|d0| pred.at(now_ms - LAG_MS).0 - d0 > RESET_M) {
+    // far behind, or standing far ahead (on the wrong side of it, say): put where the predicted train is
+    let stands = d.as_ref().is_some_and(|d| d.v <= 0.5);
+    let gap = layout.d0.map(|d0| pred.at(now_ms - LAG_MS).0 - d0);
+    if gap.is_some_and(|gap| gap > RESET_M || (stands && gap < -RESET_M)) {
         layout.d0 = None;
     }
-    let frames = follow(&layout, &pred, d.as_ref(), &real, stops, now_ms, until, top, cruise);
+    let frames = follow(&layout, &pred, d.as_ref(), past.stood, &real, stops, now_ms, until, top, cruise);
     let predicted = predicted_frames(&layout.path, &pred, now_ms, until);
     Sim { frames, predicted }
 }
@@ -1474,7 +1532,7 @@ mod tests {
         now: i64,
         track: &Rails,
     ) -> Vec<Frame> {
-        simulate(drawn, latest, prev, stops, now, Some(track as &dyn Track)).frames
+        simulate(drawn, latest, prev, stops, now, Some(track as &dyn Track), Past::default()).frames
     }
 
     /// Where along the railway the frames put it every second from `from` to their end.
@@ -1570,7 +1628,7 @@ mod tests {
         // 1.5 km from the station at 25 m/s; due to leave it long before the horizon
         let track = rails(120.0);
         let stops = [call(1_500.0, NOW + 60_000), far()];
-        let s = simulate(None, &fix(0.0, NOW, Some(25.0)), None, &stops, NOW, Some(&track as &dyn Track));
+        let s = simulate(None, &fix(0.0, NOW, Some(25.0)), None, &stops, NOW, Some(&track as &dyn Track), Past::default());
         // the real train is taken to stop at the station's point
         let end = x_of((s.predicted.last().unwrap().0, s.predicted.last().unwrap().1));
         assert!((end - 1_500.0).abs() < 0.5, "{end}");
@@ -1598,7 +1656,7 @@ mod tests {
         let track = rails(120.0);
         let beside = ahead(at(1_500.0), 90.0, 5.0);
         let station = Stop { lat: beside.0, lon: beside.1, ..call(1_500.0, NOW + 60_000) };
-        let s = simulate(None, &fix(0.0, NOW, Some(25.0)), None, &[station, far()], NOW, Some(&track as &dyn Track));
+        let s = simulate(None, &fix(0.0, NOW, Some(25.0)), None, &[station, far()], NOW, Some(&track as &dyn Track), Past::default());
         let end = x_of((s.predicted.last().unwrap().0, s.predicted.last().unwrap().1));
         assert!((end - 1_500.0).abs() < 5.0, "stops there: {end}");
         let xs = trace(&s.frames, NOW);
@@ -1636,7 +1694,7 @@ mod tests {
         assert!(furthest < 1_200.0, "stopped by the platform's end, not on through: {furthest:.0} m");
         // seen braking 60 m past the platform's middle: the real train is taken to stop there
         let braking =
-            simulate(None, &reports[1], Some(&reports[0]), &stops, reports[1].t_ms + 2_000, Some(&track as &dyn Track));
+            simulate(None, &reports[1], Some(&reports[0]), &stops, reports[1].t_ms + 2_000, Some(&track as &dyn Track), Past::default());
         let stops_at = x_of((braking.predicted.last().unwrap().0, braking.predicted.last().unwrap().1));
         assert!(stops_at < 1_200.0, "predicted to stop along the platform: {stops_at:.0} m");
         let end = x_of((frames.as_ref().unwrap().last().unwrap().0, frames.as_ref().unwrap().last().unwrap().1));
@@ -1651,7 +1709,7 @@ mod tests {
         let stops = [call(1_400.0, NOW + 60_000), far()];
         let prev = fix(870.0, NOW - 10_000, Some(18.0));
         let latest = fix(1_000.0, NOW, Some(13.0));
-        let s = simulate(None, &latest, Some(&prev), &stops, NOW, Some(&track as &dyn Track));
+        let s = simulate(None, &latest, Some(&prev), &stops, NOW, Some(&track as &dyn Track), Past::default());
         let end = x_of((s.predicted.last().unwrap().0, s.predicted.last().unwrap().1));
         assert!((end - 1_169.0).abs() < 5.0, "{end}");
         // braking far from any station: no stop
@@ -1662,6 +1720,7 @@ mod tests {
             &[far()],
             NOW,
             Some(&track as &dyn Track),
+            Past::default(),
         );
         assert!(x_of((s.predicted.last().unwrap().0, s.predicted.last().unwrap().1)) > 3_000.0);
     }
@@ -1680,6 +1739,17 @@ mod tests {
     }
 
     #[test]
+    fn a_place_stamped_late_is_put_back_to_when_the_train_was_there() {
+        // 300 m on at 30 m/s, 10 s of way, stamped 5 s late: most of that taken off, its speed kept
+        let (at, pace) = on_time(&fix(0.0, NOW, Some(30.0)), Some(30.0), &fix(300.0, NOW + 15_000, None));
+        assert!((at.t_ms - (NOW + 11_000)).abs() < 50, "{}", at.t_ms - NOW);
+        assert!(pace.is_some_and(|v| (v - 27.3).abs() < 0.1), "{pace:?}");
+        // far too late for that: it was slower, or stood
+        let latest = fix(300.0, NOW + 60_000, None);
+        assert_eq!(on_time(&fix(0.0, NOW, Some(30.0)), Some(30.0), &latest).0, latest);
+    }
+
+    #[test]
     fn an_old_place_sent_again_doesnt_turn_it_round() {
         // north at 25 m/s; then a report puts it 300 m back (an old place, sent again):
         // it carries on north, never back
@@ -1692,7 +1762,7 @@ mod tests {
         let f = sim(Some(&first[..]), &resent, Some(&b), &stops, NOW + 2_000, &track);
         never_back(&f);
         assert!(x_of((f.last().unwrap().0, f.last().unwrap().1)) > 2_000.0, "on north");
-        let s = simulate(Some(&first[..]), &resent, Some(&b), &stops, NOW + 2_000, Some(&track as &dyn Track));
+        let s = simulate(Some(&first[..]), &resent, Some(&b), &stops, NOW + 2_000, Some(&track as &dyn Track), Past::default());
         assert!(x_of((s.predicted.last().unwrap().0, s.predicted.last().unwrap().1)) > 2_000.0);
     }
 
@@ -1720,7 +1790,7 @@ mod tests {
         // it lets the real train catch up, and runs with it, a little behind
         let before = fix(0.0, NOW, Some(30.0));
         let predicted =
-            simulate(Some(&first[..]), &latest, Some(&before), &stops, now, Some(&track as &dyn Track)).predicted;
+            simulate(Some(&first[..]), &latest, Some(&before), &stops, now, Some(&track as &dyn Track), Past::default()).predicted;
         let end = x_of((next.last().unwrap().0, next.last().unwrap().1));
         let lagged = x_of(sample(&predicted, now + HORIZON_MS - LAG_MS).unwrap().0);
         let front = x_of((predicted.last().unwrap().0, predicted.last().unwrap().1));
@@ -1736,7 +1806,7 @@ mod tests {
         let drawn_x = x_of(sample(&first, now).unwrap().0);
         // it is 800 m further on than drawn
         let latest = fix(drawn_x + 800.0, now, Some(33.0));
-        let s = simulate(Some(&first[..]), &latest, None, &stops, now, Some(&track as &dyn Track));
+        let s = simulate(Some(&first[..]), &latest, None, &stops, now, Some(&track as &dyn Track), Past::default());
         let f = &s.frames;
         assert!((x_of((f[0].0, f[0].1)) - drawn_x).abs() < 0.5, "no jump");
         never_back(f);

@@ -212,7 +212,7 @@ mod tests {
     fn the_uniform_is_the_shader_s() {
         let (size, members) = wgsl_members(SHADER, "Occlusion");
         assert_eq!(size as usize, size_of::<Uniform>());
-        assert_eq!(members.iter().map(|m| m.1).collect::<Vec<_>>(), [0, 8, 12, 16, 32, 36, 40, 44]);
+        assert_eq!(members.iter().map(|m| m.1).collect::<Vec<_>>(), [0, 8, 12, 16, 32, 36, 40, 44, 48]);
     }
 
     #[test]

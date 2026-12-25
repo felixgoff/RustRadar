@@ -292,7 +292,9 @@ fn android_main(android_app: winit::platform::android::activity::AndroidApp) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rustradar_ios_main() {
     platform::ios::init();
-    if let Err(e) = app::run(Options::default()) {
+    // `simctl launch`'s own, for the pictures CI takes
+    let args = if cfg!(debug_assertions) { std::env::args().skip(1).collect() } else { Vec::new() };
+    if let Err(e) = app::run(Options::parse(args).unwrap_or_default()) {
         log::error!("rustradar: {e}");
     }
 }

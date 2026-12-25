@@ -14,6 +14,9 @@ pub fn on() -> Option<&'static str> {
 /// Puts the drawings' content into `document`.
 pub fn strike(document: &mut Value) {
     let Some(pose) = on() else { return };
+    if document["mode"] != "aircraft" {
+        return;
+    }
     let flights = [
         ("KL", "KLM794", "GRU", "AMS", "Boeing 777-206(ER)", "2,805"),
         ("TP", "TAP65PD", "LIS", "PDL", "Airbus A320-251N", "1,760"),

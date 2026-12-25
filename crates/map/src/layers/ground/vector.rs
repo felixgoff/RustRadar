@@ -4,8 +4,9 @@
 //!
 //! What today's app does, and so this layer:
 //! - **When.** On the realistic basemap while the view is the globe (zoom ≤ 12): on the flat map
-//!   the city ground takes over (`ground-city`, item R3), and `ground-globe` leaves deck's list,
-//!   its tiles with it. Drawn after `ground-land` and before the land cover's and rails' layers.
+//!   the city ground takes over (`ground-city`, item R3), and a few coarse tiles of these stay
+//!   under it where somebody watches: they fill what its own have not yet ([`super::city`]).
+//!   Drawn after `ground-land` and before the land cover's and rails' layers.
 //! - **Tiles.** OpenFreeMap's (the vector map's source, `io::OPENFREEMAP`) by deck's own rule
 //!   for 512-px tiles, zooms 0–14 (`tiles::VECTOR_TILES`; on the globe no deeper than z12), deck's
 //!   TileLayer defaults: 6 requests at a time, best-available refinement. Each tile is decoded on
@@ -26,8 +27,11 @@ use crate::frame::FrameSlot;
 use crate::io;
 use crate::jobs::Cancel;
 use crate::layers::vector_map::MAX_REQUESTS;
-use crate::layers::{ByteSize, DeckSelect, DrawCx, Init, PrepareCx, Source, TileIndex, TileSet, TileSetOptions};
+use crate::layers::{ByteSize, DrawCx, GroundSelect, Init, PrepareCx, Source, TileIndex, TileSet, TileSetOptions};
 use crate::pipelines::fill::Mesh;
+
+/// The finest zoom of these tiles on the flat map, where they only stand in for the city ground's.
+const FLAT_MAX_ZOOM: f64 = 10.0;
 
 /// A decoded tile's bytes, for the cache's budget.
 pub struct Decoded(pub GroundTile);
@@ -75,7 +79,7 @@ impl GroundGlobe {
     pub fn new(init: &Init<'_>) -> Self {
         let tiles = init.tile_set(
             vec![Source::new(io::OPENFREEMAP)],
-            DeckSelect(VECTOR_TILES),
+            GroundSelect::new(VECTOR_TILES).flat_max_zoom(FLAT_MAX_ZOOM),
             TileSetOptions { max_requests: MAX_REQUESTS, ..Default::default() },
             |tile, bytes, cancel| decode(tile, &bytes, cancel),
         );
@@ -101,6 +105,11 @@ impl GroundGlobe {
         for (tile, _) in self.tiles.visible() {
             self.drawn.push((cx.tile_frame(tile, 0.0), tile));
         }
+    }
+
+    /// This frame's tiles, coarse to fine (none without content).
+    pub fn drawn(&self) -> impl DoubleEndedIterator<Item = (FrameSlot, TileIndex, &TileMeshes)> {
+        self.drawn.iter().filter_map(|&(slot, tile)| Some((slot, tile, self.tiles.get(tile)?)))
     }
 
     /// Each tile's areas, edging and lines.

@@ -531,8 +531,8 @@ impl Layer for Ground {
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
         self.shown = cx.scene.ground.shown && cx.scene.basemap == Basemap::Realistic;
         let globe = self.shown && cx.view.is_globe();
-        // `ground-globe` leaves deck's list off the globe, its tiles with it
-        self.globe.prepare(cx, globe);
+        // `ground-globe` on the globe; on the flat map its coarse tiles stand in for the city's
+        self.globe.prepare(cx, globe || (self.shown && cx.tiles.keeps_round()));
         // `ground-city` on the flat map in its place (R3)
         self.city.prepare(cx, self.shown && !globe);
         if !self.shown {
@@ -552,8 +552,11 @@ impl Layer for Ground {
         if !self.shown || !cx.pass.draws(self.drape()) {
             return;
         }
-        self.globe.draw(pass, cx, &self.shader, &self.areas, &self.lines);
-        self.city.draw(pass, cx, &self.shader);
+        if cx.view.is_globe() {
+            self.globe.draw(pass, cx, &self.shader, &self.areas, &self.lines);
+        } else {
+            self.city.draw(pass, cx, &self.shader, &self.globe);
+        }
     }
 
     fn drape(&self) -> super::Drape {

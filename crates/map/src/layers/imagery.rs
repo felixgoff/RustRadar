@@ -65,7 +65,7 @@
 use rustradar_core::geo::Basemap;
 use rustradar_scene::tiles::IMAGERY_TILES;
 
-use super::{ByteSize, DeckSelect, DrawCx, Init, Layer, PrepareCx, Source, TileIndex, TileSet, TileSetOptions};
+use super::{ByteSize, DrawCx, GroundSelect, Init, Layer, PrepareCx, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::FrameSlot;
 use crate::gpu::Gpu;
 use crate::io;
@@ -153,7 +153,7 @@ impl Imagery {
         let device = &init.gpu.device;
         let tiles = init.tile_set(
             vec![Source::new(io::ESRI)],
-            DeckSelect(IMAGERY_TILES),
+            GroundSelect::new(IMAGERY_TILES),
             TileSetOptions { max_requests: MAX_REQUESTS, ..Default::default() },
             |tile, bytes, cancel| decode(tile, &bytes, cancel),
         );

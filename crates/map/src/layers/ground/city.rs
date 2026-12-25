@@ -77,7 +77,7 @@ use rustradar_scene::tess::ground::{self as tess, GroundTile};
 
 use super::bridges::{self, BridgeStructures, TileBridges};
 use super::roads::{Roads, Survey};
-use super::vector::Decoded;
+use super::vector::{Decoded, GroundGlobe};
 use super::{GroundShader, GroundVertex, LineMesh, LineWidth};
 use crate::frame::FrameSlot;
 use crate::io;
@@ -327,8 +327,9 @@ impl GroundCity {
         }
     }
 
-    /// Each tile's passes and bridges inside its square, after `shader`'s `prepare` this frame.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader) {
+    /// Each tile's passes and bridges inside its square, after `shader`'s `prepare` this frame; then
+    /// `under`'s coarse tiles in what no tile has filled.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, under: &GroundGlobe) {
         let clip = &self.clip;
         pass.set_stencil_reference(REFERENCE);
         for &(slot, tile) in self.drawn.iter().rev().filter(|(_, t)| cx.meets(*t)) {
@@ -356,8 +357,23 @@ impl GroundCity {
             }
             clip.seal.draw(pass, cx, slot, &clip.seal_style, &clip.square);
         }
+        let under = || under.drawn().rev().filter(|(_, t, _)| cx.meets(*t));
+        for (slot, _, m) in under() {
+            clip.mark.draw(pass, cx, slot, &clip.mark_style, &clip.square);
+            if m.areas.index_count() > 0 {
+                shader.begin(pass, &self.areas, LineWidth::Hairline);
+                shader.draw_areas(pass, cx, slot, &m.areas);
+            }
+            if !m.edges.is_empty() || !m.lines.is_empty() {
+                shader.begin(pass, &self.lines, LineWidth::Hairline);
+                shader.draw_edges(pass, cx, slot, &m.edges, LineWidth::Hairline);
+                shader.draw_lines(pass, cx, slot, &m.lines);
+            }
+            clip.seal.draw(pass, cx, slot, &clip.seal_style, &clip.square);
+        }
         // (the low bits back to 0 for what is drawn after, and the reference with them)
-        for &(slot, _) in self.drawn.iter().filter(|(_, t)| cx.meets(*t)) {
+        let drawn = self.drawn.iter().filter(|(_, t)| cx.meets(*t)).map(|&(slot, _)| slot);
+        for slot in drawn.chain(under().map(|(slot, ..)| slot)) {
             clip.reset.draw(pass, cx, slot, &clip.reset_style, &clip.square);
         }
         pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);
@@ -435,7 +451,7 @@ mod tests {
     use super::*;
     use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
-    use crate::headless::{FORMAT, Image, render_with};
+    use crate::headless::{FORMAT, Image, render_waiting, render_with};
     use crate::io::{DirTiles, FetchRequest, FetchResult, TileFetcher};
     use crate::layers::{Layer, Pass, earth, ground, sky};
     use crate::renderer::{MapRenderer, SceneInput};
@@ -892,6 +908,60 @@ mod tests {
         assert!(seen[0][0] > 500 && seen[1][0] > 500, "too little to tell: {seen:?}");
         assert!(seen[0][1] * 100 < seen[0][0], "a tile that is in is not drawn as it is: {seen:?}");
         assert!(seen[1][1] * 10 > seen[1][0], "the held tiles look loaded, so this tells nothing: {seen:?}");
+    }
+
+    /// An ocean everywhere: every OpenMapTiles tile is one square of water, until they are held back.
+    #[derive(Default)]
+    struct Ocean {
+        held: AtomicBool,
+        waiting: Mutex<Vec<Sender<FetchResult>>>,
+    }
+
+    impl TileFetcher for Ocean {
+        fn fetch(&self, request: FetchRequest) -> Receiver<FetchResult> {
+            // a vector tile with the layer `water`: one square, 64 units past the tile's edges
+            const WATER: &[u8] = b"\x1a\x20\x78\x02\x0a\x05water\x12\x12\x18\x03\x22\x0e\x09\x7f\x7f\x1a\x80\x42\x00\x00\x80\x42\xff\x41\x00\x0f\x28\x80\x20";
+            let (tx, rx) = mpsc::channel();
+            if self.held.load(Ordering::Relaxed) {
+                self.waiting.lock().unwrap().push(tx);
+            } else {
+                let _ = tx.send(Ok((&*request.source == io::OPENFREEMAP).then(|| WATER.to_vec())));
+            }
+            rx
+        }
+    }
+
+    /// Zooming in and out over the sea with no new tile coming in, across the change from the globe
+    /// to the flat map too: it is sea everywhere, never the bare land under the tiles.
+    #[test]
+    fn the_sea_never_turns_to_land_while_zooming() {
+        let Some(gpu) = gpu() else { return };
+        for (from, to) in [(8.0, [9.0, 11.0, 11.9, 12.1, 14.0]), (14.0, [13.0, 12.1, 11.9, 9.0, 5.0])] {
+            let fetcher = Arc::new(Ocean::default());
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            // (with a wake: somebody watches)
+            renderer.set_tiles(fetcher.clone(), Some(Arc::new(|| ())));
+            let scene = |zoom| {
+                let view = ViewState { latitude: 35.0, longitude: -40.0, zoom, pitch: 0.0, bearing: 0.0, position: None };
+                let mut scene = SceneInput::new(view, [800.0, 600.0], 1.0, Basemap::Realistic);
+                (scene.local_now_ms, scene.ground, scene.earth) = (MIDSUMMER, ground::Input::SHOWN, earth::Input::SHOWN);
+                scene
+            };
+            let land = |image: &Image| image.rgba.chunks_exact(4).filter(|p| p[1] >= p[2]).count();
+            let settled = render_with(&gpu, &mut renderer, &scene(from), 1.0).expect("rendered");
+            assert_eq!(land(&settled), 0, "zoom {from} with its tiles in");
+            // (the tiles kept ready come after those in view)
+            for _ in 0..100 {
+                renderer.prepare(&gpu, MIDSUMMER);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            fetcher.held.store(true, Ordering::Relaxed);
+            let bare: Vec<(f64, usize)> = to.map(|zoom| {
+                let image = render_waiting(&gpu, &mut renderer, &scene(zoom), 1.0, std::time::Duration::ZERO).expect("rendered");
+                (zoom, land(&image))
+            }).into();
+            assert!(bare.iter().all(|b| b.1 == 0), "from zoom {from}, land pixels by zoom: {bare:?}");
+        }
     }
 
     /// The city ground is the flat map's: on the globe (zoom 12 and under) it asks for nothing and

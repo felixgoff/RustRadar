@@ -584,12 +584,6 @@ bool shows(JsonObject const& piece, JsonObject const& doc) {
     return true;
 }
 
-bool trial(wchar_t way) {
-    wchar_t text[16]{};
-    GetEnvironmentVariableW(L"RUSTRADAR_TRIAL", text, 16);
-    return wcschr(text, way);
-}
-
 struct Host {
     HWND window{};
     Send to_rust{};
@@ -623,17 +617,6 @@ struct Host {
             }
             DeleteDC(dc);
         }
-        static LRESULT CALLBACK keyed(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
-            if (message == WM_ERASEBKGND) {
-                RECT all{};
-                GetClientRect(window, &all);
-                FillRect(reinterpret_cast<HDC>(w), &all, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-                return 1;
-            }
-            auto result = DefSubclassProc(window, message, w, l);
-            if (message == WM_SIZE || message == WM_SHOWWINDOW) RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW);
-            return result;
-        }
         void show(bool on) {
             if (on == shown) return;
             shown = on;
@@ -643,7 +626,7 @@ struct Host {
             if (to.X == at.X && to.Y == at.Y && to.Width == at.Width && to.Height == at.Height) return;
             at = to;
             source.SiteBridge().MoveAndResize(to);
-            if (!trial(L'K')) fill(to.Width, to.Height);
+            fill(to.Width, to.Height);
         }
     };
 
@@ -740,10 +723,6 @@ struct Host {
         made.source.SystemBackdrop(make<Clear>());  // (WinUI crashes on one set before the content)
         // a layered window: the map shows through it, and it is its own to fill
         SetWindowLongPtrW(made.window(), GWL_EXSTYLE, GetWindowLongPtrW(made.window(), GWL_EXSTYLE) | WS_EX_LAYERED);
-        if (trial(L'K')) {
-            SetLayeredWindowAttributes(made.window(), RGB(255, 255, 255), 0, LWA_COLORKEY);
-            check_bool(SetWindowSubclass(made.window(), &Island::keyed, 1, 0));
-        }
         made.source.SiteBridge().Hide();
         return made;
     }

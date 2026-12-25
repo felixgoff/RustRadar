@@ -137,26 +137,30 @@ jobs:
           # its screen is smaller than the window the pictures show
           Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Continue
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          foreach ($trial in "U", "K") {
-            $show = "flight-deck.aircraft-detail"
+          foreach ($show in $env:SHOWS -split " ") {
             $theme, $env:RUSTRADAR_SHOW = $show -split "\.", 2
-            $env:RUSTRADAR_TRIAL = $trial
-            $env:WGPU_DX12_PRESENTATION_SYSTEM = if ($trial -like "*V*") { "DxgiFromVisual" } else { "DxgiFromHwnd" }
-            $show = "trial-$trial"
             $app = Start-Process target/debug/rustradar.exe -ArgumentList "--size", "1200x750", "--set", "theme=$theme", "--basemap", "satellite" -PassThru -RedirectStandardError "shots/windows-$show.log"
             Start-Sleep 20
             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $image = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
             $image.Save("$PWD/shots/windows-$show.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
-            # does a press reach a panel ("Trains"), and one between two chips the map
-            Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, int[] r); [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string n);' -ErrorAction SilentlyContinue
-            $rect = New-Object int[] 4
-            "window: $([Win.Api]::GetWindowRect([Win.Api]::FindWindow($null, "RustRadar"), $rect)) $rect"
-            [Win.Api]::SetCursorPos($rect[0] + 123, $rect[1] + 75); Start-Sleep 1
-            [Win.Api]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [Win.Api]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 4
-            [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            $image.Save("$PWD/shots/windows-$show-pressed.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            # TRIAL: do a press ("Trains") and typing (the search) reach the panels
+            if ($theme -eq "flight-deck") {
+              Add-Type -Namespace Win -Name Api -MemberDefinition '[DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y); [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e); [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, int[] r);'
+              $app.Refresh(); $rect = New-Object int[] 4
+              "window: $([Win.Api]::GetWindowRect($app.MainWindowHandle, $rect)) $rect"
+              function Press($x, $y, $name, $keys) {
+                [Win.Api]::SetCursorPos($rect[0] + $x, $rect[1] + $y) | Out-Null; Start-Sleep 1
+                [Win.Api]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 80; [Win.Api]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 1
+                if ($keys) { [System.Windows.Forms.SendKeys]::SendWait($keys) }
+                Start-Sleep 4
+                [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+                $image.Save("$PWD/shots/windows-pressed-$name.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
+              }
+              Press 123 75 "trains"
+              Press 500 20 "search" "KLM"
+            }
             "exited: $($app.HasExited) $($app.ExitCode)"
             if ($app.HasExited) { Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2 } -MaxEvents 3 | Format-List TimeCreated, ProviderName, Message }
             taskkill /F /IM rustradar.exe

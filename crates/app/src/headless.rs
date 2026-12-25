@@ -28,7 +28,8 @@ use rustradar_backend::Dirs;
 use rustradar_map::Gpu;
 pub use rustradar_map::headless::{FORMAT, Image, MAX_WAIT, Offscreen, max_wait};
 use rustradar_map::io::{self, TileFetcher};
-use rustradar_scene::camera::ViewState;
+use rustradar_scene::camera::{self, ViewState};
+use rustradar_scene::lod::{TileIndex, tile_in_view};
 
 use crate::app::{Engine, start_backend};
 use crate::requests::{self, Requests, no_wake};
@@ -56,6 +57,20 @@ pub struct Shot {
     /// The tiles the map asked for that the shot's tile folder lacks (source, `z/x/y`), drawn as
     /// nothing.
     pub missing_tiles: Vec<(String, String)>,
+}
+
+impl Shot {
+    /// The missing tiles whose own ground `view` shows: a tile beside it is asked for too, for what
+    /// may stand up into it from there, and the tests' recordings need not hold those.
+    #[doc(hidden)]
+    pub fn missing_in(&self, view: &ViewState, size: [u32; 2]) -> Vec<&(String, String)> {
+        let viewport = camera::viewport_for(view, size.map(f64::from));
+        let shown = |tile: &str| {
+            let n: Vec<u32> = tile.split('/').map(|n| n.parse().expect("z/x/y")).collect();
+            tile_in_view(&viewport, TileIndex { x: n[1], y: n[2], z: n[0] }, [0.0; 2], 0.0)
+        };
+        self.missing_tiles.iter().filter(|(_, tile)| shown(tile)).collect()
+    }
 }
 
 /// Cache and config folders of the shot's own, removed when it ends.

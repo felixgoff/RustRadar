@@ -3,10 +3,8 @@
 //! beside the same command line without it or with another value.
 //!
 //! - `--set terrain=true` at Zermatt (`TERRAIN_VIEWS`: 46.0207 N, 7.7491 E, zoom 16, pitched 60°,
-//!   800 × 500, realistic): with the terrain off the village stands at sea level and fills the
-//!   picture with its roofs; with it on the camera stands over the mountainside and most of the
-//!   picture is the bare slope, the village further up the valley (Z3's `standing.rs`, gap 4 of
-//!   the stages 8-10 status).
+//!   800 × 500, realistic): with the terrain off the village stands on flat ground at sea level;
+//!   with it on it stands on the mountainsides, and its roofs fill the picture still.
 //! - `--set sky=rain` at V4 (realistic): the rain preset's streaks fall where the map's own drops
 //!   are (R11's check in `weather_effects.rs`); `--set sky=sunny` has none along the same lines.
 //! - `--set weather=true --set daylight=false` at V2 (dark), run as the binary itself with every
@@ -85,8 +83,8 @@ fn roofs(image: &Image) -> [usize; 2] {
     n
 }
 
-/// `--set terrain=true` changes the Zermatt picture: from the village at sea level to the
-/// mountainside the camera stands over.
+/// `--set terrain=true` changes the Zermatt picture: the village stands on the mountainsides, not on
+/// a flat valley at sea level.
 #[test]
 fn set_terrain_true_raises_zermatt_s_mountainside() {
     let Some(gpu) = gpu() else { return };
@@ -108,11 +106,9 @@ fn set_terrain_true_raises_zermatt_s_mountainside() {
     let ([flat_roofs, flat_low], [raised_roofs, raised_low]) = (roofs(&flat), roofs(&raised));
     eprintln!("Zermatt: {:.1} % of the picture changed; roof pixels {flat_roofs} ({flat_low} in the lower half) off, {raised_roofs} ({raised_low}) on", share * 100.0);
     assert!(share > 0.5, "most of the picture changes: {:.1} %", share * 100.0);
-    // off: the village fills the picture; on: a bare slope at the centre and below, the village
-    // up the valley at the top (Z3 counted 517 roof pixels there)
+    // the village fills the picture either way (raised, its houses were once missing)
     assert!(flat_low > 10_000, "the village at sea level fills the lower half: {flat_low} px");
-    assert!(raised_low < 50, "the slope in front of the raised camera is bare: {raised_low} px");
-    assert!(raised_roofs > 300 && raised_roofs < flat_roofs / 10, "the village up the valley: {raised_roofs} px");
+    assert!(raised_low > 10_000, "the village on the terrain fills it too: {raised_low} px");
 }
 
 /// The luma of a pixel.

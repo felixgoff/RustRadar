@@ -208,7 +208,8 @@ mod tests {
             ..Default::default()
         };
         let shot = headless::render_on(&gpu, &options).expect("the shot");
-        assert!(shot.missing_tiles.is_empty(), "the fixtures lack {:?}", shot.missing_tiles);
+        let missing = shot.missing_in(&v4, [1440, 900]);
+        assert!(missing.is_empty(), "the fixtures lack {missing:?}");
         // a building's pixel is bluish, as the building colour lit any way is; no ground of the
         // dark map nor a shadow on it is
         let is_building = |p: [u8; 4]| i32::from(p[2]) - i32::from(p[0]) >= 9;

@@ -115,6 +115,10 @@ pub struct Next {
     pub at_ms: f64,
 }
 
+/// How often the picture is drawn at most for what moves by itself while the window is behind another
+/// (a transition, a drag and the UI's animations are drawn as ever).
+const BEHIND_FRAME_MS: f64 = 50.0;
+
 /// Everything that draws a frame: the state, the scene builders, the map, egui.
 pub struct Engine {
     pub state: AppState,
@@ -137,6 +141,9 @@ pub struct Engine {
     /// map, so the layers take their tiles in as a drawn frame does, without the map pass that
     /// costs seconds on a software rasteriser.
     pub draw: bool,
+    /// The window is behind another: what moves by itself (the aircraft, the cars, the rain) is
+    /// drawn every [`BEHIND_FRAME_MS`] at most.
+    pub behind: bool,
     /// Whether the UI pass draws the shell and takes the page's keys (`ui::shell`, U6). The window
     /// turns it on; it is off by default, so the headless shots and the tests of the map draw the
     /// map alone, as they were written to (the error card and the map's tooltip are drawn either
@@ -169,6 +176,7 @@ impl Engine {
             rebuild: false,
             rebuilt_for_loss: false,
             draw: true,
+            behind: false,
             shell: false,
             native: None,
         }
@@ -370,10 +378,16 @@ impl Engine {
             // tiles and textures on their way: their answers wake the loop too, but look again soon
             at_ms = at_ms.min(local_ms + 50.0);
         }
+        // while the rain over the realistic map falls, every frame (R11)
+        if self.map.animating() {
+            at_ms = local_ms;
+        }
+        if self.behind {
+            at_ms = at_ms.max(local_ms + BEHIND_FRAME_MS);
+        }
         // Retry cleared the error: the map draws again in the next frame
         let retried = retry == Some(Retry::Redraw);
-        // (and while the rain over the realistic map falls, R11)
-        let now = self.state.controller.in_transition() || self.state.controller.is_dragging() || repaint_delay.is_zero() || retried || self.rebuild || self.map.animating();
+        let now = self.state.controller.in_transition() || self.state.controller.is_dragging() || repaint_delay.is_zero() || retried || self.rebuild;
         (platform_output, Next { now, at_ms })
     }
 
@@ -670,6 +684,7 @@ impl View {
         #[cfg(target_os = "android")]
         let back = crate::platform::android::before_frame(&self.engine.egui, &mut input, self.window.scale_factor() as f32);
         let size = [self.config.width, self.config.height];
+        self.engine.behind = !self.window.has_focus();
         let (platform, next) = self.engine.frame(&self.gpu, &target, size, self.window.scale_factor(), input, local_ms);
         #[cfg(target_os = "android")]
         {
@@ -903,9 +918,14 @@ impl ApplicationHandler<UserEvent> for App {
 
 #[cfg(test)]
 mod tests {
+    use rustradar_core::geo::Basemap;
+    use rustradar_core::weather::Sky;
+    use rustradar_map::io::DirTiles;
     use winit::dpi::Size;
 
     use super::*;
+    use crate::headless;
+    use crate::state::Startup;
 
     #[test]
     fn the_window_opens_as_the_tauri_one_did() {
@@ -919,6 +939,43 @@ mod tests {
         assert_eq!(sized.inner_size, Some(Size::Logical(LogicalSize::new(1100.0, 720.0))));
         assert!(!sized.maximized);
         assert!(!sized.visible);
+    }
+
+    /// Over Stockholm's streets at noon the cars ask for 30 frames a second, the rain for every one
+    /// the display shows; behind another window both get 20.
+    #[test]
+    fn behind_another_window_what_moves_is_drawn_less_often() {
+        let Ok(gpu) = Gpu::headless() else {
+            println!("skipped: no graphics adapter");
+            return;
+        };
+        let view = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 60.0, bearing: 20.0, position: None };
+        let startup = Startup { basemap: Some(Basemap::Realistic), ..Default::default() };
+        let mut engine = Engine::new(&gpu, headless::FORMAT, AppState::new(startup, None, None, None, view, [800.0, 500.0]));
+        engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
+        engine.draw = false;
+        let target = headless::Offscreen::new(&gpu, [800, 500]);
+        let mut now = 1_782_036_000_000.0;
+        // (each frame a second on: the scene is refreshed in every one)
+        let mut wait = |behind: bool, sky: Sky| {
+            engine.behind = behind;
+            engine.state.persisted.settings.sky = sky;
+            let tried = Instant::now();
+            loop {
+                now += 1000.0;
+                let (_, next) = engine.frame(&gpu, target.view(), [800, 500], 1.0, egui::RawInput::default(), now);
+                if !engine.map.pending() && !next.now {
+                    return next.at_ms - now;
+                }
+                assert!(tried.elapsed() < Duration::from_secs(300), "still loading: {:?}", engine.map.pending_layers());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let cars = wait(false, Sky::Sunny);
+        assert!(cars > 0.0 && cars < 40.0, "the cars in front: {cars}");
+        assert_eq!(wait(true, Sky::Sunny), BEHIND_FRAME_MS, "the cars behind");
+        assert_eq!(wait(false, Sky::Rain), 0.0, "the rain in front");
+        assert_eq!(wait(true, Sky::Rain), BEHIND_FRAME_MS, "the rain behind");
     }
 
     #[test]

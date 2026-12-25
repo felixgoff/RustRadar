@@ -162,7 +162,8 @@ Everything is in `.github/workflows/`:
   Windows, macOS, iOS and Android, and every release package (AppImage, NSIS, `.app`, dmg, APK, IPA). On `rust-port`, pull requests and manual runs it is a dry run: packages are
   workflow artifacts, signed with a throwaway key. **A push to `main` or a `v*` tag publishes**: a
   GitHub release with the packages, signed updater files and `latest.json`, the APK, and the iOS
-  build to TestFlight.
+  build to TestFlight. Each is published the moment it is built (`desktop.yml` for the desktop
+  ones), waiting for no other and not for the tests.
 - The version lives in `crates/app/Cargo.toml` and `crates/backend/Cargo.toml` (and their lock
   entries). `cargo xtask version` prints it, `cargo xtask bump patch|minor|major|x.y.z` changes it;
   `bump.yml` ("Bump version", run by hand) does the same and commits it. If `main` is pushed

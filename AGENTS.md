@@ -40,4 +40,5 @@ cargo test -p rustradar-map --lib layers::sky::    # filter: the whole map suite
 ## Publishing
 
 With the owner's approval: `git push origin dev:main`. "Build" picks the next patch version. Watch
-the run to the end; the GitHub release and TestFlight upload wait for the tests.
+the run to the end. Each build is published the moment it is done, whatever the tests then say: run
+the tests before pushing.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# The desktop packages of a release, checked and signed for the updater (.github/workflows/rust.yml,
-# job `updater`). DIR holds the artifacts of the `package` jobs; it must hold exactly the packages
-# below, by their names (doc 07 §9.1, §13), and each one the updater installs gets its .sig from
+# A platform's desktop packages, checked and signed for the updater (.github/workflows/desktop.yml,
+# job `sign`). DIR holds what its `package` job made; it must hold exactly the packages below, by
+# their names (doc 07 §9.1, §13), and each one the updater installs gets its .sig from
 # `cargo xtask sign` (with TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD): the
 # NSIS installer, the .app.tar.gz and the AppImage. The dmg gets none, as today.
 #
@@ -9,23 +9,26 @@
 # v0.3.16's .sig files name in their trusted comment, and
 # its .sig is put beside it under its asset name.
 #
-#   XTASK=target/debug/xtask scripts/ci/sign-updater-artifacts.sh DIR VERSION
+#   XTASK=target/debug/xtask scripts/ci/sign-updater-artifacts.sh DIR VERSION PLATFORM
 #
 # Prints names and sizes only, never the key.
 set -euo pipefail
 
 dir="${1:?usage: sign-updater-artifacts.sh DIR VERSION}"
-version="${2:?usage: sign-updater-artifacts.sh DIR VERSION}"
+version="${2:?usage: sign-updater-artifacts.sh DIR VERSION PLATFORM}"
+platform="${3:?usage: sign-updater-artifacts.sh DIR VERSION PLATFORM}"
 xtask="${XTASK:-target/debug/xtask}"
 
-signed=(
-  "RustRadar_${version}_x64-setup.exe"
-  "RustRadar_${version}_aarch64.app.tar.gz"
-  "RustRadar_${version}_amd64.AppImage"
-)
-unsigned=(
-  "RustRadar_${version}_aarch64.dmg"
-)
+unsigned=()
+case "$platform" in
+  windows-x86_64) signed=("RustRadar_${version}_x64-setup.exe") ;;
+  macos-aarch64)
+    signed=("RustRadar_${version}_aarch64.app.tar.gz")
+    unsigned=("RustRadar_${version}_aarch64.dmg")
+    ;;
+  linux-x86_64) signed=("RustRadar_${version}_amd64.AppImage") ;;
+  *) echo "unknown platform $platform"; exit 1 ;;
+esac
 
 status=0
 for name in "${signed[@]}" "${unsigned[@]}"; do

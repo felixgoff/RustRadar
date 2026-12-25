@@ -2,12 +2,11 @@ name: Build
 
 # The app's one workflow (docs/port; doc 07 sections 9 and 14):
 #
-# - A push to main publishes the release: package (every desktop package through
-#   `cargo xtask package`), updater (their .sig files through `cargo xtask sign` and one latest.json
-#   through `cargo xtask latest-json`), release (the GitHub release, created once), android-release
-#   and ios-release (through `cargo xtask android-release` and `ios-release`), testflight and
-#   phones-release. A release waits for the tests and the install check; the builds do not wait, so
-#   they run beside the tests.
+# - A push to main publishes the release: desktop (desktop.yml: each platform's package, its .sig
+#   and its entry of latest.json), android-release and ios-release (through
+#   `cargo xtask android-release` and `ios-release`), android-publish, ios-publish and testflight.
+#   Each build is published the moment it is done: it waits for no other platform and NOT FOR THE
+#   TESTS, which run beside it and may fail after the release is out (the owner's choice).
 # - Everywhere else (pushes to rust-port, pull requests, runs by hand) the same jobs are a dry run
 #   of that release: every package and both phone release builds are made at the version a release
 #   would carry and kept as workflow artifacts, the packages are signed with a throwaway key and
@@ -315,14 +314,15 @@ jobs:
               cargo check -p rustradar --locked --target "$TARGET" ;;
           esac
 
-  # The desktop packages, as today's release has them (doc 07 §13, items P5-P7): `cargo xtask
-  # package` builds the release binary (`cargo build --release --locked`), writes each package's
-  # installer kind into it and packs it under today's names, for one platform per leg. Unsigned:
-  # the updater's .sig files are made in one place, `updater`, the only job a signing key reaches.
-  package:
-    name: Package (${{ matrix.name }})
+  # The desktop packages (doc 07 §13, items P5-P7), each built, signed and published on its own
+  # (desktop.yml).
+  desktop:
+    name: Desktop (${{ matrix.name }})
     needs: [tree, version]
     if: ${{ needs.tree.outputs.native == 'true' }}
+    permissions:
+      contents: write
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -346,232 +346,20 @@ jobs:
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             formats: appimage
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
-    defaults:
-      run:
-        shell: bash
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      XTASK: target/debug/xtask${{ matrix.exe }}
-      # The Windows runner has no NASM (read only for x86_64 Windows)
-      AWS_LC_SYS_PREBUILT_NASM: "1"
-    steps:
-      - uses: actions/checkout@v4
-
-      # the libraries the AppImage carries, copied from this machine (package.rs checks they exist)
-      - name: Linux libraries for the AppImage
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1
-
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
-        with:
-          toolchain: "1.97.0"
-          targets: ${{ matrix.target }}
-
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ". -> target"
-          key: package-${{ matrix.name }}
-
-      # the version package.rs asks for (kept in ~/.cargo/bin by the cache)
-      - name: Packer
-        run: cargo install --locked cargo-packager@0.11.8
-
-      # xtask built on its own, without the package step's RUSTFLAGS
-      - name: xtask
-        run: cargo build -p xtask --locked
-
-      # The release's version into the version files (nothing is committed): the next patch after
-      # the latest release on a push to main, and on a dry run what a push to main would publish.
-      - name: Release version
-        run: '"$XTASK" bump "$VERSION"'
-
-      - name: Package
-        env:
-          # (applies to the target only: the build passes --target)
-          RUSTFLAGS: ${{ matrix.rustflags }}
-        run: |
-          "$XTASK" package ${{ matrix.formats }} --target ${{ matrix.target }} --out dist
-          ls -l dist
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: desktop-${{ matrix.name }}
-          path: dist/*
-          if-no-files-found: error
-
-  # The updater's half of the release, made once for all the packages (tauri-action merged it across
-  # its matrix legs): every package of today's release is there, each one the updater installs gets
-  # its .sig (`cargo xtask sign`), and one latest.json lists them all (`cargo xtask latest-json`, its
-  # signatures checked against the public key first). With the release's key
-  # (TAURI_SIGNING_PRIVATE_KEY and its password, by today's names) only on a run that publishes,
-  # checked against the key the app has built in; on a dry run with a throwaway key made here.
-  updater:
-    name: Updater signatures and latest.json
-    needs: [tree, version, package]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      TAG: ${{ needs.version.outputs.tag }}
-      PUBLISH: ${{ needs.tree.outputs.publish }}
-      XTASK: target/debug/xtask
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
-        with:
-          toolchain: "1.97.0"
-
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: ". -> target"
-          key: xtask
-
-      # built in a step without the key: its dependencies' build scripts are third-party code
-      - name: xtask
-        run: cargo build -p xtask --locked
-
-      # the version the packages carry, which `sign` writes into each signature's trusted comment
-      - name: Release version
-        run: '"$XTASK" bump "$VERSION"'
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: desktop-*
-          merge-multiple: true
-          path: dist
-
-      # Fail in seconds, naming the mistake. Prints only lengths, never the key.
-      - name: Check signing key
-        if: env.PUBLISH == 'true'
-        env:
-          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: bash scripts/check-signing-key.sh
-
-      - name: Sign with the release's key
-        if: env.PUBLISH == 'true'
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          bash scripts/ci/sign-updater-artifacts.sh dist "$VERSION"
-          # the key the app checks updates with (update::PUBKEY)
-          pubkey="$(sed -n 's/^pub const PUBKEY: &str = "\(.*\)";$/\1/p' crates/app/src/update/mod.rs)"
-          test -n "$pubkey"
-          echo "PUBKEY=$pubkey" >> "$GITHUB_ENV"
-
-      - name: Sign with a throwaway key (dry run)
-        if: env.PUBLISH != 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends minisign
-          key="$RUNNER_TEMP/throwaway-updater-key"
-          bash scripts/ci/throwaway-updater-key.sh "$key"
-          TAURI_SIGNING_PRIVATE_KEY="$key/updater.key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(cat "$key/password")" \
-            bash scripts/ci/sign-updater-artifacts.sh dist "$VERSION"
-          echo "PUBKEY=$(cat "$key/updater.key.pub")" >> "$GITHUB_ENV"
-          rm -rf "$key"
-
-      - name: latest.json
-        run: |
-          "$XTASK" latest-json dist --version "$VERSION" --pubkey "$PUBKEY" \
-            --url-base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --out dist/latest.json
-          cat dist/latest.json
-
-      # (all from dist/, so that the artifact holds the files themselves, as `release` uploads them)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: updater
-          path: |
-            dist/*.sig
-            dist/latest.json
-          if-no-files-found: error
-
-  # The AppImage started headless, drawing Europe from the committed fixtures on Mesa's lavapipe. A
-  # native release waits for this job.
-  linux-install:
-    name: Linux AppImage started
-    needs: [version, package]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: desktop-linux-x86_64
-          path: dist
-
-      - name: The AppImage
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
-          bash scripts/ci/appimage-check.sh "dist/RustRadar_${VERSION}_amd64.AppImage" shots/appimage.png
-
-      - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
-        with:
-          name: install-shots
-          path: shots
-          if-no-files-found: warn
-
-  # The GitHub release, created once with every desktop package, its .sig and latest.json (doc 07
-  # §14.1; tauri-action created it from whichever leg came first), after the tests and the install
-  # check. Only for a push to main.
-  release:
-    name: Publish the release
-    needs: [tree, version, native, package, updater, linux-install]
-    if: ${{ needs.tree.outputs.publish == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    env:
-      VERSION: ${{ needs.version.outputs.version }}
-      TAG: ${{ needs.version.outputs.tag }}
-    steps:
-      - name: Only main publishes
-        run: |
-          if [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "::error::$GITHUB_REF publishes nothing"; exit 1
-          fi
-
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: desktop-*
-          merge-multiple: true
-          path: dist
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: updater
-          path: dist
-
-      # Not a draft: `releases/latest/download/latest.json` only sees published releases. An
-      # existing release (a re-run) gets the files again.
-      - name: Create the release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          files=(dist/*)
-          ls -l dist
-          # the packages, their .sig files and latest.json, side by side (scripts/ci/sign-updater-artifacts.sh
-          # checked the packages' names)
-          for f in "${files[@]}"; do test -f "$f"; done
-          test -f dist/latest.json
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-              --title "RustRadar v$VERSION" \
-              --notes "Installed copies update to this version automatically the next time they open."
-          fi
-          echo "**Release:** [RustRadar v$VERSION]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"
+    uses: ./.github/workflows/desktop.yml
+    with:
+      name: ${{ matrix.name }}
+      os: ${{ matrix.os }}
+      target: ${{ matrix.target }}
+      formats: ${{ matrix.formats }}
+      rustflags: ${{ matrix.rustflags || '' }}
+      exe: ${{ matrix.exe || '' }}
+      version: ${{ needs.version.outputs.version }}
+      tag: ${{ needs.version.outputs.tag }}
+      publish: ${{ needs.tree.outputs.publish }}
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
   # Android: the release APK (P8, `cargo xtask android-release`): the two ARM ABIs, Gradle's release
   # build, checked with aapt2 and named RustRadar_<version>.apk. Signed with today's keystore
@@ -687,7 +475,7 @@ jobs:
   # iOS: the release IPA (P9, `cargo xtask ios-release`): xcodegen's project, the Release archive
   # for devices. On a run that publishes, with the App Store Connect secrets (APPLE_API_ISSUER,
   # APPLE_API_KEY_ID, APPLE_API_KEY, APPLE_DEVELOPMENT_TEAM), the App Store build, signed through App
-  # Store Connect (`testflight` uploads it once the tests pass); without them, and on every other
+  # Store Connect (`testflight` uploads it); without them, and on every other
   # run, the unsigned IPA for sideloading tools.
   ios-release:
     name: iOS release IPA (native)
@@ -748,11 +536,11 @@ jobs:
           path: dist/*.ipa
           if-no-files-found: error
 
-  # The App Store build to TestFlight, once the tests have passed (today's upload: altool with the
+  # The App Store build to TestFlight (today's upload: altool with the
   # App Store Connect key). Only on a run that publishes, with a signed IPA.
   testflight:
     name: Upload to TestFlight
-    needs: [tree, version, native, ios-release]
+    needs: [tree, version, ios-release]
     if: ${{ needs.tree.outputs.publish == 'true' && needs.ios-release.outputs.signed == 'true' }}
     runs-on: macos-latest
     timeout-minutes: 30
@@ -780,45 +568,51 @@ jobs:
           rm -f "$key"
           exit "$status"
 
-  # The phone builds on the release `release` created (one phone's failure doesn't hold back the
-  # other's): the signed APK if its badging passed (never an *_unsigned.apk: Android installs none,
-  # and the app's update check takes a release's first .apk) and the IPA, as today.
-  phones-release:
-    name: Attach phone builds (native)
-    needs: [tree, version, release, android-release, apk-check, ios-release]
-    if: ${{ !cancelled() && needs.release.result == 'success' && needs.tree.outputs.publish == 'true' }}
+  # The signed APK onto the release once its badging passed (publish.sh leaves out an *_unsigned.apk).
+  android-publish:
+    name: Publish the APK
+    needs: [tree, version, apk-check]
+    if: ${{ needs.tree.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
-        if: ${{ needs.apk-check.result == 'success' }}
-        continue-on-error: true
         with:
           name: native-android-apk
           path: dist
 
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: bash scripts/ci/publish.sh dist/*
+
+  # The IPA onto the release.
+  ios-publish:
+    name: Publish the IPA
+    needs: [tree, version, ios-release]
+    if: ${{ needs.tree.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: native-ios-ipa
           path: dist
 
-      - name: Upload to the release
+      - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.version.outputs.tag }}
-        run: |
-          shopt -s nullglob
-          files=(dist/*.ipa)
-          for apk in dist/*.apk; do
-            [[ "$apk" == *_unsigned.apk ]] || files+=("$apk")
-          done
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "::warning::No phone builds to attach."
-            exit 0
-          fi
-          gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+        run: bash scripts/ci/publish.sh dist/*
 
   # The phone shells for people with devices (docs/port/device-notes.md; plan item E19, folded in
   # from phone-shells.yml): a debug APK, signed with the debug key so that it installs (the dry run's

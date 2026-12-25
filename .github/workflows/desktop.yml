@@ -1,0 +1,235 @@
+name: Desktop package
+
+# One platform's desktop package, from its build to the release (called by rust.yml once for each
+# platform, so that each is published the moment it is done, waiting for no other and no test).
+
+on:
+  workflow_call:
+    inputs:
+      name: { type: string, required: true }
+      os: { type: string, required: true }
+      target: { type: string, required: true }
+      formats: { type: string, required: true }
+      rustflags: { type: string, default: "" }
+      exe: { type: string, default: "" }
+      version: { type: string, required: true }
+      tag: { type: string, required: true }
+      # "true" on a push to main: signed with the release's key and published
+      publish: { type: string, required: true }
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY: { required: false }
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: { required: false }
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  VERSION: ${{ inputs.version }}
+
+jobs:
+  # `cargo xtask package` builds the release binary (`cargo build --release --locked`), writes each
+  # package's installer kind into it and packs it under today's names. Unsigned: the .sig files are
+  # made in `sign`, the only job a signing key reaches.
+  package:
+    name: Package
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      XTASK: target/debug/xtask${{ inputs.exe }}
+      # The Windows runner has no NASM (read only for x86_64 Windows)
+      AWS_LC_SYS_PREBUILT_NASM: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      # the libraries the AppImage carries, copied from this machine (package.rs checks they exist)
+      - name: Linux libraries for the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon0 libxkbcommon-x11-0 libxcb-xkb1
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
+        with:
+          toolchain: "1.97.0"
+          targets: ${{ inputs.target }}
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target"
+          key: package-${{ inputs.name }}
+
+      # the version package.rs asks for (kept in ~/.cargo/bin by the cache)
+      - name: Packer
+        run: cargo install --locked cargo-packager@0.11.8
+
+      # xtask built on its own, without the package step's RUSTFLAGS
+      - name: xtask
+        run: cargo build -p xtask --locked
+
+      # The release's version into the version files (nothing is committed): the next patch after
+      # the latest release on a push to main, and on a dry run what a push to main would publish.
+      - name: Release version
+        run: '"$XTASK" bump "$VERSION"'
+
+      - name: Package
+        env:
+          # (applies to the target only: the build passes --target)
+          RUSTFLAGS: ${{ inputs.rustflags }}
+        run: |
+          "$XTASK" package ${{ inputs.formats }} --target ${{ inputs.target }} --out dist
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ inputs.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  # The updater's half: the package gets its .sig (`cargo xtask sign`) and its entry of latest.json
+  # (`cargo xtask latest-json`, its signature checked against the public key first). With the
+  # release's key (TAURI_SIGNING_PRIVATE_KEY and its password, by today's names) only on a run that
+  # publishes, checked against the key the app has built in; on a dry run with a throwaway key.
+  sign:
+    name: Signature
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NAME: ${{ inputs.name }}
+      TAG: ${{ inputs.tag }}
+      PUBLISH: ${{ inputs.publish }}
+      XTASK: target/debug/xtask
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-09
+        with:
+          toolchain: "1.97.0"
+
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target"
+          key: xtask
+
+      # built in a step without the key: its dependencies' build scripts are third-party code
+      - name: xtask
+        run: cargo build -p xtask --locked
+
+      # the version the packages carry, which `sign` writes into each signature's trusted comment
+      - name: Release version
+        run: '"$XTASK" bump "$VERSION"'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-${{ inputs.name }}
+          path: dist
+
+      # Fail in seconds, naming the mistake. Prints only lengths, never the key.
+      - name: Check signing key
+        if: env.PUBLISH == 'true'
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: bash scripts/check-signing-key.sh
+
+      - name: Sign with the release's key
+        if: env.PUBLISH == 'true'
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          bash scripts/ci/sign-updater-artifacts.sh dist "$VERSION" "$NAME"
+          # the key the app checks updates with (update::PUBKEY)
+          pubkey="$(sed -n 's/^pub const PUBKEY: &str = "\(.*\)";$/\1/p' crates/app/src/update/mod.rs)"
+          test -n "$pubkey"
+          echo "PUBKEY=$pubkey" >> "$GITHUB_ENV"
+
+      - name: Sign with a throwaway key (dry run)
+        if: env.PUBLISH != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          key="$RUNNER_TEMP/throwaway-updater-key"
+          bash scripts/ci/throwaway-updater-key.sh "$key"
+          TAURI_SIGNING_PRIVATE_KEY="$key/updater.key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(cat "$key/password")" \
+            bash scripts/ci/sign-updater-artifacts.sh dist "$VERSION" "$NAME"
+          echo "PUBKEY=$(cat "$key/updater.key.pub")" >> "$GITHUB_ENV"
+          rm -rf "$key"
+
+      - name: latest.json
+        run: |
+          "$XTASK" latest-json dist --version "$VERSION" --pubkey "$PUBKEY" \
+            --url-base "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" --out dist/latest.json
+          cat dist/latest.json
+
+      # (all from dist/, so that the artifact holds the files themselves, as `release` uploads them)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: updater-${{ inputs.name }}
+          path: |
+            dist/*.sig
+            dist/latest.json
+          if-no-files-found: error
+
+  # Onto the GitHub release, which the first build to finish makes.
+  publish:
+    name: Publish
+    needs: sign
+    if: ${{ inputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-${{ inputs.name }}
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: updater-${{ inputs.name }}
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          rm dist/latest.json
+          bash scripts/ci/publish.sh dist/*
+          bash scripts/ci/publish-latest-json.sh
+
+  # The AppImage started headless, drawing Europe from the committed fixtures on Mesa's lavapipe.
+  linux-install:
+    name: AppImage started
+    needs: package
+    if: ${{ inputs.name == 'linux-x86_64' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-linux-x86_64
+          path: dist
+
+      - name: The AppImage
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+          bash scripts/ci/appimage-check.sh "dist/RustRadar_${VERSION}_amd64.AppImage" shots/appimage.png
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: install-shots
+          path: shots
+          if-no-files-found: warn

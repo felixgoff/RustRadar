@@ -29,6 +29,7 @@
 //! | [`rail::Rail`] | 4 rail network | T4, T7 |
 //! | [`radar::Radar`] | 5a, 5b radar tiles, lifted radar, measured volumes | W1–W4 |
 //! | [`night::Night`] | 6 `night` | B5 |
+//! | [`sky::Sky::air`] | the realistic globe's atmosphere, seen from space | — |
 //! | [`buildings::Buildings`] | 7 city buildings (dark, satellite) | B7 |
 //! | [`airport_models::AirportModels`] | the realistic airports' terminals, hangars, car parks, towers, masts and jet bridges (standing in for their tile buildings) | — |
 //! | [`buildings_realistic::BuildingsRealistic`] | 7 city buildings (realistic) | R4–R6 |
@@ -472,6 +473,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(rail::Rail::new(init)),
         Box::new(radar::Radar::new(init)),
         Box::new(night::Night::new(init)),
+        Box::new(sky::Sky::air(init)),
         Box::new(buildings::Buildings::new(init)),
         Box::new(airport_models::AirportModels::new(init, replaced.clone(), models_shown.clone(), floodlit.clone())),
         Box::new(buildings_realistic::BuildingsRealistic::with_replaced(init, replaced)),

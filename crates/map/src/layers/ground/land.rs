@@ -208,6 +208,8 @@ mod tests {
     fn land_shot(view: ViewState, now_ms: f64, input: sky::Input) -> Option<(Image, ViewFrame, Look)> {
         let gpu = gpu()?;
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        // (the ground alone, without the atmosphere over it)
+        renderer.remove_layer("air");
         let mut scene = SceneInput::new(view, SIZE, 1.0, Basemap::Realistic);
         scene.local_now_ms = now_ms;
         scene.earth = earth::Input::SHOWN;

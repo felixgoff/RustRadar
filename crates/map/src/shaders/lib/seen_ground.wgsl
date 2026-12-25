@@ -71,8 +71,8 @@ fn water_waves(water_normal: texture_2d<f32>, repeat_sampler: sampler, t: vec2<f
 // mirror alone).
 fn water_light(rl: RlVary, albedo: vec3<f32>, waves: Waves, v: vec3<f32>, rough: f32) -> vec3<f32> {
     // ripples too small to see from up here still break up the sun's reflection: a soft sheen, not
-    // a mirror's spot
-    let lit = rl_shade(rl, albedo, waves.normal, v, mix(rough, 0.25, waves.unseen), 0.0, 1.0, rl_sun_visible(rl), 1.0 - 0.8 * waves.unseen);
+    // a mirror's spot (from space, where it is as wide as a sea, softer and fainter still)
+    let lit = rl_shade(rl, albedo, waves.normal, v, mix(rough, mix(0.25, 0.45, rlight.globe), waves.unseen), 0.0, 1.0, rl_sun_visible(rl), 1.0 - mix(0.8, 0.975, rlight.globe) * waves.unseen);
     let by_day = (1.0 - max(rlight.night, rlight.twilight)) * (1.0 - smoothstep(0.4, 1.0, dot(lit, vec3<f32>(0.2126, 0.7152, 0.0722))));
     return lit * mix(vec3<f32>(1.0), WATER_DAY_TINT, by_day);
 }

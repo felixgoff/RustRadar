@@ -86,11 +86,9 @@
 //!   `volume.json` (`radar_volumes`' `RadarVolume`) and the blobs `radar_image` answers,
 //!   `ground.bin`, `coverage.bin` and `<km>.bin` for each height with shapes
 //!   (`backend::radar::contour`'s encoding), recorded with the backend's own fetch.
-//! - `radar/dwd/`: DWD's WN analysis as DWD publishes it now ([`record_dwd`]): the backend's
-//!   `dwd::fetch` looks for `WN*.tar.bz2` runs of RADOLAN binaries, which DWD no longer
-//!   publishes (its folder holds `composite_wn_<date>_<time>.tar` of ODIM HDF5 members), so no
-//!   volume can be recorded through it; the newest run's analysis member (`…_000-hd5`) is kept
-//!   as it came, with `source.json` naming the run.
+//! - `radar/dwd/`: DWD's WN analysis as DWD publishes it now ([`record_dwd`]), which the app
+//!   does not read (`composite_wn_<date>_<time>.tar` of ODIM HDF5 members): the newest run's
+//!   analysis member (`…_000-hd5`) is kept as it came, with `source.json` naming the run.
 //!
 //! Not fetched: NVDB road widths (R9): today's app asks Trafikverket's API with the user's key,
 //! which the set must never hold; the backend's tiles of other kinds (building LOD, signal
@@ -186,7 +184,7 @@ pub const RADAR: &str = "radar";
 pub const RADAR_SOURCES: [&str; 1] = ["mrms"];
 /// DWD's raw WN analysis, below the data folder.
 pub const DWD: &str = "radar/dwd";
-/// DWD's WN composites (`backend::dwd`'s `DIRECTORY`).
+/// DWD's WN composites.
 pub const DWD_DIRECTORY: &str = "https://opendata.dwd.de/weather/radar/composite/wn/";
 /// The start of an HDF5 file.
 const HDF5_MAGIC: &[u8] = b"\x89HDF\r\n\x1a\n";
@@ -2127,14 +2125,14 @@ pub fn extract_holds(path: &Path, tiles: &BTreeSet<Zxy>) -> bool {
     tiles.iter().all(|&(z, x, y)| held.contains_key(&tile_id(z, x, y)))
 }
 
-/// Builds the Overture extract of `tiles` (z14) into the staging: the catalogue's latest release
-/// (`overture.ts`: `c?.latest ?? KNOWN_RELEASE`), its buildings archive read with range requests
+/// Builds the Overture extract of `tiles` (z14) into the staging: the catalogue's latest release,
+/// its buildings archive read with range requests
 /// as the app reads it (header, root directory, the leaf directories on the way, the tiles), and
 /// each tile's bytes copied as stored.
 fn build_overture(tiles: &BTreeSet<Zxy>, staging: &Path) -> Result<(), String> {
     let catalog_bytes = get(overture::CATALOG)?;
     let catalog: serde_json::Value = serde_json::from_slice(&catalog_bytes).map_err(|e| format!("{}: {e}", overture::CATALOG))?;
-    let release = overture::release_of(Some(&catalog));
+    let release = overture::release_of(&catalog).ok_or_else(|| format!("{}: no latest release", overture::CATALOG))?;
     let url = overture::archive_url(&release);
     let scratch = staging.join("scratch.bin");
     let (head, _) = get_range(&url, 0, 16_384, &scratch)?;
@@ -2223,7 +2221,7 @@ fn record_radar(source: &str, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The regular files of a tar archive (`backend::dwd`'s `untar`): name and bytes.
+/// The regular files of a tar archive: name and bytes.
 pub fn untar(data: &[u8]) -> Vec<(String, &[u8])> {
     let mut out = Vec::new();
     let mut at = 0;
@@ -2436,7 +2434,7 @@ fn data_notice(out: &Path) -> Result<String, String> {
         let url = read_json(&out.join(CANOPY).join(format!("{key}.json"))).ok().and_then(|m| m["url"].as_str().map(str::to_owned)).unwrap_or_default();
         canopy.push_str(&format!("  {key}: {url}\n"));
     }
-    let release = read_json(&out.join(OVERTURE_CATALOG)).ok().map(|c| overture::release_of(Some(&c))).unwrap_or_default();
+    let release = read_json(&out.join(OVERTURE_CATALOG)).ok().and_then(|c| overture::release_of(&c)).unwrap_or_default();
     let tiles = fs::read(out.join(OVERTURE_FILE))
         .ok()
         .and_then(|b| read_extract(&b).ok())
@@ -3265,7 +3263,7 @@ mod tests {
             assert!(layers.iter().any(|l| l == "building"), "overture {z}/{x}/{y}: {layers:?}");
         }
         let catalog = read_json(&out.join(OVERTURE_CATALOG)).unwrap();
-        assert!(!overture::release_of(Some(&catalog)).is_empty());
+        assert!(overture::release_of(&catalog).is_some());
         for source in RADAR_SOURCES {
             assert!(radar_held(&out, source), "radar {source}: run `cargo xtask fixtures`");
             let files = radar_files(&out, source).unwrap();

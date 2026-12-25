@@ -740,6 +740,9 @@ impl App {
         let now = self.clock.now_ms();
         let Some(view) = &mut self.view else { return };
         self.next = view.redraw(now);
+        if self.next.is_none() {
+            view.engine.state.take_streams(now);
+        }
     }
 
     /// The launch's update (P3): the splash opened or updated, the main window shown once there

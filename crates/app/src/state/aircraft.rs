@@ -50,7 +50,7 @@
 //! `shown_kinds`), `unfollowFlight()` on mount (no stream outlives the native app), the 1 s clock
 //! tick of the sidebar's texts (the UI).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,6 +63,7 @@ use rustradar_core::geo::{self, Area, cos_angle, view_area};
 use rustradar_core::model::{
     Airport, BoundingBox, LiveFlight, LiveSnapshot, ReferenceData, SessionInfo, TopFlight, is_rate_limited,
 };
+use rustradar_core::motion::aircraft::consts::MAX_EXTRAPOLATION_S;
 use rustradar_core::reference::Reference;
 use rustradar_core::settings::{Mode, shown_kinds};
 use rustradar_scene::camera::ViewState;
@@ -525,6 +526,8 @@ impl Aircraft {
             && now >= due
         {
             self.top_tick_at = Some(next_tick(due, now, TOP_REFRESH_MS));
+            // (nothing once they are here)
+            self.load_reference();
             if focus == Mode::Aircraft {
                 self.refresh_top();
             }
@@ -661,7 +664,7 @@ impl Aircraft {
         match answer {
             // the aircraft left the map while the request was out: drop what it brought
             Ok(_) if !on => {}
-            Ok(next) => {
+            Ok(mut next) => {
                 // the launch sign-in finishes after the first ask: the feed tells which client it used
                 if let Some(session) = self.session
                     && next.authenticated != session.authenticated
@@ -676,6 +679,7 @@ impl Aircraft {
                 arrived = true;
                 self.feed_error = None;
                 limited = next.errors.iter().any(|e| is_rate_limited(e));
+                next.flights.extend(self.still_there(&next));
                 self.set_snapshot(Some(next));
             }
             Err(e) => {
@@ -690,6 +694,18 @@ impl Aircraft {
         self.shown_feed = after_round(self.shown_feed, Round { arrived, at: now as i64, interval });
         let next = if self.refresh_again && !limited { MIN_GAP_MS } else { interval as f64 };
         self.schedule_refresh(next, now);
+    }
+
+    /// The aircraft on show in the areas `next` is missing: they stay until those answer again, or
+    /// until their last reports are too old to move on from.
+    fn still_there(&self, next: &LiveSnapshot) -> Vec<LiveFlight> {
+        if next.missing.is_empty() {
+            return Vec::new();
+        }
+        let came: HashSet<u32> = next.flights.iter().map(|f| f.id).collect();
+        let oldest = next.server_time_ms.saturating_sub((MAX_EXTRAPOLATION_S * 1000.0) as u64);
+        let missing = |f: &LiveFlight| next.missing.iter().any(|b| (b.west..=b.east).contains(&f.lon) && (b.south..=b.north).contains(&f.lat));
+        self.flights().iter().filter(|f| f.timestamp_ms >= oldest && !came.contains(&f.id) && missing(f)).cloned().collect()
     }
 
     /// `refreshTop()`.
@@ -1095,6 +1111,7 @@ mod tests {
             server_time_ms: server_time_ms as u64,
             requests: 3,
             errors: errors.iter().map(|e| (*e).to_owned()).collect(),
+            missing: Vec::new(),
             elapsed_ms: 120,
             authenticated: false,
         }
@@ -1216,6 +1233,25 @@ mod tests {
         assert_eq!(feed.next_refresh_at(), now + 8000.0);
         assert_eq!(feed.retry_in(now + 2100.0), 6);
         assert_eq!(feed.flights().len(), 3, "a failed round keeps the snapshot on show");
+    }
+
+    #[test]
+    fn aircraft_of_a_failed_strip_stay_until_they_are_too_old() {
+        let canned = Canned::default();
+        let mut feed = canned.feed();
+        let mut world = World::at(V3);
+        world.poll(&mut feed, T0);
+        let at = |id, lon, age_s: f64| LiveFlight { lon, timestamp_ms: (T0 - age_s * 1000.0) as u64, ..flight(id, 30_000, false) };
+        canned.answer(Ok(LiveSnapshot { flights: vec![at(1, 17.9, 10.0), at(2, 17.9, 595.0), at(3, 50.0, 10.0), at(4, 17.9, 10.0)], ..snapshot(T0, &[]) }));
+        world.poll(&mut feed, T0 + 100.0);
+        assert_eq!(feed.flights().len(), 4);
+        // the strip with 1, 2 and 4 fails; 4 has flown on into the next one, 3 is gone from its own
+        let now = feed.next_refresh_at();
+        world.poll(&mut feed, now);
+        let missing = vec![BoundingBox { south: -90.0, north: 90.0, west: 0.0, east: 30.0 }];
+        canned.answer(Ok(LiveSnapshot { flights: vec![at(4, 31.0, 0.0)], missing, ..snapshot(now, &["0..30: deadline exceeded"]) }));
+        world.poll(&mut feed, now + 100.0);
+        assert_eq!(feed.flights().iter().map(|f| f.id).collect::<Vec<_>>(), [4, 1], "2 has not reported for ten minutes");
     }
 
     #[test]

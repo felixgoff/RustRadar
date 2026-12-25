@@ -532,8 +532,8 @@ mod tests {
         use rustradar_scene::overture as scene;
         assert_eq!(roofs::OVERTURE, backend::NAME);
         assert_eq!(roofs::OVERTURE_FIXTURE, backend::FIXTURE);
-        assert_eq!((scene::CATALOG, scene::KNOWN_RELEASE, scene::ZOOM, scene::OVERTURE_ATTRIBUTION), (backend::CATALOG, backend::KNOWN_RELEASE, backend::ZOOM, backend::ATTRIBUTION));
-        assert_eq!(scene::archive_url(scene::KNOWN_RELEASE), backend::archive_url(backend::ARCHIVE, backend::KNOWN_RELEASE));
+        assert_eq!((scene::CATALOG, scene::ZOOM, scene::OVERTURE_ATTRIBUTION), (backend::CATALOG, backend::ZOOM, backend::ATTRIBUTION));
+        assert_eq!(scene::archive_url("2026-09-23.1"), backend::archive_url(backend::ARCHIVE, "2026-09-23.1"));
         let data = io::fixture_tiles_dir().parent().unwrap().to_owned();
         let archive = backend::Archive::fixture(&data).expect("the committed archive");
         let startup = crate::state::Startup { basemap: None, fixture: Some(data), demo: false };

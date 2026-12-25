@@ -26,8 +26,8 @@ winit + wgpu + egui app in 2026 (the plan and notes are in `docs/port/`).
 - **Airport boards**: live departures and arrivals in local time.
 - **Trains** (Sweden, Trafikverket) with 3D cars, routes and the rail map, and **ships**
   (VesselFinder) with hull models.
-- **Weather radar** in 3D (`W`): measured volumes over the US and southern Canada (NOAA MRMS) and
-  central Europe (DWD), heights estimated from intensity elsewhere (RainViewer).
+- **Weather radar** in 3D (`W`): measured volumes over the US and southern Canada (NOAA MRMS),
+  heights estimated from intensity elsewhere (RainViewer).
 - **Three basemaps**: a dark vector map (OpenFreeMap), satellite imagery (Esri), and a realistic
   3D map after Streets GL with textured ground, buildings with façades and roofs, trees, terrain,
   sky, sun shadows, clouds and live or chosen weather.

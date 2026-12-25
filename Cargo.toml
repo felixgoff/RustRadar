@@ -59,7 +59,6 @@ unicode-normalization = "0.1"
 regex = "1"
 indexmap = "2"
 flate2 = "1"
-bzip2-rs = "0.1.2"
 log = "0.4"
 
 # Platform glue and updater (app)

@@ -18,7 +18,9 @@
 //! neither is none. The [`MAX_CACHED`] tiles asked last are kept, the most recently used last,
 //! each ask while one is on its way waits for that one, and a tile that came to nothing is
 //! forgotten once it has (asked again next time). The mosaic is registered once; an answer
-//! without an id is kept as none, a registration that fails on the way is asked again later.
+//! without an id is kept as none, a registration that fails is asked again after
+//! [`REGISTER_PAUSE`]. A tile that came to nothing because an ask failed is an error, so the map
+//! asks for it again.
 //!
 //! The map asks through the app's tile fetcher for the source [`NAME`]: a tile's classes, the
 //! answer `SIZE²` bytes, one class a pixel from the north-west corner, row by row (the land cover
@@ -39,7 +41,7 @@
 //! holds them premultiplied and gives them back rounded; neither server sends any).
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -73,6 +75,8 @@ pub const WORLD_COVER_SEARCH: &str = r#"{"collections":["esa-worldcover"],"filte
 pub const WORLD_COVER_MIN_ZOOM: u32 = 6;
 /// How long the mosaic's registration may take.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a failed registration stands, so that a view full of tiles does not each ask for one.
+pub const REGISTER_PAUSE: Duration = Duration::from_secs(20);
 /// Half the web mercator world, metres.
 const HALF_WORLD: f64 = 20_037_508.342789244;
 
@@ -285,7 +289,7 @@ impl Endpoints {
 }
 
 /// A tile's answer on its way, shared by everyone who asks for it meanwhile.
-type Pending = Shared<BoxFuture<'static, Option<Arc<[u8]>>>>;
+type Pending = Shared<BoxFuture<'static, CmdResult<Option<Arc<[u8]>>>>>;
 
 /// Today's `landCover` and its caches (see the module docs). Cheap to clone; every clone is the
 /// same.
@@ -297,8 +301,9 @@ pub struct LandCover {
 struct Inner {
     http: reqwest::Client,
     endpoints: Endpoints,
-    /// The mosaic's id once registered (`Some(None)`: the answer had none, kept so).
-    mosaic: tokio::sync::Mutex<Option<Option<String>>>,
+    /// The mosaic's id once registered (`Ok(None)`: the answer had none, kept so), or why and when
+    /// that failed.
+    mosaic: tokio::sync::Mutex<Option<(Instant, CmdResult<Option<String>>)>>,
     /// The tiles asked last, the most recently used last.
     cache: Mutex<IndexMap<(u32, u32, u32), Pending>>,
 }
@@ -322,28 +327,25 @@ impl LandCover {
     }
 
     /// WorldCover 2021's mosaic id (`worldCoverMosaic`), registered at the first ask: none when
-    /// the registration answers without one (kept so) or fails on the way (asked again next time).
-    /// Asks made while it is being registered wait for it.
-    pub async fn mosaic(&self) -> Option<String> {
+    /// the registration answers without one (kept so), an error when it fails (kept for
+    /// [`REGISTER_PAUSE`]). Asks made while it is being registered wait for it.
+    pub async fn mosaic(&self) -> CmdResult<Option<String>> {
         let mut mosaic = self.inner.mosaic.lock().await;
-        if let Some(id) = &*mosaic {
-            return id.clone();
+        if let Some((at, answer)) = &*mosaic
+            && (answer.is_ok() || at.elapsed() < REGISTER_PAUSE)
+        {
+            return answer.clone();
         }
-        match self.register().await {
-            Ok(id) => {
-                *mosaic = Some(id.clone());
-                id
-            }
-            // asked again later
-            Err(e) => {
-                log::warn!("land cover: WorldCover's mosaic: {e}");
-                None
-            }
+        let answer = self.register().await;
+        if let Err(e) = &answer {
+            log::warn!("land cover: WorldCover's mosaic: {e}");
         }
+        *mosaic = Some((Instant::now(), answer.clone()));
+        answer
     }
 
-    /// One registration: the id (none for an answer that is not ok or holds none), or why it
-    /// failed on the way (no answer, or an answer that is no JSON).
+    /// One registration: the id (none for an answer that holds none), or why it failed (no answer,
+    /// one that is not ok, or one that is no JSON).
     async fn register(&self) -> CmdResult<Option<String>> {
         let response = self
             .inner
@@ -354,10 +356,8 @@ impl LandCover {
             .timeout(TIMEOUT)
             .send()
             .await
+            .and_then(reqwest::Response::error_for_status)
             .map_err(|e| format!("can't reach the Planetary Computer: {e}"))?;
-        if !response.status().is_success() {
-            return Ok(None);
-        }
         let body = response.bytes().await.map_err(|e| e.to_string())?;
         let answer: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("the register's answer is no JSON: {e}"))?;
         Ok(answer.get("searchid").and_then(serde_json::Value::as_str).map(str::to_owned))
@@ -376,16 +376,16 @@ impl LandCover {
         if z < WORLD_COVER_MIN_ZOOM {
             return Ok(None);
         }
-        let Some(id) = self.mosaic().await.filter(|id| !id.is_empty()) else { return Ok(None) };
+        let Some(id) = self.mosaic().await?.filter(|id| !id.is_empty()) else { return Ok(None) };
         let Some(url) = world_cover_url_at(&self.inner.endpoints.pc, &id, x, y, z) else { return Ok(None) };
         tiles.get(&format!("{WORLDCOVER}/{z}/{x}/{y}"), &url, DEFAULT_FRESH).await
     }
 
     /// Tile `z/x/y`'s classes (`landCover`, see the module docs): [`SIZE`]² of them from its
-    /// north-west corner, row by row, or none where there are none to be had. Kept (the
-    /// [`MAX_CACHED`] asked last); an ask while the tile is on its way waits for the same answer,
+    /// north-west corner, row by row, or none where there are none to be had, or why
+    /// they could not be asked for. Kept (the [`MAX_CACHED`] asked last); an ask while the tile is on its way waits for the same answer,
     /// which comes to its end whoever waits. Spawns on the current tokio runtime.
-    pub fn tile(&self, tiles: &Tiles, z: u32, x: u32, y: u32) -> impl Future<Output = Option<Arc<[u8]>>> + Send + 'static {
+    pub fn tile(&self, tiles: &Tiles, z: u32, x: u32, y: u32) -> impl Future<Output = CmdResult<Option<Arc<[u8]>>>> + Send + 'static {
         let key = (z, x, y);
         let mut cache = self.inner.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(hit) = cache.shift_remove(&key) {
@@ -396,13 +396,13 @@ impl LandCover {
         let (this, tiles) = (self.clone(), tiles.clone());
         let work = tokio::spawn(async move {
             let got = this.classes(&tiles, z, x, y).await;
-            if got.is_none() {
+            if !matches!(got, Ok(Some(_))) {
                 // a failure is asked again once forgotten
                 this.inner.cache.lock().unwrap_or_else(PoisonError::into_inner).shift_remove(&key);
             }
             got
         });
-        let pending: Pending = async move { work.await.ok().flatten() }.boxed().shared();
+        let pending: Pending = async move { work.await.unwrap_or_else(|e| Err(e.to_string())) }.boxed().shared();
         cache.insert(key, pending.clone());
         while cache.len() > MAX_CACHED {
             cache.shift_remove_index(0);
@@ -410,24 +410,26 @@ impl LandCover {
         pending
     }
 
-    /// One tile's classes, asked for now.
-    async fn classes(&self, tiles: &Tiles, z: u32, x: u32, y: u32) -> Option<Arc<[u8]>> {
-        let mut classes = None;
+    /// One tile's classes, asked for now: an error only when an ask failed and the other gave none.
+    async fn classes(&self, tiles: &Tiles, z: u32, x: u32, y: u32) -> CmdResult<Option<Arc<[u8]>>> {
+        let (mut classes, mut failed) = (None, None);
         if in_sweden(x, y, z) {
-            classes = match self.nmd_picture(tiles, z, x, y).await {
-                Ok(Some(png)) => pixels(&png).map(|px| nmd_classes(&px)),
-                _ => None,
-            };
+            match self.nmd_picture(tiles, z, x, y).await {
+                Ok(png) => classes = png.and_then(|png| pixels(&png)).map(|px| nmd_classes(&px)),
+                Err(e) => failed = Some(e),
+            }
         }
         // past NMD's edge, WorldCover's
         if wants_world_cover(classes.as_deref()) {
-            let world = match self.world_cover_picture(tiles, z, x, y).await {
-                Ok(Some(png)) => pixels(&png).map(|px| world_cover_classes(&px)),
-                _ => None,
-            };
-            classes = combine(classes, world);
+            match self.world_cover_picture(tiles, z, x, y).await {
+                Ok(png) => classes = combine(classes, png.and_then(|png| pixels(&png)).map(|px| world_cover_classes(&px))),
+                Err(e) => failed = Some(e),
+            }
         }
-        classes.map(Arc::from)
+        match (classes, failed) {
+            (None, Some(e)) => Err(e),
+            (classes, _) => Ok(classes.map(Arc::from)),
+        }
     }
 }
 
@@ -451,7 +453,7 @@ pub fn global() -> Option<&'static LandCover> {
 /// the answer for the source [`NAME`] (`Ok(None)`: none to be had).
 pub async fn tile(tiles: &Tiles, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
     let land = global().ok_or("no HTTP client for the land cover")?;
-    Ok(land.tile(tiles, z, x, y).await.map(|classes| classes.to_vec()))
+    Ok(land.tile(tiles, z, x, y).await?.map(|classes| classes.to_vec()))
 }
 
 
@@ -798,12 +800,12 @@ mod tests {
         let (endpoints, asked) = server(Answers { register: (200, r#"{"searchid":"abc"}"#), nmd: vec![(west(9007, 4787, 14), fixture(NMD, 14, 9007, 4787))], world: vec![] }).await;
         let land = LandCover::new(client(), endpoints);
         let tiles = root.tiles();
-        let classes = land.tile(&tiles, 14, 9007, 4787).await.expect("classes");
+        let classes = land.tile(&tiles, 14, 9007, 4787).await.unwrap().expect("classes");
         assert_eq!(&*classes, nmd_classes(&pixels(&fixture(NMD, 14, 9007, 4787)).unwrap()).as_slice());
         assert!(root.0.join("nmd/14/9007/4787").is_file());
         assert_eq!(asked.lock().unwrap().len(), 1, "{:?}", asked.lock().unwrap());
         assert!(asked.lock().unwrap()[0].starts_with("GET /wms?service=WMS&version=1.3.0&request=GetMap&layers=lc-nmd:"));
-        let again = land.tile(&tiles, 14, 9007, 4787).await.expect("classes");
+        let again = land.tile(&tiles, 14, 9007, 4787).await.unwrap().expect("classes");
         assert!(Arc::ptr_eq(&classes, &again));
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert_eq!(land.cached(), [(14, 9007, 4787)]);
@@ -825,16 +827,16 @@ mod tests {
         .await;
         let land = LandCover::new(client(), endpoints);
         let tiles = root.tiles();
-        let classes = land.tile(&tiles, edge.2, edge.0, edge.1).await.expect("classes");
+        let classes = land.tile(&tiles, edge.2, edge.0, edge.1).await.unwrap().expect("classes");
         assert_eq!(classes.len(), SIZE * SIZE);
         for y in [0, 128, 255] {
             for x in [0, 99, 100, 255] {
                 assert_eq!(classes[y * SIZE + x], if x < 100 { lc::ARABLE } else { lc::CONIFERS }, "{x}, {y}");
             }
         }
-        let abroad = land.tile(&tiles, berlin.2, berlin.0, berlin.1).await.expect("classes");
+        let abroad = land.tile(&tiles, berlin.2, berlin.0, berlin.1).await.unwrap().expect("classes");
         assert!(abroad.iter().all(|&c| c == lc::FOREST));
-        assert_eq!(land.tile(&tiles, 5, 16, 10).await, None);
+        assert_eq!(land.tile(&tiles, 5, 16, 10).await, Ok(None));
         let asked = asked.lock().unwrap().clone();
         assert_eq!(asked.iter().filter(|a| a.starts_with("POST /pc/mosaic/register")).count(), 1, "{asked:?}");
         assert_eq!(asked.iter().filter(|a| a.starts_with("GET /wms?")).count(), 1, "{asked:?}");
@@ -848,31 +850,31 @@ mod tests {
         assert_eq!(land.nmd_picture(&tiles, 14, 8792, 5125).await, Ok(Some(solid_png([0x6E, 0x8C, 0x05], 100))));
     }
 
-    /// A tile with nothing to be had is forgotten once it has come to nothing, so it is asked
-    /// again; the register's answer without an id is kept (WorldCover never asked for), and a
-    /// register that can't be reached is asked again.
+    /// A tile whose asks failed is an error and forgotten, so it is asked again; so is a register
+    /// that was busy, after a pause; its answer without an id is kept (WorldCover never asked for).
     #[tokio::test]
-    async fn nothing_is_forgotten_and_asked_again_and_a_mosaic_without_an_id_is_kept() {
+    async fn failures_are_asked_again_and_a_mosaic_without_an_id_is_kept() {
         let root = TempRoot::new();
         let (endpoints, asked) = server(Answers { register: (500, "busy"), nmd: vec![], world: vec![] }).await;
         let land = LandCover::new(client(), endpoints);
         let tiles = root.tiles();
-        assert_eq!(land.tile(&tiles, 14, 9007, 4787).await, None);
+        let registered = || asked.lock().unwrap().iter().filter(|a| a.starts_with("POST ")).count();
+        assert!(land.tile(&tiles, 14, 9007, 4787).await.is_err());
         assert!(land.cached().is_empty());
-        assert_eq!(land.tile(&tiles, 14, 9007, 4787).await, None);
-        let asked = asked.lock().unwrap().clone();
-        // the register once (its answer, without an id, kept)
-        assert_eq!(asked.iter().filter(|a| a.starts_with("POST ")).count(), 1, "{asked:?}");
-        assert!(asked.iter().all(|a| !a.contains("/tiles/WebMercatorQuad/")), "{asked:?}");
-        // a register nobody answers: none now, asked again next time
-        let nowhere = LandCover::new(client(), Endpoints { nmd_wms: "http://127.0.0.1:9/wms".into(), pc: "http://127.0.0.1:9/pc".into() });
-        assert_eq!(nowhere.mosaic().await, None);
-        assert_eq!(*nowhere.inner.mosaic.lock().await, None);
+        assert!(land.tile(&tiles, 14, 9007, 4787).await.is_err());
+        assert_eq!(registered(), 1, "not for every tile");
+        // the pause over
+        if let Some((at, _)) = &mut *land.inner.mosaic.lock().await {
+            *at -= REGISTER_PAUSE;
+        }
+        assert!(land.tile(&tiles, 14, 9007, 4787).await.is_err());
+        assert_eq!(registered(), 2);
+        assert!(asked.lock().unwrap().iter().all(|a| !a.contains("/tiles/WebMercatorQuad/")), "{asked:?}");
         // an answer without an id is none, kept
         let (endpoints, asked) = server(Answers { register: (200, r#"{"links":[]}"#), nmd: vec![], world: vec![] }).await;
         let land = LandCover::new(client(), endpoints);
-        assert_eq!(land.mosaic().await, None);
-        assert_eq!(land.mosaic().await, None);
+        assert_eq!(land.mosaic().await, Ok(None));
+        assert_eq!(land.mosaic().await, Ok(None));
         assert_eq!(asked.lock().unwrap().len(), 1);
     }
 
@@ -887,15 +889,15 @@ mod tests {
         let land = LandCover::new(client(), endpoints);
         let tiles = root.tiles();
         let (a, b) = tokio::join!(land.tile(&tiles, 14, 9000, 4787), land.tile(&tiles, 14, 9000, 4787));
-        assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
+        assert!(Arc::ptr_eq(&a.unwrap().unwrap(), &b.unwrap().unwrap()));
         assert_eq!(asked.lock().unwrap().len(), 1);
         for i in 1..MAX_CACHED as u32 {
-            assert!(land.tile(&tiles, 14, 9000 + i, 4787).await.is_some_and(|c| c.iter().all(|&c| c == lc::MIXED)));
+            assert!(land.tile(&tiles, 14, 9000 + i, 4787).await.unwrap().is_some_and(|c| c.iter().all(|&c| c == lc::MIXED)));
         }
         assert_eq!(land.cached().len(), MAX_CACHED);
         // the first, used again, outlives the second
-        land.tile(&tiles, 14, 9000, 4787).await;
-        land.tile(&tiles, 14, 9000 + MAX_CACHED as u32, 4787).await;
+        land.tile(&tiles, 14, 9000, 4787).await.unwrap();
+        land.tile(&tiles, 14, 9000 + MAX_CACHED as u32, 4787).await.unwrap();
         let cached = land.cached();
         assert_eq!(cached.len(), MAX_CACHED);
         assert!(cached.contains(&(14, 9000, 4787)) && !cached.contains(&(14, 9001, 4787)));

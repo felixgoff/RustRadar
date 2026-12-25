@@ -1,5 +1,5 @@
 //! The weather radar (item W5; doc 02 §3.6, §14.2; G:1111-1151, G:2680-2690): which RainViewer
-//! frame the map draws and which measured volumes (NOAA MRMS, DWD) it draws over it, asked for as
+//! frame the map draws and which measured volumes (NOAA MRMS) it draws over it, asked for as
 //! today's `refreshRadar` and `refreshMeasured` ask for them.
 //!
 //! Today's page asks from inside `buildLayers`, at each render while the weather is on. Here
@@ -187,7 +187,7 @@ impl FixtureFeeds {
     }
 
     /// Every folder of `dir` with a `volume.json`, read, in the order of the folders' names; a
-    /// folder that does not read (DWD's raw files) is left out and logged.
+    /// folder that does not read is left out and logged.
     fn read_recorded(dir: &Path) -> Vec<(String, Arc<radar::Volume>)> {
         let mut folders: Vec<PathBuf> = std::fs::read_dir(dir)
             .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.join("volume.json").is_file()).collect())

@@ -1,7 +1,7 @@
 //! Radar meshing (S1.27; doc 02 §3): port of `radar.ts`, with `radar-mesh.ts` in [`mesh`] and
 //! [`iso`], and `radar-arena.ts` in [`arena`].
 //!
-//! Where NOAA MRMS or DWD measure reflectivity aloft, the backend's volumes are the real thing;
+//! Where NOAA MRMS measures reflectivity aloft, the backend's volumes are the real thing;
 //! everywhere else RainViewer tiles are split into stacked layers by estimated echo-top height.
 //! All of it ends up as smooth filled polygons, one per 5 dBZ band in the NWS palette.
 //!
@@ -88,7 +88,7 @@ pub struct TileMesh {
     pub levels: Vec<TileLevel>,
 }
 
-/// Where a measured volume (MRMS, DWD) has data: RainViewer is hidden there so the two don't
+/// Where a measured volume (MRMS) has data: RainViewer is hidden there so the two don't
 /// overlap. One byte per cell, north row first, 1 = covered.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Coverage {
@@ -119,7 +119,7 @@ impl Coverage {
     }
 }
 
-/// Where MRMS or DWD has data: any of the coverages (`Covered`).
+/// Where MRMS has data: any of the coverages (`Covered`).
 #[derive(Debug, Clone, Copy)]
 pub struct Covered<'a> {
     coverages: &'a [Coverage],
@@ -187,7 +187,7 @@ pub fn process_tile(pixels: &[u8], width: usize, height: usize, index: TileIndex
             if pixels[i + 3] == 0 {
                 continue;
             }
-            // blank out what MRMS and DWD cover; they draw it themselves
+            // blank out what MRMS covers; it draws that itself
             if covered.is_some_and(|cv| cv.covers(west + ((c as f64 + 0.5) / width as f64) * (east - west), lat)) {
                 continue;
             }

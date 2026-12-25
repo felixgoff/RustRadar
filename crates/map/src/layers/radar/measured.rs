@@ -1,5 +1,5 @@
-//! The measured radar volumes (item W4; doc 02 §3.3, §3.5): NOAA MRMS over North America and DWD
-//! over central Europe, as the backend reduces them, drawn as today's `measuredLayers`
+//! The measured radar volumes (item W4; doc 02 §3.3, §3.5): NOAA MRMS over North America,
+//! as the backend reduces them, drawn as today's `measuredLayers`
 //! (G:1356-1384) draws them, after RainViewer's layers.
 //!
 //! - **What comes in** ([`Input`]): the volumes in the backend's order, each with its band

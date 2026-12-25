@@ -51,6 +51,9 @@ pub struct LiveSnapshot {
     pub server_time_ms: u64,
     pub requests: usize,
     pub errors: Vec<String>,
+    /// The areas those errors left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<BoundingBox>,
     pub elapsed_ms: u64,
     pub authenticated: bool,
 }

@@ -153,7 +153,7 @@ constexpr wchar_t PANE_XAML[] = LR"xaml(
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <StackPanel x:Name="Notices"/>
   <Grid x:Name="Browse" Grid.Row="1">
-    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
     <Grid Margin="12,12,12,4" ColumnSpacing="8">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <AutoSuggestBox x:Name="Search" QueryIcon="Find" UpdateTextOnSelect="False" MaxSuggestionListHeight="480"/>
@@ -166,7 +166,7 @@ constexpr wchar_t PANE_XAML[] = LR"xaml(
       <TextBlock x:Name="ListTitle" Style="{StaticResource BodyStrongTextBlockStyle}" VerticalAlignment="Center"/>
       <ComboBox x:Name="Sort" HorizontalAlignment="Right"/>
     </Grid>
-    <ListView x:Name="List" Grid.Row="3" IsItemClickEnabled="True" SelectionMode="Single" Padding="4,0"/>
+    <ListView x:Name="List" Grid.Row="4" IsItemClickEnabled="True" SelectionMode="Single" Padding="4,0"/>
     <StackPanel x:Name="Status" Grid.Row="3" Margin="16" Spacing="12">
       <ProgressRing x:Name="Loading" Width="28" Height="28"/>
       <TextBlock x:Name="Message" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"/>
@@ -776,7 +776,7 @@ struct Host {
 
         auto error = str(doc, L"error");
         auto loading = phase == L"loading" && error.empty();
-        find<StackPanel>(pane, L"Status").Visibility(phase == L"rows" ? Visibility::Collapsed : Visibility::Visible);
+        find<StackPanel>(pane, L"Status").Visibility(visible(phase != L"rows" || !error.empty()));
         auto ring = find<ProgressRing>(pane, L"Loading");
         ring.IsActive(loading);
         ring.Visibility(loading ? Visibility::Visible : Visibility::Collapsed);

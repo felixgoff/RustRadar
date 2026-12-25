@@ -10,13 +10,12 @@
 //! - a tile under zoom [`FILE_ZOOM`] has no canopy;
 //! - the tile's file and its place in it ([`place_in_file`]); the file's images (itself and its
 //!   smaller copies, not their masks: [`is_mask`]), largest first, read once from its first bytes
-//!   (its IFDs) and kept for the [`FILES_CACHED`] files asked last (first in, first out), a file
-//!   that can't be read kept as none;
+//!   (its IFDs) and kept for the [`FILES_CACHED`] files asked last (first in, first out);
 //! - the smallest image with at least [`WANT`] pixels across the tile, else the largest
 //!   ([`pick_image`]); the tile's [`window`] of it; the internal tiles under the window read
 //!   (each one range) and inflated, their first sample put together as the [`Grid`];
-//! - the [`MAX_CACHED`] tiles asked last kept (a hit moves to the back), a tile that failed kept
-//!   as none until it is forgotten, as `canopy`'s promise of `null` is.
+//! - the [`MAX_CACHED`] tiles asked last kept (a hit moves to the back). A file or a tile that failed
+//!   is not kept: the next ask reads it again.
 //!
 //! The map's trees (`map::layers::trees`) ask for a tile through the app's tile fetcher as the
 //! source [`NAME`]; the fetcher hands those asks to [`tile`] (the network through [`global`]), and
@@ -481,22 +480,18 @@ impl Canopy {
             }
             cell
         };
-        cell.get_or_init(|| async {
-            match self.read_tile(x, y, z).await {
-                Ok(grid) => grid.map(Arc::new),
-                Err(e) => {
-                    log::warn!("canopy {z}/{x}/{y}: {e}");
-                    None
-                }
+        match cell.get_or_try_init(|| async { CmdResult::Ok(self.read_tile(x, y, z).await?.map(Arc::new)) }).await {
+            Ok(grid) => grid.clone(),
+            Err(e) => {
+                log::warn!("canopy {z}/{x}/{y}: {e}");
+                None
             }
-        })
-        .await
-        .clone()
+        }
     }
 
     async fn read_tile(&self, x: u32, y: u32, z: u32) -> CmdResult<Option<Grid>> {
         let place = place_in_file(x, y, z);
-        let Some(images) = self.images(&place.key).await else { return Ok(None) };
+        let Some(images) = self.images(&place.key).await? else { return Ok(None) };
         let widths: Vec<u32> = images.iter().map(|im| im.width).collect();
         let Some(i) = pick_image(&widths, place.span) else { return Ok(None) };
         let image = images[i].clone();
@@ -524,9 +519,9 @@ impl Canopy {
         Ok(Some(grid))
     }
 
-    /// File `key`'s images, read once from its first bytes; none where it can't be read (kept so
-    /// until it is forgotten, as `imagesOf`'s `null`).
-    async fn images(&self, key: &str) -> Images {
+    /// File `key`'s images, read once from its first bytes; none where there is no such file (kept
+    /// so until it is forgotten).
+    async fn images(&self, key: &str) -> CmdResult<Images> {
         let cell = {
             let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
             match files.get(key) {
@@ -541,17 +536,7 @@ impl Canopy {
                 }
             }
         };
-        cell.get_or_init(|| async {
-            match self.read_images(key).await {
-                Ok(images) => images.map(Arc::new),
-                Err(e) => {
-                    log::warn!("canopy {key}: {e}");
-                    None
-                }
-            }
-        })
-        .await
-        .clone()
+        cell.get_or_try_init(|| async { Ok(self.read_images(key).await?.map(Arc::new)) }).await.cloned()
     }
 
     /// File `key`'s images (masks left out), largest first, from its first bytes.
@@ -806,6 +791,26 @@ mod tests {
         assert!(network.tile(x, y, z).await.is_some());
         assert_eq!(asked.load(Ordering::SeqCst), after, "a kept tile is not asked again");
         assert_eq!(network.tile(549 * 64, 320 * 64, 16).await, None);
+    }
+
+    /// A file that could not be read (here a recording cut short) is read again at the next ask.
+    #[tokio::test]
+    async fn a_failure_is_asked_again() {
+        let dir = std::env::temp_dir().join(format!("rustradar-canopy-again-{}", std::process::id()));
+        let (z, x, y) = recorded_tiles()[0];
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{KEY}.json")), "{}").unwrap();
+        let canopy = Canopy::recorded(&dir);
+        assert_eq!(canopy.tile(x, y, z).await, None);
+        // the whole recording in its place
+        std::fs::copy(recording().join(format!("{KEY}.json")), dir.join(format!("{KEY}.json"))).unwrap();
+        std::fs::create_dir_all(dir.join(KEY)).unwrap();
+        for part in std::fs::read_dir(recording().join(KEY)).unwrap() {
+            let part = part.unwrap();
+            std::fs::copy(part.path(), dir.join(KEY).join(part.file_name())).unwrap();
+        }
+        assert!(canopy.tile(x, y, z).await.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The tiles kept: the 96 asked last, a hit moving to the back; the files: the 24 asked first

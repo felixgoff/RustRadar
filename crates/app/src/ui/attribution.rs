@@ -73,8 +73,8 @@ pub const SEPARATOR: &str = " · ";
 pub const FLIGHT_DATA: &str = "Flight data: Flightradar24 (unofficial API)";
 /// Row 1, signed in.
 pub const FLIGHT_DATA_SIGNED_IN: &str = "Flight data: Flightradar24 (unofficial API, signed in)";
-/// Row 2: DWD's open data licence asks to be named wherever its radar is shown.
-pub const RADAR: &str = "Radar: NOAA MRMS, Deutscher Wetterdienst, RainViewer";
+/// Row 2.
+pub const RADAR: &str = "Radar: NOAA MRMS, RainViewer";
 /// Row 3.
 pub const IMAGERY: &str = "Imagery: Esri, Maxar, Earthstar Geographics";
 /// Row 4.

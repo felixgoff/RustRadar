@@ -134,6 +134,7 @@ pub fn synthetic_snapshot(now_ms: f64) -> LiveSnapshot {
         server_time_ms: now_ms as u64,
         requests: 1,
         errors: Vec::new(),
+        missing: Vec::new(),
         elapsed_ms: 120,
         authenticated: false,
     }

@@ -249,7 +249,7 @@ fn snapshot(count: u32, [south, west, north, east]: [f64; 4], now_ms: f64) -> Li
             }
         })
         .collect();
-    LiveSnapshot { flights, server_time_ms: now_ms as u64, requests: 1, errors: Vec::new(), elapsed_ms: 120, authenticated: false }
+    LiveSnapshot { flights, server_time_ms: now_ms as u64, requests: 1, errors: Vec::new(), missing: Vec::new(), elapsed_ms: 120, authenticated: false }
 }
 
 /// `LAT,LON,ZOOM[,PITCH[,BEARING]]`.

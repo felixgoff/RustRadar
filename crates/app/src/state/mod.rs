@@ -448,6 +448,13 @@ impl AppState {
         wants
     }
 
+    /// While nothing is drawn (a hidden window, where [`Self::poll`] rests): takes what the followed
+    /// flight's and train's streams sent, which would pile up without end.
+    pub fn take_streams(&mut self, local_ms: f64) {
+        self.flight.take_events(&mut self.controller, local_ms);
+        self.trains.take_stream();
+    }
+
     /// Following a train or ship (the page's `followingVehicle`: the trains' or the ships' follow
     /// flag), before [`Self::advance_camera`]: [`camera::Camera::follow_vehicle`] with `at`, where
     /// the followed vehicle is drawn now

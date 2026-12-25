@@ -220,9 +220,10 @@ pub fn wheel_scale(delta: f64) -> f64 {
 
 /// Where a point on screen is on the map, `[lon, lat]`; `None` when the result is not finite
 /// (`Globe.svelte` `mapAt`, G:3518-3521). On the globe a pixel off its limb still gives a point
-/// beside the limb ([`crate::camera::GlobeViewport::unproject`]).
+/// beside the limb ([`crate::camera::GlobeViewport::unproject`]). At the height the camera aims at
+/// (the 3D terrain's ground), so the screen's middle is the view's own centre.
 pub fn map_at(view: &ViewState, size: [f64; 2], at: [f64; 2]) -> Option<[f64; 2]> {
-    let p = viewport_for(view, size).unproject(at, 0.0);
+    let p = viewport_for(view, size).unproject(at, view.position.map_or(0.0, |p| p[2]));
     (p[0].is_finite() && p[1].is_finite()).then_some(p)
 }
 
@@ -2466,6 +2467,23 @@ mod tests {
         c.wheel(&scroll, [100.0, 100.0], 1100.0);
         assert_eq!(c.view(), before);
         assert!(c.in_transition());
+    }
+
+    /// Over the 3D terrain the camera aims at the ground, not at the sea under it: a sideways scroll
+    /// still slides the map sideways only (it went forward, by the ground's height at each event).
+    #[test]
+    fn a_trackpad_scroll_over_raised_ground_goes_where_the_fingers_go() {
+        for bearing in [0.0, 90.0] {
+            let v = ViewState { position: Some([0.0, 0.0, 200.0]), ..view(-87.9, 41.98, 14.0, bearing, 60.0) };
+            let mut c = Controller::new(v, SIZE);
+            for _ in 0..20 {
+                c.wheel(&WheelInput { delta_x: 10.5, ..WheelInput::default() }, [100.0, 100.0], 0.0);
+            }
+            let moved = [(c.view().longitude - v.longitude) * 41.98_f64.to_radians().cos(), c.view().latitude - v.latitude];
+            // (screen right is east with north up, south with east up)
+            let (across, along) = if bearing == 0.0 { (moved[0], moved[1]) } else { (-moved[1], moved[0]) };
+            assert!(across > 1e-3 && along.abs() < across * 0.01, "bearing {bearing}: {moved:?}");
+        }
     }
 
     #[test]

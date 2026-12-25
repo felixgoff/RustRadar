@@ -26,7 +26,7 @@ A real 3D globe where each aircraft is a true-scale 3D model in its airline's co
 
 ## Capabilities and Constraints
 
-- Features: live aircraft with per-type 3D models and airline liveries; filters (category, altitude, airline, type, airport, text); flight panel with altitude chart, route, aircraft and history tabs; airport departure and arrival boards; follow-camera; day and night shading; 3D weather radar (NOAA MRMS over the US, DWD over central Europe, RainViewer elsewhere); dark, satellite and realistic 3D basemaps with terrain; trains and ships modes; optional Flightradar24 sign-in.
+- Features: live aircraft with per-type 3D models and airline liveries; filters (category, altitude, airline, type, airport, text); flight panel with altitude chart, route, aircraft and history tabs; airport departure and arrival boards; follow-camera; day and night shading; 3D weather radar (NOAA MRMS over the US, RainViewer elsewhere); dark, satellite and realistic 3D basemaps with terrain; trains and ships modes; optional Flightradar24 sign-in.
 - Desktop first; below 900 px wide the phone layout takes over (full-screen map, bottom sheet).
 - The data source is unofficial and rate-limited, so the interface must degrade gracefully when requests are limited or offline, and credit its sources.
 - A route is shown as filed only when Flightradar24 supplies a flight plan (subscribers); otherwise it is a clearly labelled estimate. A guessed route must never read as a filed one. The AIRAC cycle in force is computed, not fetched.

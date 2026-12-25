@@ -15,7 +15,6 @@ tokio = { workspace = true }
 reqwest = { workspace = true }
 flate2 = { workspace = true }
 image = { workspace = true }
-bzip2-rs = { workspace = true }
 contour = { workspace = true }
 pmtiles = { workspace = true }
 indexmap = { workspace = true }

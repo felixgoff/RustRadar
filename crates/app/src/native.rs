@@ -36,6 +36,7 @@ use crate::state::search::{self, Row, flight_detail};
 use crate::state::shortcuts::{Open, Toggle};
 use crate::state::{Action, AppState, Setting, airport, ships};
 use crate::ui::lists::{flights as flight_list, ships as ship_list, trains as train_list};
+use crate::ui::sidebar::{self, Notice};
 use crate::ui::toast::Toast;
 use crate::ui::{attribution, hover_card, map_controls, menus, tooltip};
 
@@ -64,6 +65,7 @@ pub extern "C" fn rustradar_native_register(attach: Attach, update: Update) {
 unsafe extern "C" {
     safe fn rustradar_native_attach(view: *mut c_void, send: extern "C" fn(*const c_char)) -> bool;
     safe fn rustradar_native_update(json: *const c_char);
+    pub(crate) safe fn rustradar_native_active() -> bool;
 }
 
 /// The WinUI interface's library, there when the app was packaged with it.
@@ -346,7 +348,7 @@ impl Model {
             "credits": attribution::Attribution::of(state, now_ms).text(),
             "tilted": view.pitch > map_controls::TILTED_ABOVE,
             "bearing": view.bearing.round(),
-            "error": state.aircraft.feed_error().filter(|_| s.mode == Mode::Aircraft),
+            "error": sidebar::notice(state, now_ms).map(|n| if let Notice::Failed { error, .. } = n { error } else { n.text() }),
         })
     }
 
@@ -379,6 +381,8 @@ impl Model {
                 state.search.hand_over(command["text"].as_str()?.to_owned());
                 Action::Search(search::Ask::Typed)
             }
+            // (sent again by the field as a pick empties it: the picked place keeps its marker)
+            "clearSearch" if state.search.query(s.mode).is_empty() => return Some(Vec::new()),
             "clearSearch" => Action::Search(search::Ask::Clear),
             // by its key: the results may have changed since they were drawn
             "result" => Action::Search(search::Ask::Pick(results(state, now_ms).into_iter().find(|(_, key, ..)| key == id)?.0)),
@@ -712,6 +716,10 @@ mod tests {
         assert_eq!(model.document(&s, T0)["search"]["query"], "sas");
         assert!(tell(&mut model, &mut s, json!({ "do": "clearSearch" })));
         assert_eq!(model.document(&s, T0)["search"]["query"], "");
+        // a place just picked, the field already empty: its marker stays
+        s.flight.set_place(Some(crate::state::flight::MarkedPlace { lon: 13.2, lat: 55.7, name: "Lund".into() }));
+        assert!(tell(&mut model, &mut s, json!({ "do": "clearSearch" })));
+        assert!(s.flight.place().is_some());
         for bad in [json!({}), json!([]), json!({ "do": "mode", "id": "cars" }), json!({ "do": "set", "id": "labels" }), json!({ "do": "zoom" }), json!({ "do": "result", "id": "f:1" })] {
             assert!(!tell(&mut model, &mut s, bad.clone()), "{bad}");
         }

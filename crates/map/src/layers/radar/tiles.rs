@@ -24,7 +24,7 @@
 //!   coverages over it ([`cache_key`]); emptied when the frame's URL changes. A decode that was
 //!   cancelled is not kept. A tile set reloaded for a change of coverage elsewhere costs nothing
 //!   but the fetch.
-//! - **Coverage.** [`Input::coverages`] are where MRMS and DWD measure (item W4's volumes, in the
+//! - **Coverage.** [`Input::coverages`] are where MRMS measures (item W4's volumes, in the
 //!   backend's order): RainViewer is blanked there. The pool takes a new list only when its keys
 //!   differ (`setRadarCoverage`); the tiles are made again when the layer's key does
 //!   ([`coverage_key`], `radarCoverageKey()`: in today's app part of the TileLayer's id).

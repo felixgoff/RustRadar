@@ -41,6 +41,24 @@ pub fn reveal(path: impl Into<std::path::PathBuf>) {
     log::info!("couldn't show {}: {NOT_ON_THIS_PLATFORM}", path.display());
 }
 
+/// Whether one of the app's windows has the focus, where the native interface takes it from the
+/// main one (the Mac's sheets, WinUI's panes); `false` elsewhere, where the main window's own says it.
+pub fn active() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::native::rustradar_native_active();
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            /// The active window of the calling thread; null while another app is in front.
+            safe fn GetActiveWindow() -> *mut std::ffi::c_void;
+        }
+        return !GetActiveWindow().is_null();
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    return false;
+}
+
 /// The system's time zone as an IANA name, for times without a zone (today's app reads the
 /// browser's, `Intl.DateTimeFormat().resolvedOptions().timeZone`): jiff's system zone (`TZ`, then
 /// `/etc/localtime`, the Windows registry or Android's `persist.sys.timezone`), `UTC` when it

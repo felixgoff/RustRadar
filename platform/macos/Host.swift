@@ -21,6 +21,12 @@ func rustradarNativeUpdate(_ json: UnsafePointer<CChar>) {
     Model.shared.take(json)
 }
 
+@_cdecl("rustradar_native_active")
+@MainActor
+func rustradarNativeActive() -> Bool {
+    NSApp.isActive
+}
+
 @available(macOS 13.0, *)
 @MainActor
 final class Host {

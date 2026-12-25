@@ -2,12 +2,17 @@
 // lib/seen_ground.wgsl: what of the realistic ground changes with where it is seen from: the sky and
 // the sun mirrored in its water, and the towns' glow, which grows with the distance. Shared by
 // `ground.wgsl` and `terrain.wgsl`: a terrain square's cover keeps its picture while the camera
-// moves, so it holds the ground without these (its water marked by `WATER_COVER`) and the surface
-// adds them as each frame sees it. Before they were in the covers, and squares drawn at different
-// moments did not match.
+// moves, so it holds the ground without these (its water marked by `WATER_COVER`, its built land by
+// `BUILT_COVER`) and the surface adds them as each frame sees it. Before they were in the covers, and
+// squares drawn at different moments did not match.
 
 // The alpha a cover keeps for its water (land's is 1; what is drawn over water raises it).
 const WATER_COVER: f32 = 0.5;
+// ...and for its built land, whose lights the surface adds (`built_lights`): 250 of 255, so near the
+// land's that a shore, which passes it on its way to the water, hardly lights up. Water is what is
+// under WATER_BELOW.
+const BUILT_COVER: f32 = 0.9804;
+const WATER_BELOW: f32 = 0.97;
 // water mirrors the night's hazy horizon, more at a glancing angle, so it stays apart from the land
 const WATER_NIGHT_MIRROR: f32 = 4.0;
 // By day water is a deep teal, not the whitish sky it mirrors (its bright glints stay white).
@@ -31,6 +36,15 @@ const POINT_SPACING: f32 = 3.2;
 const POINT_SIGMA: f32 = 0.6;
 const POINT_WARM: vec3<f32> = vec3<f32>(1.0, 0.56, 0.22);
 const POINT_WHITE: vec3<f32> = vec3<f32>(1.0, 0.86, 0.66);
+
+// The towns from up high at night: their roads and built land glow, more where the Black Marble has
+// a town.
+const TOWN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.6, 0.25);
+const BUILT_GLOW: f32 = 0.022;
+// the built land's points of light (`town_points`): how bright, and how many of them are lit in a
+// village and in a city
+const BUILT_POINTS: vec2<f32> = vec2<f32>(0.7, 1.5);
+const BUILT_SHARE: vec2<f32> = vec2<f32>(0.35, 0.95);
 
 struct Waves {
     normal: vec3<f32>,
@@ -150,6 +164,23 @@ fn town_points(place: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, share: f32) -> ve
     return mix(points_at(place, a, b, k, share), points_at(place, a, b, k + 1, share), fract(level));
 }
 
+// How much of a town the Black Marble's colour `night` is (0 to 1).
+fn town_at(night: vec3<f32>) -> f32 {
+    return smoothstep(0.1, 0.55, max(night.r, night.g));
+}
+
+// The lights of land that is `built` (0 to 1) at `place` (its derivatives `dx`, `dy`), `night` the
+// Black Marble's colour there: a faint glow and points of light. None by day, nor on the globe from
+// far out (`city_glow` has them there).
+fn built_lights(built: f32, night: vec3<f32>, place: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec3<f32> {
+    if (built <= 0.0 || rlight.night <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let town = town_at(night);
+    let points = town_points(place, dx, dy, built * mix(BUILT_SHARE.x, BUILT_SHARE.y, town)) * mix(BUILT_POINTS.x, BUILT_POINTS.y, town);
+    return (TOWN_GLOW * (BUILT_GLOW * (0.3 + 0.7 * town) * built) + points) * (1.0 - rlight.globe);
+}
+
 // The towns' glow from up high at `place` (its derivatives `dx`, `dy`), `night` the Black Marble's
 // colour there (`night_picture`), over `water` (0 to 1) only from far out: closer in its wide
 // texels would light the sea off a town.
@@ -192,6 +223,7 @@ fn seen_ground(rl: RlVary, lit: vec3<f32>, lamps: vec3<f32>, on_terrain: bool) -
 fn earth_place(d: vec2<f32>) -> vec2<f32> {
     let dx = d.x - 512.0 * round(d.x / 512.0);
     let centre_lat = atan2(globals.centre.y, globals.centre.x);
-    let lat = degrees(centre_lat + delta_latitude(d.y * RADIANS_PER_UNIT));
+    // (a terrain cover's centre latitude is its tile's, not the view centre `d` is measured from)
+    let lat = degrees(centre_lat + delta_latitude((d.y + globals.mercator.x) * RADIANS_PER_UNIT));
     return vec2<f32>((rlight.anchor.x + degrees(dx * RADIANS_PER_UNIT) + 180.0) / 360.0, (90.0 - lat) / 180.0);
 }

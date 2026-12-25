@@ -26,9 +26,9 @@
 //!   layers pushed for the map's camera are measured from the view centre, which these globals keep,
 //!   so the same frames land in the tile's square. In a cover pass `globals.mode` is the flat map's,
 //!   `globals.mercator.y` is 1 (`rl_clear` then gives 1: the draped ground takes no air, as
-//!   in deck's pass), and `globals.camera_render` is the map's own camera
-//!   (`aimMapEye`, `rlight.eye`), for what fades with its distance (the far roads' glow). What the
-//!   realistic ground lights by the view (its water's mirror, the towns' wash) stays out of the
+//!   in deck's pass), and `globals.camera_render` is above the tile's middle, about as far as such a
+//!   tile is seen from ([`SEEN_FROM`]), for what fades with its distance (the far roads' glow). What
+//!   the realistic ground lights by the view (its water's mirror, the towns' lights) stays out of the
 //!   covers, which outlast the view: the surface adds it each frame (`lib/seen_ground.wgsl`), from
 //!   the water the cover's alpha marks. Pixels are the cover's texels (deck draws the pass at
 //!   `devicePixelRatio` 1), so lines given in pixels are that many texels wide: at a tile's zoom
@@ -121,6 +121,10 @@ pub const COVER_GROUP: u32 = 3;
 pub const CHUNK: u32 = 1024;
 /// `globals.mercator.y` in a cover pass (`lib/rlight.wgsl`'s `rl_clear` reads it).
 pub const COVER_PASS: f32 = 1.0;
+
+/// How far a terrain tile is seen from, about, in its own widths (`terrain::surface_lod` picks the
+/// tiles by distance, each from some 4 to 8 of its widths): what a cover's lamps go by.
+pub const SEEN_FROM: f64 = 6.0;
 /// The deepest zoom of the surface's tiles (`maxZoom: SURFACE_LOD.levels.length − 1`).
 pub const MAX_ZOOM: u32 = 16;
 
@@ -202,8 +206,10 @@ fn mat(m: DMat4) -> [[f32; 4]; 4] {
 /// An orthographic camera straight down over the chunk's square, north up (row 0 north, as the
 /// tile's `v` runs south); every depth 0.5, so depth tests and writes keep the drawing order. The
 /// flat map's terms at the tile's middle: its latitude, common units per metre and the Mercator y
-/// from the view centre to it (heights scale from there, `flat_rel`); pixels are texels; the camera
-/// is the map's ([`map_eye`]); `mercator.y` is [`COVER_PASS`]. `view_proj` is the same camera:
+/// from the view centre to it (heights scale from there, `flat_rel`); pixels are texels; what is
+/// drawn by its distance takes it from straight above the tile, [`SEEN_FROM`] of its width up (a cover
+/// outlasts the map's camera moving, and squares drawn from different places did not match);
+/// `mercator.y` is [`COVER_PASS`]. `view_proj` is the same camera:
 /// common offsets (the map's dynamic instances) are not drawn into covers.
 pub fn cover_globals(view: &ViewFrame, tile: TileIndex, size: u32, n: u32, i: u32, j: u32) -> Globals {
     let reference = light_origin(view);
@@ -221,8 +227,7 @@ pub fn cover_globals(view: &ViewFrame, tile: TileIndex, size: u32, n: u32, i: u3
     let latitude = world_to_lng_lat([reference.x + ax + extent / 2.0, reference.y + middle_y])[1];
     let units_per_metre = mercator_units_per_meter(latitude);
     let (sin, cos) = latitude.to_radians().sin_cos();
-    let (eye_world, eye_height) = map_eye(view);
-    let eye = DVec3::new(wrap_world_x(eye_world[0] - reference.x), eye_world[1] - reference.y, eye_height * units_per_metre);
+    let eye = DVec3::new(ax + extent / 2.0, middle_y, SEEN_FROM * extent);
     let texels = f64::from(size / n);
     let pixels_per_unit = f64::from(size) / extent;
     Globals {
@@ -1125,7 +1130,7 @@ mod tests {
     /// corner (the tile frame's origin) lands on the pass's top left, its south-east corner on its
     /// bottom right, every depth at 0.5; a 2048 cover's four chunks each take a quarter, the
     /// first the north-west; pixels are texels; the flat map's terms are the tile middle's; the
-    /// camera the map's; the pass says it is one.
+    /// distances those from above the tile; the pass says it is one.
     #[test]
     fn a_cover_pass_sees_its_tile_from_straight_above() {
         let view = ViewFrame::new(&ZERMATT, ZERMATT_SIZE, 1.0, 0.0);
@@ -1150,9 +1155,17 @@ mod tests {
         let (lat, upm) = (46.0207f64, mercator_units_per_meter(46.0207));
         assert!((f64::from(whole.centre[2]) - upm).abs() / upm < 1e-3 && (f64::from(whole.centre[1]) - lat.to_radians().sin()).abs() < 1e-3);
         assert!((f64::from(whole.metres_per_pixel) - extent / 1024.0 / upm).abs() < 1e-3, "{}", whole.metres_per_pixel);
-        // the map's camera, as `aimMapEye` has it: south of the target and above it
-        let (eye, height) = map_eye(&view);
-        assert!(height > 1608.0 && eye[1] < lng_lat_to_world([ZERMATT.longitude, ZERMATT.latitude])[1]);
+        // seen from above its middle wherever the map's camera is
+        let above = |view: &ViewFrame, tile: TileIndex| {
+            let (g, frame) = (cover_globals(view, tile, 1024, 1, 0, 0), view.tile(tile, 0.0));
+            [g.camera_render[0] - frame.offset_hi[0] - frame.offset_lo[0], g.camera_render[1] - frame.offset_hi[1] - frame.offset_lo[1], g.camera_render[2]]
+        };
+        let moved = ViewFrame::new(&ViewState { zoom: 14.0, pitch: 30.0, bearing: 90.0, longitude: 7.8, ..ZERMATT }, ZERMATT_SIZE, 1.0, 0.0);
+        for eye in [above(&view, tile), above(&moved, tile)] {
+            for (got, want) in eye.into_iter().zip([0.5, -0.5, SEEN_FROM]) {
+                assert!((f64::from(got) / extent - want).abs() < 1e-2, "{eye:?}");
+            }
+        }
         // a 2048 cover in four chunks: the south-east one takes the square's south-east quarter
         let chunk = cover_globals(&view, tile, 2048, 2, 1, 1);
         let middle = clip(&chunk, anchor[0] + extent / 2.0, anchor[1] - extent / 2.0);
@@ -1227,6 +1240,39 @@ mod tests {
         let mean = off as f64 / n as f64;
         eprintln!("the draped ground is {mean:.2} levels off the flat map's");
         assert!(mean < 5.0, "{mean:.2}");
+    }
+
+    /// From far out at night the towns are the flat map's points of light on the terrain too, not a
+    /// sheet of them averaged: a cover only marks its built land, and the surface lights it.
+    #[test]
+    fn the_far_towns_lights_are_the_flat_map_s_on_the_terrain() {
+        let Some(gpu) = gpu() else { return };
+        const SIZE: [f64; 2] = [640.0, 400.0];
+        let view = ViewState { latitude: 59.33, longitude: 18.07, zoom: 9.0, pitch: 0.0, bearing: 0.0, position: None };
+        let shoot = |terrain| {
+            let mut scene = realistic(view, SIZE, terrain);
+            // 2026-12-20 22:00 UTC: night over Stockholm
+            scene.local_now_ms = 1_797_804_000_000.0;
+            scene.hillshade = hillshade::Input::default();
+            let mut renderer = renderer_on(&gpu, fixtures_on(|_| 0.0));
+            // (twice: the covers begin the frame after the textures are in)
+            let mut shot = || render_waiting(&gpu, &mut renderer, &scene, 1.0, std::time::Duration::from_secs(600)).expect("rendered");
+            shot();
+            let image = shot();
+            assert!(!renderer.pending(), "{:?}", renderer.pending_layers());
+            image.save_png(&shots_dir().join(if terrain { "far-towns-terrain-night.png" } else { "far-towns-night.png" })).expect("png");
+            image
+        };
+        let (flat, draped) = (shoot(false), shoot(true));
+        // each point is a pixel or two, well over the ground beside it
+        let lit = |image: &Image| {
+            let (w, h) = (image.width, image.height);
+            let points = (h / 3..h - 1).flat_map(|y| (1..w - 1).map(move |x| (x, y)));
+            points.filter(|&(x, y)| image.pixel(x, y)[0].saturating_sub(image.pixel(x - 1, y)[0].min(image.pixel(x + 1, y)[0])) > 60).count()
+        };
+        let (flat, draped) = (lit(&flat), lit(&draped));
+        eprintln!("points of light: {flat} on the flat map, {draped} on the terrain");
+        assert!(flat > 1000 && draped.abs_diff(flat) * 5 < flat, "{flat} {draped}");
     }
 
     /// Where no terrain has come in the map shows the flat ground, not the bare globe or mesh.

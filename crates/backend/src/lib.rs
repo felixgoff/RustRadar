@@ -15,7 +15,6 @@ pub mod canopy;
 pub mod clouds;
 pub mod convert;
 pub mod devlog;
-pub mod dwd;
 pub mod export;
 pub mod flow;
 pub mod geocode;
@@ -454,20 +453,18 @@ async fn follow_task(fr24: Arc<Fr24>, flight_id: u32, channel: FollowSender<Foll
 
 /// Sources of measured 3D reflectivity with the region each one covers. A
 /// volume costs tens of megabytes to fetch, so a source is only asked for
-/// when its region is actually in view. DWD's figures are the extent of its
-/// WN composite grid, written out here to keep the table self-contained.
-const RADAR_SOURCES: [(&str, radar::Bounds); 2] = [
-    ("mrms", mrms::BOUNDS),
-    (
-        "dwd",
-        radar::Bounds {
-            west: 1.4,
-            south: 45.6,
-            east: 18.9,
-            north: 56.3,
-        },
-    ),
-];
+/// when its region is actually in view.
+const RADAR_SOURCES: [(&str, radar::Bounds); 1] = [("mrms", mrms::BOUNDS)];
+
+/// How long after failing the launch login is tried again: twice as long each time, up to the most.
+const LOGIN_RETRY: Duration = Duration::from_secs(5);
+const LOGIN_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// Whether a login failed for a reason that passes (no connection, a busy server) rather than for
+/// its details.
+fn passing(e: &fr24::Error) -> bool {
+    matches!(e, fr24::Error::Http(e) if e.status().is_none_or(|s| s.is_server_error() || s == reqwest::StatusCode::TOO_MANY_REQUESTS))
+}
 
 /// Whether a source's region overlaps the view; `None` is the whole world.
 fn in_view(bounds: &radar::Bounds, area: Option<&BoundingBox>) -> bool {
@@ -535,36 +532,44 @@ impl Backend {
         }
     }
 
-    /// The launch login, in the background: a sign-in or sign-out made meanwhile wins.
+    /// The launch login, in the background: a sign-in or sign-out made meanwhile wins. Without a
+    /// connection yet, or with the server busy, it is tried again.
     fn log_in(&self, saved: keys::Keys) {
         let inner = self.inner.clone();
         self.inner.rt.spawn(async move {
             let before = inner.client();
-            let mut fr24 = Fr24::clone(&before);
             let creds = (!saved.fr24_email.is_empty() && !saved.fr24_password.is_empty()).then_some(
                 fr24::auth::Credentials::UsernamePassword {
                     username: saved.fr24_email,
                     password: saved.fr24_password,
                 },
             );
-            match fr24.login(creds).await {
-                Ok(Some(_)) => {
-                    // a sign-in or sign-out made meanwhile wins
-                    let swapped = {
-                        let mut slot = inner.fr24.write().unwrap();
-                        let swap = Arc::ptr_eq(&slot, &before);
-                        if swap {
-                            *slot = Arc::new(fr24);
+            let mut wait = LOGIN_RETRY;
+            while Arc::ptr_eq(&inner.client(), &before) {
+                let mut fr24 = Fr24::clone(&before);
+                match fr24.login(creds.clone()).await {
+                    Ok(Some(_)) => {
+                        // a sign-in or sign-out made meanwhile wins
+                        let swapped = {
+                            let mut slot = inner.fr24.write().unwrap();
+                            let swap = Arc::ptr_eq(&slot, &before);
+                            if swap {
+                                *slot = Arc::new(fr24);
+                            }
+                            swap
+                        };
+                        if swapped {
+                            // the session shown has changed
+                            inner.notifier.wake();
                         }
-                        swap
-                    };
-                    if swapped {
-                        // the session shown has changed
-                        inner.notifier.wake();
+                        return;
                     }
+                    Ok(None) => return,
+                    Err(e) if passing(&e) => log::warn!("fr24 login failed, tried again in {} s: {e}", wait.as_secs()),
+                    Err(e) => return log::warn!("fr24 login failed, continuing anonymously: {e}"),
                 }
-                Ok(None) => {}
-                Err(e) => eprintln!("fr24 login failed, continuing anonymously: {e}"),
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(LOGIN_RETRY_MAX);
             }
         });
     }
@@ -625,6 +630,7 @@ impl Backend {
                 .iter()
                 .map(|(b, e)| format!("{:.0}..{:.0}: {e}", b.west, b.east))
                 .collect(),
+            missing: world.errors.iter().map(|(b, _)| convert::bounding_box(*b)).collect(),
             flights: world
                 .flights
                 .into_iter()
@@ -939,8 +945,8 @@ impl Backend {
     // ------------------------------------------------------------ radar
 
     /// The newest 3D radar volumes for the sources visible in `area` (or
-    /// everywhere, when it is `None`): NOAA MRMS over North America and DWD over
-    /// central Europe, fetched at most every few minutes. Anything already
+    /// everywhere, when it is `None`): NOAA MRMS over North America, fetched at
+    /// most every few minutes. Anything already
     /// cached is returned either way. The images themselves are then read with
     /// [`Backend::radar_image`].
     pub async fn radar_frame(&self, area: Option<BoundingBox>) -> CmdResult<Vec<radar::VolumeInfo>> {
@@ -969,29 +975,13 @@ impl Backend {
                 .collect()
         };
         if !claimed.is_empty() {
-            // the two sources are independent, so fetch them side by side
-            let fetched = futures_util::future::join_all(claimed.iter().map(|&source| {
-                let http = http.clone();
-                async move {
-                    let volume = match source {
-                        "dwd" => dwd::fetch(&http).await,
-                        _ => mrms::fetch(&http).await,
-                    };
-                    (source, volume)
+            // (the only source)
+            match mrms::fetch(&http).await {
+                Ok(volume) => {
+                    state.radar.lock().await.insert("mrms", Arc::new(volume));
                 }
-            }))
-            .await;
-            {
-                let mut held = state.radar.lock().await;
-                for (source, volume) in fetched {
-                    match volume {
-                        Ok(volume) => {
-                            held.insert(source, Arc::new(volume));
-                        }
-                        // keep showing the previous volume if a refresh fails
-                        Err(e) => eprintln!("{source} radar unavailable: {e}"),
-                    }
-                }
+                // keep showing the previous volume if a refresh fails
+                Err(e) => eprintln!("mrms radar unavailable: {e}"),
             }
             let mut fetching = state.radar_fetching.lock().unwrap();
             for source in &claimed {
@@ -1152,32 +1142,50 @@ mod tests {
         assert!(buffered_positions(None).is_empty());
     }
 
+    #[tokio::test]
+    async fn a_login_is_tried_again_only_for_what_passes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        // three answers, then nobody
+        tokio::spawn(async move {
+            for status in ["503 Service Unavailable", "429 Too Many Requests", "403 Forbidden"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 1024]).await;
+                let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let http = fr24::client_builder().no_proxy().build().unwrap();
+        let mut again = Vec::new();
+        for _ in 0..4 {
+            let e = http.get(&at).send().await.and_then(reqwest::Response::error_for_status).unwrap_err();
+            again.push(passing(&fr24::Error::Http(e)));
+        }
+        assert_eq!(again, [true, true, false, true]);
+        assert!(!passing(&fr24::Error::Auth("wrong password".into())));
+    }
+
     #[test]
     fn only_sources_in_view_are_fetched() {
         let mrms = RADAR_SOURCES[0].1;
-        let dwd = RADAR_SOURCES[1].1;
         // no view at all means the whole globe
-        assert!(in_view(&mrms, None) && in_view(&dwd, None));
-        // central Europe sees DWD only, the US plains MRMS only
-        let europe = bbox(47.0, 54.0, 5.0, 15.0);
-        assert!(in_view(&dwd, Some(&europe)) && !in_view(&mrms, Some(&europe)));
-        let plains = bbox(35.0, 45.0, -105.0, -95.0);
-        assert!(in_view(&mrms, Some(&plains)) && !in_view(&dwd, Some(&plains)));
-        // the south Pacific sees neither
-        let pacific = bbox(-40.0, -10.0, -150.0, -120.0);
-        assert!(!in_view(&mrms, Some(&pacific)) && !in_view(&dwd, Some(&pacific)));
+        assert!(in_view(&mrms, None));
+        // the US plains see it, central Europe and the south Pacific don't
+        assert!(in_view(&mrms, Some(&bbox(35.0, 45.0, -105.0, -95.0))));
+        assert!(!in_view(&mrms, Some(&bbox(47.0, 54.0, 5.0, 15.0))));
+        assert!(!in_view(&mrms, Some(&bbox(-40.0, -10.0, -150.0, -120.0))));
     }
 
     #[test]
     fn views_across_the_antimeridian() {
         let mrms = RADAR_SOURCES[0].1;
-        let dwd = RADAR_SOURCES[1].1;
         // Alaska to Japan: west of the dateline, so no US east of -130
         let far_north = bbox(40.0, 60.0, 140.0, -140.0);
-        assert!(!in_view(&mrms, Some(&far_north)) && !in_view(&dwd, Some(&far_north)));
+        assert!(!in_view(&mrms, Some(&far_north)));
         // a wrap wide enough to reach back over the CONUS grid
         let wide = bbox(20.0, 55.0, 140.0, -100.0);
-        assert!(in_view(&mrms, Some(&wide)) && !in_view(&dwd, Some(&wide)));
+        assert!(in_view(&mrms, Some(&wide)));
     }
 
     /// Folders of its own for one test, removed when it ends.

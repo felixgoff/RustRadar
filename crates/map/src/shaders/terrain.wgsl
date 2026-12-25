@@ -129,15 +129,21 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
     let dtdy = dpdy(in.t);
     let rl = RlVary(in.eye, in.sun, in.t, in.c);
     let v = normalize(rl.eye);
-    // (a cover's alpha: 1 on land, WATER_COVER on water, 0 where nothing is draped)
+    // (a cover's alpha: 1 on land, BUILT_COVER on built land, WATER_COVER on water, 0 where nothing is
+    // draped)
     let bare = max(1.0 - pixel.a / WATER_COVER, 0.0);
-    let water = min((1.0 - pixel.a) / (1.0 - WATER_COVER), 1.0) * (1.0 - bare);
+    let water = clamp((WATER_BELOW - pixel.a) / (WATER_BELOW - WATER_COVER), 0.0, 1.0) * (1.0 - bare);
+    let built = max(1.0 - abs(pixel.a - BUILT_COVER) / (1.0 - BUILT_COVER), 0.0);
     let shown = (pixel.rgb + style.color.rgb * bare) * relief(in, unit(in.normal));
     var lit = rl_linear(shown) / max(rlight.exposure, 1e-6);
     if (water > 0.0) {
         let waves = water_waves(water_normal, repeat_sampler, in.t, dtdx, dtdy);
         lit += water * (water_light(rl, vec3<f32>(0.0), waves, v, WATER_ROUGH) + water_night(rl, waves.normal, v));
     }
-    let lamps = city_glow(rl, night, in.place, dpdx_place, dpdy_place, water) * far_lamps(rl) * lamps_through(rl, v);
+    let far = far_lamps(rl);
+    // (none worked out close by, where they are not lit)
+    let towns = city_glow(rl, night, in.place, dpdx_place, dpdy_place, water)
+        + built_lights(select(0.0, built, far > 0.0), night, in.place, dpdx_place, dpdy_place);
+    let lamps = towns * far * lamps_through(rl, v);
     return vec4<f32>(seen_ground(rl, lit, lamps, true), 1.0);
 }

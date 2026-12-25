@@ -44,15 +44,9 @@ const LUM: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 const PAVED_NIGHT_LIGHT: vec3<f32> = vec3<f32>(0.026, 0.026, 0.029);
 // (as if it were at least this pale: dark asphalt too catches the towns' light)
 const PAVED_NIGHT_FLOOR: f32 = 0.14;
-// The towns from up high at night, on the zoomed-out ground (no street lamps there): its roads and
-// built land glow, more where NASA's Black Marble has a town (`layers::ground::twin::town_glow`).
-const TOWN_GLOW: vec3<f32> = vec3<f32>(1.0, 0.6, 0.25);
+// The towns' roads from up high at night, on the zoomed-out ground (no street lamps there), more
+// where the Black Marble has a town; its built land glows by `built_lights`.
 const ROAD_GLOW: f32 = 0.3;
-const BUILT_GLOW: f32 = 0.022;
-// the built land's points of light (`town_points`): how bright, and how many of them are lit in a
-// village and in a city
-const BUILT_POINTS: vec2<f32> = vec2<f32>(0.7, 1.5);
-const BUILT_SHARE: vec2<f32> = vec2<f32>(0.35, 0.95);
 
 // `layers::ground::GroundUniform`.
 struct Ground {
@@ -548,26 +542,27 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         lit += max(albedo, vec3<f32>(PAVED_NIGHT_FLOOR)) * PAVED_NIGHT_LIGHT * (more.x * rlight.night);
     }
     var lamps = vec3<f32>(0.0);
+    var built = 0.0;
     // (only the zoomed-out ground draws its lines no thinner than a hairline)
-    if (ground.line.x > 0.0 && rlight.night > 0.0) {
-        let town = smoothstep(0.1, 0.55, max(night.r, night.g));
+    if (ground.line.x > 0.0) {
+        let town = town_at(night.rgb);
         if (line && (id == 32u || id == 33u)) {
-            lamps = TOWN_GLOW * ROAD_GLOW * (0.15 + 0.85 * town);
+            lamps = TOWN_GLOW * ROAD_GLOW * (0.15 + 0.85 * town) * (1.0 - rlight.globe) * step(1e-6, rlight.night);
         } else if (!line && (id == 5u || id == 9u || id == 10u)) {
-            lamps = TOWN_GLOW * BUILT_GLOW * (0.3 + 0.7 * town)
-                + town_points(g.e, dedx, dedy, mix(BUILT_SHARE.x, BUILT_SHARE.y, town)) * mix(BUILT_POINTS.x, BUILT_POINTS.y, town);
-        } else if (id == 0u && town > 0.5) {
+            built = 1.0;
+        } else if (id == 0u) {
             // (in the middle of a city the map often doesn't say the land is built)
-            lamps = town_points(g.e, dedx, dedy, 0.7 * smoothstep(0.5, 1.0, town)) * BUILT_POINTS.x;
+            built = 0.35 * smoothstep(0.5, 1.0, town);
         }
-        lamps *= 1.0 - rlight.globe;
     }
     // on lines only from far out, where they have no glow of their own (and not in a cover: the
     // surface adds it)
     if (!draped) {
+        lamps += built_lights(built, night.rgb, g.e, dedx, dedy);
         lamps += city_glow(rl, night_picture(earth_night, globe_sampler, g.e, dedx, dedy), g.e, dedx, dedy, select(0.0, 1.0, layer < 0.0)) * select(1.0, rlight.globe, line);
     }
-    return vec4<f32>(seen_ground(rl, lit, lamps * far_lamps(rl) * lamps_through(rl, v), rlight.cover > 0.5), 1.0);
+    let alpha = select(1.0, mix(1.0, BUILT_COVER, built), draped);
+    return vec4<f32>(seen_ground(rl, lit, lamps * far_lamps(rl) * lamps_through(rl, v), rlight.cover > 0.5), alpha);
 }
 
 @fragment

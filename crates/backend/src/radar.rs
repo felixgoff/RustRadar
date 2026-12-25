@@ -4,8 +4,8 @@
 //! for the ground, one set of filled contour polygons per height, and a mask
 //! of where its radars actually see. The frontend stacks the layers so storms
 //! stand up. NOAA MRMS over North America measures reflectivity aloft and
-//! gives real heights; DWD over central Europe gives a finer composite whose
-//! heights, like RainViewer's everywhere else, are estimated from intensity.
+//! gives real heights; RainViewer's, everywhere else, are estimated from
+//! intensity.
 //!
 //! Layers travel as smooth isobands rather than coloured pixels, so a storm
 //! keeps clean edges however far the globe zooms in: [`Polygon`]s in longitude
@@ -27,7 +27,7 @@ use fr24::grpc::BoundingBox;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// MRMS publishes every two minutes and DWD every five, but a volume is tens
+/// MRMS publishes every two minutes, but a volume is tens
 /// of megabytes and nothing on a flight tracker turns on eight-minute-old
 /// rain, so trade freshness for bandwidth.
 pub const MAX_AGE: Duration = Duration::from_secs(480);
@@ -959,64 +959,6 @@ mod tests {
             assert!(Arc::ptr_eq(&given[0], &volume));
             assert_eq!(backend.radar_frame(Some(plains)).await.unwrap(), vec![volume.info()]);
             assert_eq!(backend.radar_image("mrms", "ground").await.unwrap(), encode(&volume.ground));
-        });
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// DWD's composite can no longer be fetched (its folder holds ODIM HDF5
-    /// now, X1), so its volume is built here the way `dwd::fetch` builds one
-    /// from a decoded grid: the ground, then each height keeping the echoes
-    /// whose estimated top reaches it. It is handed over for a view of
-    /// central Europe.
-    #[test]
-    fn a_dwd_volume_built_from_a_grid_is_handed_over_for_europe() {
-        let bounds = crate::RADAR_SOURCES[1].1;
-        let (w, h) = (80, 80);
-        let grid = storm();
-        let echo_top = |dbz: f32| (2.0 + (dbz - 10.0) * 0.22).clamp(1.0, 12.0);
-        let levels: Vec<(f32, Option<Vec<Polygon>>)> = [1.5f32, 3.0, 4.5, 6.0, 8.0, 10.0, 12.0]
-            .into_iter()
-            .map(|km| {
-                let aloft: Vec<f32> = grid
-                    .iter()
-                    .map(|&v| if v.is_finite() && echo_top(v) >= km { v } else { f32::NEG_INFINITY })
-                    .collect();
-                (km, contour(w, h, &aloft, bounds, LIFTED_MIN_DBZ))
-            })
-            .collect();
-        let volume = Arc::new(Volume {
-            source: "dwd",
-            time: 1_794_446_400,
-            fetched: Instant::now(),
-            bounds,
-            ground: contour(w, h, &grid, bounds, GROUND_MIN_DBZ).unwrap_or_else(no_shapes),
-            levels,
-            coverage: grid.iter().step_by(8).map(|v| u8::from(v.is_finite())).collect(),
-            coverage_size: (10, 80),
-        });
-        // the storm's 62 dBZ core reaches 13 km by the fit (12 at most), its
-        // 25 dBZ edge only 5.3: the stack narrows with height and every level
-        // has something
-        let info = volume.info();
-        assert_eq!(info.levels, [1.5, 3.0, 4.5, 6.0, 8.0, 10.0, 12.0]);
-        let widths: Vec<f32> = volume
-            .drawn_levels()
-            .map(|(_, shapes)| shapes.iter().flat_map(|p| &p.rings[0]).map(|p| p[0]).fold(f32::MIN, f32::max))
-            .collect();
-        assert!(widths.windows(2).all(|w| w[1] <= w[0]), "{widths:?}");
-        assert!(volume.ground.len() > volume.level(12.0).unwrap().len());
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let root = std::env::temp_dir().join(format!("rustradar-radar-dwd-{}", std::process::id()));
-        let dirs = crate::Dirs { cache: root.join("cache"), config: root.join("config"), downloads: None };
-        let (tx, _rx) = std::sync::mpsc::channel();
-        let backend = crate::Backend::with(fr24::Fr24::new().unwrap(), dirs, rt.handle().clone(), crate::Notifier::new(tx, Arc::new(|| {})));
-        rt.block_on(async {
-            backend.inner.radar.lock().await.insert("dwd", Arc::clone(&volume));
-            let europe = BoundingBox { north: 54.0, south: 47.0, west: 5.0, east: 15.0 };
-            let given = backend.radar_volumes(Some(europe)).await.unwrap();
-            assert_eq!(given.len(), 1);
-            assert!(Arc::ptr_eq(&given[0], &volume));
-            assert_eq!(decode(&backend.radar_image("dwd", "4.5").await.unwrap()).unwrap(), volume.level(4.5).unwrap());
         });
         let _ = std::fs::remove_dir_all(&root);
     }

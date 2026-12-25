@@ -23,8 +23,6 @@ use crate::streets_gl::{Properties, js_string_of};
 pub const OVERTURE_ATTRIBUTION: &str = "Building heights: © Overture Maps Foundation, © OpenStreetMap (ODbL)";
 /// The catalogue naming the latest release.
 pub const CATALOG: &str = "https://stac.overturemaps.org/catalog.json";
-/// The release asked for when the catalogue can't be read.
-pub const KNOWN_RELEASE: &str = "2026-09-23.1";
 /// The zoom of the tiles read.
 pub const ZOOM: u32 = 14;
 /// The layers read from each tile.
@@ -32,13 +30,9 @@ pub const LAYERS: [&str; 2] = ["building", "building_part"];
 /// Tiles kept by the caller.
 pub const TILES_CACHED: usize = 48;
 
-/// The release named by the catalogue (`c?.latest ?? KNOWN_RELEASE`; none where it can't be
-/// read).
-pub fn release_of(catalog: Option<&Value>) -> String {
-    match catalog.and_then(|c| c.get("latest")) {
-        None | Some(Value::Null) => KNOWN_RELEASE.to_owned(),
-        latest => js_string_of(latest).into_owned(),
-    }
+/// The release the catalogue names, if it names one.
+pub fn release_of(catalog: &Value) -> Option<String> {
+    catalog.get("latest").filter(|latest| !latest.is_null()).map(|latest| js_string_of(Some(latest)).into_owned())
 }
 
 /// A release's buildings.
@@ -403,12 +397,11 @@ mod tests {
     }
 
     #[test]
-    fn the_latest_release_else_the_known_one() {
-        assert_eq!(release_of(Some(&json!({"latest": "2027-01-01.0"}))), "2027-01-01.0");
-        assert_eq!(release_of(Some(&json!({"latest": null}))), KNOWN_RELEASE);
-        assert_eq!(release_of(Some(&json!(["x"]))), KNOWN_RELEASE);
-        assert_eq!(release_of(None), KNOWN_RELEASE);
-        assert_eq!(archive_url(KNOWN_RELEASE), "https://tiles.overturemaps.org/2026-09-23.1/buildings.pmtiles");
+    fn the_latest_release_if_the_catalogue_names_one() {
+        assert_eq!(release_of(&json!({"latest": "2027-01-01.0"})).as_deref(), Some("2027-01-01.0"));
+        assert_eq!(release_of(&json!({"latest": null})), None);
+        assert_eq!(release_of(&json!(["x"])), None);
+        assert_eq!(archive_url("2026-09-23.1"), "https://tiles.overturemaps.org/2026-09-23.1/buildings.pmtiles");
     }
 
     /// Lund's cathedral as an Overture building 40 m tall, a 3-floor one beside it, and two

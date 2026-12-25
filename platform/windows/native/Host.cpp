@@ -890,7 +890,7 @@ struct Host {
         auto [x, y] = *point;
         auto height = static_cast<double>(measure(panel.island.source.Content(), width).Height);
         auto first = x + 44 + width <= w - 14;
-        auto left = first ? x + 44 : x - 44 - width;
+        auto left = first ? (std::max)(x + 44, 14.0) : (std::min)(x - 44, w - 14) - width;
         auto top = (std::min)((std::max)({y - 150, y + 34 - height, BAR + 22}), h - height - 14);
         panel.island.move(pixels(left, top, width, height));
         auto middle = (std::min)((std::max)(y, top + 34), top + height - 34);

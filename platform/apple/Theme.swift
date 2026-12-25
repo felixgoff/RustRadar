@@ -422,7 +422,7 @@ private struct Callout: View {
 }
 
 /// Holds a card to a point: beside it, or above it; on the other side where it would leave the
-/// window. The card, then its two tails, of which the one on the wrong side goes out of sight.
+/// window, and in sight when the point is not. The card, then its two tails, of which the one on the wrong side goes out of sight.
 @available(iOS 16.0, macOS 13.0, *)
 private struct Held: Layout {
     let point: CGPoint
@@ -440,11 +440,11 @@ private struct Held: Layout {
         let first: Bool
         if above {
             first = point.y - 46 - size.height >= 52
-            card = CGPoint(x: margin, y: first ? point.y - 46 - size.height : min(point.y + 46, bounds.height - size.height - 14))
-            tail = CGPoint(x: min(max(point.x, margin + 40), bounds.width - margin - 40), y: first ? point.y - 39 : card.y - 7)
+            card = CGPoint(x: margin, y: min(first ? point.y - 46 - size.height : max(point.y + 46, 52), bounds.height - size.height - 14))
+            tail = CGPoint(x: min(max(point.x, margin + 40), bounds.width - margin - 40), y: first ? card.y + size.height + 7 : card.y - 7)
         } else {
             first = point.x + 44 + size.width <= bounds.width - 14
-            card = CGPoint(x: first ? point.x + 44 : point.x - 44 - size.width, y: min(max(point.y - 150, point.y + 34 - size.height, 66), bounds.height - size.height - 14))
+            card = CGPoint(x: first ? max(point.x + 44, 14) : min(point.x - 44, bounds.width - 14) - size.width, y: min(max(point.y - 150, point.y + 34 - size.height, 66), bounds.height - size.height - 14))
             tail = CGPoint(x: first ? card.x - 7 : card.x + size.width + 7, y: min(max(point.y, card.y + 34), card.y + size.height - 34))
         }
         let origin = bounds.origin

@@ -332,12 +332,12 @@ impl Draw<'_> {
         let height = self.sizes.get(&id).map_or(0.0, |s| s.y);
         let (min, tail) = if side == Side::Above {
             let first = point.y - 46.0 - height >= 52.0;
-            let top = if first { point.y - 46.0 - height } else { (point.y + 46.0).min(room.y - height - 14.0) };
+            let top = if first { point.y - 46.0 - height } else { (point.y + 46.0).max(52.0) }.min(room.y - height - 14.0);
             let x = point.x.clamp(margin + 40.0, (room.x - margin - 40.0).max(margin + 40.0));
             (pos2(margin, top), if first { [vec2(x - 15.0, top + height), vec2(x + 15.0, top + height), vec2(x, top + height + 15.0)] } else { [vec2(x - 15.0, top), vec2(x, top - 15.0), vec2(x + 15.0, top)] })
         } else {
             let first = point.x + 44.0 + width <= room.x - 14.0;
-            let left = if first { point.x + 44.0 } else { point.x - 44.0 - width };
+            let left = if first { (point.x + 44.0).max(14.0) } else { (point.x - 44.0).min(room.x - 14.0) - width };
             let top = (point.y - 150.0).max(point.y + 34.0 - height).max(66.0).min(room.y - height - 14.0);
             let y = point.y.max(top + 34.0).min(top + height - 34.0);
             let (base, tip) = if first { (left, left - 15.0) } else { (left + width, left + width + 15.0) };

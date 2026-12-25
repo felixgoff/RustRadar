@@ -32,6 +32,10 @@ pub fn strike(document: &mut Value) {
     let list = &mut document["list"];
     // the live rows' own ids: picking one still works
     let ids: Vec<Value> = list["rows"].as_array().map(|rows| rows.iter().map(|r| r["id"].clone()).collect()).unwrap_or_default();
+    // a picture that picks the first of them waits for the live ones
+    if ids.is_empty() && std::env::var_os("RUSTRADAR_SHOW").is_some() {
+        return;
+    }
     list["phase"] = "rows".into();
     list["message"] = "".into();
     list["rows"] = flights

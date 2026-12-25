@@ -249,9 +249,9 @@ impl AppState {
         at.is_some_and(|n| self.set_setting(Setting::Theme(n)))
     }
 
-    /// What the details are about, by its id.
+    /// What the details are about, by its id: a flight once there is something to say of it.
     pub fn picked(&self) -> Option<String> {
-        let flight = self.flight.selected_id().map(|id| id.to_string());
+        let flight = self.flight.selected().map(|f| f.id.to_string());
         flight
             .or_else(|| self.airport.code().map(str::to_owned))
             .or_else(|| self.ships.selected().map(|s| s.id.to_string()))
@@ -260,7 +260,7 @@ impl AppState {
 
     /// Whether the whole details are open: asked for, or an airport's, whose board needs the room.
     pub fn details_open(&self) -> bool {
-        self.themes.shows(Shown::Details) || (self.airport.code().is_some() && self.flight.selected_id().is_none())
+        self.themes.shows(Shown::Details) || (self.airport.code().is_some() && self.flight.selected().is_none())
     }
 
     pub fn case(&self) -> Case {

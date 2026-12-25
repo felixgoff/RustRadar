@@ -527,7 +527,7 @@ pub async fn in_view(west: f64, south: f64, east: f64, north: f64, zoom: f64) ->
             speed: t.speed_kmh.map(|s| f64::from(s) / 3.6),
             heading: t.heading.map(f64::from),
         };
-        t.frames = crate::rail_motion::simulate(None, &report, None, &[], now, Some(&rail)).frames;
+        t.frames = crate::rail_motion::simulate(None, &report, None, &[], now, Some(&rail), crate::rail_motion::Past::default()).frames;
     }
     Ok(trains)
 }

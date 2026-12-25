@@ -396,6 +396,9 @@ fn products_seen(run: &Service) {
 struct Drawn {
     /// The report it was worked out from.
     fix: motion::Fix,
+    /// That report and the one before, at the times the train was there (`motion::on_time`).
+    seen: (motion::Fix, Option<motion::Fix>),
+    past: motion::Past,
     /// When it was worked out.
     made_ms: i64,
     sim: motion::Sim,
@@ -415,6 +418,8 @@ const CONTINUE_MS: i64 = 5 * 60_000;
 /// Reported at the same place (without a speed) this much later, a train is standing, ms:
 /// a moving train's reports repeat its place for up to most of a minute.
 const STOOD_MS: i64 = 60_000;
+/// Reported slower than this at a place, a train can have stopped there, m/s.
+const SLOW_MS: f64 = 11.0;
 
 /// A train's frames (`motion::simulate`): from where it is drawn, following
 /// where the real train most likely is by its newest report. The same
@@ -434,7 +439,7 @@ fn frames_for(
         let prev = prev.map(Report::fix);
         let way = guide(None);
         let track = crate::rail::Guided { rail, way: &way };
-        return motion::simulate(None, &report.fix(), prev.as_ref(), stops, now_ms, Some(&track));
+        return motion::simulate(None, &report.fix(), prev.as_ref(), stops, now_ms, Some(&track), motion::Past::default());
     }
     frames_in(plans(), report, prev, stops, now_ms, rail, guide)
 }
@@ -482,11 +487,17 @@ fn frames_in(
     if let Some(d) = &old
         && motion::distance((d.fix.lat, d.fix.lon), (latest.lat, latest.lon)) < SAME_PLACE_M
     {
+        // out on the line an old place is often sent again for a train long gone from it: it stands
+        // there only by a station, or when it came there slowly
+        let at = (latest.lat, latest.lon);
+        let stands = d.fix.speed.is_some_and(|v| v < SLOW_MS)
+            || stops.is_empty()
+            || stops.iter().any(|s| motion::distance(at, (s.lat, s.lon)) < motion::AT_STOP_M);
         match latest.speed {
             // says it has stopped there
-            Some(v) if v < 1.0 => {}
+            Some(v) if v < 1.0 && stands => {}
             // not saying, but there a while: it is standing
-            None if latest.t_ms - d.fix.t_ms >= STOOD_MS => latest.speed = Some(0.0),
+            None if latest.t_ms - d.fix.t_ms >= STOOD_MS && stands => latest.speed = Some(0.0),
             // its position only not updated
             _ => latest = d.fix,
         }
@@ -506,7 +517,7 @@ fn frames_in(
             if let Some(last) = sim.frames.last_mut() {
                 last.2 = now_ms + motion::HORIZON_MS;
             }
-            plans.lock().unwrap().insert(key, Drawn { fix: latest, made_ms: now_ms, sim: sim.clone() });
+            plans.lock().unwrap().insert(key, Drawn { made_ms: now_ms, sim: sim.clone(), ..d.clone() });
             return sim;
         }
     }
@@ -514,10 +525,21 @@ fn frames_in(
     // along the way its route takes
     let way = guide(drawn.and_then(|f| motion::drawn_at(f, now_ms)));
     let track = crate::rail::Guided { rail, way: &way };
-    let sim = motion::simulate(drawn, &latest, prev.as_ref(), stops, now_ms, Some(&track));
+    let stood = old.as_ref().and_then(|d| motion::last_stood(&d.sim.frames, now_ms).or(d.past.stood));
+    let (seen, pace) = match &old {
+        Some(d) if latest == d.fix => (d.seen, d.past.pace),
+        Some(d) => {
+            let moved = motion::distance((d.fix.lat, d.fix.lon), (latest.lat, latest.lon)) >= SAME_PLACE_M;
+            let (at, pace) = motion::on_time(&d.seen.0, d.past.pace, &latest);
+            ((at, if moved { Some(d.seen.0) } else { d.seen.1 }), pace)
+        }
+        None => ((latest, prev), latest.speed),
+    };
+    let past = motion::Past { stood, pace };
+    let sim = motion::simulate(drawn, &seen.0, seen.1.as_ref(), stops, now_ms, Some(&track), past);
     let mut plans = plans.lock().unwrap();
     plans.retain(|_, d| now_ms - d.made_ms < CONTINUE_MS);
-    plans.insert(key, Drawn { fix: latest, made_ms: now_ms, sim: sim.clone() });
+    plans.insert(key, Drawn { fix: latest, seen, past, made_ms: now_ms, sim: sim.clone() });
     sim
 }
 
@@ -658,7 +680,8 @@ pub fn parse_positions(body: &str) -> Result<Vec<Report>, String> {
             lat,
             lon,
             bearing: row["Bearing"].as_f64().map(|b| b as f32),
-            speed: row["Speed"].as_f64().map(|s| s as f32),
+            // (1 and -1 km/h stand for "not known": such trains turn up far on a few seconds later)
+            speed: row["Speed"].as_f64().filter(|s| s.abs() != 1.0).map(|s| s as f32),
             at_ms,
         };
         let key = report.lookup().to_owned();

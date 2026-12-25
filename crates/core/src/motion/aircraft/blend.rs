@@ -4,20 +4,18 @@
 //!
 //! Every change (a report, measured data, a state taking over) is wrapped: what is on screen is
 //! evaluated before, the change applied, the model evaluated after at the same drawn time, and
-//! the difference blended out matching position and velocity (C1). Large position and height
-//! differences go to a fast blend and small ones (the smoothed curve moving as samples come in)
-//! to a gentle one, whose acceleration stays small; a new altitude reference (a QNH learned)
-//! moves the whole vertical profile and is eased in more slowly. More than 5 km, or a previous
+//! the difference blended out matching position and velocity, over as long as keeps its
+//! acceleration (and, for height, its rate) believable. More than 5 km, or a previous
 //! report older than two minutes, snaps instead. The angles blend out from their offset at the
 //! full rate.
 
 use super::consts::*;
 use super::delay::{delay_slope, draw_time, state_index};
 use super::evaluate::evaluate;
-use super::track::{Raw, Track, blend};
-use super::{Motion, World, smoothstep, wrap180, wrap360};
+use super::track::{Raw, Track, blend, blend_time};
+use super::{Motion, Phase, World, clamp, smoothstep, wrap180, wrap360};
 use crate::model::LiveFlight;
-use crate::num::{js_max, js_min};
+use crate::num::js_max;
 
 /// The model at drawn time `t` as it moves in real time at `now_ms`: its velocities scaled by the
 /// playback rate (the delay may be easing), and with the correction being blended out if
@@ -31,35 +29,40 @@ pub fn drawn(tr: &mut Track, now_ms: f64, t: f64, state: usize, with_offsets: bo
     if !with_offsets {
         return out;
     }
-    // position and height: the corrections being blended out (C1)
-    let Track { fast, gentle, alt_fast, alt_gentle, .. } = tr;
-    fast.at(now_ms);
-    gentle.at(now_ms);
-    let d_e = fast.px + gentle.px;
-    let d_n = fast.py + gentle.py;
-    if d_e != 0.0 || d_n != 0.0 {
-        out.lat += d_n / M_PER_DEG;
-        out.lon = wrap180(out.lon + d_e / (M_PER_DEG * js_max((out.lat * DEG).cos(), 1e-3)));
-        out.v_e += fast.pvx + gentle.pvx;
-        out.v_n += fast.pvy + gentle.pvy;
+    // position and height: the corrections being blended out
+    let Track { off, alt_off, .. } = tr;
+    off.at(now_ms);
+    if off.px != 0.0 || off.py != 0.0 {
+        out.lat += off.py / M_PER_DEG;
+        out.lon = wrap180(out.lon + off.px / (M_PER_DEG * js_max((out.lat * DEG).cos(), 1e-3)));
+        out.v_e += off.pvx;
+        out.v_n += off.pvy;
     }
-    alt_fast.at(now_ms);
-    alt_gentle.at(now_ms);
-    let d_a = alt_fast.px + alt_gentle.px;
-    if d_a != 0.0 {
-        out.draw_alt = js_max(0.0, out.draw_alt + d_a);
-        out.vs_fpm += (alt_fast.pvx + alt_gentle.pvx) * 60.0;
+    alt_off.at(now_ms);
+    if alt_off.px != 0.0 {
+        out.draw_alt = js_max(0.0, out.draw_alt + alt_off.px);
+        out.vs_fpm += alt_off.pvx * 60.0;
     }
     let age = (now_ms - tr.off_ms) / 1000.0;
     // the angles: from the offset with zero rate, at the full rate as before
     let w = blend(age, BLEND_RATE);
-    if w == 0.0 {
-        return out;
+    if w != 0.0 {
+        out.heading = wrap360(out.heading + tr.off_hdg * w);
+        out.track = wrap360(out.track + tr.off_trk * w);
+        out.pitch += tr.off_pitch * w;
+        out.bank += tr.off_bank * w;
     }
-    out.heading = wrap360(out.heading + tr.off_hdg * w);
-    out.track = wrap360(out.track + tr.off_trk * w);
-    out.pitch += tr.off_pitch * w;
-    out.bank += tr.off_bank * w;
+    // after a landing the nose comes down once, from when the wheels are drawn on the runway (the
+    // model may have it down before that, and later reports move its touchdown)
+    if !out.ground || out.draw_alt > WHEELS_DOWN_FT {
+        tr.wheels_ms = now_ms;
+    }
+    if !out.ground {
+        tr.nose_up = out.pitch;
+    } else if matches!(out.phase, Phase::LandingRoll | Phase::Taxi) {
+        let since = (now_ms - tr.wheels_ms) / (TOUCHDOWN_EASE_S * 1000.0);
+        out.pitch = js_max(out.pitch, tr.nose_up * (1.0 - smoothstep(since)));
+    }
     out
 }
 
@@ -70,46 +73,25 @@ pub fn set_offsets(tr: &mut Track, now_ms: f64, before: &Raw, after: &Raw, snap_
     let cos_lat = js_max((after.lat * DEG).cos(), 1e-3);
     let off_e = wrap180(before.lon - after.lon) * M_PER_DEG * cos_lat;
     let off_n = (before.lat - after.lat) * M_PER_DEG;
-    let Track { fast, gentle, alt_fast, alt_gentle, .. } = tr;
+    let Track { off, alt_off, .. } = tr;
     if off_e.hypot(off_n) > SNAP_DISTANCE_M || now_ms - snap_before_ms > SNAP_AGE_MS {
-        fast.clear();
-        gentle.clear();
-        alt_fast.clear();
-        alt_gentle.clear();
+        off.clear();
+        alt_off.clear();
         tr.off_ms = f64::NEG_INFINITY;
-        tr.alt_blend_rate = f64::NAN;
         return;
     }
-    // what changed now, beyond the corrections already under way (which carry on as they were),
-    // goes to the fast blend if large and the gentle one if small
-    fast.at(now_ms);
-    gentle.at(now_ms);
-    let d_e = off_e - fast.px - gentle.px;
-    let d_n = off_n - fast.py - gentle.py;
-    let d_ve = before.v_e - after.v_e - fast.pvx - gentle.pvx;
-    let d_vn = before.v_n - after.v_n - fast.pvy - gentle.pvy;
-    let w = smoothstep((d_e.hypot(d_n) - GENTLE_MAX_M) / GENTLE_MAX_M);
-    fast.add(now_ms, w * d_e, w * d_n, w * d_ve, w * d_vn, Some(BLEND_RATE));
-    gentle.add(now_ms, (1.0 - w) * d_e, (1.0 - w) * d_n, (1.0 - w) * d_ve, (1.0 - w) * d_vn, None);
-    alt_fast.at(now_ms);
-    alt_gentle.at(now_ms);
-    let d_a = before.draw_alt - after.draw_alt - alt_fast.px - alt_gentle.px;
-    let d_va = (before.vs_fpm - after.vs_fpm) / 60.0 - alt_fast.pvx - alt_gentle.pvx;
-    let wa = smoothstep((d_a.abs() * FEET_TO_M - GENTLE_MAX_M) / GENTLE_MAX_M);
-    // a new altitude reference (a QNH learned) moves the whole vertical profile: eased in, not snapped
-    // (and one still under way carries on at its own pace, sped up no more than that allows;
-    // a critically damped blend of x from rest moves at most k |x| / e)
-    let capped = (REFERENCE_MAX_FT_S * std::f64::consts::E) / js_max(1.0, (alt_fast.px + wa * d_a).abs());
-    let alt_rate = if tr.alt_blend_rate.is_finite() {
-        js_min(tr.alt_blend_rate, capped)
-    } else if alt_fast.px != 0.0 && alt_fast.k < BLEND_RATE {
-        js_min(BLEND_RATE, js_max(alt_fast.k, capped))
-    } else {
-        BLEND_RATE
-    };
-    tr.alt_blend_rate = f64::NAN;
-    alt_fast.add(now_ms, wa * d_a, 0.0, wa * d_va, 0.0, Some(alt_rate));
-    alt_gentle.add(now_ms, (1.0 - wa) * d_a, 0.0, (1.0 - wa) * d_va, 0.0, None);
+    // what changed now, beyond the correction already under way
+    off.at(now_ms);
+    let (d_e, d_n) = (off_e - off.px, off_n - off.py);
+    let (d_ve, d_vn) = (before.v_e - after.v_e - off.pvx, before.v_n - after.v_n - off.pvy);
+    let dur = blend_time(d_e.hypot(d_n), d_ve.hypot(d_vn), BLEND_ACCEL, f64::INFINITY);
+    off.add(now_ms, d_e, d_n, d_ve, d_vn, clamp(dur, MIN_BLEND_S, MAX_BLEND_S));
+    alt_off.at(now_ms);
+    let d_a = before.draw_alt - after.draw_alt - alt_off.px;
+    let d_va = (before.vs_fpm - after.vs_fpm) / 60.0 - alt_off.pvx;
+    let speed = if after.vs_fpm > 0.0 { CLIMB_BLEND_FT_S } else { ALT_BLEND_FT_S };
+    let dur = blend_time(d_a.abs(), d_va.abs(), ALT_BLEND_ACCEL, speed);
+    alt_off.add(now_ms, d_a, 0.0, d_va, 0.0, clamp(dur, MIN_BLEND_S, MAX_ALT_BLEND_S));
     // the angles, from the offset with zero rate as before
     tr.off_ms = now_ms;
     tr.off_hdg = wrap180(before.heading - after.heading);
@@ -598,6 +580,7 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::model::Airport;
+    use crate::num::js_min;
 
     #[test]
     fn a_new_report_blends_in_without_a_jump_and_converges() {
@@ -621,14 +604,14 @@ mod tests {
         let now = t;
         while t <= now + 5_000.0 {
             let p = pose(&mut m, &b, t);
-            // the blend adds at most ~0.8·k·300 m/s (k = 2.2/s) on top of the motion itself
-            assert!(metres(&prev, &p) < (v + 250.0) * 0.016, "{}", metres(&prev, &p));
+            // the blend adds at most ~1.9 x 300 m / 12 s on top of the motion itself
+            assert!(metres(&prev, &p) < (v + 50.0) * 0.016, "{}", metres(&prev, &p));
             assert!(signed(p.heading - prev.heading).abs() < 5.0);
             prev = p;
             t += frame;
         }
-        // a few seconds later it is on the new data (at the drawn time)
-        while t <= now + 8_000.0 {
+        // once blended (MAX_BLEND_S) it is on the new data (at the drawn time)
+        while t <= now + 13_000.0 {
             pose(&mut m, &b, t);
             t += frame;
         }
@@ -728,12 +711,12 @@ mod tests {
         assert!(metres(&prev, &truth) < 2.0, "{}", metres(&prev, &truth));
     }
 
-    /// The golden poses of S1.17 (`crates/core/tests/data/golden`, written by
-    /// `scripts/port/golden.ts` from the TypeScript) for the cases that have no measured data and
+    /// The golden poses (`crates/core/tests/data/golden`, written by
+    /// `crates/core/examples/motion_golden.rs`) for the cases that have no measured data and
     /// no taxiway network, replayed as the script describes: every column but the gear (S1.20's)
     /// matches, positions to 1e-9 degrees and the rest to 1e-6.
     #[test]
-    fn the_golden_poses_match_the_typescript_but_for_the_gear() {
+    fn the_golden_poses_match_but_for_the_gear() {
         let cases = [
             include_str!("../../../tests/data/golden/motion-aee604.json"),
             include_str!("../../../tests/data/golden/motion-baw9173.json"),

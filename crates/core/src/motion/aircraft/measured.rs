@@ -78,7 +78,6 @@ impl World {
         tr.meas = Some(m.clone());
         tr.meas_ms = js_max(tr.meas_ms, m.seen_ms);
         let prev_phase = tr.phase;
-        let old_qnh = tr.qnh;
         self.measured_qnh(tr, m);
         // the attitude's history, so that it is shown at the drawn time
         if !m.on_ground {
@@ -134,7 +133,7 @@ impl World {
             }
         }
         let report_ms = tr.report_ms;
-        self.set_qnh(tr, report_ms, old_qnh);
+        self.set_qnh(tr, report_ms);
         measured_rates(tr, report_ms);
         tr.phase = decide_phase(tr, Some(prev_phase));
         self.refresh(tr);

@@ -15,7 +15,7 @@
 use std::sync::Arc;
 
 use super::consts::*;
-use super::{Measured, Phase, clamp};
+use super::{Measured, Phase};
 use crate::model::Airport;
 use crate::taxinet::TaxiNetwork;
 use crate::num::{js_max, js_min};
@@ -35,7 +35,6 @@ pub struct State {
     pub field_elev: f64,
     pub liftoff_ms: f64,
     pub touchdown_ms: f64,
-    pub touchdown_pitch: f64,
     pub cap_alt: f64,
 }
 
@@ -108,97 +107,89 @@ pub fn blend(t: f64, k: f64) -> f64 {
     (1.0 + kt) * (-kt).exp()
 }
 
-/// Blend rate for a small correction of `x0` m with a rate difference of `v0` m/s: the slowest
-/// that keeps its peak acceleration (≈ 2 k v0 + k² x0) under GENTLE_ACCEL, within
-/// MIN_BLEND_RATE..BLEND_RATE.
-pub fn gentle_rate(x0: f64, v0: f64) -> f64 {
-    let k = if x0 > 1e-6 {
-        (-v0 + (v0 * v0 + x0 * GENTLE_ACCEL).sqrt()) / x0
-    } else if v0 > 1e-6 {
-        GENTLE_ACCEL / (2.0 * v0)
-    } else {
-        BLEND_RATE
-    };
-    clamp(k, MIN_BLEND_RATE, BLEND_RATE)
+/// How long (s, before the MIN and MAX) to spread a correction of `d` with a rate difference of `v`
+/// so that it stays under `accel` and `speed` (the peaks of [`Blend`]'s curve).
+pub fn blend_time(d: f64, v: f64, accel: f64, speed: f64) -> f64 {
+    js_max(js_max((5.8 * d / accel).sqrt(), 4.0 * v / accel), 1.9 * d / speed)
 }
 
-/// A correction being blended out, critically damped from an offset and its rate:
-/// x(t) = (x0 + (v0 + k x0) t) e^{-kt}, so the drawn position and its velocity are both continuous
-/// (C1). Restarting one from its current offset and rate at the same k continues the same curve,
-/// so corrections simply add.
+/// A correction being blended out: the quintic from its offset, rate and acceleration to rest at
+/// none, `dur` seconds later, so the drawn position never jumps, nor its velocity, and a
+/// correction coming in while another is under way takes over from it without a jolt.
 ///
-/// As in the TypeScript, [`Blend::at`] leaves its result in `px`/`py`/`pvx`/`pvy`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// [`Blend::at`] leaves its result in `px`/`py`/`pvx`/`pvy` (and the accelerations in `pax`/`pay`).
+#[derive(Debug, Clone, Copy)]
 pub struct Blend {
     pub ms: f64,
-    pub k: f64,
-    pub x: f64,
-    pub y: f64,
-    pub vx: f64,
-    pub vy: f64,
+    pub dur: f64,
+    /// Per axis, the curve (1 - s)³ (c0 + c1 s + c2 s²) of s = t / dur.
+    pub cx: [f64; 3],
+    pub cy: [f64; 3],
     // results of `at`
     pub px: f64,
     pub py: f64,
     pub pvx: f64,
     pub pvy: f64,
-    /// Converts the units to metres for the gentle rate.
-    pub scale: f64,
+    pub pax: f64,
+    pub pay: f64,
 }
 
-impl Blend {
-    pub fn new(scale: f64) -> Self {
+impl Default for Blend {
+    fn default() -> Self {
         Blend {
             ms: f64::NEG_INFINITY,
-            k: BLEND_RATE,
-            x: 0.0,
-            y: 0.0,
-            vx: 0.0,
-            vy: 0.0,
+            dur: 0.0,
+            cx: [0.0; 3],
+            cy: [0.0; 3],
             px: 0.0,
             py: 0.0,
             pvx: 0.0,
             pvy: 0.0,
-            scale,
+            pax: 0.0,
+            pay: 0.0,
         }
     }
+}
 
+impl Blend {
     /// The offset and its rate at `now_ms`, into px/py/pvx/pvy (all 0 once it is over).
     pub fn at(&mut self, now_ms: f64) {
         let t = js_max(0.0, (now_ms - self.ms) / 1000.0);
-        let k = self.k;
-        if !(k * t < BLEND_END_KT) {
-            self.px = 0.0;
-            self.py = 0.0;
-            self.pvx = 0.0;
-            self.pvy = 0.0;
-            return;
-        }
-        let e = (-k * t).exp();
-        let cx = self.vx + k * self.x;
-        let cy = self.vy + k * self.y;
-        self.px = (self.x + cx * t) * e;
-        self.py = (self.y + cy * t) * e;
-        self.pvx = (self.vx - k * cx * t) * e;
-        self.pvy = (self.vy - k * cy * t) * e;
+        let dur = self.dur;
+        let curve = |[a, b, c]: [f64; 3]| {
+            if !(t < dur) {
+                return (0.0, 0.0, 0.0);
+            }
+            let s = t / dur;
+            let u = 1.0 - s;
+            let (p, dp, ddp) = (a + s * (b + s * c), b + 2.0 * c * s, 2.0 * c);
+            (
+                u * u * u * p,
+                u * u * (u * dp - 3.0 * p) / dur,
+                u * (6.0 * p - 6.0 * u * dp + u * u * ddp) / (dur * dur),
+            )
+        };
+        (self.px, self.pvx, self.pax) = curve(self.cx);
+        (self.py, self.pvy, self.pay) = curve(self.cy);
     }
 
-    /// Adds a correction and its rate at `now_ms` to what is left of this one; on at rate `k`, or
-    /// (`None`) the gentle rate for the sum.
-    pub fn add(&mut self, now_ms: f64, dx: f64, dy: f64, dvx: f64, dvy: f64, k: Option<f64>) {
+    /// Adds a correction and its rate at `now_ms` to what is left of this one, to be gone in `dur`
+    /// seconds (or when this one was to be, if later).
+    pub fn add(&mut self, now_ms: f64, dx: f64, dy: f64, dvx: f64, dvy: f64, dur: f64) {
         self.at(now_ms);
-        self.x = self.px + dx;
-        self.y = self.py + dy;
-        self.vx = self.pvx + dvx;
-        self.vy = self.pvy + dvy;
-        self.ms = now_ms;
-        self.k = match k {
-            Some(k) => k,
-            None => gentle_rate(self.x.hypot(self.y) * self.scale, self.vx.hypot(self.vy) * self.scale),
+        let dur = js_max(dur, self.dur - js_max(0.0, (now_ms - self.ms) / 1000.0));
+        let curve = |x: f64, v: f64, a: f64| {
+            let b = v * dur + 3.0 * x;
+            [x, b, a * dur * dur / 2.0 - 3.0 * x + 3.0 * b]
         };
+        self.cx = curve(self.px + dx, self.pvx + dvx, self.pax);
+        self.cy = curve(self.py + dy, self.pvy + dvy, self.pay);
+        self.ms = now_ms;
+        self.dur = dur;
     }
 
     pub fn clear(&mut self) {
-        self.ms = f64::NEG_INFINITY;
+        *self = Blend::default();
     }
 }
 
@@ -257,8 +248,6 @@ pub struct Track {
     pub raw_w: f64,
     /// When the aircraft was last on the ground: older altitude samples belong to an earlier flight segment.
     pub ground_ms: f64,
-    /// Altitude corrections are blended out at this rate on the next change (a QNH learned), else NaN.
-    pub alt_blend_rate: f64,
 
     // horizontal samples, oldest first; xs/ys (raw) and fx/fy/mx/my (smoothed values and slopes,
     // m and m/s) are in the local frame around the newest
@@ -355,7 +344,6 @@ pub struct Track {
 
     // predicted touchdown / lift-off, server ms (NaN when none)
     pub touchdown_ms: f64,
-    pub touchdown_pitch: f64,
     pub liftoff_ms: f64,
 
     // the angles' correction being blended out
@@ -363,13 +351,14 @@ pub struct Track {
     /// Position (east/north, m) and height (ft) corrections: a large one (a jump in the data) at
     /// the full rate, small ones (the smoothed curve moving as samples come in) gently, so their
     /// acceleration stays small.
-    pub fast: Blend,
-    pub gentle: Blend,
-    pub alt_fast: Blend,
-    pub alt_gentle: Blend,
+    pub off: Blend,
+    pub alt_off: Blend,
     pub off_hdg: f64,
     pub off_trk: f64,
     pub off_pitch: f64,
+    /// The pitch last drawn in the air, and when (now) the wheels were last drawn off the ground.
+    pub nose_up: f64,
+    pub wheels_ms: f64,
     pub off_bank: f64,
 
     // taxiway snapping (see `Motion.taxiSnap`)
@@ -442,7 +431,6 @@ impl Track {
             raw_alt_ms: ninf,
             raw_w: 0.0,
             ground_ms: ninf,
-            alt_blend_rate: f64::NAN,
 
             n: 0,
             ts: Vec::new(),
@@ -509,17 +497,16 @@ impl Track {
             prof_end_t: 0.0,
 
             touchdown_ms: f64::NAN,
-            touchdown_pitch: 0.0,
             liftoff_ms: f64::NAN,
 
             off_ms: ninf,
-            fast: Blend::new(1.0),
-            gentle: Blend::new(1.0),
-            alt_fast: Blend::new(FEET_TO_M),
-            alt_gentle: Blend::new(FEET_TO_M),
+            off: Blend::default(),
+            alt_off: Blend::default(),
             off_hdg: 0.0,
             off_trk: 0.0,
             off_pitch: 0.0,
+            nose_up: 0.0,
+            wheels_ms: ninf,
             off_bank: 0.0,
 
             snap_net: None,
@@ -610,8 +597,6 @@ mod tests {
         assert_eq!(tr.turn_end_s, 60.0);
         assert_eq!((tr.snap_ax, tr.snap_ay), (0.0, 1.0));
         assert_eq!(tr.gear_target, -1.0);
-        assert_eq!(tr.fast.scale, 1.0);
-        assert_eq!(tr.alt_fast.scale, 0.3048);
         assert_eq!(tr.n, 0);
         assert!(Raw::default().agl.is_nan());
     }
@@ -629,68 +614,38 @@ mod tests {
     }
 
     #[test]
-    fn gentle_rate_keeps_the_peak_acceleration_down() {
-        // bun: gentleRate(10, 0), gentleRate(10, 2), gentleRate(0, 1), gentleRate(0, 0), gentleRate(1000, 0)
-        assert_eq!(gentle_rate(10.0, 0.0), 0.5477225575051661);
-        assert_eq!(gentle_rate(10.0, 2.0), 0.5);
-        assert_eq!(gentle_rate(0.0, 1.0), 1.5);
-        assert_eq!(gentle_rate(0.0, 0.0), 2.2);
-        assert_eq!(gentle_rate(1000.0, 0.0), 0.5);
-        assert_eq!(gentle_rate(0.1, 0.0), 2.2);
-    }
-
-    #[test]
-    fn blends_add_up_and_stay_c1() {
-        let mut b = Blend::new(1.0);
+    fn a_correction_leaves_smoothly_within_its_limits_and_ends() {
+        let mut b = Blend::default();
         // nothing under way
         b.at(5_000.0);
         assert_eq!((b.px, b.py, b.pvx, b.pvy), (0.0, 0.0, 0.0, 0.0));
-        b.add(1_000.0, 10.0, -4.0, 0.0, 1.0, Some(2.2));
+        let dur = blend_time(60.0, 0.0, 3.0, 30.0);
+        b.add(1_000.0, 60.0, -4.0, 0.0, 1.0, dur);
         b.at(1_000.0);
-        assert_eq!((b.px, b.py, b.pvx, b.pvy), (10.0, -4.0, 0.0, 1.0));
-        // the rate is the derivative of the offset
-        b.at(1_500.0);
-        let (x0, vx0) = (b.px, b.pvx);
-        b.at(1_501.0);
-        assert_close!((b.px - x0) / 0.001, vx0, 1);
-        // a second correction adds to what is left, and continuing at the same k changes nothing
-        b.at(2_000.0);
-        let (x, y, vx, vy) = (b.px, b.py, b.pvx, b.pvy);
-        let mut c = b;
-        c.add(2_000.0, 0.0, 0.0, 0.0, 0.0, Some(2.2));
-        for t in [2_000.0, 2_700.0, 4_000.0] {
-            b.at(t);
-            c.at(t);
-            assert_close!(b.px, c.px, 9);
-            assert_close!(b.pvy, c.pvy, 9);
+        assert_eq!((b.px, b.py, b.pvx, b.pvy), (60.0, -4.0, 0.0, 1.0));
+        let mut prev = b;
+        for k in 1..=(dur * 1000.0) as i32 {
+            b.at(1_000.0 + f64::from(k));
+            // the rate is the derivative of the offset, and the acceleration the rate's
+            assert_close!((b.px - prev.px) / 0.001, prev.pvx, 1);
+            assert_close!((b.pvx - prev.pvx) / 0.001, prev.pax, 1);
+            assert!(b.pvx.abs() < 30.0 && b.pax.abs() < 3.0, "{k}: {} {}", b.pvx, b.pax);
+            prev = b;
         }
-        c.add(2_000.0, 1.0, 1.0, 0.0, 0.0, Some(2.2));
-        c.at(2_000.0);
-        assert_close!(c.px, x + 1.0, 12);
-        assert_close!(c.py, y + 1.0, 12);
-        assert_close!(c.pvx, vx, 12);
-        assert_close!(c.pvy, vy, 12);
-        // the gentle rate for the summed size, in metres
-        let mut g = Blend::new(0.3048);
-        g.add(0.0, 100.0, 0.0, 0.0, 0.0, None);
-        assert_eq!(g.k, gentle_rate(30.48, 0.0));
-        // cleared: over
-        g.clear();
-        g.at(10.0);
-        assert_eq!(g.px, 0.0);
-    }
-
-    #[test]
-    fn blend_matches_the_typescript() {
-        // bun: b = new Blend(); b.add(1000, 30, -20, 4, 1, null); b.at(2500)
-        let mut b = Blend::new(1.0);
-        b.add(1_000.0, 30.0, -20.0, 4.0, 1.0, None);
-        assert_eq!(b.k, 0.5);
-        b.at(2_500.0);
-        assert_close!(b.px, 27.63344333534936, 12);
-        assert_close!(b.py, -15.824279516823992, 12);
-        assert_close!(b.pvx, -4.841757165595401, 12);
-        assert_close!(b.pvy, 3.660840783742864, 12);
+        b.at(1_000.0 + dur * 1000.0);
+        assert_eq!((b.px, b.py, b.pvx, b.pvy), (0.0, 0.0, 0.0, 0.0));
+        // a second correction adds to what is left, without a jolt
+        b.at(3_000.0);
+        let (x, vx, ax) = (b.px, b.pvx, b.pax);
+        b.add(3_000.0, 1.0, 0.0, 2.0, 0.0, 3.0);
+        assert_close!(b.dur, dur - 2.0, 9);
+        b.at(3_000.0);
+        assert_close!(b.px, x + 1.0, 9);
+        assert_close!(b.pvx, vx + 2.0, 9);
+        assert_close!(b.pax, ax, 9);
+        b.clear();
+        b.at(3_000.0);
+        assert_eq!(b.px, 0.0);
     }
 
     #[test]

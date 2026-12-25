@@ -141,7 +141,7 @@ pub struct Engine {
     /// map, so the layers take their tiles in as a drawn frame does, without the map pass that
     /// costs seconds on a software rasteriser.
     pub draw: bool,
-    /// The window is behind another: what moves by itself (the aircraft, the cars, the rain) is
+    /// Another app is the active one: what moves by itself (the aircraft, the cars, the rain) is
     /// drawn every [`BEHIND_FRAME_MS`] at most.
     pub behind: bool,
     /// Whether the UI pass draws the shell and takes the page's keys (`ui::shell`, U6). The window
@@ -684,7 +684,7 @@ impl View {
         #[cfg(target_os = "android")]
         let back = crate::platform::android::before_frame(&self.engine.egui, &mut input, self.window.scale_factor() as f32);
         let size = [self.config.width, self.config.height];
-        self.engine.behind = !self.window.has_focus();
+        self.engine.behind = !(self.window.has_focus() || crate::platform::active());
         let (platform, next) = self.engine.frame(&self.gpu, &target, size, self.window.scale_factor(), input, local_ms);
         #[cfg(target_os = "android")]
         {

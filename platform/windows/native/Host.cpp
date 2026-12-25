@@ -8,7 +8,6 @@
 #include <windows.h>
 #undef GetCurrentTime
 #include <commctrl.h>
-#include <DispatcherQueue.h>
 #include <unknwn.h>
 
 #include <algorithm>
@@ -125,6 +124,10 @@ private:
     XamlTypeInfo::XamlControlsXamlMetaDataProvider m_provider{nullptr};
 };
 
+// (DispatcherQueue.h has a second IInspectable)
+struct QueueOptions { DWORD size, thread, apartment; };
+extern "C" HRESULT __stdcall CreateDispatcherQueueController(QueueOptions, void**);
+
 /// Nothing behind an island but the map: without a backdrop of its own WinUI paints one, all white.
 struct Clear : Media::SystemBackdropT<Clear> {
     using Target = winrt::Microsoft::UI::Composition::ICompositionSupportsSystemBackdrop;
@@ -134,7 +137,7 @@ struct Clear : Media::SystemBackdropT<Clear> {
         static winrt::Windows::System::DispatcherQueueController queue = [] {
             winrt::Windows::System::DispatcherQueueController made{nullptr};
             if (!winrt::Windows::System::DispatcherQueue::GetForCurrentThread())
-                check_hresult(CreateDispatcherQueueController({sizeof(DispatcherQueueOptions), DQTYPE_THREAD_CURRENT, DQTAT_COM_NONE}, reinterpret_cast<ABI::Windows::System::IDispatcherQueueController**>(put_abi(made))));
+                check_hresult(CreateDispatcherQueueController({sizeof(QueueOptions), 2, 0}, put_abi(made)));  // on this thread, COM as it is
             return made;
         }();
         static winrt::Windows::UI::Composition::Compositor compositor;

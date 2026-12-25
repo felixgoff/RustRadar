@@ -35,7 +35,10 @@ struct PiecesView: View {
     let gap: CGFloat
 
     var body: some View {
-        let shown = Array(pieces.filter(stage.shows).enumerated())
+        // a line goes with what follows it
+        let shown = Array(pieces.enumerated().filter { n, piece in
+            stage.shows(piece) && (piece.piece != "line" || n + 1 == pieces.count || stage.shows(pieces[n + 1]))
+        }.map(\.element).enumerated())
         if across {
             HStack(spacing: gap) { ForEach(shown, id: \.offset) { one($0.element, first: false) } }
         } else {

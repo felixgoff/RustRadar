@@ -338,7 +338,7 @@ impl Draw<'_> {
         } else {
             let first = point.x + 44.0 + width <= room.x - 14.0;
             let left = if first { point.x + 44.0 } else { point.x - 44.0 - width };
-            let top = (point.y - 150.0).max(66.0).min(room.y - height - 14.0);
+            let top = (point.y - 150.0).max(point.y + 34.0 - height).max(66.0).min(room.y - height - 14.0);
             let y = point.y.max(top + 34.0).min(top + height - 34.0);
             let (base, tip) = if first { (left, left - 15.0) } else { (left + width, left + width + 15.0) };
             (pos2(left, top), [vec2(base, y - 15.0), vec2(tip, y), vec2(base, y + 15.0)])
@@ -445,10 +445,10 @@ impl Draw<'_> {
         }
     }
 
-    /// Pieces under each other, or side by side. Answers the room they took.
+    /// Pieces under each other, or side by side; a line goes with what follows it. Answers the room they took.
     #[allow(clippy::too_many_arguments)]
     fn stack(&mut self, ui: &mut Ui, nodes: &[Node], id: Id, at: Pos2, width: Option<f32>, height: Option<f32>, across: bool, gap: f32, padding: Vec2) -> Vec2 {
-        let shown: Vec<(Id, &Node)> = nodes.iter().enumerate().filter(|(_, n)| self.shows(n)).map(|(i, n)| (id.with(i), n)).collect();
+        let shown: Vec<(Id, &Node)> = nodes.iter().enumerate().filter(|(i, n)| self.shows(n) && (n.piece != Kind::Line || nodes.get(i + 1).is_none_or(|next| self.shows(next)))).map(|(i, n)| (id.with(i), n)).collect();
         let grows = |n: &Node| n.grow && !(across && n.width.is_some());
         let taken = |sizes: &HashMap<Id, Vec2>, (id, n): &(Id, &Node)| if across { n.width.unwrap_or_else(|| sizes.get(id).map_or(0.0, |s| s.x)) } else { sizes.get(id).map_or(0.0, |s| s.y) };
         let fixed: f32 = shown.iter().filter(|(_, n)| !grows(n)).map(|n| taken(self.sizes, n)).sum::<f32>() + gap * shown.len().saturating_sub(1) as f32;
@@ -949,12 +949,12 @@ impl Draw<'_> {
             let options = list(sort, "options");
             let now = word(sort, "value");
             let title = options.iter().find(|o| word(o, "id") == now).map_or("Sort", |o| word(o, "title"));
-            let wide = (self.width(ui, title, self.look.small, 400) + 44.0).min(width / 2.0);
+            let wide = (self.width(ui, title, self.look.small, 400) + 56.0).min(width / 2.0);
             let rect = Rect::from_min_size(pos2(right - wide, at.y + size * 1.35 / 2.0 - 13.0), vec2(wide, 26.0));
             let mut child = ui.new_child(UiBuilder::new().id_salt(id).max_rect(rect));
             child.spacing_mut().interact_size.y = 26.0;
             let mut picked = None;
-            let box_ = ComboBox::from_id_salt(id).width(wide).selected_text(title).show_ui(&mut child, |ui| {
+            let box_ = ComboBox::from_id_salt(id).width(wide).wrap_mode(egui::TextWrapMode::Extend).selected_text(title).show_ui(&mut child, |ui| {
                 for option in options {
                     if ui.selectable_label(word(option, "id") == now, word(option, "title")).clicked() {
                         picked = Some(word(option, "id"));
@@ -1890,7 +1890,8 @@ fn scroll(ui: &mut Ui) -> ScrollArea {
 
 #[cfg(test)]
 mod tests {
-    use rustradar_core::model::LiveFlight;
+    use rustradar_core::model::{LiveFlight, Ship, Train};
+    use rustradar_core::settings::Mode;
     use rustradar_map::gpu::Gpu;
 
     use super::*;
@@ -1933,7 +1934,7 @@ mod tests {
         let gpu = Gpu::headless().expect("a graphics driver");
         for theme in rustradar_core::theme::THEMES.iter() {
             for (window, size) in [("wide", [1200, 750]), ("small", [900, 600]), ("phone", [390, 844]), ("side", [844, 390])] {
-                for case in ["picked", "none", "details", "browse", "fold", "mapOnly", "filters", "settings"] {
+                for case in ["picked", "none", "details", "browse", "fold", "mapOnly", "filters", "settings", "ship", "train", "airport"] {
                     let name = format!("{}-{window}-{case}", theme.id);
                     if !name.contains(&only) {
                         continue;
@@ -1941,7 +1942,7 @@ mod tests {
                     let options = Options { size: Some(size), scale: Some(2.0), ui: true, fixture: std::env::var_os("RUSTRADAR_POSE_FIXTURE").map(Into::into), ..Options::default() };
                     let shot = headless::render_on_with(&gpu, &options, |s| {
                         s.persisted.settings.theme = theme.id.as_str().into();
-                        if !matches!(case, "none" | "browse" | "filters" | "settings") {
+                        if !matches!(case, "none" | "browse" | "filters" | "settings" | "ship" | "train" | "airport") {
                             let hint = LiveFlight { id: 7, callsign: "KLM794".into(), origin: "GRU".into(), destination: "AMS".into(), lat: 28.0, lon: -10.0, alt: 37_000, speed: 522, ..Default::default() };
                             s.select_flight(Some(7), SelectOptions { hint: Some(hint), ..Default::default() }, 0.0);
                             s.themes.follow(s.picked());
@@ -1953,6 +1954,19 @@ mod tests {
                             "mapOnly" => _ = s.themes.show(Shown::MapOnly, true),
                             "filters" => _ = s.apply(Action::Open(Open::Filters, true), 0.0),
                             "settings" => _ = s.set_menu(Some(Menu::Settings)),
+                            "ship" => {
+                                s.persisted.settings.mode = Mode::Ships;
+                                s.select_ship(Some(Ship { id: 1, name: "STENA GERMANICA".into(), lat: 57.7, lon: 11.93, kind: 6, heading: Some(90.0), dims: Some([200, 40, 15, 14]), ..Default::default() }), 0.0);
+                                s.themes.follow(s.picked());
+                            }
+                            "train" => {
+                                s.trains = crate::state::trains::Trains::demo();
+                                s.persisted.settings.mode = Mode::Trains;
+                                let train = serde_json::json!({ "id": "trafikverket:2026-06-21:1", "source": "trafikverket", "name": "Pendeltåg 1", "kind": "suburban", "lat": 59.3, "lon": 18.0, "heading": 90.0, "speedKmh": 60.0, "destination": "Södertälje centrum", "operator": "SL", "delayMinutes": 4, "positionUnix": 0, "frames": [] });
+                                s.select_train(Some(serde_json::from_value::<Train>(train).expect("a train")), 0.0);
+                                s.themes.follow(s.picked());
+                            }
+                            "airport" => s.open_airport("ARN", 0.0),
                             _ => {}
                         }
                     });

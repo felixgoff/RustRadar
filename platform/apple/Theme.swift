@@ -407,7 +407,7 @@ private struct Held: Layout {
             tail = CGPoint(x: min(max(point.x, margin + 40), bounds.width - margin - 40), y: first ? point.y - 39 : card.y - 7)
         } else {
             first = point.x + 44 + size.width <= bounds.width - 14
-            card = CGPoint(x: first ? point.x + 44 : point.x - 44 - size.width, y: min(max(point.y - 150, 66), bounds.height - size.height - 14))
+            card = CGPoint(x: first ? point.x + 44 : point.x - 44 - size.width, y: min(max(point.y - 150, point.y + 34 - size.height, 66), bounds.height - size.height - 14))
             tail = CGPoint(x: first ? card.x - 7 : card.x + size.width + 7, y: min(max(point.y, card.y + 34), card.y + size.height - 34))
         }
         let origin = bounds.origin

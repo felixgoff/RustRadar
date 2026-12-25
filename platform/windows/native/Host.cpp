@@ -821,7 +821,7 @@ struct Host {
         auto height = static_cast<double>(measure(panel.island.source.Content(), width).Height);
         auto first = x + 44 + width <= w - 14;
         auto left = first ? x + 44 : x - 44 - width;
-        auto top = (std::min)((std::max)(y - 150, BAR + 22), h - height - 14);
+        auto top = (std::min)((std::max)({y - 150, y + 34 - height, BAR + 22}), h - height - 14);
         panel.island.move(pixels(left, top, width, height));
         auto middle = (std::min)((std::max)(y, top + 34), top + height - 34);
         tail.move(pixels(first ? left - 15 : left + width - 1, middle - 14, 16, 28));
@@ -995,8 +995,10 @@ struct Host {
         Grid grid;
         side_by_side ? grid.ColumnSpacing(gap) : grid.RowSpacing(gap);
         int at = 0;
-        for (auto const& piece : pieces) {
-            if (!shows(piece, doc)) continue;
+        for (size_t n = 0; n < pieces.size(); ++n) {
+            auto const& piece = pieces[n];
+            // a line goes with what follows it
+            if (!shows(piece, doc) || (str(piece, L"piece") == L"line" && n + 1 < pieces.size() && !shows(pieces[n + 1], doc))) continue;
             auto element = one(piece, side_by_side, up, side, doc);
             auto width = opt(piece, L"width");
             auto grows = flag(piece, L"grow") && !(side_by_side && width);

@@ -13,7 +13,7 @@
     "panels": [
       { "id": "credits", "at": { "right": 16, "bottom": 262, "none": { "bottom": 23 }, "details": { "right": 350, "bottom": 60 } }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
       { "id": "map", "at": { "right": 14, "top": 14, "windows": { "top": 12 }, "details": { "right": 348, "top": 72 } }, "radius": 26, "windows": { "radius": 8 }, "pieces": ["mapButtons:tall"] },
-      { "id": "chips", "at": { "left": 14, "right": 280, "bottom": 254, "none": { "bottom": 14 }, "details": { "bottom": 14, "right": 348 } }, "bare": true, "padding": [0, 0], "pieces": [{ "piece": "list", "style": "chips", "gap": 8, "most": 6, "none": { "most": 20 } }] },
+      { "id": "chips", "at": { "left": 14, "right": 334, "bottom": 254, "none": { "bottom": 14 }, "details": { "bottom": 14, "right": 348 } }, "bare": true, "padding": [0, 0], "pieces": [{ "piece": "list", "style": "chips", "gap": 8, "most": 6, "none": { "most": 20 } }] },
       { "id": "dock", "at": { "left": 14, "right": 14, "bottom": 14, "height": 228 }, "none": { "hide": true }, "details": { "hide": true }, "padding": [18, 20], "pieces": [
         { "piece": "row", "gap": 20, "grow": true, "items": [
           { "piece": "column", "width": 216, "gap": 12, "items": [{ "piece": "photo", "height": 84 }, { "piece": "title", "size": 18, "width": 216, "windows": { "size": 19 } }, "follow"] },

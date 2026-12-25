@@ -317,8 +317,8 @@ impl Details {
         };
         let heading = heading_at(train, now_ms as i64);
         let numbers: Vec<Value> = [
-            Some(number("Speed", train_panel::speed_text(train), "", "", 0.0, None)),
-            heading.map(|h| number("Direction", degrees(h), "", "", 0.0, Some(h))),
+            Some(spoken("Speed", train_panel::speed_text(train), 300.0)),
+            heading.map(|h| spoken("Direction", degrees(h), 0.0)),
         ]
         .into_iter()
         .flatten()
@@ -357,6 +357,13 @@ impl Details {
 /// dial's way round, `turn` for one that points.
 fn number(title: &str, text: String, value: &str, unit: &str, share: f64, turn: Option<f64>) -> Value {
     json!({ "title": title, "text": text, "value": value, "unit": unit, "share": share.clamp(0.0, 1.0), "turn": turn })
+}
+
+/// A number from its words, `60 km/h`; `full` is the dial's full round, 0 for none.
+fn spoken(title: &str, text: String, full: f64) -> Value {
+    let (value, unit) = text.split_once(' ').unwrap_or((&text, ""));
+    let share = if full > 0.0 { value.parse::<f64>().unwrap_or(0.0) / full } else { 0.0 };
+    number(title, text.clone(), value, unit, share, None)
 }
 
 /// Altitude, speed, heading and climb, each dial's full round what an airliner reaches.
@@ -546,7 +553,7 @@ fn ship(state: &AppState, now_ms: f64) -> Value {
     sections.push(explained("Ship", facts, if view.details.is_some() { ship_panel::DATA_CREDIT } else { "" }));
     json!({
         "kind": "ship", "id": ship.id.to_string(), "title": view.name(), "subtitle": view.subtitle(), "letters": "",
-        "numbers": if view.moving() { vec![number("Speed", view.speed(), "", "", 0.0, None), number("Course", view.course(), "", "", 0.0, None)] } else { vec![] }, "badges": badges,
+        "numbers": if view.moving() { vec![spoken("Speed", view.speed(), 30.0), spoken("Course", view.course(), 0.0)] } else { vec![] }, "badges": badges,
         "following": view.following, "loading": view.loading(),
         "photo": view.photo_id().map(|id| ship_photo_url(id, false)), "photoCredit": view.photo_id().map(|_| ship_panel::PHOTO_CREDIT), "photoLink": view.page_url(),
         "link": view.page_url().map(|url| json!({ "title": ship_panel::VESSELFINDER, "url": url })),

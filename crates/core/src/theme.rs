@@ -632,7 +632,7 @@ mod tests {
 
     #[test]
     fn the_guide_s_theme_reads_well() {
-        let guide = include_str!("../../../docs/THEMES.md");
+        let guide = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/THEMES.md")).unwrap();
         let example = guide.split("```json").nth(1).and_then(|t| t.split("```").next()).expect("an example");
         assert_eq!(Theme::parse(example).map(|t| t.id), Ok("my-theme".into()));
     }

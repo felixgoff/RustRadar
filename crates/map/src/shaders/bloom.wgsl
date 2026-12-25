@@ -129,10 +129,12 @@ fn fs_final(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let around = textureSampleLevel(wide, clamped, uv, 0.0).rgb / (HEADROOM * LEVEL_GAIN * LEVEL_GAIN * LEVEL_GAIN);
     let area = max(around.r, max(around.g, around.b));
     let spill = textureSampleLevel(glow, clamped, uv, 0.0).rgb * (bloom.strength / HEADROOM / (1.0 + AREA_DAMPING * area));
-    var rgb = vec3<f32>(1.0) - (vec3<f32>(1.0) - picture) * (vec3<f32>(1.0) - min(spill, vec3<f32>(1.0)));
+    // (on an HDR surface what is over 1 has no room for more)
+    let over = select(min(spill, vec3<f32>(1.0)), vec3<f32>(0.0), picture > vec3<f32>(1.0));
+    var rgb = vec3<f32>(1.0) - (vec3<f32>(1.0) - picture) * (vec3<f32>(1.0) - over);
     // half a level up or down where the bloom adds some, against its banding
     rgb = rgb + (dither(position.xy) - 0.5) / 255.0 * step(0.5 / 255.0, max(spill.r, max(spill.g, spill.b)));
-    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    rgb = max(rgb, vec3<f32>(0.0));
     if ((bloom.flags & 1u) != 0u) {
         rgb = srgb_to_linear(rgb);
     }

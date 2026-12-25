@@ -84,7 +84,8 @@ pub struct Occlusion {
 }
 
 impl Occlusion {
-    pub fn new(device: &wgpu::Device, samples: u32) -> Self {
+    /// For a map target of `format` and `samples`.
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
         let texture = |binding, sample_type, multisampled| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -129,7 +130,7 @@ impl Occlusion {
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: MAP_FORMAT,
+                        format: if blend.is_some() { format } else { MAP_FORMAT },
                         blend,
                         write_mask: if blend.is_some() { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL },
                     })],
@@ -240,10 +241,10 @@ mod tests {
     fn flat_ground_and_sky_are_left_alone() {
         let Some(gpu) = crate::gpu::testing::gpu() else { return };
         for (samples, pitch) in [(gpu.msaa_samples(MAP_FORMAT), 0.0), (gpu.msaa_samples(MAP_FORMAT), 75.0), (1, 60.0)] {
-            let map = MapTarget::new(&gpu.device, [401, 301], samples, gpu.reads_depth());
+            let map = MapTarget::new(&gpu.device, MAP_FORMAT, [401, 301], samples, gpu.reads_depth());
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             drop(map.begin_pass(&mut encoder, crate::target::clear(crate::target::CLEAR_RGB), true));
-            Occlusion::new(&gpu.device, samples).draw(&gpu, &mut encoder, &map, &Uniform::new(&view(16.0, pitch), 1.0).unwrap());
+            Occlusion::new(&gpu.device, MAP_FORMAT, samples).draw(&gpu, &mut encoder, &map, &Uniform::new(&view(16.0, pitch), 1.0).unwrap());
             gpu.queue.submit([encoder.finish()]);
             let image = crate::headless::read_texture(&gpu, map.texture(), map.size()).expect("read");
             assert!(image.rgba.chunks(4).all(|c| c == [30, 30, 30, 255]), "{samples} samples, pitch {pitch}");

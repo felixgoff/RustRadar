@@ -15,11 +15,19 @@ func rustradarNativeAttach(_ view: UnsafeMutableRawPointer?, _ send: @escaping S
     return true
 }
 
+/// How many times its white the screen shows now, for the map's highlights (crates/app/src/native.rs).
+@_silgen_name("rustradar_native_headroom")
+private func rustradarNativeHeadroom(_ headroom: Float)
+
 @_cdecl("rustradar_native_update")
 func rustradarNativeUpdate(_ json: UnsafePointer<CChar>) {
     guard #available(iOS 16.0, *) else { return }
     Model.shared.take(json)
-    MainActor.assumeIsolated { Host.shared.arrange() }
+    MainActor.assumeIsolated {
+        Host.shared.arrange()
+        // HDR on the iPhone alone, not the iPad
+        if UIDevice.current.userInterfaceIdiom == .phone { rustradarNativeHeadroom(Float(UIScreen.main.currentEDRHeadroom)) }
+    }
 }
 
 @available(iOS 16.0, *)

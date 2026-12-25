@@ -65,9 +65,10 @@ use crate::layers::terrain::ground::Ground;
 
 /// Requests in flight per tile set unless its spec says otherwise (plan 1.4.8).
 pub const MAX_REQUESTS: usize = 8;
-/// Without a size or byte limit, the cache holds this many times the selected tiles: enough that
-/// going back over the globe finds its tiles still there (less on a phone, short of memory).
-pub const DEFAULT_CACHE_SCALE: usize = if cfg!(any(target_os = "android", target_os = "ios")) { 7 } else { 10 };
+/// Without a size or byte limit, the cache holds this many times the selected tiles: enough that a
+/// step back finds its tiles still there. What is further back comes from the disk's cache again (at
+/// deck's 10 the ground alone held hundreds of megabytes after a few places).
+pub const DEFAULT_CACHE_SCALE: usize = 4;
 /// Tiles uploaded per frame, over all tile sets (plan 1.4.4).
 pub const UPLOAD_TILES_PER_FRAME: usize = 4;
 /// Bytes uploaded per frame, over all tile sets (plan 1.4.4).

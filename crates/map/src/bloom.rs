@@ -34,7 +34,7 @@ use rustradar_core::num::clamp01;
 
 use crate::gpu::Gpu;
 use crate::shaders;
-use crate::target::MAP_FORMAT;
+use crate::target::{MAP_FORMAT, map_format};
 
 /// `shaders/bloom.wgsl`.
 pub const SHADER: &str = include_str!("shaders/bloom.wgsl");
@@ -258,7 +258,7 @@ impl Bloom {
             down: pipeline("bloom down", "fs_down", MAP_FORMAT, None),
             up: pipeline("bloom up", "fs_up", MAP_FORMAT, Some(up_blend)),
             onto_surface: pipeline("bloom final", "fs_final", format, None),
-            onto_map: pipeline("bloom onto the map", "fs_final", MAP_FORMAT, None),
+            onto_map: pipeline("bloom onto the map", "fs_final", map_format(format), None),
             layout,
             sampler,
             uniforms,
@@ -393,7 +393,7 @@ impl Bloom {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: MAP_FORMAT,
+                format: map_format(self.format),
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });

@@ -12,8 +12,8 @@
 //!   the picture's coordinates linear in degrees); on the flat map (zoom > 12, where the clouds are
 //!   gone: kept as today has it) the strips a degree of latitude high round the view's latitude
 //!   (`cloudStrips`, `scene::clouds::cloud_strips`: [`strips_mesh`]), each one quad.
-//! - **How** (`shaders/cloud.wgsl`; `CLOUD_PARAMETERS`: no culling, no depth written, tested
-//!   against the globe's depth so the clouds over its far side stay behind it): BitmapLayer's
+//! - **How** (`shaders/cloud.wgsl`; [`DrawState::CLOUD`]: culled and tested against
+//!   the globe's depth, so the clouds over its far side stay behind it; no depth written): BitmapLayer's
 //!   texel with its alpha times the opacity, then `cover = smoothstep(0.33, 0.62, grey) · alpha`,
 //!   white 0.9 lit by the sun (`rl_sunLight · max(toSun.z, 0)`) and the sky
 //!   (`ambient · rl_dayHere`), through the air ([`twin`]).
@@ -667,6 +667,8 @@ mod tests {
     const DUSK: f64 = 1_782_066_600_000.0;
     const SIZE: [f64; 2] = [1100.0, 720.0];
     const SUNNY: sky::Input = sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+    /// Longitudes this far from the view's are past its horizon (zoom 1.9), a mesh cell to spare.
+    const FAR_SIDE_DEG: i32 = 80;
     /// How far (levels, each channel) a pixel may be from the CPU's range.
     const TOLERANCE: f64 = 3.0;
 
@@ -740,6 +742,22 @@ mod tests {
     /// How far `got` lies outside the range between `a` and `b`, the most of its channels.
     fn outside(got: [u8; 4], [a, b]: [[f64; 3]; 2]) -> f64 {
         (0..3).map(|i| (a[i].min(b[i]) - f64::from(got[i])).max(f64::from(got[i]) - a[i].max(b[i])).max(0.0)).fold(0.0, f64::max)
+    }
+
+    /// Clouds only past the horizon: none shows just inside the globe's edge.
+    #[test]
+    fn the_far_side_s_clouds_stay_behind_the_globe() {
+        let Some(gpu) = gpu() else { return };
+        let view = ViewState { latitude: 0.0, longitude: 0.0, ..V1 };
+        let grey = image::GrayImage::from_fn(720, 340, |x, _| image::Luma([if (x as i32 - 360).abs() > 2 * FAR_SIDE_DEG { 255 } else { 0 }]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        grey.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let (bare, _) = shot(&gpu, &scene(view, MIDSUMMER, None));
+        let (clouded, _) = shot(&gpu, &scene(view, MIDSUMMER, Some(&Picture(png.into_inner().into()))));
+        save(&clouded, "clouds-far-side.png");
+        let changed = (0..720).flat_map(|y| (0..1100).map(move |x| (x, y))).filter(|&(x, y)| bare.pixel(x, y) != clouded.pixel(x, y)).count();
+        // (a few on the edge itself, where clouds just past it stand above it)
+        assert!(changed < 100, "{changed} pixels show the far side's clouds");
     }
 
     /// Item R10's acceptance, in the map: V1 on the realistic globe (the committed tiles) with the

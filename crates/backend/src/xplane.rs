@@ -3,9 +3,10 @@
 //! bundle ([`crate::airport_osm::airport`]) as [`Kind::Sign`]s and [`Kind::PaintLine`]s.
 //!
 //! The Gateway answers without a login: the airport names its recommended scenery, the scenery is
-//! JSON holding a zip (base64) with `{ICAO}.dat` in it (apt.dat 12.00's text). Kept on disk for a
-//! month under [`CACHE_DIR`], as OpenStreetMap's part is. The data is its contributors', under the
-//! GNU GPL: the app shows it and never ships it.
+//! JSON holding a zip (base64) with `{ICAO}.dat` in it (apt.dat 12.00's text) and, for an airport
+//! with scenery, `{ICAO}.txt` (its objects as DSF text: more painted lines, [`scenery_lines`]).
+//! Kept on disk for a month under [`CACHE_DIR`], as OpenStreetMap's part is. The data is its
+//! contributors', under the GNU GPL: the app shows it and never ships it.
 
 use std::io::Read;
 use std::path::Path;
@@ -24,10 +25,10 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_AGE_S: i64 = 30 * 86_400;
 /// The cache folder's subfolder: `xplane/{ICAO}.json`.
 pub const CACHE_DIR: &str = "xplane";
-/// Counted up when [`parse`] reads more: a copy from before is fetched again.
-const ASKED: u32 = 1;
-/// The most an `apt.dat` may unzip to (the largest airports' are under 2 MB).
-const MAX_DAT_BYTES: u64 = 32 << 20;
+/// Counted up when [`fetch`] reads more: a copy from before is fetched again.
+const ASKED: u32 = 2;
+/// The most a file may unzip to (Paris's `apt.dat` is 1.4 MB, its scenery 9.5 MB).
+const MAX_FILE_BYTES: u64 = 32 << 20;
 /// A sign's face height by its size code (1 to 3: taxiway signs, 4 and 5: distance remaining), metres.
 const FACE_M: [f64; 5] = [0.46, 0.61, 0.76, 1.2, 0.76];
 
@@ -78,11 +79,13 @@ async fn fetch(code: &str) -> Result<Vec<Feature>, String> {
     let scenery = ask(format!("scenery/{id}")).await?.ok_or("its scenery is gone")?;
     let blob = scenery["scenery"]["masterZipBlob"].as_str().ok_or("a scenery without its zip")?;
     let zip = base64::engine::general_purpose::STANDARD.decode(blob).map_err(|e| e.to_string())?;
-    Ok(parse(&unzip_dat(&zip).ok_or("no apt.dat in its zip")?))
+    let mut features = parse(&unzip(&zip, ".dat").ok_or("no apt.dat in its zip")?);
+    features.extend(unzip(&zip, ".txt").map(|text| scenery_lines(&text)).unwrap_or_default());
+    Ok(features)
 }
 
-/// The text of the first `.dat` in a zip (stored or deflated).
-fn unzip_dat(zip: &[u8]) -> Option<String> {
+/// The text of the first file ending in `ext` in a zip (stored or deflated).
+fn unzip(zip: &[u8], ext: &str) -> Option<String> {
     let u16_at = |at: usize| Some(usize::from(u16::from_le_bytes(zip.get(at..at + 2)?.try_into().ok()?)));
     let u32_at = |at: usize| usize::try_from(u32::from_le_bytes(zip.get(at..at + 4)?.try_into().ok()?)).ok();
     let end = zip.windows(4).rposition(|w| w == b"PK\x05\x06")?;
@@ -92,7 +95,7 @@ fn unzip_dat(zip: &[u8]) -> Option<String> {
             return None;
         }
         let name = u16_at(at + 28)?;
-        if zip.get(at + 46..at + 46 + name)?.ends_with(b".dat") {
+        if zip.get(at + 46..at + 46 + name)?.ends_with(ext.as_bytes()) {
             let local = u32_at(at + 42)?;
             let from = local + 30 + u16_at(local + 26)? + u16_at(local + 28)?;
             let data = zip.get(from..from + u32_at(at + 20)?)?;
@@ -100,7 +103,7 @@ fn unzip_dat(zip: &[u8]) -> Option<String> {
             match u16_at(at + 10)? {
                 0 => out.extend_from_slice(data),
                 8 => {
-                    flate2::read::DeflateDecoder::new(data).take(MAX_DAT_BYTES).read_to_end(&mut out).ok()?;
+                    flate2::read::DeflateDecoder::new(data).take(MAX_FILE_BYTES).read_to_end(&mut out).ok()?;
                 }
                 _ => return None,
             }
@@ -158,6 +161,41 @@ pub fn parse(dat: &str) -> Vec<Feature> {
                     lines(&nodes, code < 115, &mut out);
                     nodes.clear();
                 }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The painted lines of a scenery's DSF text: its polygons of a `lib/airport/lines/{code}_*.lin`,
+/// the code apt.dat's. The polygon types are named after the polygons that use them.
+fn scenery_lines(text: &str) -> Vec<Feature> {
+    let types: Vec<u32> = text
+        .lines()
+        .filter_map(|row| row.strip_prefix("POLYGON_DEF "))
+        .map(|name| name.trim().strip_prefix("lib/airport/lines/").filter(|n| n.ends_with(".lin")).and_then(|n| n.split('_').next()?.parse().ok()).unwrap_or(0))
+        .collect();
+    let mut out = Vec::new();
+    let mut nodes: Vec<Node> = Vec::new();
+    let (mut line, mut closed) = (0, false);
+    for row in text.lines() {
+        let mut words = row.split_whitespace();
+        match words.next() {
+            Some("BEGIN_POLYGON") => {
+                line = words.next().and_then(|w| types.get(w.parse::<usize>().ok()?).copied()).unwrap_or(0);
+                closed = words.next() == Some("1");
+            }
+            Some("POLYGON_POINT") if line > 0 => {
+                let v: Vec<f64> = words.filter_map(|w| w.parse().ok()).collect();
+                let place = |at: usize| v.get(at..at + 2).filter(|p| p[0].abs() <= 180.0 && p[1].abs() <= 90.0).map(|p| [p[0], p[1]]);
+                if let Some(at) = place(0) {
+                    nodes.push(Node { at, control: place(2), line });
+                }
+            }
+            Some("END_WINDING") => {
+                lines(&nodes, closed, &mut out);
+                nodes.clear();
             }
             _ => {}
         }
@@ -262,12 +300,44 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_scenery_s_painted_lines() {
+        let text = "BEGIN_POLYGON 1 0 2
+BEGIN_WINDING
+POLYGON_POINT 13.0 55.0
+POLYGON_POINT 13.001 55.0
+END_WINDING
+END_POLYGON
+BEGIN_POLYGON 0 1 2
+BEGIN_WINDING
+POLYGON_POINT 13.0 55.0
+POLYGON_POINT 13.001 55.0
+END_WINDING
+END_POLYGON
+BEGIN_POLYGON 2 1 4
+BEGIN_WINDING
+POLYGON_POINT 13.0 55.0 13.0 55.0
+POLYGON_POINT 13.001 55.0 13.001 55.0
+POLYGON_POINT 13.001 55.001 13.001 55.001
+END_WINDING
+END_POLYGON
+POLYGON_DEF lib/airport/pavement/asphalt_1D.pol
+POLYGON_DEF lib/airport/lines/60_single_taxi_wide_b.lin
+POLYGON_DEF lib/airport/lines/20_road_edge.lin
+";
+        let all = scenery_lines(text);
+        let refs: Vec<_> = all.iter().map(|f| f.r#ref.as_deref().unwrap()).collect();
+        assert_eq!(refs, ["60", "20"], "the pavement is no line");
+        assert_eq!(all[0].points, [[13.0, 55.0], [13.001, 55.0]]);
+        assert_eq!(all[1].points.first(), all[1].points.last(), "a closed one ends where it began");
+    }
+
+    #[test]
     fn unzips_the_airport_s_file() {
         // `a.txt` stored and `ZZZZ.dat` ("20 x\n" twenty times) deflated, by Python's zipfile
         let zip = base64::engine::general_purpose::STANDARD.decode(ZIP).unwrap();
-        assert_eq!(unzip_dat(&zip).unwrap(), "20 x\n".repeat(20));
-        assert_eq!(unzip_dat(&zip[..zip.len() - 30]), None);
-        assert_eq!(unzip_dat(b"no zip"), None);
+        assert_eq!(unzip(&zip, ".dat").unwrap(), "20 x\n".repeat(20));
+        assert_eq!(unzip(&zip[..zip.len() - 30], ".dat"), None);
+        assert_eq!(unzip(b"no zip", ".dat"), None);
     }
 
     const ZIP: &str = "UEsDBBQAAAAAAKGImV2GphA2BQAAAAUAAAAFAAAAYS50eHRoZWxsb1BLAwQUAAAACAChiJldNF6q2QoAAABkAAAACAAAAFpaWlouZGF0MzJQqOAyoi0BAFBLAQIUAxQAAAAAAKGImV2GphA2BQAAAAUAAAAFAAAAAAAAAAAAAACAAQAAAABhLnR4dFBLAQIUAxQAAAAIAKGImV00XqrZCgAAAGQAAAAIAAAAAAAAAAAAAACAASgAAABaWlpaLmRhdFBLBQYAAAAAAgACAGkAAABYAAAAAAA=";

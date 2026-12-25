@@ -584,6 +584,12 @@ bool shows(JsonObject const& piece, JsonObject const& doc) {
     return true;
 }
 
+bool trial(wchar_t way) {
+    wchar_t text[16]{};
+    GetEnvironmentVariableW(L"RUSTRADAR_TRIAL", text, 16);
+    return wcschr(text, way);
+}
+
 struct Host {
     HWND window{};
     Send to_rust{};
@@ -626,7 +632,7 @@ struct Host {
             if (to.X == at.X && to.Y == at.Y && to.Width == at.Width && to.Height == at.Height) return;
             at = to;
             source.SiteBridge().MoveAndResize(to);
-            fill(to.Width, to.Height);
+            if (trial(L'U')) fill(to.Width, to.Height);
         }
     };
 
@@ -720,9 +726,9 @@ struct Host {
         made.source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
         if (auto root = content.try_as<FrameworkElement>()) root.RequestedTheme(ElementTheme::Dark);
         made.source.Content(content);
-        made.source.SystemBackdrop(make<Clear>());  // (WinUI crashes on one set before the content)
+        if (trial(L'C')) made.source.SystemBackdrop(make<Clear>());  // (WinUI crashes on one set before the content)
         // a layered window: the map shows through it, and it is its own to fill
-        SetWindowLongPtrW(made.window(), GWL_EXSTYLE, GetWindowLongPtrW(made.window(), GWL_EXSTYLE) | WS_EX_LAYERED);
+        if (trial(L'U')) SetWindowLongPtrW(made.window(), GWL_EXSTYLE, GetWindowLongPtrW(made.window(), GWL_EXSTYLE) | WS_EX_LAYERED);
         made.source.SiteBridge().Hide();
         return made;
     }

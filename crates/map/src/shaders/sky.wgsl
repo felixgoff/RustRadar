@@ -27,6 +27,8 @@ struct Sky {
     // the night sky (`scene::look::NightSky`): x the stars' brightness, y the towns' glow, 0 to 1;
     // z, w the camera's longitude and latitude (degrees), where the towns' lights are looked up
     night: vec4<f32>,
+    // where the camera looks: CSS pixels right of and below the canvas's middle
+    middle: vec4<f32>,
 }
 
 // `layers::sky::CITY_GLOW*`: the towns' light in the haze over the horizon (sRGB: a pale blue grey,
@@ -102,7 +104,8 @@ fn direction(css: vec2<f32>) -> vec3<f32> {
     let right = vec3<f32>(cb, -sb, 0.0);
     let up = vec3<f32>(sb * cp, cb * cp, sp);
     let f = sky.camera.z;
-    return forward + right * ((css.x - 0.5 * globals.viewport.x) / f) + up * ((0.5 * globals.viewport.y - css.y) / f);
+    let at = css - 0.5 * globals.viewport.xy - sky.middle.xy;
+    return forward + right * (at.x / f) - up * (at.y / f);
 }
 
 // How bright the towns are towards the horizon's `azimuth` (radians from north, east of it) from

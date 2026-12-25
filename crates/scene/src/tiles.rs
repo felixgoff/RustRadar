@@ -497,7 +497,7 @@ pub fn tile_distance_priority(viewport: &Viewport, tile: TileIndex) -> f64 {
         return 0.0;
     }
     let points = tile_screen_corners(viewport, tile.bounds());
-    let center = [width / 2.0, height / 2.0];
+    let center = viewport.middle;
     if points.len() == 4 {
         if point_in_polygon(center, &points) {
             return 0.0;

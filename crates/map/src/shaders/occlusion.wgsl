@@ -22,6 +22,8 @@ struct Occlusion {
     strength: f32,
     // the map's texels to a view unit, a unit away
     texels: f32,
+    // the projection's shift: where the camera looks is off the picture's middle
+    centre: vec2<f32>,
 }
 
 // (one sample a texel on a device without MSAA: `occlusion::shader`)
@@ -42,7 +44,7 @@ fn place(at: vec2<i32>) -> vec3<f32> {
     let size = vec2<i32>(textureDimensions(depth));
     let texel = clamp(at, vec2<i32>(0), size - 1);
     let ndc = (vec2<f32>(texel) + 0.5) / vec2<f32>(size) * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
-    let ray = vec3<f32>(ndc * o.unproject, -1.0);
+    let ray = vec3<f32>((ndc + o.centre) * o.unproject, -1.0);
     let d = textureLoad(depth, texel, 0);
     var z = o.near * o.far / (o.far - d * (o.far - o.near));
     if (d >= 1.0) {

@@ -36,6 +36,8 @@ pub struct Uniform {
     radius: f32,
     strength: f32,
     texels: f32,
+    centre: [f32; 2],
+    _pad: [f32; 2],
 }
 
 impl Uniform {
@@ -60,6 +62,8 @@ impl Uniform {
             radius: RADIUS_M as f32,
             strength: (STRENGTH * day) as f32,
             texels: (0.5 * y * base.height * view.map_scale) as f32,
+            centre: [base.projection_matrix.z_axis.x, base.projection_matrix.z_axis.y].map(|v| v as f32),
+            _pad: [0.0; 2],
         })
     }
 }

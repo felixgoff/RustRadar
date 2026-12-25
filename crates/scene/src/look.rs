@@ -15,6 +15,7 @@
 
 use std::f64::consts::PI;
 
+use rustradar_core::geo::middle;
 use rustradar_core::num::{clamp01, fixed_number, js_round};
 use rustradar_core::weather::Conditions;
 
@@ -435,7 +436,8 @@ const FLAT_ABOVE_ZOOM: f64 = 12.0;
 pub fn sky_view(zoom: f64, pitch: f64, bearing: f64, sun: Rgb, width: f64, height: f64) -> SkyView {
     let half_fov = (1.0_f64 / 3.0).atan() / DEG;
     let tilt = js_max(1.0, pitch);
-    let horizon = (1.0 - 3.0 / (tilt * DEG).tan()) / 2.0;
+    let [x, y] = middle();
+    let horizon = (1.0 - 3.0 / (tilt * DEG).tan()) / 2.0 + y / height;
     // the sun on the screen, when it is in front of the camera
     let mut sun_at = None;
     if zoom > FLAT_ABOVE_ZOOM && sun[2] > -0.02 {
@@ -448,10 +450,12 @@ pub fn sky_view(zoom: f64, pitch: f64, bearing: f64, sun: Rgb, width: f64, heigh
         let ahead = dot(forward, sun);
         if ahead > 0.05 {
             let f = 3.0 * (height / 2.0);
-            sun_at = Some([width / 2.0 + (dot(right, sun) / ahead) * f, height / 2.0 - (dot(up, sun) / ahead) * f]);
+            sun_at = Some([width / 2.0 + x + (dot(right, sun) / ahead) * f, height / 2.0 + y - (dot(up, sun) / ahead) * f]);
         }
     }
-    SkyView { top: tilt + half_fov - 90.0, horizon, sun_at, space: clamp01((11.5 - zoom) / 2.5) }
+    // (written so that with the centre in the middle it is half the view, exactly)
+    let above = if y == 0.0 { half_fov } else { ((height / 2.0 + y) / (1.5 * height)).atan() / DEG };
+    SkyView { top: tilt + above - 90.0, horizon, sun_at, space: clamp01((11.5 - zoom) / 2.5) }
 }
 
 /// The sun the realistic map is lit by, as [east, north, up] at the view: the real one with day

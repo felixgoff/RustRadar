@@ -49,7 +49,7 @@
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
-use rustradar_core::geo::Basemap;
+use rustradar_core::geo::{Basemap, middle};
 use rustradar_core::num::js_round;
 use rustradar_scene::camera::ViewState;
 
@@ -360,11 +360,11 @@ struct BlurUniform {
     count: u32,
     target_size: [f32; 2],
     flags: u32,
-    pad: u32,
+    shift: f32,
 }
 
 impl BlurUniform {
-    fn new(sigma: f64, source: [u32; 2], reach: f64, target: [u32; 2], flags: u32) -> Self {
+    fn new(sigma: f64, source: [u32; 2], reach: f64, target: [u32; 2], flags: u32, shift: f64) -> Self {
         let list = taps(sigma);
         let mut taps = [[0.0; 4]; MAX_TAPS];
         for (slot, [offset, weight]) in taps.iter_mut().zip(&list) {
@@ -377,7 +377,7 @@ impl BlurUniform {
             count: list.len() as u32,
             target_size: [target[0].max(1) as f32, target[1].max(1) as f32],
             flags,
-            pad: 0,
+            shift: shift as f32,
         }
     }
 }
@@ -757,10 +757,11 @@ impl Post {
         let texels = if self.css_size[1] > 0.0 { f64::from(size[1]) / self.css_size[1] } else { 1.0 };
         let [(sigma1, reach1), (sigma2, reach2)] = TILT_SHIFT;
         let flags = if self.format.is_srgb() { LINEARISE } else { 0 };
+        let shift = middle()[1] / self.css_size[1].max(1.0);
         let values = [
-            BlurUniform::new(sigma1 * texels, size, reach1, size, 0),
-            BlurUniform::new(sigma2 * texels, size, reach2, size, 0),
-            BlurUniform::new(sigma2 * texels, size, reach2, surface_size, flags),
+            BlurUniform::new(sigma1 * texels, size, reach1, size, 0, shift),
+            BlurUniform::new(sigma2 * texels, size, reach2, size, 0, shift),
+            BlurUniform::new(sigma2 * texels, size, reach2, surface_size, flags, shift),
         ];
         for (buffer, value) in self.uniforms.iter().zip(&values) {
             gpu.queue.write_buffer(buffer, 0, bytemuck::bytes_of(value));

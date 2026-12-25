@@ -13,8 +13,6 @@
 
 mod common;
 
-use std::sync::Arc;
-
 use common::shots::{Rect, bounds, gpu, pixel, save};
 use common::NOW_MS;
 use egui::{Color32, Event, Key, PointerButton, Pos2, RawInput, Vec2};
@@ -28,11 +26,13 @@ use rustradar_core::geo::Basemap;
 use rustradar_core::model::SessionInfo;
 use rustradar_map::Gpu;
 use rustradar_map::headless::{FORMAT, Image, Offscreen};
-use rustradar_map::io::DirTiles;
+use rustradar_map::io;
 use rustradar_scene::camera::ViewState;
 
 /// The desktop canvas, CSS px, at scale 1.
 const SIZE: [u32; 2] = [1440, 900];
+/// Terrain's switch in the settings' card (`u16-window-v1.png`).
+const TERRAIN: Pos2 = Pos2::new(1393.0, 500.0);
 /// V1, the initial view.
 const V1: ViewState = ViewState { longitude: 10.0, latitude: 35.0, zoom: 1.9, bearing: 0.0, pitch: 0.0, position: None };
 
@@ -238,53 +238,44 @@ impl Window {
     }
 }
 
-/// V1 through the window's engine: the layers button opens the menu, Terrain and Satellite reach
-/// the settings, Escape closes the menu.
+/// V1 through the window's engine: the map's button opens the settings, Terrain's switch reaches
+/// them, Escape and the card's cross close them.
 #[test]
-fn the_menus_through_the_window() {
+fn the_settings_through_the_window() {
     let Some(gpu) = gpu() else { return };
     let state = AppState::new(Startup { basemap: Some(Basemap::Dark), ..Default::default() }, None, None, None, V1, SIZE.map(f64::from));
     let mut engine = Engine::new(&gpu, FORMAT, state);
-    engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
+    engine.map.set_tiles(io::offline(), None);
     engine.shell = true;
     engine.draw = false;
     let mut w = Window { engine, target: Offscreen::new(&gpu, SIZE), egui_s: 0.0 };
-    let started = std::time::Instant::now();
-    loop {
-        w.frame(&gpu, Vec::new(), NOW_MS);
-        if !w.engine.map.pending() || started.elapsed() > rustradar_map::headless::MAX_WAIT {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
     for _ in 0..3 {
         w.frame(&gpu, Vec::new(), NOW_MS);
     }
-    // the layers button
-    w.click(&gpu, Pos2::new(1405.0, 601.0), NOW_MS);
-    assert_eq!(w.engine.state.shortcuts.menu(), Some(Menu::Layers));
+    let button = common::placed(&w.engine.egui, common::piece("map", &[0]).with(0)).expect("the map's button").center();
+    w.click(&gpu, button, NOW_MS);
+    assert_eq!(w.engine.state.shortcuts.menu(), Some(Menu::Settings));
+    w.engine.draw = true;
     for _ in 0..4 {
         w.frame(&gpu, Vec::new(), NOW_MS);
     }
-    // Terrain's row
-    w.click(&gpu, Pos2::new(1120.0, 503.0), NOW_MS);
-    assert!(w.engine.state.persisted.settings.terrain, "Terrain on");
-    w.frame(&gpu, vec![Event::PointerMoved(Pos2::new(1200.0, 300.0))], NOW_MS);
-    w.engine.draw = true;
-    w.frame(&gpu, Vec::new(), NOW_MS);
     save(&w.target.read(&gpu).expect("read back"), "u16-window-v1.png");
     w.engine.draw = false;
-    // Satellite
-    w.click(&gpu, Pos2::new(1210.0, 458.0), NOW_MS);
-    assert_eq!(w.engine.state.persisted.settings.basemap, Basemap::Satellite);
-    // Escape closes the menu, and does nothing else
+    // Terrain's switch
+    let was = w.engine.state.persisted.settings.terrain;
+    w.click(&gpu, TERRAIN, NOW_MS);
+    assert_ne!(w.engine.state.persisted.settings.terrain, was, "Terrain switched");
+    // Escape closes the card, and does nothing else
     let escape = |pressed| Event::Key { key: Key::Escape, physical_key: Some(Key::Escape), pressed, repeat: false, modifiers: Default::default() };
     w.frame(&gpu, vec![escape(true)], NOW_MS);
     w.frame(&gpu, vec![escape(false)], NOW_MS);
     assert_eq!(w.engine.state.shortcuts.menu(), None);
-    // a press on the map closes it too
-    w.click(&gpu, Pos2::new(1405.0, 601.0), NOW_MS);
-    assert_eq!(w.engine.state.shortcuts.menu(), Some(Menu::Layers));
-    w.click(&gpu, Pos2::new(600.0, 450.0), NOW_MS);
+    assert_ne!(w.engine.state.persisted.settings.terrain, was);
+    // so does its cross
+    w.click(&gpu, button, NOW_MS);
+    assert_eq!(w.engine.state.shortcuts.menu(), Some(Menu::Settings));
+    w.frame(&gpu, Vec::new(), NOW_MS);
+    let cross = common::placed(&w.engine.egui, common::card().with("close")).expect("the cross").center();
+    w.click(&gpu, cross, NOW_MS);
     assert_eq!(w.engine.state.shortcuts.menu(), None);
 }

@@ -492,6 +492,7 @@ fn the_demo_trains_through_the_window() {
     assert_eq!(state.trains.trains().len(), 6, "the demo trains");
     let sj = state.trains.trains().iter().find(|t| t.id == "trafikverket:demo:1").cloned().unwrap();
     state.select_train(Some(sj), NOW_MS);
+    state.persisted.settings.theme = "side-cards".into();
     let mut engine = Engine::new(&gpu, FORMAT, state);
     engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
     engine.shell = true;
@@ -510,8 +511,11 @@ fn the_demo_trains_through_the_window() {
     }
     // the pointer on Öresundståg's row: its train highlighted on the map at the next scene
     let id = "trafikverket:demo:2";
-    let at = w.engine.egui.read_response(egui::Id::unique(("rustradar::lists::trains::row", id))).expect("the row").rect.center();
+    let egui = w.engine.egui.clone();
+    let row = |id: &str| common::placed(&egui, common::piece("list", &[4]).with(id)).expect("the row");
+    let at = row(id).center();
     w.frame(&gpu, vec![egui::Event::PointerMoved(at)], NOW_MS + 16.0);
+    w.frame(&gpu, Vec::new(), NOW_MS + 16.0);
     assert_eq!(w.engine.state.hovered_train.as_deref(), Some(id));
     w.engine.draw = true;
     w.frame(&gpu, Vec::new(), NOW_MS + 32.0);
@@ -525,8 +529,6 @@ fn the_demo_trains_through_the_window() {
     let map = Rect::new(400, 100, 600, 700);
     let other = map.pixels().filter(|&(x, y)| pixel(&image, x, y) != rgb(theme::SURFACE)).count();
     assert!(other * 5 > map.len(), "the map between them: {other} of {}", map.len());
-    // the list's rows: the selected train on --amber-soft, the hovered one on --surface-hover
-    let row = |id: &str| rect(w.engine.egui.read_response(egui::Id::unique(("rustradar::lists::trains::row", id))).expect("the row").rect);
-    assert!(painted(&image, row("trafikverket:demo:1"), Color32::from_rgb(51, 67, 84)).is_some(), "the selected row");
-    assert!(painted(&image, row(id), theme::SURFACE_HOVER).is_some(), "the hovered row");
+    // the selected train's row in the accent
+    assert!(painted(&image, rect(row("trafikverket:demo:1")), common::ACCENT).is_some(), "the selected row");
 }

@@ -81,12 +81,13 @@ fn the_bar_with_counts_and_eyes_centred_between_352_and_w_minus_352() {
     assert!(rect.width() > folded.width(), "{folded:?} → {rect:?}");
 }
 
-/// The bar drawn by the window's engine (the shell on) over the V1 globe: a click on Ships
-/// through its frames makes them the focus.
+/// The modes in the list's card, drawn by the window's engine over the V1 globe: a click on Ships
+/// makes them the focus.
 #[test]
 fn through_the_window() {
     let Some(gpu) = gpu() else { return };
-    let state = AppState::new(Startup { basemap: Some(Basemap::Dark), ..Default::default() }, None, None, None, ViewState::INITIAL, SIZE.map(f64::from));
+    let mut state = AppState::new(Startup { basemap: Some(Basemap::Dark), ..Default::default() }, None, None, None, ViewState::INITIAL, SIZE.map(f64::from));
+    state.persisted.settings.theme = "side-cards".into();
     let mut engine = Engine::new(&gpu, FORMAT, state);
     engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
     engine.shell = true;
@@ -120,12 +121,12 @@ fn through_the_window() {
     save(&target.read(&gpu).expect("read back"), "u7-modebar-v1.png");
 
     // a click on Ships: the focus moves
-    let ships = Pos2::new(790.0, 35.0);
+    let ships = common::placed(&engine.egui, common::piece("list", &[2]).with(1_usize)).expect("the modes").center();
     let button = |pressed| Event::PointerButton { pos: ships, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
     engine.map.set_tiles(io::offline(), None);
     frame(&mut engine, vec![Event::PointerMoved(ships)], NOW_MS + 16.0);
     frame(&mut engine, vec![Event::PointerMoved(ships)], NOW_MS + 32.0);
-    assert!(engine.egui.is_pointer_over_egui(), "over the bar");
+    assert!(engine.egui.is_pointer_over_egui(), "over the card");
     frame(&mut engine, vec![button(true)], NOW_MS + 48.0);
     frame(&mut engine, vec![button(false)], NOW_MS + 64.0);
     assert_eq!(engine.state.persisted.settings.mode, Mode::Ships);

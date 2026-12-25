@@ -584,6 +584,12 @@ bool shows(JsonObject const& piece, JsonObject const& doc) {
     return true;
 }
 
+bool trial(wchar_t way) {
+    wchar_t text[16]{};
+    GetEnvironmentVariableW(L"RUSTRADAR_TRIAL", text, 16);
+    return wcschr(text, way);
+}
+
 struct Host {
     HWND window{};
     Send to_rust{};
@@ -599,6 +605,35 @@ struct Host {
         bool shown = false;
 
         HWND window() const { return winrt::Microsoft::UI::GetWindowFromWindowId(source.SiteBridge().WindowId()); }
+        /// Next to nothing all over, which lets the map through but keeps the mouse.
+        void fill(int width, int height) const {
+            BITMAPINFO info{{sizeof(BITMAPINFOHEADER), width, height, 1, 32}};
+            void* bits{};
+            auto dc = CreateCompatibleDC(nullptr);
+            auto bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            if (bitmap) {
+                std::fill_n(static_cast<uint32_t*>(bits), static_cast<size_t>(width) * height, 0x01000000u);
+                auto before = SelectObject(dc, bitmap);
+                SIZE size{width, height};
+                POINT from{};
+                BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                if (!UpdateLayeredWindow(window(), nullptr, nullptr, &size, dc, &from, 0, &blend, ULW_ALPHA)) log(("fill: " + std::to_string(GetLastError())).c_str());
+                SelectObject(dc, before);
+                DeleteObject(bitmap);
+            }
+            DeleteDC(dc);
+        }
+        static LRESULT CALLBACK keyed(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+            if (message == WM_ERASEBKGND) {
+                RECT all{};
+                GetClientRect(window, &all);
+                FillRect(reinterpret_cast<HDC>(w), &all, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+                return 1;
+            }
+            auto result = DefSubclassProc(window, message, w, l);
+            if (message == WM_SIZE || message == WM_SHOWWINDOW) RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW);
+            return result;
+        }
         void show(bool on) {
             if (on == shown) return;
             shown = on;
@@ -608,9 +643,7 @@ struct Host {
             if (to.X == at.X && to.Y == at.Y && to.Width == at.Width && to.Height == at.Height) return;
             at = to;
             source.SiteBridge().MoveAndResize(to);
-            wchar_t way[16]{};
-            GetEnvironmentVariableW(L"RUSTRADAR_TRIAL", way, 16);
-            if (wcschr(way, L'R')) SetWindowRgn(window(), CreateRoundRectRgn(0, 0, to.Width + 1, to.Height + 1, 16, 16), TRUE);
+            if (!trial(L'K')) fill(to.Width, to.Height);
         }
     };
 
@@ -705,16 +738,11 @@ struct Host {
         if (auto root = content.try_as<FrameworkElement>()) root.RequestedTheme(ElementTheme::Dark);
         made.source.Content(content);
         made.source.SystemBackdrop(make<Clear>());  // (WinUI crashes on one set before the content)
-        // TRIAL: which way lets the map through
-        wchar_t way[16]{};
-        GetEnvironmentVariableW(L"RUSTRADAR_TRIAL", way, 16);
-        if (wcschr(way, L'L') || wcschr(way, L'K')) {
-            auto child = made.window();
-            SetWindowLongPtrW(child, GWL_EXSTYLE, GetWindowLongPtrW(child, GWL_EXSTYLE) | WS_EX_LAYERED);
-            auto ok = SetLayeredWindowAttributes(child, RGB(255, 255, 255), 255, wcschr(way, L'K') ? LWA_COLORKEY : LWA_ALPHA);
-            wchar_t name[64]{};
-            GetClassNameW(child, name, 64);
-            log(("trial " + to_string(way) + " " + to_string(name) + " ex " + std::to_string(GetWindowLongPtrW(child, GWL_EXSTYLE)) + " ok " + std::to_string(ok)).c_str());
+        // a layered window: the map shows through it, and it is its own to fill
+        SetWindowLongPtrW(made.window(), GWL_EXSTYLE, GetWindowLongPtrW(made.window(), GWL_EXSTYLE) | WS_EX_LAYERED);
+        if (trial(L'K')) {
+            SetLayeredWindowAttributes(made.window(), RGB(255, 255, 255), 0, LWA_COLORKEY);
+            check_bool(SetWindowSubclass(made.window(), &Island::keyed, 1, 0));
         }
         made.source.SiteBridge().Hide();
         return made;

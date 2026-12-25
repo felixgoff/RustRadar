@@ -638,7 +638,6 @@ struct Host {
     void start() {
         queue = winrt::Microsoft::UI::Dispatching::DispatcherQueueController::CreateOnCurrentThread();
         app = make<App>();
-        app.RequestedTheme(ApplicationTheme::Dark);
         xaml = Hosting::WindowsXamlManager::InitializeForCurrentThread();
         // the system's controls in the themes' usual accent
         for (auto name : {L"SystemAccentColorLight2", L"SystemAccentColorLight3"}) app.Resources().Insert(box_value(name), box_value(Color{255, 0x60, 0xcd, 0xff}));

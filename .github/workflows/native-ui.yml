@@ -148,6 +148,15 @@ jobs:
             "exited: $($app.HasExited) $($app.ExitCode)"
             if ($app.HasExited) { Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2 } -MaxEvents 3 | Format-List TimeCreated, ProviderName, Message }
             taskkill /F /IM rustradar.exe
+            # where it stopped, once
+            $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+            if ($app.HasExited -and -not $traced -and (Test-Path $cdb)) {
+              $traced = $true
+              $debugger = Start-Process $cdb -ArgumentList "-o", "-g", "-G", "-c", "`".lines;kn 40;q`"", "target/debug/rustradar.exe", "--size", "1200x750", "--set", "theme=$theme" -PassThru -RedirectStandardOutput shots/windows-crash.log
+              if (-not $debugger.WaitForExit(60000)) { $debugger.Kill() }
+              taskkill /F /IM rustradar.exe
+              Get-Content shots/windows-crash.log -Tail 60
+            }
           }
           Get-Content shots/*.log | Select-Object -First 60
       - uses: actions/upload-artifact@v4

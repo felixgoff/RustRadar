@@ -274,6 +274,9 @@ pub struct PrepareCx<'a> {
     /// Whether the ground marks water in the stencil this frame (`state::WATER_STENCIL`: set by
     /// the realistic ground's prepare, before the lights' layers; [`DrawCx::water`]).
     pub water: bool,
+    /// How much of the street lamps shows in place of the ground's own far lights, 0 to 1: the last
+    /// frame's until the street lamps' layer sets this frame's.
+    pub street_lamps: f32,
 }
 
 impl PrepareCx<'_> {

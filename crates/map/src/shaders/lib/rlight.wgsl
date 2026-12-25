@@ -89,7 +89,8 @@ struct RLight {
     haze_aerial: f32,
     // the blue hour, 0 to 1 (`scene::look::Look::twilight`; in doc 04's block a spare slot)
     twilight: f32,
-    // x: the day's soft highlights, 0 to 1 (`scene::look::Look::shoulder`)
+    // x: the day's soft highlights, 0 to 1 (`scene::look::Look::shoulder`); y: how much of the
+    // street lamps shows, 0 to 1 (`layers::PrepareCx::street_lamps`)
     tone: vec3<f32>,
     // the blue hour's afterglow, 0 to 1 (`scene::look::afterglow`; the sky's `top.a`)
     afterglow: f32,

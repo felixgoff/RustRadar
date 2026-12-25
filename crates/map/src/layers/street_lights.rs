@@ -3,8 +3,9 @@
 //! realistic ground and drawn as glows (`pipelines::glow`) and pools of light
 //! (`shaders/lamp_pool.wgsl`).
 //!
-//! **When**: on the realistic basemap with its ground shown, on the flat map (the city ground's
-//! zooms), while the lamps are lit: through the blue hour and at night ([`GlowStyle::NIGHT`]). By
+//! **When**: on the realistic basemap with its ground shown, from zoom [`LOAD_ZOOM`], fading in over
+//! [`FADE_ZOOMS`] as the ground's own far lights fade out (`PrepareCx::street_lamps`), those never
+//! before the lamps in view are in; while the lamps are lit: through the blue hour and at night ([`GlowStyle::NIGHT`]). By
 //! day nothing is asked for, made, uploaded or drawn and the picture is the one without them.
 //!
 //! **Tiles**: the city ground's own selection by distance (`ground::city::ground_lod`, nothing
@@ -30,6 +31,7 @@
 //! lamps are on but tell less against the evening ([`lamp_gain`], [`pool_gain`]).
 
 use rustradar_core::geo::Basemap;
+use rustradar_core::num::{clamp01, smoothstep};
 use rustradar_scene::lod::{Lod, TILE_SIZE};
 use rustradar_scene::street_lights::{self, Lamp};
 use rustradar_scene::streets_gl::SGL_ZOOM;
@@ -74,6 +76,13 @@ pub const POOL_PX: [f64; 2] = [2.0, 6.0];
 pub const POOL_FALLOFF: f64 = 0.6;
 pub const POOL_LIFT_M: f64 = 0.3;
 
+/// The zoom the lamps load from, and the zooms they take the place of the ground's own far lights
+/// over.
+pub const LOAD_ZOOM: f64 = 11.2;
+pub const FADE_ZOOMS: [f64; 2] = [11.5, 12.3];
+/// How long lamps that came in late take to, ms.
+const EASE_MS: f64 = 700.0;
+
 /// The lamps' tiles by distance: the city ground's, but nothing past [`MAX_DISTANCE_M`].
 pub fn lamp_lod() -> Lod {
     Lod { max_distance: MAX_DISTANCE_M, ..ground_lod() }
@@ -113,12 +122,12 @@ pub const POOL_TWILIGHT: f64 = 0.15;
 
 /// How bright the lamps are under `look`: at night, less in the blue hour, none by day.
 pub fn lamp_gain(look: &crate::look::Look) -> f64 {
-    rustradar_core::num::clamp01(look.night + LAMP_TWILIGHT * look.twilight)
+    clamp01(look.night + LAMP_TWILIGHT * look.twilight)
 }
 
 /// How bright the pools are under `look`: at night, and a little in the blue hour.
 pub fn pool_gain(look: &crate::look::Look) -> f64 {
-    rustradar_core::num::clamp01(look.night + POOL_TWILIGHT * look.twilight)
+    clamp01(look.night + POOL_TWILIGHT * look.twilight)
 }
 
 /// `lamp_pool.wgsl`'s `Pool`: a lamp's light on the ground.
@@ -277,8 +286,15 @@ pub struct StreetLights {
     lights: Sprites,
     pool_params: Sprites,
     pools: wgpu::RenderPipeline,
-    /// Drawn this frame (realistic, the ground shown, the flat map, the lamps lit).
+    /// Drawn this frame (realistic, the ground shown, near enough, the lamps lit).
     on: bool,
+    /// On the flat map this frame (from further out the pools are too small to see).
+    flat: bool,
+    /// How far the lamps in view have come in, 0 to 1, whether they are to, and when it was worked
+    /// out (the local clock).
+    arrived: f64,
+    arriving: bool,
+    eased_ms: f64,
     /// This frame's tiles, each with its frame.
     drawn: Vec<(FrameSlot, TileIndex)>,
     /// The ground ([`super::terrain::ground::Ground::version`]) the tiles drawn were last checked
@@ -320,7 +336,7 @@ impl StreetLights {
             TileSetOptions { max_requests: MAX_REQUESTS, refinement: Refinement::KeepCoarserUntilIn, ..Default::default() },
             |tile, bytes, _cancel| Ok(decode(tile, &bytes)),
         );
-        StreetLights { tiles, glow, lights, pool_params, pools, on: false, drawn: Vec::new(), checked: None, behind: false, scratch: Scratch::default() }
+        StreetLights { tiles, glow, lights, pool_params, pools, on: false, flat: false, arrived: 0.0, arriving: false, eased_ms: 0.0, drawn: Vec::new(), checked: None, behind: false, scratch: Scratch::default() }
     }
 
     /// The tile set (tests).
@@ -342,11 +358,15 @@ impl Layer for StreetLights {
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
         self.drawn.clear();
         let scene = cx.scene;
-        let shown = scene.ground.shown && scene.basemap == Basemap::Realistic && !cx.view.is_globe();
+        let zoom = cx.view.view.zoom;
+        self.flat = !cx.view.is_globe();
+        let shown = scene.ground.shown && scene.basemap == Basemap::Realistic && (self.flat || zoom >= LOAD_ZOOM);
         let style = GlowStyle::NIGHT;
         // (by day nothing is asked for or drawn; the tiles kept stay for the evening)
         self.on = shown && style.gain(&cx.look) > 0.0;
         if !self.on {
+            (self.arrived, self.arriving) = (0.0, false);
+            cx.street_lamps = 0.0;
             if !shown && !self.tiles.is_empty() {
                 self.tiles.clear();
             }
@@ -383,8 +403,20 @@ impl Layer for StreetLights {
             }
             self.drawn.push((cx.tile_frame(tile, 0.0), tile));
         }
+        // (tiles still coming in beside others are no reason to go back to the far lights)
+        if self.tiles.is_loaded() {
+            self.arriving = true;
+        } else if visible.is_empty() {
+            self.arriving = false;
+        }
         self.scratch.visible = visible;
-        let params = Params { gain: lamp_gain(&cx.look) as f32, ..Params::new(&cx.look, cx.local_now_ms, &style) };
+        // (a picture's clock stands still: at once)
+        let step = if cx.tiles.keeps_round() { ((cx.local_now_ms - self.eased_ms) / EASE_MS).clamp(0.0, 0.1) } else { 1.0 };
+        self.eased_ms = cx.local_now_ms;
+        self.arrived = clamp01(self.arrived + if self.arriving { step } else { -step });
+        let share = self.arrived * smoothstep((zoom - FADE_ZOOMS[0]) / (FADE_ZOOMS[1] - FADE_ZOOMS[0]));
+        cx.street_lamps = share as f32;
+        let params = Params { gain: (lamp_gain(&cx.look) * share) as f32, ..Params::new(&cx.look, cx.local_now_ms, &style) };
         self.lights.set_params(&cx.gpu.queue, &params);
         self.pool_params.set_params(&cx.gpu.queue, &Params { gain: pool_gain(&cx.look) as f32, ..params });
     }
@@ -394,7 +426,7 @@ impl Layer for StreetLights {
             return;
         }
         // the pools: flat on the ground (into the covers on the 3D terrain)
-        if cx.draws_draped() {
+        if self.flat && cx.draws_draped() {
             pass.set_pipeline(&self.pools);
             pass.set_bind_group(glow::PARAMS_GROUP, self.pool_params.params_group(), &[]);
             for &(slot, tile) in &self.drawn {
@@ -431,6 +463,10 @@ impl Layer for StreetLights {
 
     fn pending(&self) -> bool {
         self.on && (self.tiles.loading() || self.behind)
+    }
+
+    fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
+        (self.on && self.arrived != f64::from(u8::from(self.arriving))).then_some(now_ms)
     }
 }
 
@@ -717,6 +753,61 @@ mod tests {
         assert!(warm(&lit) > warm(&dark) + 1000, "{} -> {}", warm(&dark), warm(&lit));
     }
 
+    /// Notes how much of the lamps shows (`PrepareCx::street_lamps`) each frame.
+    struct Share(Rc<Cell<f32>>);
+
+    impl Layer for Share {
+        fn name(&self) -> &'static str {
+            "lamps' share"
+        }
+
+        fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
+            self.0.set(cx.street_lamps);
+        }
+
+        fn draw(&self, _pass: &mut wgpu::RenderPass<'_>, _cx: &DrawCx<'_>) {}
+    }
+
+    /// In the window, zooming in past the globe: the ground's far lights stay whole until the lamps
+    /// are in, then give way frame by frame, never at once; zooming back out over the switch from
+    /// the flat map to the globe nothing jumps, and far out the lamps are gone.
+    #[test]
+    fn the_far_lights_give_way_smoothly_to_lamps_that_are_in() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        renderer.set_tiles(Arc::new(DirTiles::fixtures()), Some(Arc::new(|| ())));
+        let share = Rc::new(Cell::new(0.0));
+        renderer.add_layer(Box::new(Share(share.clone())));
+        let mut now = NIGHT;
+        let mut frame = |zoom: f64| {
+            now += 16.0;
+            let mut s = scene(now);
+            (s.view, s.size) = (ViewState { zoom, pitch: 0.0, bearing: 0.0, ..V5 }, [800.0, 500.0]);
+            renderer.update(s);
+            renderer.prepare(&gpu, now);
+            let waits = renderer.pending_layers().contains(&"street-lights");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            (share.get(), waits)
+        };
+        assert_eq!(frame(12.6), (0.0, true), "nothing is in yet");
+        let mut last = 0.0;
+        for _ in 0..2000 {
+            let (share, waits) = frame(12.6);
+            assert!(share == 0.0 || !waits || last > 0.0, "lamps before they are in");
+            assert!((0.0..0.05).contains(&(share - last)), "{last} -> {share}");
+            last = share;
+            if share == 1.0 {
+                break;
+            }
+        }
+        assert_eq!(last, 1.0);
+        for i in 0..=120 {
+            let (share, _) = frame(12.6 - f64::from(i) * 0.01);
+            assert!((0.0..0.05).contains(&(last - share)), "{last} -> {share}");
+            last = share;
+        }
+        assert_eq!(last, 0.0);
+    }
 
     /// Stockholm at night (V5): thousands of lamps over the streets, the picture warmer and
     /// brighter for them; at noon nothing is drawn or waited for, and the picture is the one

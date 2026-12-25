@@ -379,6 +379,7 @@ mod tests {
                 textures: &mut *cx.textures,
                 look: cx.look,
                 water: cx.water,
+                street_lamps: cx.street_lamps,
             };
             self.radar.prepare(&mut inner);
             let radar = &self.radar;

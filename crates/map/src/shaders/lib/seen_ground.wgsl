@@ -97,11 +97,15 @@ fn water_night(rl: RlVary, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
     return mirrored * glance * WATER_NIGHT_MIRROR * rlight.night * (1.0 - 0.75 * rlight.twilight);
 }
 
-// How much the far ground's lamps are lit here: none close by on the flat map (its near ground has
-// its own street lamps; the globe's has none) nor where the sun is up.
+// How much the far ground's lamps are lit here: close by only as far as the street lamps don't show
+// yet, and none where the sun is up. (A cover outlasts the street lamps' coming: by distance alone.)
 fn far_lamps(rl: RlVary) -> f32 {
     let dark = 1.0 - smoothstep(-0.12, 0.03, rl.sun.z);
-    return select(smoothstep(15000.0, 30000.0, length(rl.eye)), 1.0, globals.mode != MODE_FLAT) * dark;
+    let far = smoothstep(15000.0, 30000.0, length(rl.eye));
+    if (globals.mercator.y > 0.5) {
+        return select(far, 1.0, globals.mode != MODE_FLAT) * dark;
+    }
+    return max(far, 1.0 - rlight.tone.y) * dark;
 }
 
 // The Black Marble's colour at `place` (`earth_place`; its derivatives `dx`, `dy`), smooth (a cubic

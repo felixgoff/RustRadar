@@ -163,7 +163,8 @@ pub struct RLight {
     pub haze_aerial: f32,
     /// The blue hour (`Look::twilight`; doc 04's block had a spare slot here).
     pub twilight: f32,
-    /// The day's soft highlights (`Look::shoulder`), and two spare.
+    /// The day's soft highlights (`Look::shoulder`), how much of the street lamps shows
+    /// ([`LightUniform::prepare`]), and one spare.
     pub tone: [f32; 3],
     /// The blue hour's afterglow, 0 to 1 (`scene::look::afterglow`; the port's own, in the
     /// padding after `eye`).
@@ -257,6 +258,7 @@ impl LightUniform {
         let look = cx.look;
         let mut light = RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]));
         light.cover = f32::from(u8::from(cx.scene.hillshade.terrain));
+        light.tone[1] = cx.street_lamps;
         cx.gpu.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&light));
         look
     }

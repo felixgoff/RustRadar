@@ -1591,6 +1591,7 @@ mod tests {
                 textures: &mut *cx.textures,
                 look: cx.look,
                 water: cx.water,
+                street_lamps: cx.street_lamps,
             };
             self.0.borrow_mut().prepare(&mut inner);
         }

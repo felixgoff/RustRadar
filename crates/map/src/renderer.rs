@@ -426,6 +426,8 @@ pub struct MapRenderer {
     look: crate::look::Look,
     /// Whether the ground marked water this frame (`PrepareCx::water`), for the draws.
     water: bool,
+    /// How much of the street lamps shows (`PrepareCx::street_lamps`), for the next frame's ground.
+    street_lamps: f32,
     /// The camera is on the move ([`Self::set_moving`]).
     moving: bool,
     /// The screen's brightest over its white ([`Self::set_headroom`]).
@@ -450,6 +452,7 @@ impl MapRenderer {
             camera_size: scene.size,
             look: crate::look::Look::default(),
             water: false,
+            street_lamps: 0.0,
             view: scene_view.clone(),
             scene_view,
             scene,
@@ -714,6 +717,7 @@ impl MapRenderer {
             textures: &mut self.textures,
             look: frame_look,
             water: false,
+            street_lamps: self.street_lamps,
         };
         // while the 3D terrain is drawn, what the cover layers draw differently puts its covers out
         // of date
@@ -732,6 +736,7 @@ impl MapRenderer {
             }
         }
         self.water = cx.water;
+        self.street_lamps = cx.street_lamps;
         // what the next frames stand on (Z3)
         self.ground = self.layers.iter().find_map(|l| l.ground()).unwrap_or_default();
         self.frames.upload(&gpu.device, &gpu.queue, &self.bindings.frame_layout);

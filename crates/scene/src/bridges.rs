@@ -452,6 +452,45 @@ pub fn bridge_parts(lines: &Lines, tile: TileIndex, height: &DeckHeight) -> Opti
     Some(BridgeParts { ground: ground.build(), raised: raised.build() })
 }
 
+/// [`bridge_parts`] for Streets GL's lines (`tile`'s, two numbers a vertex), its roads up on `decks`:
+/// `None` when none is.
+pub fn sgl_bridge_parts(lines: &Lines, tile: TileIndex, decks: &crate::sgl_bridges::Decks) -> Option<BridgeParts> {
+    if decks.is_empty() || lines.size != 2 {
+        return None;
+    }
+    let m = tile_metres(tile);
+    let (mut ground, mut raised) = (Builder::new(lines, 2), Builder::new(lines, 3));
+    for w in lines.path_indices.windows(2) {
+        let (start, end) = (w[0] as usize, w[1] as usize);
+        let p = lines.feature_ids.get(start).and_then(|&f| lines.properties.get(f as usize)).filter(|p| p.get("type").and_then(Value::as_str) == Some("path"));
+        let foot = p.map(|p| p.get("pathType").and_then(Value::as_str).is_some_and(crate::sgl_bridges::on_foot));
+        let path: Vec<[f64; 2]> = lines.positions[2 * start..2 * end].chunks_exact(2).map(|p| [p[0] * m, p[1] * m]).collect();
+        let Some(points) = foot.and_then(|foot| decks.heights(&path, foot)) else {
+            for i in start..end {
+                ground.push(i, lines.positions[2 * i], lines.positions[2 * i + 1], None);
+            }
+            ground.end();
+            continue;
+        };
+        // stretches up on a bridge and stretches on the ground, each starting where the last ended
+        let mut from = 0;
+        while from + 1 < points.len() {
+            let up = |k: usize| points[k].1[2] > 0.0 || points[k + 1].1[2] > 0.0;
+            let mut to = from + 1;
+            while to + 1 < points.len() && up(to) == up(from) {
+                to += 1;
+            }
+            let out = if up(from) { &mut raised } else { &mut ground };
+            for &(i, [x, y, h]) in &points[from..=to] {
+                out.push(start + i, x / m, y / m, Some(h));
+            }
+            out.end();
+            from = to;
+        }
+    }
+    (!raised.positions.is_empty()).then(|| BridgeParts { ground: ground.build(), raised: raised.build() })
+}
+
 /// `for (k = 1; k < pieces; k++)` as a range end: 1 for NaN and for an infinite count.
 fn below(pieces: f64) -> usize {
     if pieces.is_finite() && pieces > 1.0 { pieces as usize } else { 1 }

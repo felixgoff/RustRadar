@@ -552,6 +552,10 @@ impl Layer for Ground {
         if !self.shown || !cx.pass.draws(self.drape()) {
             return;
         }
+        if !cx.draws_draped() {
+            self.city.draw_standing(pass, cx, &self.shader);
+            return;
+        }
         if cx.view.is_globe() {
             self.globe.draw(pass, cx, &self.shader, &self.areas, &self.lines);
         } else {
@@ -560,7 +564,8 @@ impl Layer for Ground {
     }
 
     fn drape(&self) -> super::Drape {
-        super::Drape::Cover
+        // (its bridges stand)
+        super::Drape::Part
     }
 
     fn pending(&self) -> bool {

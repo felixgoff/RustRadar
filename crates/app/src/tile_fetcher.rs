@@ -27,6 +27,7 @@ use rustradar_backend::tiles::{self, Tiles};
 use rustradar_map::MapRenderer;
 use rustradar_map::io::{self, DirTiles, FetchError, FetchRequest, FetchResult, TileFetcher};
 use rustradar_map::jobs::Cancel;
+use rustradar_scene::{bridges, sgl_bridges};
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
@@ -186,7 +187,19 @@ impl TileFetcher for BackendTiles {
                 let source = sources.resolve(&tiles, &source).await?;
                 // Streets GL (R3): only its zoom 16 goes to its server (`sglFetch`)
                 if source.name == rustradar_backend::streets_gl::NAME {
-                    return rustradar_backend::streets_gl::tile(&tiles, &source, tile.z, tile.x, tile.y).await;
+                    // with the bridges under its roads, which only OpenMapTiles' roads tell; without
+                    // them (that tile not to be had) its roads lie on the ground
+                    let over = sgl_bridges::parent(bridges::TileIndex { x: tile.x, y: tile.y, z: tile.z });
+                    let roads = async {
+                        if tile.z <= sgl_bridges::OMT_ZOOM {
+                            return Ok(None);
+                        }
+                        let omt = sources.resolve(&tiles, io::OPENFREEMAP).await?;
+                        tiles.tile(&omt, over.z, over.x, over.y).await
+                    };
+                    let sgl = rustradar_backend::streets_gl::tile(&tiles, &source, tile.z, tile.x, tile.y);
+                    let (sgl, roads) = tokio::join!(sgl, roads);
+                    return sgl.map(|sgl| sgl.map(|sgl| sgl_bridges::with_bridges(sgl, &roads.ok().flatten().unwrap_or_default())));
                 }
                 // the 3D surface (Z1): Mapzen's terrarium where Mapterhorn has nothing (`terrainFetch`)
                 if source.name == rustradar_backend::terrain::MAPTERHORN {

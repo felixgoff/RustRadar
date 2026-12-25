@@ -45,7 +45,8 @@
 //! than the tracks beside them; only the realistic map asks for the tiles, the platforms only on
 //! the flat map from zoom 15.
 //!
-//! On the 3D terrain (item G3; deck's `TerrainExtension`): the tracks, their ballast and bridges
+//! On the 3D terrain (item G3; deck's `TerrainExtension`): the bridges of the deepest tiles stand
+//! (`layers::ground::bridges`), the trains on them; the tracks, their ballast, the far bridges
 //! and the platforms' lines (PathLayers) are draped into the terrain's covers
 //! ([`crate::layers::Drape::Part`]); the platforms' areas (an extruded layer: deck's offset mode)
 //! stand on it in the map pass, each vertex raised by the ground under it ([`Standing`], as the
@@ -65,7 +66,7 @@ use rustradar_scene::track::{BoxVertex, Sleeper, TrackCell, TrackMesh, TrackVert
 
 pub use rustradar_scene::ground_rails::{PLATFORM_TILES, PLATFORMS_MIN_PIXELS, RAIL_TILES as RAIL_TILESET, RAILS_MIN_PIXELS, platform_lod};
 
-use super::bridges::{self, BridgeStructures, TileBridges};
+use super::bridges::{self, BridgeStructures, StandingBridges, TileBridges};
 use super::city::DECKS;
 use super::{GroundShader, LineMesh, LineWidth, load_textures};
 use crate::frame::FrameSlot;
@@ -225,6 +226,8 @@ pub struct LineMeshes {
     pub bridge_edges: LineMesh,
     pub bridge_lines: LineMesh,
     pub structures: Option<TileBridges>,
+    /// The bridges for the 3D terrain, where they stand on it.
+    pub standing: Option<StandingBridges>,
     pub track: Option<TrackMeshes>,
 }
 
@@ -335,6 +338,7 @@ impl LineMeshes {
             bridge_edges: LineMesh::new(device, label, &l.bridge_edges),
             bridge_lines: LineMesh::new(device, label, &l.bridge_lines),
             structures: bridges::upload(device, &l.structures),
+            standing: None,
             track: TrackMeshes::new(device, &l.track),
         }
     }
@@ -363,8 +367,9 @@ fn draw_passes(pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &Ground
         shader.draw_edges(pass, cx, slot, &m.edges, p.width);
         shader.draw_lines(pass, cx, slot, &m.lines);
     }
-    p.structures.draw(pass, cx, slot, m.structures.as_ref());
-    if !m.bridge_edges.is_empty() || !m.bridge_lines.is_empty() {
+    p.structures.draw_shadows(pass, cx, slot, m.structures.as_ref());
+    let stands = if cx.scene.terrain.shown { m.standing.is_some() } else { m.structures.is_some() };
+    if !stands && (!m.bridge_edges.is_empty() || !m.bridge_lines.is_empty()) {
         shader.begin(pass, p.lines, p.width);
         shader.draw_lines(pass, cx, slot, &m.bridge_edges);
         shader.draw_lines(pass, cx, slot, &m.bridge_lines);
@@ -472,7 +477,7 @@ impl GroundRails {
         GroundRails {
             flat_lines: shader.lines(init, "ground-rails-flat", CLIPPED),
             globe_lines: shader.lines(init, "ground-rails-globe", DrawState::SURFACE_NO_CULL),
-            structures: BridgeStructures::new(init, "ground rails bridges"),
+            structures: BridgeStructures::new(init, "ground rails bridges", &shader),
             platform_areas: shader.platforms(init, "ground-platforms", SOLID),
             platform_areas_on_terrain: shader.platforms(init, "ground-platforms on the terrain", DrawState::NO_CULL),
             platform_lines: shader.lines(init, "ground-platforms lines", SOLID),
@@ -581,12 +586,24 @@ impl Layer for GroundRails {
         self.structures.prepare(cx);
         let flat = self.shown == Some(Shown::Flat);
         let rails = if flat { &mut self.flat } else { &mut self.globe };
-        cx.update_tiles(rails, |gpu, _tile, decoded| LineMeshes::new(&gpu.device, "ground rails", &decoded.0));
+        cx.update_tiles(rails, |gpu, tile, decoded| {
+            let l = &decoded.0;
+            let deepest = Some(f64::from(tile.z)) == RAIL_TILESET.max_zoom;
+            LineMeshes {
+                standing: deepest.then(|| StandingBridges::new(&l.structures, &l.bridge_edges, &l.bridge_lines)).flatten(),
+                ..LineMeshes::new(&gpu.device, "ground rails", l)
+            }
+        });
         for (tile, _) in rails.visible() {
             self.rails_drawn.push((cx.tile_frame(tile, 0.0), tile));
         }
         for &(_, tile) in &self.rails_drawn {
-            self.structures.shade(&cx.gpu.device, rails.get_mut(tile).and_then(|m| m.structures.as_mut()));
+            let Some(m) = rails.get_mut(tile) else { continue };
+            if !cx.scene.terrain.shown {
+                self.structures.shade(&cx.gpu.device, m.structures.as_mut());
+            } else if let Some(standing) = &mut m.standing {
+                self.unstood += usize::from(standing.stand(&cx.gpu.device, &cx.tiles.pool, tile, &cx.scene.stands_on));
+            }
         }
         // the 3D track close in on the flat map: the cells near the camera, standing on what is
         // under them, their shadows for this light
@@ -663,6 +680,14 @@ impl Layer for GroundRails {
                     self.clip.mark(pass, cx, slot);
                     draw_passes(pass, cx, shader, slot, m, &p);
                     self.clip.reset(pass, cx, slot);
+                }
+                for &(slot, tile) in self.rails_drawn.iter().filter(|_| standing) {
+                    let Some(m) = self.flat.get(tile) else { continue };
+                    if !cx.scene.terrain.shown {
+                        self.structures.draw_flat(pass, cx, shader, slot, m.structures.as_ref(), [&m.bridge_edges, &m.bridge_lines], RAILS_WIDTH);
+                    } else if let Some(bridges) = &m.standing {
+                        self.structures.draw_standing(pass, cx, shader, slot, bridges, RAILS_WIDTH);
+                    }
                 }
                 if standing && self.track_drawn {
                     self.draw_track(pass, cx);

@@ -66,7 +66,7 @@ use glam::DVec2;
 use rustradar_core::mvt::{self, GeomType, Line as Points};
 use serde_json::Value;
 
-use crate::bridges::{self, Lines, Properties, Structures, bridge_parts};
+use crate::bridges::{self, Lines, Properties, Structures, bridge_parts, sgl_bridge_parts};
 use crate::camera::lng_lat_to_world;
 use crate::geom::densify::GLOBE_RESOLUTION_DEG;
 use crate::geom::earcut::earcut;
@@ -76,6 +76,8 @@ use crate::geom::path::{LocalMercator, Paint, PathBuilder, PathSegment, PathType
 pub use crate::ground::{GROUND_LAYERS, NONE, Rgba, SGL_GROUND_LAYERS, SURFACE_COUNT};
 use crate::ground::{Line, area_paint, line_of, on_rails};
 use crate::ground_rails::deck_of;
+use crate::sgl_bridges::Decks;
+use crate::street_lights::SGL_ROADS;
 use crate::tess::buildings::binary_polygons;
 use crate::tess::vector::classify_rings;
 pub use crate::tess::vector::Cancelled;
@@ -171,6 +173,11 @@ pub fn tessellate_surveyed(
     let mut b = Builder::new(tile, flat);
     // the flat map's lines, gathered as loaders.gl's binary tile holds them, for the bridges
     let mut binary = Lines { kind: "LineString".into(), size: 2, path_indices: vec![0], ..Lines::default() };
+    // (Streets GL's roads: the bridges they lie on come with the tile)
+    let sgl = layers.contains(&SGL_ROADS);
+    let decks = if flat && sgl { Decks::read(bridges_index(tile), bytes) } else { Decks::default() };
+    // a bridge's outline would lie on the ground (or the water) under the deck that is drawn
+    let decked = flat && (!sgl || !decks.is_empty());
     for layer in mvt::layers_named(bytes, layers) {
         let geo = TileGeo::new(tile, layer.extent);
         for feature in layer.features() {
@@ -180,7 +187,7 @@ pub fn tessellate_surveyed(
             match feature.kind {
                 GeomType::Polygon => {
                     let paint = area_paint(&properties_of(&feature, layer.name));
-                    if paint[3] == 0 {
+                    if paint[3] == 0 || decked && (feature.text("class") == Some("bridge") || feature.text("type") == Some("bridge")) {
                         continue;
                     }
                     let surface = explicit(paint);
@@ -221,7 +228,7 @@ pub fn tessellate_surveyed(
     }
     if flat {
         survey(tile, &mut binary);
-        b.flat_lines(tile, &binary);
+        b.flat_lines(tile, &binary, &decks);
     }
     Ok(b.finish())
 }
@@ -450,10 +457,11 @@ impl Builder {
 
     /// The flat map's lines (loaders.gl's binary lines, `lines`), their bridges split off and
     /// raised (`bridgeParts`).
-    fn flat_lines(&mut self, tile: TileIndex, lines: &Lines) {
+    fn flat_lines(&mut self, tile: TileIndex, lines: &Lines, decks: &Decks) {
         debug_assert!(self.flat);
-        let index = bridges::TileIndex { x: tile.x, y: tile.y, z: tile.z };
-        let Some(parts) = bridge_parts(lines, index, &deck_of) else {
+        let index = bridges_index(tile);
+        let parts = if decks.is_empty() { bridge_parts(lines, index, &deck_of) } else { sgl_bridge_parts(lines, index, decks) };
+        let Some(parts) = parts else {
             each_path(lines, |p, path| self.ground_line(p, &path, PathType::Open));
             return;
         };
@@ -469,6 +477,10 @@ impl Builder {
             }
         });
     }
+}
+
+fn bridges_index(tile: TileIndex) -> bridges::TileIndex {
+    bridges::TileIndex { x: tile.x, y: tile.y, z: tile.z }
 }
 
 /// `path` in the ground's `paint` ([`explicit`]) and `width` metres, unless the paint is

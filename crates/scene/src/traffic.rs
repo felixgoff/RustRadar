@@ -14,8 +14,8 @@
 //!   roads carry no traffic ([`strands`]).
 //! - **Texels.** Each lane is resampled every [`LANE_STEP_M`] metres into a run of texels (tile
 //!   units east and south, metres up: on OpenFreeMap's tiles a bridge's deck as the ground raises
-//!   it, `street_lights::deck_reaches`; Streets GL's roads, which the ground draws flat, on the
-//!   ground; and how lit the road is, [`lit`]), so the GPU finds a vehicle's place with two
+//!   it, `street_lights::deck_reaches`, and Streets GL's roads on the same decks, `sgl_bridges`;
+//!   and how lit the road is, [`lit`]), so the GPU finds a vehicle's place with two
 //!   texture reads.
 //! - **Vehicles.** A conveyor per lane ([`twin::along`]): `s(t) = (s₀ + v·t) mod L`, every vehicle
 //!   of a lane at the same speed, so none overtakes or runs into another; a vehicle shrinks away
@@ -528,9 +528,7 @@ pub fn strands(roads: &TileRoads, size_m: f64, main_only: bool) -> Vec<Strand> {
         if class == RoadClass::Service && (in_car_park(roads, halfway(&road.points)) || dead_end(roads, i, size_m)) {
             continue;
         }
-        let reach = decks[i];
-        let deck = road.deck_m;
-        let mut points = dense(&road.points, |d, total| reach.map_or(0.0, |r| r.height(d, total, deck)));
+        let mut points = dense(&road.points, |d, total| road.height(decks[i], d, total));
         if points.len() < 2 {
             continue;
         }
@@ -937,7 +935,7 @@ pub fn decode(tile: TileIndex, bytes: &[u8], sgl: bool, runways: &[RunwayEnds]) 
         return TileTraffic::default();
     }
     let size_m = bridges::metres_per_unit(tile);
-    let roads = if sgl { street_lights::read_sgl(bytes, size_m) } else { street_lights::read_omt(bytes, size_m) };
+    let roads = if sgl { street_lights::read_sgl(tile, bytes, size_m) } else { street_lights::read_omt(bytes, size_m) };
     let [lat, lon] = centre(tile);
     place(tile, size_m, &roads, drives_left(lat, lon), !sgl, runways)
 }
@@ -1209,7 +1207,7 @@ mod tests {
     const SIZE: f64 = 600.0;
 
     fn road(class: RoadClass, points: &[[f64; 2]], oneway: bool) -> Road {
-        Road { class, points: points.to_vec(), oneway, deck_m: 0.0, lanes: Lanes::default() }
+        Road { class, points: points.to_vec(), oneway, deck_m: 0.0, lanes: Lanes::default(), heights: Vec::new() }
     }
 
     fn tile_of(roads: Vec<Road>) -> TileRoads {

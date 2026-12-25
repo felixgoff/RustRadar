@@ -40,6 +40,7 @@ use rustradar_core::mvt::{self, GeomType};
 use rustradar_core::geo::EARTH_CIRCUMFERENCE_M;
 
 use crate::bridges::{self, Properties, Reach, omt_deck, reaches_grounded};
+use crate::sgl_bridges::Decks;
 
 /// OpenMapTiles' roads' layer.
 pub const OMT_ROADS: &str = "transportation";
@@ -263,6 +264,22 @@ pub struct Road {
     pub deck_m: f64,
     /// Its lanes and way, as tagged (the lamps do not read them; `traffic` does).
     pub lanes: Lanes,
+    /// Streets GL's road on a bridge (`sgl_bridges`): how far along it, metres, how high it is.
+    pub heights: Vec<[f64; 2]>,
+}
+
+impl Road {
+    /// How high the road is `d` metres along it, of `total`: its bridge's deck (`reach`,
+    /// [`deck_reaches`]' for it), 0 on the ground.
+    pub fn height(&self, reach: Option<Reach>, d: f64, total: f64) -> f64 {
+        let Some(last) = self.heights.last() else { return reach.map_or(0.0, |r| r.height(d, total, self.deck_m)) };
+        let i = self.heights.partition_point(|h| h[0] <= d);
+        match (i.checked_sub(1).map(|k| self.heights[k]), self.heights.get(i)) {
+            (Some(a), Some(b)) => a[1] + (b[1] - a[1]) * (d - a[0]) / (b[0] - a[0]),
+            (None, Some(b)) => b[1],
+            _ => last[1],
+        }
+    }
 }
 
 /// What a road's tags say of its lanes and way (`traffic`'s, not the lamps').
@@ -416,7 +433,7 @@ pub fn decode(tile: TileIndex, bytes: &[u8], sgl: bool) -> Vec<Lamp> {
         return Vec::new();
     }
     let size_m = bridges::metres_per_unit(tile);
-    let roads = if sgl { read_sgl(bytes, size_m) } else { read_omt(bytes, size_m) };
+    let roads = if sgl { read_sgl(tile, bytes, size_m) } else { read_omt(bytes, size_m) };
     place(tile, size_m, &roads)
 }
 
@@ -464,7 +481,7 @@ pub fn read_omt(bytes: &[u8], size_m: f64) -> TileRoads {
                     out.ground_ends.extend([points[0], points[points.len() - 1]]);
                 }
                 match lit {
-                    Some(class) => out.roads.push(Road { class, points, oneway, deck_m, lanes }),
+                    Some(class) => out.roads.push(Road { class, points, oneway, deck_m, lanes, heights: Vec::new() }),
                     None if deck_m > 0.0 => out.other_bridges.push(points),
                     None => {}
                 }
@@ -474,8 +491,10 @@ pub fn read_omt(bytes: &[u8], size_m: f64) -> TileRoads {
     out
 }
 
-/// Streets GL's roads, buildings and mapped lamps in a tile `size_m` metres across.
-pub fn read_sgl(bytes: &[u8], size_m: f64) -> TileRoads {
+/// Streets GL's roads (up on the bridges that came with them), buildings and mapped lamps in `tile`,
+/// `size_m` metres across.
+pub fn read_sgl(tile: TileIndex, bytes: &[u8], size_m: f64) -> TileRoads {
+    let decks = Decks::read(tile, bytes);
     let mut out = TileRoads::default();
     for layer in mvt::layers_named(bytes, &[SGL_ROADS, SGL_BUILDINGS, SGL_POINTS, SGL_AREAS]) {
         let k = size_m / layer.extent;
@@ -500,7 +519,16 @@ pub fn read_sgl(bytes: &[u8], size_m: f64) -> TileRoads {
                     let oneway = f.flag("oneway");
                     let lanes = Lanes::sgl(&f);
                     for line in f.lines() {
-                        out.roads.push(Road { class, points: line.into_iter().map(metres).collect(), oneway, deck_m: 0.0, lanes });
+                        let points: Vec<[f64; 2]> = line.into_iter().map(metres).collect();
+                        let mut along = 0.0;
+                        let mut at: Option<[f64; 3]> = None;
+                        let heights = decks.heights(&points, class == RoadClass::Pedestrian).unwrap_or_default().into_iter().map(|(_, p)| {
+                            along += at.map_or(0.0, |q| (p[0] - q[0]).hypot(p[1] - q[1]));
+                            at = Some(p);
+                            [along, p[2]]
+                        });
+                        let heights = heights.collect();
+                        out.roads.push(Road { class, points, oneway, deck_m: 0.0, lanes, heights });
                     }
                 }
                 _ => {}
@@ -740,15 +768,18 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads) -> Vec<Lamp> {
         if !inside(p) {
             continue;
         }
-        let near = roads.roads.iter().filter(|r| r.deck_m == 0.0).filter_map(|r| distance_to(&r.points, p).map(|d| (d, r.class))).filter(|(d, _)| *d < 30.0);
-        let class = near.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, c)| c);
+        let near = roads.roads.iter().filter(|r| r.deck_m == 0.0).filter_map(|r| distance_to(&r.points, p).map(|d| (d, r))).filter(|(d, _)| *d < 30.0);
+        let road = near.min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, r)| r);
+        let class = road.map(|r| r.class);
+        // (on a bridge, on its deck)
+        let base_m = road.map_or(0.0, |r| r.height(None, along_to(&r.points, p), 0.0));
         let (kind, head_m, intensity, spacing_m) = match class {
             Some(c) => (kind_at(tile, size_m, p, c.major()), c.head_m(), c.intensity(), c.spacing_m()),
             None => (LampKind::WarmLed, RoadClass::Pedestrian.head_m(), RoadClass::Pedestrian.intensity(), RoadClass::Pedestrian.spacing_m()),
         };
         let jitter = 0.85 + 0.3 * unit(&[tile_seed[0], tile_seed[1], tile_seed[2], n as u64, 3]);
         let at = share(p);
-        lamps.push(Lamp { at, pool_at: at, base_m: 0.0, head_m, kind, intensity: intensity * jitter, spacing_m, along: [0.0; 2], spread_m: 0.0, mapped: true });
+        lamps.push(Lamp { at, pool_at: at, base_m, head_m, kind, intensity: intensity * jitter, spacing_m, along: [0.0; 2], spread_m: 0.0, mapped: true });
         mapped.add(p);
         placed.add(p);
     }
@@ -807,7 +838,7 @@ pub fn place(tile: TileIndex, size_m: f64, roads: &TileRoads) -> Vec<Lamp> {
                 if class.fast() && fast.near(p, FAST_APART * spacing) {
                     continue;
                 }
-                let base_m = decks[i].map_or(0.0, |reach| reach.height(d, total, road.deck_m));
+                let base_m = road.height(decks[i], d, total);
                 let jitter = 0.85 + 0.3 * unit(&[r.to_bits(), 5]);
                 lamps.push(Lamp {
                     at: share(p),
@@ -855,6 +886,17 @@ fn spread(lamps: &mut [Lamp], size_m: f64) {
 
 /// How far `p` is from the line `points`, metres; none for a line of no segment.
 pub(crate) fn distance_to(points: &[[f64; 2]], p: [f64; 2]) -> Option<f64> {
+    nearest_on(points, p).map(|(off, _)| off)
+}
+
+/// How far along the line `points` its nearest place to `p` is, metres.
+fn along_to(points: &[[f64; 2]], p: [f64; 2]) -> f64 {
+    nearest_on(points, p).map_or(0.0, |(_, along)| along)
+}
+
+/// The nearest place to `p` on the line `points`: how far off it is, and how far along.
+fn nearest_on(points: &[[f64; 2]], p: [f64; 2]) -> Option<(f64, f64)> {
+    let mut along = 0.0;
     points
         .windows(2)
         .map(|w| {
@@ -862,9 +904,11 @@ pub(crate) fn distance_to(points: &[[f64; 2]], p: [f64; 2]) -> Option<f64> {
             let d = [b[0] - a[0], b[1] - a[1]];
             let l2 = d[0] * d[0] + d[1] * d[1];
             let t = if l2 > 0.0 { (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / l2).clamp(0.0, 1.0) } else { 0.0 };
-            (a[0] + d[0] * t - p[0]).hypot(a[1] + d[1] * t - p[1])
+            let here = along + t * l2.sqrt();
+            along += l2.sqrt();
+            ((a[0] + d[0] * t - p[0]).hypot(a[1] + d[1] * t - p[1]), here)
         })
-        .reduce(f64::min)
+        .reduce(|a, b| if b.0 < a.0 { b } else { a })
 }
 
 #[cfg(test)]
@@ -875,7 +919,7 @@ mod tests {
     const SIZE: f64 = 1250.0;
 
     fn road(class: RoadClass, points: &[[f64; 2]]) -> Road {
-        Road { class, points: points.to_vec(), oneway: false, deck_m: 0.0, lanes: Lanes::default() }
+        Road { class, points: points.to_vec(), oneway: false, deck_m: 0.0, lanes: Lanes::default(), heights: Vec::new() }
     }
 
     /// A grid of houses every `step` metres over the tile.
@@ -1040,7 +1084,7 @@ mod tests {
     #[test]
     fn lamps_on_a_bridge_stand_on_its_deck() {
 
-        let bridge = Road { class: RoadClass::Primary, points: vec![[100.0, 600.0], [1100.0, 600.0]], oneway: false, deck_m: 6.0, lanes: Lanes::default() };
+        let bridge = Road { class: RoadClass::Primary, points: vec![[100.0, 600.0], [1100.0, 600.0]], oneway: false, deck_m: 6.0, lanes: Lanes::default(), heights: Vec::new() };
         let lamps = lamps_on(TileRoads { roads: vec![bridge], buildings: houses(25.0), mapped: vec![], ..Default::default() });
         let middle = lamps.iter().filter(|l| (l.at[0] * SIZE - 600.0).abs() < 200.0);
         assert!(middle.clone().count() > 3 && middle.clone().all(|l| (l.base_m - 6.0).abs() < 1e-9));
@@ -1052,7 +1096,7 @@ mod tests {
     /// draws its deck (`bridges::bridge_parts`).
     #[test]
     fn a_bridge_of_several_ways_stays_up_where_they_meet() {
-        let deck = |points: &[[f64; 2]]| Road { class: RoadClass::Primary, points: points.to_vec(), oneway: false, deck_m: 8.0, lanes: Lanes::default() };
+        let deck = |points: &[[f64; 2]]| Road { class: RoadClass::Primary, points: points.to_vec(), oneway: false, deck_m: 8.0, lanes: Lanes::default(), heights: Vec::new() };
         let ground = road(RoadClass::Primary, &[[0.0, 600.0], [100.0, 600.0]]);
         let first = deck(&[[100.0, 600.0], [600.0, 600.0]]);
         let second = deck(&[[600.0, 600.0], [SIZE, 600.0]]);
@@ -1076,7 +1120,7 @@ mod tests {
     fn a_motorway_s_carriageways_share_their_lamps() {
         let way = |y: f64, east: bool| {
             let (a, b) = if east { ([0.0, y], [SIZE - 1.0, y]) } else { ([SIZE - 1.0, y], [0.0, y]) };
-            Road { class: RoadClass::Motorway, points: vec![a, b], oneway: true, deck_m: 0.0, lanes: Lanes::default() }
+            Road { class: RoadClass::Motorway, points: vec![a, b], oneway: true, deck_m: 0.0, lanes: Lanes::default(), heights: Vec::new() }
         };
         let one = lamps_on(TileRoads { roads: vec![way(600.0, true)], buildings: houses(20.0), ..Default::default() }).len();
         let twin = lamps_on(TileRoads { roads: vec![way(600.0, true), way(630.0, false), way(615.0, true)], buildings: houses(20.0), ..Default::default() }).len();
@@ -1197,7 +1241,7 @@ mod tests {
     fn streets_gl_s_mapped_lamps_stand() {
         let tile = TileIndex { x: 36062, y: 19273, z: 16 };
         let Some(bytes) = fixture(&format!("streets-gl/{}/{}/{}.pbf", tile.z, tile.x, tile.y)) else { return };
-        let roads = read_sgl(&bytes, bridges::metres_per_unit(tile));
+        let roads = read_sgl(tile, &bytes, bridges::metres_per_unit(tile));
         let lamps = decode(tile, &bytes, true);
         let mapped = lamps.iter().filter(|l| l.mapped).count();
         eprintln!("{} roads, {} buildings, {} mapped, {} lamps", roads.roads.len(), roads.buildings.len(), roads.mapped.len(), lamps.len());

@@ -247,7 +247,7 @@ impl Labels {
         let placed = Key {
             view: cx.view.view,
             size: cx.view.size,
-            map_scale: cx.view.map_scale,
+            map_scale: cx.scene.map_scale,
             common_centre: cx.view.common_centre,
             input: input.clone(),
             generation: self.laid.generation,

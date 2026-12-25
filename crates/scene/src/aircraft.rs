@@ -52,10 +52,11 @@ use glam::{DMat3, DMat4, DVec3};
 use indexmap::IndexMap;
 use rustradar_core::geo::{AIRCRAFT_COLOR, Rgb, SELECTED_COLOR, cos_angle, effective_exaggeration, elevation, meters_per_pixel, visible_radius};
 use rustradar_core::labels::aircraft_label;
-use rustradar_core::liveries::{Livery, PARTS, Part};
+use rustradar_core::liveries::{Livery, PARTS, Part, iata_of_flight_number};
 use rustradar_core::model::{LiveFlight, f32_as_js};
 use rustradar_core::motion::aircraft::{Phase, Pose};
 use rustradar_core::num::{clamp_u8, clamp01, js_round};
+use rustradar_core::reference::airline_icao;
 
 use crate::aircraft_assets::{AircraftModel, AircraftModels};
 use crate::aircraft_lights;
@@ -403,6 +404,29 @@ pub struct MeshInstance {
     /// that amount, in [`PARTS`] order. The selected aircraft is not tinted blue then (doc 03
     /// §20.1).
     pub parts: Option<[[u8; 4]; 5]>,
+    /// What its paint up close goes by.
+    pub airline: Airline,
+}
+
+/// Whose paint an aircraft wears, and on which build of its type.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Airline {
+    /// The ICAO designator its callsign begins with.
+    pub icao: Option<[u8; 3]>,
+    /// The IATA code its flight number begins with.
+    pub iata: Option<[u8; 2]>,
+    /// An A320neo.
+    pub neo: bool,
+}
+
+impl Airline {
+    fn of(f: &LiveFlight) -> Self {
+        Airline {
+            icao: airline_icao(&f.callsign).and_then(|c| c.as_bytes().try_into().ok()),
+            iata: iata_of_flight_number(&f.flight).and_then(|c| c.as_bytes().try_into().ok()),
+            neo: f.typecode == "A20N",
+        }
+    }
 }
 
 impl MeshInstance {
@@ -809,6 +833,7 @@ impl AircraftBuilder {
                     scale: [s, s, s * frame.flatten()],
                     color,
                     parts,
+                    airline: Airline::of(f),
                 });
             }
             self.reported = reported;

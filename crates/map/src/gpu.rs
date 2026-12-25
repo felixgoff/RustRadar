@@ -39,6 +39,7 @@ impl fmt::Display for GpuError {
 impl std::error::Error for GpuError {}
 
 /// The wgpu objects every part of the renderer needs.
+#[derive(Clone)]
 pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,

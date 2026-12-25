@@ -37,6 +37,10 @@ const NOWHERE: vec4<f32> = vec4<f32>(2.0, 2.0, 2.0, 1.0);
 const FARMLAND: u32 = 3u;
 const FIELD: u32 = 17u;
 const ICE: u32 = 14u;
+const GRASS: u32 = 4u;
+// `scene::ground::LAND`, and how far the grass and the unmapped land are drawn to one another
+const OLIVE: vec3<f32> = vec3<f32>(96.0, 98.0, 62.0) / 255.0;
+const GRASS_DRIFT: f32 = 0.65;
 const UP: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
 const LUM: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 // At night (the port's own): what is paved takes a little of the towns' light besides the sky's,
@@ -492,6 +496,12 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         let at_dx = vec2<f32>(gx.x, -gx.y);
         let at_dy = vec2<f32>(gy.x, -gy.y);
         var c = textureSampleGrad(ground_color, repeat_sampler, at, i32(layer), at_dx, at_dy);
+        if (row.y > 0.0 && !field) {
+            // here and there the same picture a quarter turned, so its cracks and stains do not march
+            // over the ground in rows
+            let turned = textureSampleGrad(ground_color, repeat_sampler, vec2<f32>(at.y, -at.x) + 0.37, i32(layer), vec2<f32>(at_dx.y, -at_dx.x), vec2<f32>(at_dy.y, -at_dy.x));
+            c = mix(c, turned, smoothstep(0.4, 0.6, rl_noise(g.t, 41.0)));
+        }
         if (field) {
             let own = mean_colour(layer);
             var rgb = c.rgb * mix(vec3<f32>(1.0), c3 / max(own, vec3<f32>(1e-3)), even) * shade;
@@ -507,6 +517,20 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         // only speckle)
         let grain = 1.0 - smoothstep(0.25, 1.0, 32.0 * cells_t);
         albedo = c.rgb * tint * (1.0 + 0.28 * grain * (rl_noise(g.t, 32.0) - 0.5));
+        // the grass and the unmapped land drift between the same greens and dry olives over tens of
+        // metres, and near to each other, so neither lies in one flat colour nor ends in a hard edge
+        // (gone from further off, where they tell the land's kinds apart)
+        let metres = cells_t * rlight.period_metres;
+        if (!line && (id == 0u || id == 1u || id == GRASS)) {
+            let lush = smoothstep(0.25, 0.75, 0.5 * rl_noise(g.c, 60.0) + 0.3 * rl_noise(g.t, 17.0) + 0.2 * rl_noise(g.t, 61.0));
+            let olive = mean_colour(ground.surfaces[0].x) * rl_linear(OLIVE);
+            let green = mean_colour(ground.surfaces[2u * GRASS].x);
+            let own = max(mean_colour(layer) * tint, vec3<f32>(1e-3));
+            albedo *= mix(vec3<f32>(1.0), mix(olive, green, lush) / own, GRASS_DRIFT * (1.0 - smoothstep(3.0, 12.0, metres)));
+        }
+        if (!draped) {
+            albedo *= close_detail(g.t, cells_t, more.x);
+        }
         // a road or path: its plain colour in its texture's shades (the 3D track's steel and
         // concrete: plain, facing their own way)
         if (more.y >= 0.0 && row.y > 0.0) {

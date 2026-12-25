@@ -69,7 +69,8 @@ pub struct Globals {
     /// seconds since the renderer's first frame (for animations).
     pub viewport: [f32; 4],
     /// Flat: world y of the view centre minus world y of the view's latitude; `[1]` 1 in a terrain
-    /// cover pass (`layers::terrain::cover`), else 0; the rest 0.
+    /// cover pass (`layers::terrain::cover`), else 0; `[2]` how far over its white an HDR screen goes
+    /// (`MapRenderer::set_headroom`), else 0; the last 0.
     pub mercator: [f32; 4],
 }
 
@@ -233,7 +234,7 @@ pub fn power_of_two_scale(extent: f64) -> f64 {
 }
 
 /// A world x difference moved into `[−256, 256)`.
-fn wrap_world_x(dx: f64) -> f64 {
+pub(crate) fn wrap_world_x(dx: f64) -> f64 {
     dx - WORLD_SIZE * ((dx + WORLD_SIZE / 2.0) / WORLD_SIZE).floor()
 }
 

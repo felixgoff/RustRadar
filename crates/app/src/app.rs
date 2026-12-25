@@ -157,7 +157,12 @@ pub struct Engine {
     /// The theme drawn by egui where there is no native interface.
     themed: Themed,
     middle: Middle,
+    /// The last frame's camera, and when it last moved, ms.
+    camera: (rustradar_scene::camera::ViewState, f64),
 }
+
+/// The map sharpens again this long after the camera stops, ms.
+const SHARPEN_MS: f64 = 150.0;
 
 /// How long the map takes into the open space of another arrangement of the panels, ms.
 const MIDDLE_MS: f64 = 350.0;
@@ -201,6 +206,7 @@ impl Engine {
         theme::apply(&egui);
         let themed = Themed::new(&egui);
         let map = MapRenderer::new(gpu, surface_format);
+        let camera = (state.controller.view(), f64::NEG_INFINITY);
         // the ground under the camera with the terrain on: Mapterhorn's tiles through the map's
         // fetcher (whichever it is handed later) and worker pool (Z4)
         state.camera.set_ground_tiles(map.tiles().clone());
@@ -222,6 +228,7 @@ impl Engine {
             native: None,
             themed,
             middle: Middle::default(),
+            camera,
         }
     }
 
@@ -334,6 +341,13 @@ impl Engine {
             self.pacer.force();
         }
         self.map.set_camera(view, size);
+        // on the Mac the realistic map is less sharp while the camera moves, but not all along a ride
+        if self.camera.0 != view {
+            let riding = self.state.controller.locked() && !self.state.controller.is_dragging();
+            self.camera = (view, if riding { self.camera.1 } else { local_ms });
+        }
+        let moving = cfg!(target_os = "macos") && local_ms - self.camera.1 < SHARPEN_MS;
+        self.map.set_moving(moving);
         if self.pacer.due(local_ms, view.zoom, locked) || self.map.needs_refresh() {
             let clocks = self.state.clocks(local_ms);
             let mut scene = self.scene.build(&mut self.state, clocks, scale_factor);
@@ -426,6 +440,10 @@ impl Engine {
             at_ms = at_ms.min(t);
         }
         at_ms = at_ms.min(native_at.unwrap_or(f64::INFINITY));
+        // the map sharp again
+        if moving {
+            at_ms = at_ms.min(self.camera.1 + SHARPEN_MS);
+        }
         // a click or double click waiting out its 300 ms (B8)
         at_ms = at_ms.min(self.input.next_due_ms());
         if repaint_delay != Duration::MAX {
@@ -653,6 +671,12 @@ impl View {
         // a gamma-space format keeps the CSS colours and egui's blending exact (plan 1.4.1)
         let formats = surface.get_capabilities(&gpu.adapter).formats;
         config.format = formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(config.format);
+        // HDR on Apple's screens, in the same gamma-space values going on past 1 (extended sRGB)
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if surface.get_capabilities(&gpu.adapter).color_spaces(wgpu::TextureFormat::Rgba16Float).contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB) {
+            config.format = wgpu::TextureFormat::Rgba16Float;
+            config.color_space = wgpu::SurfaceColorSpace::ExtendedSrgb;
+        }
         config.present_mode = wgpu::PresentMode::AutoVsync;
         surface.configure(&gpu.device, &config);
         let mut engine = Engine::new(&gpu, config.format, state);
@@ -723,6 +747,11 @@ impl View {
         // Android: the safe area and the soft keyboard's edits; whether back was pressed
         #[cfg(target_os = "android")]
         let back = crate::platform::android::before_frame(&self.engine.egui, &mut input, self.window.scale_factor() as f32);
+        // how bright the screen goes now (it follows its brightness and the light in the room)
+        #[cfg(target_os = "macos")]
+        self.engine.map.set_headroom(surface.display_hdr_info(&self.gpu.adapter).headroom.and_then(|h| h.current).unwrap_or(1.0));
+        #[cfg(target_os = "ios")]
+        self.engine.map.set_headroom(crate::native::headroom());
         let size = [self.config.width, self.config.height];
         self.engine.behind = !(self.window.has_focus() || crate::platform::active());
         let (platform, next) = self.engine.frame(&self.gpu, &target, size, self.window.scale_factor(), input, local_ms);

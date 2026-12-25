@@ -232,6 +232,8 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
             g = stop_mix(s2, s3, (r - 40.0) / 280.0);
         }
         rgb = g.rgb + rgb * (1.0 - g.a);
+        // the sun itself as bright as an HDR screen goes (elsewhere `mercator.z` is 0)
+        rgb *= mix(1.0, pow(1.0 + globals.mercator.z, 1.0 / 2.2), alpha * (1.0 - smoothstep(10.0, 40.0, r)));
     }
     if (sky.night.x > 0.0 || sky.night.y > 0.0) {
         rgb = night_sky(rgb, css);

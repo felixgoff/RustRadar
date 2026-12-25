@@ -19,7 +19,8 @@ is beside them (`*.license.txt`). <https://github.com/microsoft/WindowsAppSDK>
 | Scanned materials from Poly Haven (<https://polyhaven.com>), laid into the building and ground textures by `scripts/pbr-textures.py`, which names each | `assets/realistic/building.*.ktx2`, `ground.*.ktx2`, `textures/realistic/` | CC0 |
 | Basis Universal transcoder (Binomial LLC), compiled in through the crate `basisu_c_sys` | the app binary | Apache-2.0 |
 | fr24 (© Abraham Cheung), ported to Rust as `crates/fr24`, its `.proto` files used verbatim | `crates/fr24/` | MIT, `crates/fr24/LICENSE-fr24` |
-| Aircraft models from Flightradar24's 3D models (in turn from FlightGear), reduced by `scripts/aircraft/build.mjs` | `assets/aircraft/` | **GPL-2.0**: these generated files are a derivative work and carry that licence. Delete the folder (built-in shapes take over) if that does not suit you |
+| Aircraft models from Flightradar24's 3D models (in turn from FlightGear), reduced by `scripts/aircraft/build.mjs` and, for close up, packed whole by `scripts/aircraft/full.mjs` | `assets/aircraft/` | **GPL-2.0**: these generated files are a derivative work and carry that licence. Delete the folder (built-in shapes take over) if that does not suit you |
+| FlightGear's A320 family (Josh Davidson and the A320-family authors, <https://github.com/legoboyvdlp/A320-family>), its airframe and CFM engines, packed by `scripts/aircraft/full.mjs` | `assets/aircraft/full.bin` | **GPL-2.0**, as above |
 | 3D train models by Lardman (3D Warehouse), used with his permission and credited in the app | `assets/trains/` | by permission |
 | NASA Blue Marble: Next Generation (Reto Stöckli) and Black Marble 2016 (NASA Earth Observatory) | `assets/realistic/earth.*.ktx2` | public domain |
 | Natural Earth 1:10m railroads | `assets/rail/railroads.bin` | public domain |
@@ -31,7 +32,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 
 | Credit in the app | Source |
 |---|---|
-| Flight data: Flightradar24 (unofficial API) | Flightradar24's gRPC and JSON APIs; aircraft photos are JetPhotos links with credit, airline logos from Flightradar24 and pics.avs.io |
+| Flight data: Flightradar24 (unofficial API) | Flightradar24's gRPC and JSON APIs; aircraft photos are JetPhotos links with credit, airline logos from Flightradar24 and pics.avs.io (also on the aircraft's fins close up) |
 | Track: OpenSky Network | OpenSky Network tracks API |
 | Aircraft data: © adsb.lol contributors, ODbL | adsb.lol |
 | Runways from OurAirports | OurAirports (public domain) |
@@ -53,6 +54,11 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Earth: NASA Blue Marble, Black Marble | see above |
 | Clouds: © EUMETSAT | EUMETView world cloud map, EUMETSAT data policy |
 | Weather: MET Norway | MET Norway Locationforecast (CC BY 4.0) |
+
+Aircraft close up wear paint by FlightGear's painters, fetched while one is close from
+<https://github.com/FGMEMBERS/737-800> and <https://github.com/legoboyvdlp/A320-family-liveries>
+(both **GPL-2.0**). The airlines' names and marks are their own; RustRadar has no connection with
+them.
 
 The test fixtures under `crates/map/tests/data/` are third-party data kept only so tests run
 offline; their `NOTICE` files name each source and its terms.

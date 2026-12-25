@@ -610,6 +610,46 @@ pub enum Entry {
     Instanced,
     /// `vs_local` + `fs_local`: local Mercator, Phong per vertex.
     Local,
+    /// `vs_skin` + `fs_skin`: as `Instanced`, in a picture's colours ([`Skin`]).
+    Skinned,
+}
+
+/// `mesh.wgsl`'s `Skin`: what a skinned draw shows, in the model's metres.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
+pub struct SkinUniform {
+    /// Where the logo lies on the fin: its middle, along and up, and one over its side.
+    pub fin: [f32; 3],
+    /// [`Self::COLORS`], [`Self::PAINT`] or [`Self::LOGO`].
+    pub kind: u32,
+    /// The cabin's windows: how high, from where aft to where fore (the same for none).
+    pub windows: [f32; 3],
+    pub pad: u32,
+}
+
+impl SkinUniform {
+    /// The instance's colour, with windows.
+    pub const COLORS: u32 = 0;
+    /// The picture, at each vertex's place on it.
+    pub const PAINT: u32 = 1;
+    /// The picture as a logo on the fin.
+    pub const LOGO: u32 = 2;
+}
+
+/// A picture and how it lies on a mesh (group 3), made with [`MeshPipeline::skin`].
+pub struct Skin(wgpu::BindGroup);
+
+/// Each vertex's place on the picture; `u` -1 for one in its own colour, -2 for one in the
+/// instance's.
+pub struct Places(wgpu::Buffer);
+
+impl Places {
+    const LAYOUT: wgpu::VertexBufferLayout<'static> =
+        wgpu::VertexBufferLayout { array_stride: 8, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![10 => Float32x2] };
+
+    pub fn new(device: &wgpu::Device, label: &str, places: &[[f32; 2]]) -> Self {
+        Places(padded_buffer(device, label, bytemuck::cast_slice(places), wgpu::BufferUsages::VERTEX))
+    }
 }
 
 /// The mesh pipeline for one entry and one draw-state preset, with its lights buffer.
@@ -617,6 +657,8 @@ pub struct MeshPipeline {
     pipeline: wgpu::RenderPipeline,
     entry: Entry,
     group_layout: wgpu::BindGroupLayout,
+    /// Group 3 of the skinned entry, and its sampler.
+    skins: Option<(wgpu::BindGroupLayout, wgpu::Sampler)>,
     lights: wgpu::Buffer,
 }
 
@@ -630,6 +672,11 @@ impl MeshPipeline {
     /// The local Mercator pipeline (extruded polygons) with `state`.
     pub fn local(init: &Init<'_>, label: &str, state: DrawState) -> Self {
         Self::new(init, label, state, Entry::Local)
+    }
+
+    /// The instanced pipeline in a picture's colours, with `state`.
+    pub fn skinned(init: &Init<'_>, label: &str, state: DrawState) -> Self {
+        Self::new(init, label, state, Entry::Skinned)
     }
 
     fn new(init: &Init<'_>, label: &str, state: DrawState, entry: Entry) -> Self {
@@ -660,7 +707,36 @@ impl MeshPipeline {
         let (vertex_entry, fragment_entry, buffers): (_, _, &[Option<wgpu::VertexBufferLayout<'_>>]) = match entry {
             Entry::Instanced => ("vs", "fs", &[Some(Vertex::LAYOUT), Some(Instance::LAYOUT)]),
             Entry::Local => ("vs_local", "fs_local", &[Some(Vertex::LAYOUT)]),
+            Entry::Skinned => ("vs_skin", "fs_skin", &[Some(Vertex::LAYOUT), Some(Instance::LAYOUT), Some(Places::LAYOUT)]),
         };
+        let skins = (entry == Entry::Skinned).then(|| {
+            let fragment = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("mesh skin"),
+                entries: &[
+                    uniform(0, size_of::<SkinUniform>()),
+                    fragment(
+                        1,
+                        wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                    ),
+                    fragment(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                ],
+            });
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("mesh skin"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                anisotropy_clamp: 8,
+                ..Default::default()
+            });
+            (layout, sampler)
+        });
+        let groups: Vec<&wgpu::BindGroupLayout> = std::iter::once(&group_layout).chain(skins.as_ref().map(|(layout, _)| layout)).collect();
         let pipeline = build(
             init,
             &Desc {
@@ -671,10 +747,10 @@ impl MeshPipeline {
                 buffers,
                 topology: wgpu::PrimitiveTopology::TriangleList,
                 state,
-                groups: &[&group_layout],
+                groups: &groups,
             },
         );
-        MeshPipeline { pipeline, entry, group_layout, lights }
+        MeshPipeline { pipeline, entry, group_layout, skins, lights }
     }
 
     /// Which entry it draws with.
@@ -724,6 +800,39 @@ impl MeshPipeline {
         pass.set_bind_group(STYLE_GROUP, &style.group, &[]);
         shape.bind(pass);
         pass.set_vertex_buffer(1, instances.buffer.slice(..));
+        shape.draw_elements(pass, elements, 0..instances.count);
+    }
+
+    /// `picture` lying on a mesh as `skin` says (skinned entry).
+    pub fn skin(&self, device: &wgpu::Device, skin: &SkinUniform, picture: &wgpu::Texture) -> Skin {
+        let (layout, sampler) = self.skins.as_ref().expect("a skinned pipeline");
+        let buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor { label: Some("mesh skin"), contents: bytemuck::bytes_of(skin), usage: wgpu::BufferUsages::UNIFORM },
+        );
+        Skin(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("mesh skin"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&picture.create_view(&Default::default())) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        }))
+    }
+
+    /// [`Self::draw_range`] in `skin` (skinned entry).
+    pub fn draw_skinned(&self, pass: &mut wgpu::RenderPass<'_>, style: &Style, (shape, places): (&Shape, &Places), skin: &Skin, elements: Range<u32>, instances: &Instances) {
+        debug_assert_eq!(self.entry, Entry::Skinned, "the other pipelines have no skin");
+        if instances.count == 0 || elements.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(STYLE_GROUP, &style.group, &[]);
+        pass.set_bind_group(STYLE_GROUP + 1, &skin.0, &[]);
+        shape.bind(pass);
+        pass.set_vertex_buffer(1, instances.buffer.slice(..));
+        pass.set_vertex_buffer(2, places.0.slice(..));
         shape.draw_elements(pass, elements, 0..instances.count);
     }
 

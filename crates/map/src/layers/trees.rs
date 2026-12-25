@@ -64,6 +64,7 @@
 //! courtyards than with them).
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -76,7 +77,7 @@ use rustradar_scene::building_shadow::shadow_step;
 use rustradar_scene::camera::{SEEN_M, ViewState, Viewport};
 use rustradar_scene::canopy::{self as canopy_rules, CanopyGrid};
 use rustradar_scene::landcover::LandGrid;
-use rustradar_scene::lod::{Extent, Lod, RefineTile, keep_coarser_until_in, tile_distance_m, tiles_round, view_tiles};
+use rustradar_scene::lod::{Extent, Lod, RefineTile, keep_coarser_until_in, tile_distance_m, tile_in_view, tiles_round, view_tiles};
 use rustradar_scene::street_trees::{RegisteredTree, Town, parse_town, towns_for_tile, trees_in_tile};
 use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::tess::vector::classify_rings;
@@ -831,9 +832,35 @@ pub struct TreeUniform {
     pub step: [f32; 4],
 }
 
+/// A tile's trees are drawn by the squares of this zoom that are in view: a tree costs the GPU the
+/// same whether it is on the screen or not.
+pub const CELL_ZOOM: u32 = 17;
+
+/// `tile`'s squares of [`CELL_ZOOM`], row by row.
+fn cells(tile: TileIndex) -> impl Iterator<Item = TileIndex> {
+    let n = 1 << (CELL_ZOOM - tile.z);
+    (0..n * n).map(move |i| TileIndex::new(tile.x * n + i % n, tile.y * n + i / n, CELL_ZOOM))
+}
+
+/// `instances` of `tile` in the order of its [`cells`], and where each one's begin (and the last's end).
+fn by_cell(tile: TileIndex, instances: &[TreeInstance]) -> (Vec<TreeInstance>, Vec<u32>) {
+    let n = 1u32 << (CELL_ZOOM - tile.z);
+    // (a tree on the tile's edge may lie a hair outside it)
+    let cell = |t: &TreeInstance| {
+        let [x, y] = t.place.map(|v| ((v * n as f32) as u32).min(n - 1));
+        y * n + x
+    };
+    let mut sorted = instances.to_vec();
+    sorted.sort_by_key(cell);
+    let starts = (0..=n * n).map(|c| sorted.partition_point(|t| cell(t) < c) as u32).collect();
+    (sorted, starts)
+}
+
 /// A planted tile's instances on the GPU.
 struct TileBuffer {
     planted: Arc<Planted>,
+    /// Where each cell's trees begin ([`by_cell`]).
+    starts: Vec<u32>,
     buffer: wgpu::Buffer,
     /// The 3D terrain's height under each tree (Z3).
     standing: Standing,
@@ -863,8 +890,8 @@ pub struct Trees {
     held_sun: Option<((i64, i64), [f64; 3])>,
     /// This frame's shadows' colour and step, none without them.
     shadow: Option<([u8; 4], [f64; 2])>,
-    /// This frame's tiles in draw order, each with its frame.
-    drawn: Vec<(FrameSlot, TileIndex)>,
+    /// This frame's tiles in draw order, each with its frame and the trees of it in view.
+    drawn: Vec<(FrameSlot, TileIndex, Vec<Range<u32>>)>,
     /// The crossfade as tiles come in and the other level's go.
     fade: LodFade,
 }
@@ -968,7 +995,7 @@ impl Trees {
 
     /// This frame's tiles in draw order.
     pub fn drawn(&self) -> impl Iterator<Item = TileIndex> + '_ {
-        self.drawn.iter().map(|&(_, tile)| tile)
+        self.drawn.iter().map(|&(_, tile, _)| tile)
     }
 
     /// This frame's shadows' colour and the step of their sun (none without them).
@@ -1067,13 +1094,14 @@ impl Layer for Trees {
                 self.waiting = true;
                 continue;
             }
+            let (instances, starts) = by_cell(*tile, &planted.instances);
             let buffer = cx.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("trees"),
-                contents: bytemuck::cast_slice(&planted.instances),
+                contents: bytemuck::cast_slice(&instances),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-            let standing = Standing::new(&cx.gpu.device, &planted.instances, |t| [t.place[0], t.place[1], 0.0]);
-            self.buffers.insert(*tile, TileBuffer { planted: Arc::clone(planted), buffer, standing });
+            let standing = Standing::new(&cx.gpu.device, &instances, |t| [t.place[0], t.place[1], 0.0]);
+            self.buffers.insert(*tile, TileBuffer { planted: Arc::clone(planted), starts, buffer, standing });
         }
         // what is there of them, the other level's trees where they are still to come
         let bare = around.planted.iter().filter(|(_, planted)| planted.is_empty()).map(|(tile, _)| *tile);
@@ -1094,7 +1122,20 @@ impl Layer for Trees {
             if cx.in_view(tile, TALLEST_M, out) {
                 let mut frame = cx.view.tile(tile, 0.0);
                 frame.pad = band;
-                self.drawn.push((cx.frames.push(&frame), tile));
+                // (runs of cells next to each other in one draw)
+                let [low, high] = cx.ground_under(tile);
+                let mut runs: Vec<Range<u32>> = Vec::new();
+                for (cell, w) in cells(tile).zip(held.starts.windows(2)) {
+                    let heights = [low, high + TALLEST_M];
+                    if w[0] == w[1] || !tile_in_view(viewport, cell, heights, out) || tile_distance_m(viewport, cell, heights) > end {
+                        continue;
+                    }
+                    match runs.last_mut() {
+                        Some(run) if run.end == w[0] => run.end = w[1],
+                        _ => runs.push(w[0]..w[1]),
+                    }
+                }
+                self.drawn.push((cx.frames.push(&frame), tile, runs));
             }
         }
         self.waiting |= budget.left > 0;
@@ -1105,18 +1146,20 @@ impl Layer for Trees {
             return;
         }
         let Some(group) = &self.group else { return };
-        for &(slot, tile) in &self.drawn {
+        for &(slot, tile, ref runs) in &self.drawn {
             let Some(held) = self.buffers.get(&tile) else { continue };
-            let count = held.planted.instances.len() as u32;
             let mut draw = |pipeline: &wgpu::RenderPipeline| {
                 pass.set_pipeline(pipeline);
                 self.light.bind(pass);
                 pass.set_bind_group(TREE_GROUP, group, &[]);
                 cx.bind_frame(pass, slot);
                 pass.set_vertex_buffer(0, self.card.slice(..));
-                pass.set_vertex_buffer(1, held.buffer.slice(..));
-                held.standing.bind(pass, 2);
-                pass.draw(0..12, 0..count);
+                for run in runs {
+                    // (from its place in the buffers: OpenGL has no first instance)
+                    pass.set_vertex_buffer(1, held.buffer.slice(u64::from(run.start) * size_of::<TreeInstance>() as u64..));
+                    held.standing.bind_from(pass, 2, run.start);
+                    pass.draw(0..12, 0..run.end - run.start);
+                }
             };
             // in sunshine the tile's shadows first, then its trees
             if self.shadow.is_some() {
@@ -1153,6 +1196,29 @@ mod tests {
     use crate::headless::{FORMAT, Image, render_with};
     use crate::io::{DirTiles, FetchRequest, FnFetcher};
     use crate::layers::{buildings, earth, ground, sky};
+
+    /// Every tree of a tile is in one cell's run, the one it stands in, those on the tile's edges too.
+    #[test]
+    fn a_tile_s_trees_are_sorted_into_its_cells() {
+        let tile = TileIndex::new(4826, 6157, TREE_TILE_ZOOM);
+        let trees: Vec<TreeInstance> = (0..500)
+            .map(|i| TreeInstance { place: [(i * 37 % 500) as f32 / 499.0, (i * 91 % 500) as f32 / 499.0], colour: [i as u8, (i >> 8) as u8, 0, 0], ..Zeroable::zeroed() })
+            .collect();
+        let (sorted, starts) = by_cell(tile, &trees);
+        let n = 1 << (CELL_ZOOM - tile.z);
+        assert_eq!((starts.len(), starts[0], starts[starts.len() - 1]), (n * n + 1, 0, 500));
+        let mut colours: Vec<[u8; 4]> = sorted.iter().map(|t| t.colour).collect();
+        colours.sort_by_key(|c| (c[1], c[0]));
+        assert_eq!(colours, trees.iter().map(|t| t.colour).collect::<Vec<_>>());
+        for (cell, w) in cells(tile).zip(starts.windows(2)) {
+            assert_eq!(cell.x >> 3, tile.x);
+            for tree in &sorted[w[0] as usize..w[1] as usize] {
+                for (place, at) in tree.place.into_iter().zip([cell.x - tile.x * n as u32, cell.y - tile.y * n as u32]) {
+                    assert!((at as f32..=(at + 1) as f32).contains(&(place * n as f32)), "{place} in {at}");
+                }
+            }
+        }
+    }
     use crate::renderer::{MapRenderer, SceneInput};
 
     /// 2026-06-21 10:00 UTC: noon in Stockholm.

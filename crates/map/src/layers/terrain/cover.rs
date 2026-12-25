@@ -84,6 +84,7 @@
 //!   drawing.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytemuck::Zeroable;
 use glam::{DMat4, DVec3};
@@ -405,10 +406,21 @@ struct Scratch {
     colour_view: wgpu::TextureView,
     depth: wgpu::TextureView,
     resolve: Option<(wgpu::Texture, wgpu::TextureView)>,
+    narrow: Option<Narrow>,
+}
+
+/// Where the map draws in floating point (HDR), a chunk is drawn into its covers' own 8-bit format,
+/// which holds all they need in half the memory.
+#[derive(Clone)]
+struct Narrow {
+    device: wgpu::Device,
+    blitter: Arc<wgpu::util::TextureBlitter>,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
 }
 
 impl Scratch {
-    fn new(device: &wgpu::Device, samples: u32) -> Self {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
         let texture = |label, format, sample_count, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
@@ -423,15 +435,20 @@ impl Scratch {
         };
         // (transient: what no pass keeps, so a tile-based GPU needs no memory for it)
         let passing = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT;
-        let kept = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
-        let colour = texture("terrain cover scratch", MAP_FORMAT, samples, if samples > 1 { passing } else { kept });
+        let kept = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+        let colour = texture("terrain cover scratch", format, samples, if samples > 1 { passing } else { kept });
         let depth = texture("terrain cover depth", DEPTH_FORMAT, samples, passing);
         let resolve = (samples > 1).then(|| {
-            let t = texture("terrain cover resolve", MAP_FORMAT, 1, kept);
+            let t = texture("terrain cover resolve", format, 1, kept);
             let v = t.create_view(&Default::default());
             (t, v)
         });
-        Scratch { colour_view: colour.create_view(&Default::default()), colour, depth: depth.create_view(&Default::default()), resolve }
+        let narrow = (format != MAP_FORMAT).then(|| {
+            let texture = texture("terrain cover narrowed", MAP_FORMAT, 1, kept);
+            let view = texture.create_view(&Default::default());
+            Narrow { device: device.clone(), blitter: Arc::new(wgpu::util::TextureBlitter::new(device, MAP_FORMAT)), texture, view }
+        });
+        Scratch { colour_view: colour.create_view(&Default::default()), colour, depth: depth.create_view(&Default::default()), resolve, narrow }
     }
 }
 
@@ -459,6 +476,7 @@ pub struct CoverJob {
     colour_view: wgpu::TextureView,
     depth: wgpu::TextureView,
     resolve: Option<(wgpu::Texture, wgpu::TextureView)>,
+    narrow: Option<Narrow>,
 }
 
 impl CoverJob {
@@ -469,10 +487,10 @@ impl CoverJob {
         for chunk in &self.chunks {
             let msaa = self.resolve.is_some();
             let (view, resolve_target) = match (&chunk.into, &self.resolve) {
-                (Target::Cover(cover), Some(_)) => (&self.colour_view, Some(cover)),
-                (Target::Cover(cover), None) => (cover, None),
-                (Target::Copy { .. }, Some((_, resolve))) => (&self.colour_view, Some(resolve)),
-                (Target::Copy { .. }, None) => (&self.colour_view, None),
+                (Target::Cover(cover), Some(_)) if self.narrow.is_none() => (&self.colour_view, Some(cover)),
+                (Target::Cover(cover), None) if self.narrow.is_none() => (cover, None),
+                (_, Some((_, resolve))) => (&self.colour_view, Some(resolve)),
+                (_, None) => (&self.colour_view, None),
             };
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -497,8 +515,12 @@ impl CoverJob {
                 pass.set_viewport(0.0, 0.0, texels, texels, 0.0, 1.0);
                 draw(&mut pass, &chunk.globals);
             }
+            if let Some(narrow) = &self.narrow {
+                let into = if let Target::Cover(cover) = &chunk.into { cover } else { &narrow.view };
+                narrow.blitter.copy(&narrow.device, encoder, self.resolve.as_ref().map_or(&self.colour_view, |(_, v)| v), into);
+            }
             if let Target::Copy { texture, origin } = &chunk.into {
-                let source = self.resolve.as_ref().map_or(&self.colour, |(t, _)| t);
+                let source = self.narrow.as_ref().map(|n| &n.texture).or(self.resolve.as_ref().map(|(t, _)| t)).unwrap_or(&self.colour);
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo { texture: source, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                     wgpu::TexelCopyTextureInfo {
@@ -522,6 +544,7 @@ pub struct Covers {
     sampler: wgpu::Sampler,
     /// A transparent texel, for a tile with no cover (yet).
     none: wgpu::BindGroup,
+    format: wgpu::TextureFormat,
     samples: u32,
     globals_layout: wgpu::BindGroupLayout,
     /// The cover passes' globals, reused frame to frame.
@@ -579,6 +602,7 @@ impl Covers {
             layout,
             sampler,
             none,
+            format: init.color_format,
             samples: init.samples,
             globals_layout: init.bindings.globals_layout.clone(),
             globals: Vec::new(),
@@ -644,7 +668,7 @@ impl Covers {
             .visible()
             .map(|(tile, gpu)| Want {
                 tile,
-                size: cover_size(tile.z, cover_zoom(tile.z, MAX_ZOOM, zoom)),
+                size: cover_size(tile.z, cover_zoom(tile.z, MAX_ZOOM, zoom)).min(cx.gpu.device.limits().max_texture_dimension_2d),
                 weight: screen_weight(cx.view, tile, gpu.z_range()),
             })
             .collect();
@@ -716,7 +740,7 @@ impl Covers {
         if tiles.is_empty() {
             return Vec::new();
         }
-        let scratch = self.scratch.get_or_insert_with(|| Scratch::new(&gpu.device, self.samples));
+        let scratch = self.scratch.get_or_insert_with(|| Scratch::new(&gpu.device, self.format, self.samples));
         let mut used = 0;
         let mut jobs = Vec::new();
         for tile in tiles {
@@ -760,6 +784,7 @@ impl Covers {
                 colour_view: scratch.colour_view.clone(),
                 depth: scratch.depth.clone(),
                 resolve: scratch.resolve.clone(),
+                narrow: scratch.narrow.clone(),
             });
         }
         jobs
@@ -959,7 +984,6 @@ impl TerrainPipeline {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     use rustradar_core::geo::Basemap;
     use rustradar_core::weather::PRESETS;
@@ -1026,6 +1050,58 @@ mod tests {
         scene.hillshade = hillshade::Input { shown: true, terrain };
         scene.terrain = terrain::Input { shown: terrain };
         scene
+    }
+
+    /// On an HDR surface the realistic map (through its covers, 8-bit still) is the picture it is on
+    /// another one while the screen shows no more than its white, and goes over it once it does.
+    #[test]
+    fn an_hdr_surface_shows_the_same_map_with_brighter_highlights() {
+        let Some(gpu) = gpu() else { return };
+        let size = [320, 200];
+        let view = ViewState { longitude: 7.7491, latitude: 46.0207, zoom: 13.0, pitch: 60.0, bearing: 180.0, position: None };
+        let scene = realistic(view, size.map(f64::from), true);
+        let plain = render_with(&gpu, &mut renderer_on(&gpu, Arc::new(DirTiles::fixtures())), &scene, 1.0).expect("a shot");
+
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let mut renderer = MapRenderer::new(&gpu, format);
+        renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
+        let descriptor = wgpu::TextureDescriptor {
+            label: Some("an HDR surface"),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        };
+        let surface = gpu.device.create_texture(&descriptor).create_view(&Default::default());
+        // (settled as the plain one was)
+        renderer.update(scene.clone());
+        let started = std::time::Instant::now();
+        while { renderer.render(&gpu, &surface, size, scene.local_now_ms); renderer.pending() } && started.elapsed() < crate::headless::max_wait() {
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("the GPU");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // an 8-bit copy of `source`, clamped as a screen of no headroom would
+        let copied = |source: &wgpu::TextureView| {
+            let copy = gpu.device.create_texture(&wgpu::TextureDescriptor { format: FORMAT, usage: usage | wgpu::TextureUsages::COPY_SRC, ..descriptor });
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            wgpu::util::TextureBlitter::new(&gpu.device, FORMAT).copy(&gpu.device, &mut encoder, source, &copy.create_view(&Default::default()));
+            gpu.queue.submit([encoder.finish()]);
+            crate::headless::read_texture(&gpu, &copy, size).expect("read")
+        };
+        renderer.render(&gpu, &surface, size, scene.local_now_ms);
+        let same = copied(&surface);
+        let far = plain.rgba.iter().zip(&same.rgba).filter(|(a, b)| a.abs_diff(**b) > 3).count();
+        assert!(far < plain.rgba.len() / 200, "{far} of {} values differ", plain.rgba.len());
+
+        renderer.set_headroom(3.0);
+        renderer.render(&gpu, &surface, size, scene.local_now_ms);
+        let bright = copied(&surface);
+        let sum = |image: &Image| image.rgba.iter().map(|&v| u64::from(v)).sum::<u64>();
+        assert!(sum(&bright) > sum(&same), "{} over {}", sum(&bright), sum(&same));
     }
 
     /// A rig that leaves a colour as it is (the ambient light alone, `1 / 0.35` of white against

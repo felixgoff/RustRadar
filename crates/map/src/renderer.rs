@@ -58,7 +58,7 @@ use crate::layers::{self, DrawCx, Drape, Init, Layer, Pass, PrepareCx, TileIndex
 use crate::pipelines::mesh::LightRig;
 use crate::post::Post;
 use crate::state::SHADOW_STENCIL_REFERENCE;
-use crate::target::{CLEAR_RGB, Composite, MAP_FORMAT, MapTarget, clear};
+use crate::target::{CLEAR_RGB, Composite, MAP_FORMAT, MapTarget, clear, map_format};
 use crate::textures::RealisticTextures;
 use crate::tiles::{TileRuntime, UploadBudget};
 
@@ -201,6 +201,16 @@ pub fn map_scale(basemap: Basemap, scale_factor: f64) -> f64 {
         Basemap::Dark | Basemap::Satellite => scale_factor,
     }
 }
+
+/// The scale the map is drawn at while the camera moves: the realistic map at 0.7 of it (half the
+/// pixels), no coarser than a CSS pixel; the others, cheap as they are, at their own.
+pub fn moving_scale(basemap: Basemap, map_scale: f64) -> f64 {
+    if basemap == Basemap::Realistic { (0.7 * map_scale).max(map_scale.min(1.0)) } else { map_scale }
+}
+
+/// No highlight goes further over the screen's white than this, however bright the screen (an XDR
+/// display in a dark room offers 16 times).
+pub const MAX_HEADROOM: f32 = 4.0;
 
 /// The card's message when the device is lost (today's "The graphics context was lost (WebGL
 /// context lost)", G:3491, with the GPU device in WebGL's place).
@@ -358,14 +368,15 @@ struct GpuParts {
 impl GpuParts {
     fn new(gpu: &Gpu, surface_format: wgpu::TextureFormat, tiles: &TileRuntime) -> Self {
         let device = &gpu.device;
-        let samples = gpu.msaa_samples(MAP_FORMAT);
+        let format = map_format(surface_format);
+        let samples = gpu.msaa_samples(format);
         let bindings = Bindings::new(device);
         let frames = FrameArena::new(device, &bindings.frame_layout);
-        let layers = layers::ordered(&Init { gpu, bindings: &bindings, color_format: MAP_FORMAT, samples, tiles });
+        let layers = layers::ordered(&Init { gpu, bindings: &bindings, color_format: format, samples, tiles });
         GpuParts {
             frames,
             // sized by the first `prepare`
-            target: MapTarget::new(device, [1, 1], samples, gpu.reads_depth()),
+            target: MapTarget::new(device, format, [1, 1], samples, gpu.reads_depth()),
             composite: Composite::new(device, surface_format),
             layers,
             bindings,
@@ -409,6 +420,10 @@ pub struct MapRenderer {
     look: crate::look::Look,
     /// Whether the ground marked water this frame (`PrepareCx::water`), for the draws.
     water: bool,
+    /// The camera is on the move ([`Self::set_moving`]).
+    moving: bool,
+    /// The screen's brightest over its white ([`Self::set_headroom`]).
+    headroom: f32,
 }
 
 impl MapRenderer {
@@ -440,6 +455,8 @@ impl MapRenderer {
             post: Post::new(&gpu.device, surface_format),
             ground: Default::default(),
             handed: None,
+            moving: false,
+            headroom: 1.0,
         }
     }
 
@@ -560,6 +577,17 @@ impl MapRenderer {
         self.camera_size = size;
     }
 
+    /// Whether the camera is on the move: the realistic map is drawn less sharp while it is
+    /// ([`moving_scale`]).
+    pub fn set_moving(&mut self, moving: bool) {
+        self.moving = moving;
+    }
+
+    /// How many times its white the screen shows now, on an HDR surface (1: no brighter).
+    pub fn set_headroom(&mut self, headroom: f32) {
+        self.headroom = headroom.clamp(1.0, MAX_HEADROOM);
+    }
+
     /// Whether the camera has left the scene's projection (zoom 12 crossed) or canvas size since
     /// the last [`Self::update`]: the app should refresh the scene before the next frame, as the
     /// instances' common offsets do not carry across.
@@ -594,7 +622,7 @@ impl MapRenderer {
 
     /// What a layer is made with, for a layer made outside [`layers::ordered`].
     pub fn init<'a>(&'a self, gpu: &'a Gpu) -> Init<'a> {
-        Init { gpu, bindings: &self.bindings, color_format: MAP_FORMAT, samples: self.target.samples(), tiles: &self.tiles }
+        Init { gpu, bindings: &self.bindings, color_format: self.target.texture().format(), samples: self.target.samples(), tiles: &self.tiles }
     }
 
     /// The 3D terrain's covers while it is drawn (stage 9, `layers::terrain::cover`): their
@@ -655,9 +683,12 @@ impl MapRenderer {
         }
         let epoch = *self.epoch_ms.get_or_insert(local_now_ms);
         let time_s = ((local_now_ms - epoch) / 1000.0) as f32;
-        let scale = self.scene.map_scale;
+        let scale = if self.moving { moving_scale(self.scene.basemap, self.scene.map_scale) } else { self.scene.map_scale };
         let size = self.camera_size;
         self.view = ViewFrame::following(&self.camera, size, scale, time_s, &self.scene_view);
+        if self.target.texture().format() != MAP_FORMAT {
+            self.view.globals.mercator[2] = self.headroom - 1.0;
+        }
         let map_size = [(size[0] * scale).round().max(1.0) as u32, (size[1] * scale).round().max(1.0) as u32];
         self.target.ensure_size(&gpu.device, map_size);
         self.frames.clear();
@@ -788,11 +819,14 @@ impl MapRenderer {
             // flat under it where its squares are still to come (what they drape: `Pass::Cover`)
             let draping = self.scene.terrain.shown;
             for layer in self.layers.iter().filter(|l| !(draping && l.drape() == Drape::Cover)) {
-                if layer.gaps() {
+                if let Some([x, y, width, height]) = layer.gaps(&self.view) {
+                    pass.set_scissor_rect(x, y, width, height);
                     let flat = DrawCx { pass: Pass::Cover, ..cx };
                     for layer in self.layers.iter().filter(|l| l.drape().into_covers()) {
                         layer.draw(&mut pass, &flat);
                     }
+                    let [width, height] = self.target.size();
+                    pass.set_scissor_rect(0, 0, width, height);
                 }
                 layer.draw(&mut pass, &cx);
             }
@@ -1066,6 +1100,9 @@ mod tests {
         assert_eq!(map_scale(Basemap::Satellite, 3.0), 3.0);
         assert_eq!(map_scale(Basemap::Realistic, 2.0), 1.5);
         assert_eq!(map_scale(Basemap::Realistic, 1.25), 1.25);
+        // and draws it coarser on the move, never under a CSS pixel
+        let moving = [(Basemap::Realistic, 1.5), (Basemap::Realistic, 1.0), (Basemap::Dark, 2.0)].map(|(b, s)| moving_scale(b, s));
+        assert!((moving[0] - 1.05).abs() < 1e-9 && moving[1..] == [1.0, 2.0], "{moving:?}");
         let scene = SceneInput::new(ViewState::INITIAL, [1100.0, 720.0], 1.5, Basemap::Realistic);
         assert_eq!(scene.map_size(), [1650, 1080]);
         assert_eq!(SceneInput::new(ViewState::INITIAL, [0.0, 0.0], 1.0, Basemap::Dark).map_size(), [1, 1]);

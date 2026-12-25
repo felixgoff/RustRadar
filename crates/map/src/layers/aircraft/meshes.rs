@@ -45,6 +45,7 @@
 //!   part; the triangles drawn are the same.
 //! - Not yet: the terrain extension (stage 9: the aircraft raised by the ground height).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use glam::DVec3;
@@ -53,6 +54,8 @@ use rustradar_scene::aircraft::{AircraftScene, Group, GroupModel, HIGHLIGHT_COLO
 use rustradar_scene::aircraft_models::ModelKind;
 
 use super::assets::{AircraftAssets, AircraftShape};
+use super::full::{Full, close};
+use super::paint::{Look, Paint};
 use crate::frame::ViewFrame;
 use crate::layers::apron_lights::{Floodlit, Lit};
 use crate::layers::{DrawCx, Init, Pass, PrepareCx};
@@ -145,6 +148,8 @@ pub fn gear_instances(view: &ViewFrame, group: &Group) -> Vec<Instance> {
 #[derive(Debug, Clone, PartialEq)]
 enum Mesh {
     Published { name: String, lod: usize },
+    /// A published model in full ([`Full`]), as its aircraft looks.
+    Full(Look),
     BuiltIn(ModelKind),
 }
 
@@ -157,9 +162,10 @@ impl Mesh {
     }
 
     /// The airframe on the GPU, if `assets` have it.
-    fn shape<'a>(&self, assets: &'a AircraftAssets) -> Option<&'a AircraftShape> {
+    fn shape<'a>(&self, assets: &'a AircraftAssets, full: &'a Full) -> Option<&'a AircraftShape> {
         match self {
             Mesh::Published { name, lod } => assets.model(name)?.lods.get(*lod),
+            Mesh::Full(look) => full.get(&look.name).map(|f| &f.shape),
             Mesh::BuiltIn(kind) => Some(assets.built_in(*kind)),
         }
     }
@@ -168,16 +174,24 @@ impl Mesh {
     fn gear<'a>(&self, assets: &'a AircraftAssets) -> Option<&'a Shape> {
         match self {
             Mesh::Published { name, .. } => Some(&assets.model(name)?.gear.as_ref()?.shape),
-            Mesh::BuiltIn(_) => None,
+            // (its gear is drawn with the others')
+            Mesh::Full(_) | Mesh::BuiltIn(_) => None,
         }
     }
 
     /// The shape and the elements `elements` draws of it.
-    fn elements<'a>(&self, assets: &'a AircraftAssets, elements: Elements) -> Option<(&'a Shape, Range<u32>)> {
+    fn elements<'a>(&self, assets: &'a AircraftAssets, full: &'a Full, elements: Elements) -> Option<(&'a Shape, Range<u32>)> {
         match elements {
             Elements::Gear => self.gear(assets).map(|shape| (shape, 0..shape.elements())),
-            Elements::Combined => self.shape(assets).map(|s| (&s.shape, s.combined())),
-            Elements::Part(part) => self.shape(assets).and_then(|s| Some((&s.shape, s.part(part)?))),
+            Elements::Combined => {
+                let s = self.shape(assets, full)?;
+                let build = match self {
+                    Mesh::Full(look) => full.get(&look.name).and_then(|f| f.facts.builds.as_ref()).map(|b| b[usize::from(look.neo)].clone()),
+                    _ => None,
+                };
+                Some((&s.shape, build.unwrap_or_else(|| s.combined())))
+            }
+            Elements::Part(part) => self.shape(assets, full).and_then(|s| Some((&s.shape, s.part(part)?))),
         }
     }
 }
@@ -213,7 +227,7 @@ impl Meshes {
     /// Once a frame: this frame's gear and airframes of `scene`'s mesh groups, with the material of
     /// the scene's model depth and the scene's lights.
     /// Those low on a lit apron take `lit`'s floodlight ([`Floodlit::on`]).
-    pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, assets: &AircraftAssets, scene: &AircraftScene, lit: &Lit) {
+    pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, assets: &AircraftAssets, full: &Full, paint: &Paint, scene: &AircraftScene, lit: &Lit) {
         self.active = 0;
         if scene.groups.is_empty() {
             return;
@@ -221,9 +235,34 @@ impl Meshes {
         let (device, queue) = (&cx.gpu.device, &cx.gpu.queue);
         let frame = &scene.frame;
         let view = cx.view;
+        // each group, less the aircraft right in front of the camera, which draw their model in full
+        let mut groups = Vec::with_capacity(scene.groups.len());
         for group in &scene.groups {
-            let mesh = Mesh::of(group);
-            let Some(shape) = mesh.shape(assets) else { continue };
+            let near: Vec<bool> = match full.of(group) {
+                Some(_) => group.instances.iter().map(|a| close(view, a)).collect(),
+                None => Vec::new(),
+            };
+            if !near.contains(&true) {
+                groups.push((Mesh::of(group), Cow::Borrowed(group)));
+                continue;
+            }
+            let part = |kept: &dyn Fn(usize) -> bool, gear: bool| {
+                let instances: Vec<_> = group.instances.iter().enumerate().filter(|(i, _)| kept(*i)).map(|(_, a)| *a).collect();
+                let highlighted = group.highlighted.filter(|&i| kept(i)).map(|h| (0..h).filter(|&i| kept(i)).count());
+                Group { instances, highlighted, gear: if gear { group.gear.clone() } else { Vec::new() }, ..group.clone() }
+            };
+            // (all the gear with the first; each close one by itself, in what it wears)
+            groups.push((Mesh::of(group), Cow::Owned(part(&|i| !near[i], true))));
+            let GroupModel::Published { name, .. } = &group.model else { continue };
+            for one in (0..near.len()).filter(|&i| near[i]) {
+                if let Some(look) = paint.look(full, name, &group.instances[one]) {
+                    groups.push((Mesh::Full(look), Cow::Owned(part(&|i| i == one, false))));
+                }
+            }
+        }
+        for (mesh, group) in &groups {
+            let group = group.as_ref();
+            let Some(shape) = mesh.shape(assets, full) else { continue };
             let gear = !group.gear.is_empty() && mesh.gear(assets).is_some();
             let mut base = airframe_instances(view, group);
             if lit.lights.is_some() {
@@ -231,7 +270,9 @@ impl Meshes {
                     i.flood = Floodlit::on(lit, m.position);
                 }
             }
-            for elements in draws(gear, frame.livery_amount, shape.parts.iter().map(|(part, _)| *part)) {
+            let painted = matches!(mesh, Mesh::Full(look) if look.painted());
+            let elements = if painted { vec![Elements::Combined] } else { draws(gear, frame.livery_amount, shape.parts.iter().map(|(part, _)| *part)) };
+            for elements in elements {
                 let instances = match elements {
                     Elements::Gear => {
                         let mut gear = gear_instances(view, group);
@@ -242,6 +283,8 @@ impl Meshes {
                         }
                         gear
                     }
+                    // (what the paint leaves out is the engines)
+                    Elements::Combined if painted => recolored(&base, group, Part::Engines),
                     Elements::Combined => base.clone(),
                     Elements::Part(part) => recolored(&base, group, part),
                 };
@@ -267,16 +310,24 @@ impl Meshes {
             self.material = material;
         }
         cx.set_lights(&self.pipeline);
+        cx.set_lights(&paint.pipeline);
     }
 
     /// Every group's gear and airframes, in group order (map pass only).
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, assets: &AircraftAssets) {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, assets: &AircraftAssets, full: &Full, paint: &Paint) {
         if cx.pass != Pass::Map {
             return;
         }
         for draw in &self.draws[..self.active] {
-            let Some((shape, elements)) = draw.mesh.elements(assets, draw.elements) else { continue };
-            self.pipeline.draw_range(pass, &self.style, shape, elements, &draw.instances);
+            let Some((shape, elements)) = draw.mesh.elements(assets, full, draw.elements) else { continue };
+            let Mesh::Full(look) = &draw.mesh else {
+                self.pipeline.draw_range(pass, &self.style, shape, elements, &draw.instances);
+                continue;
+            };
+            let part = if let Elements::Part(part) = draw.elements { Some(part) } else { None };
+            if let (Some(model), Some(skin)) = (full.get(&look.name), paint.skin(look, part)) {
+                paint.pipeline.draw_skinned(pass, &self.style, (shape, &model.places), skin, elements, &draw.instances);
+            }
         }
     }
 
@@ -555,6 +606,21 @@ mod tests {
         }
     }
 
+    /// Only an aircraft right in front of the camera is drawn in full: not one across the apron, nor
+    /// one drawn many times its size from far out.
+    #[test]
+    fn only_the_aircraft_in_front_of_the_camera_are_drawn_in_full() {
+        let of = |zoom: f64, row: Row| {
+            let view = ViewState { zoom, ..V4 };
+            let scene = plain(&view, &[row]);
+            crate::layers::aircraft::full::close(&ViewFrame::new(&view, SIZE, SCALE, 0.0), &scene.groups[0].instances[0])
+        };
+        let mut near = ROWS[0];
+        near.7 = [240.0, 160.0];
+        assert!(of(19.0, near));
+        assert!(!of(16.0, near) && !of(13.5, near) && !of(11.0, near));
+    }
+
     /// The deviation of the module's documentation is invisible: deck's globe frame (east and north
     /// turned half a turn about up) with the yaw offset of 180° places every vertex, and the gear's
     /// lift, where the true east, north, up frame does without it.
@@ -577,6 +643,7 @@ mod tests {
     struct Only {
         assets: AircraftAssets,
         meshes: Meshes,
+        paint: Paint,
         scene: AircraftScene,
         drawn: Rc<RefCell<Vec<(Elements, u32)>>>,
     }
@@ -588,12 +655,12 @@ mod tests {
 
         fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
             self.assets.poll(cx.gpu);
-            self.meshes.prepare(cx, &self.assets, &self.scene, &Lit::default());
+            self.meshes.prepare(cx, &self.assets, &Full::default(), &self.paint, &self.scene, &Lit::default());
             *self.drawn.borrow_mut() = self.meshes.drawn();
         }
 
         fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-            self.meshes.draw(pass, cx, &self.assets);
+            self.meshes.draw(pass, cx, &self.assets, &Full::default(), &self.paint);
         }
     }
 
@@ -609,7 +676,7 @@ mod tests {
         let mut renderer = MapRenderer::new(gpu, FORMAT);
         let drawn = Rc::new(RefCell::new(Vec::new()));
         let init = renderer.init(gpu);
-        let layer = Only { assets: AircraftAssets::new(&init), meshes: Meshes::new(&init), scene, drawn: drawn.clone() };
+        let layer = Only { assets: AircraftAssets::new(&init), meshes: Meshes::new(&init), paint: Paint::new(&init), scene, drawn: drawn.clone() };
         renderer.add_layer(Box::new(layer));
         let image = render_with(gpu, &mut renderer, &input(view), SCALE).expect("rendered");
         let drawn = drawn.borrow().clone();

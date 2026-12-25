@@ -176,9 +176,14 @@ fn rl_linear(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
+// the brightest the screen shows, times its white: 1, but on an HDR one (`MapRenderer::set_headroom`)
+fn rl_peak() -> f32 {
+    return 1.0 + globals.mercator.z;
+}
+
 // the screen's gamma alone: what is worked on further before it is shown (`rl_display`)
 fn rl_plain(c: vec3<f32>) -> vec3<f32> {
-    return pow(clamp(c * rlight.exposure, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    return pow(clamp(c * rlight.exposure, vec3<f32>(0.0), vec3<f32>(rl_peak())), vec3<f32>(1.0 / 2.2));
 }
 
 // `scene::look::SHOULDER_FROM`
@@ -191,11 +196,11 @@ fn rl_display(c: vec3<f32>) -> vec3<f32> {
         return rl_plain(c);
     }
     let v = max(c * rlight.exposure, vec3<f32>(0.0));
-    let room = 1.0 - RL_SHOULDER_FROM;
+    let room = rl_peak() - RL_SHOULDER_FROM;
     // (`v` itself up to the shoulder, without a `select` on it: with one Metal's compiler made every
     // realistic shader so slow that a city's frame took 26 ms, not 17)
     let soft = min(v, vec3<f32>(RL_SHOULDER_FROM)) + room * (1.0 - exp(-max(v - RL_SHOULDER_FROM, vec3<f32>(0.0)) / room));
-    return pow(mix(min(v, vec3<f32>(1.0)), soft, rlight.tone.x), vec3<f32>(1.0 / 2.2));
+    return pow(mix(min(v, vec3<f32>(rl_peak())), soft, rlight.tone.x), vec3<f32>(1.0 / 2.2));
 }
 
 // GLSL's `mod`: `x − y·floor(x/y)` (WGSL's `%` truncates)

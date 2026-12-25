@@ -346,7 +346,7 @@ impl Layer for Labels {
         let placed = Placed {
             view: cx.view.view,
             size: cx.view.size,
-            map_scale: cx.view.map_scale,
+            map_scale: cx.scene.map_scale,
             common_centre: cx.view.common_centre,
             version: self.version,
             data,

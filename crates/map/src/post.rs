@@ -61,7 +61,7 @@ use crate::look::{Look, camera_altitude, frame_look, weather_here};
 use crate::occlusion::{self, Occlusion};
 use crate::renderer::SceneInput;
 use crate::shaders;
-use crate::target::{Composite, MAP_FORMAT, MapTarget};
+use crate::target::{Composite, MapTarget, map_format};
 
 /// `shaders/post.wgsl`: the tilt-shift's blur passes and the rain's streaks.
 pub const SHADER: &str = include_str!("shaders/post.wgsl");
@@ -519,8 +519,8 @@ impl Post {
                 cache: None,
             })
         };
-        let across = full_screen("post across", "fs_across", MAP_FORMAT);
-        let down = full_screen("post down", "fs_down", MAP_FORMAT);
+        let across = full_screen("post across", "fs_across", map_format(format));
+        let down = full_screen("post down", "fs_down", map_format(format));
         let last = full_screen("post last", "fs_final", format);
         let rain_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post rain"),
@@ -680,7 +680,7 @@ impl Post {
         surface_size: [u32; 2],
     ) {
         if let Some(look) = &self.occlusion_look {
-            self.occlusion.get_or_insert_with(|| Occlusion::new(&gpu.device, map.samples())).draw(gpu, encoder, map, look);
+            self.occlusion.get_or_insert_with(|| Occlusion::new(&gpu.device, map.texture().format(), map.samples())).draw(gpu, encoder, map, look);
         }
         let format = self.format;
         let bloom = self.bloom_look.map(|look| {
@@ -717,7 +717,7 @@ impl Post {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: MAP_FORMAT,
+                format: map_format(self.format),
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
@@ -1140,7 +1140,7 @@ mod tests {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: MAP_FORMAT,
+            format: crate::target::MAP_FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });

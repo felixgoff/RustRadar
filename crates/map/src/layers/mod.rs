@@ -415,10 +415,11 @@ pub trait Layer {
     fn covers(&mut self) -> Option<&mut terrain::cover::Covers> {
         None
     }
-    /// Whether some of the ground in view has no terrain drawn over it yet (the terrain layer's):
-    /// the renderer draws the flat ground under it, as with the terrain off.
-    fn gaps(&self) -> bool {
-        false
+    /// The part of the map target (x, y, width, height, pixels) where some of the ground in view has
+    /// no terrain drawn over it yet (the terrain layer's), if any: the renderer draws the flat ground
+    /// there, as with the terrain off.
+    fn gaps(&self, _view: &ViewFrame) -> Option<[u32; 4]> {
+        None
     }
     /// The ground the 3D layers stand on, the heights of the terrain's tiles drawn (the terrain
     /// layer's, item Z3): the renderer stands the scene on it.

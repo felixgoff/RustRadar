@@ -11,8 +11,8 @@
 //!   patch (`patches/@deck.gl%2Fextensions@9.4.0.patch`): a tile's texture is drawn at its own
 //!   zoom plus one (1024 texels across a 512 px tile, whatever its distance), the layer's deepest
 //!   tiles at the view's zoom rounded when that is deeper; `makeViewport` caps the side at 2048
-//!   ([`MAX_COVER_SIZE`]). A tile's size is fixed when its cover is first made, as deck makes the
-//!   render viewport once for a tile (`if (this.tile) …`: only the first update redraws).
+//!   (4096 here on desktop: [`MAX_COVER_SIZE`]). deck fixes a tile's size when its cover is first
+//!   made; here it grows as the view comes closer, [`COVERS_PER_FRAME`] covers a frame.
 //! - **What makes a cover draw again** ([`CoverCache::invalidate`], [`CoverCache::invalidate_all`]):
 //!   deck redraws a cover when the list of draped sublayers whose tiles meet it changes
 //!   (`_updateLayers` with `getIntersectingLayers`), and every cover when a draped layer that is
@@ -34,8 +34,9 @@ use rustradar_core::num::js_round;
 
 use crate::tiles::TileIndex;
 
-/// deck's `MAX_VIEWPORT_SIZE` (`projection-utils.js`): no cover is wider, texels.
-pub const MAX_COVER_SIZE: u32 = 2048;
+/// No cover is wider, texels: deck's `MAX_VIEWPORT_SIZE` (2048) on a phone, twice that on desktop,
+/// so that the ground right under the camera has a texel for about every pixel.
+pub const MAX_COVER_SIZE: u32 = if cfg!(any(target_os = "android", target_os = "ios")) { 2048 } else { 4096 };
 /// The smallest side a cover is cut down to for the budget, texels.
 pub const MIN_COVER_SIZE: u32 = 64;
 /// Covers drawn (or drawn again) in one frame (plan 1.4.4).
@@ -106,7 +107,7 @@ pub enum CoverState {
 /// One terrain tile's cover.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cover {
-    /// The side it was made for ([`Want::size`] when first made), texels.
+    /// The largest side a view has wanted it at ([`Want::size`]), texels.
     pub wanted: u32,
     /// The side it has: `wanted`, or less for the budget; 0 for none.
     pub size: u32,
@@ -146,12 +147,14 @@ pub struct CoverCache {
     covers: HashMap<TileIndex, Cover>,
     budget: usize,
     clock: u64,
+    /// The last plan left drawn covers to grow in the next ones.
+    growing: bool,
 }
 
 impl CoverCache {
     /// No covers, within `budget` bytes ([`BUDGET`] in the app).
     pub fn new(budget: usize) -> Self {
-        CoverCache { covers: HashMap::new(), budget, clock: 0 }
+        CoverCache { covers: HashMap::new(), budget, clock: 0, growing: false }
     }
 
     pub fn budget(&self) -> usize {
@@ -185,9 +188,10 @@ impl CoverCache {
         self.covers.iter().map(|(&t, c)| (t, c))
     }
 
-    /// The covers whose tiles are drawn and whose pictures are not current ([`Cover::waiting`]).
+    /// The covers whose tiles are drawn and whose pictures are not current ([`Cover::waiting`]), and
+    /// one more while others are still to grow.
     pub fn waiting(&self) -> usize {
-        self.covers.values().filter(|c| c.waiting()).count()
+        self.covers.values().filter(|c| c.waiting()).count() + usize::from(self.growing)
     }
 
     /// Forgets every cover (the terrain turned off: deck finalizes the layer and its covers); the
@@ -196,6 +200,7 @@ impl CoverCache {
         let mut freed: Vec<TileIndex> = self.covers.iter().filter(|(_, c)| c.size > 0).map(|(&t, _)| t).collect();
         freed.sort_by_key(|t| (t.z, t.x, t.y));
         self.covers.clear();
+        self.growing = false;
         freed
     }
 
@@ -217,6 +222,7 @@ impl CoverCache {
                 seen: clock,
                 visible: true,
             });
+            cover.wanted = cover.wanted.max(want.size);
             cover.weight = want.weight;
             cover.seen = clock;
             cover.visible = true;
@@ -245,16 +251,19 @@ impl CoverCache {
         let idle_bytes: usize = self.covers.values().filter(|c| !c.visible).map(|c| cover_bytes(c.size)).sum();
         let mut total = idle_bytes + targets.iter().map(|&(_, s, ..)| cover_bytes(s)).sum::<usize>();
 
-        // room first from the covers not drawn, the longest unseen first
-        if total > self.budget {
+        // room first from the covers not drawn, the longest unseen first (for what the drawn ones want,
+        // so they can grow)
+        let mut wanted = idle_bytes + targets.iter().map(|&(.., w)| cover_bytes(w)).sum::<usize>();
+        if wanted > self.budget {
             let mut idle: Vec<(u64, TileIndex)> = self.covers.iter().filter(|(_, c)| !c.visible && c.size > 0).map(|(&t, c)| (c.seen, t)).collect();
             idle.sort_by_key(|&(seen, t)| (seen, t.z, t.x, t.y));
             for (_, tile) in idle {
-                if total <= self.budget {
+                if wanted <= self.budget {
                     break;
                 }
                 if let Some(cover) = self.covers.remove(&tile) {
                     total -= cover_bytes(cover.size);
+                    wanted -= cover_bytes(cover.size);
                     plan.free.push(tile);
                 }
             }
@@ -288,10 +297,22 @@ impl CoverCache {
             total += more;
         }
 
+        // (the largest on the screen first; one with a picture keeps it until its turn to grow comes, or
+        // its tile would be bare for a frame)
+        targets.sort_by(|a, b| b.2.total_cmp(&a.2));
+        self.growing = false;
+        let mut grown = 0;
         for (tile, target, ..) in targets {
             let Some(cover) = self.covers.get_mut(&tile) else { continue };
             if cover.size == target {
                 continue;
+            }
+            if cover.size > 0 && target > cover.size && cover.state != CoverState::Fresh {
+                if grown == COVERS_PER_FRAME {
+                    self.growing = true;
+                    continue;
+                }
+                grown += 1;
             }
             if cover.size > 0 {
                 plan.free.push(tile);
@@ -397,7 +418,7 @@ mod tests {
         assert_eq!(cover_zoom(16, 16, 17.5), 18.0);
         assert_eq!(cover_size(16, 17.0), 1024);
         assert_eq!(cover_size(16, 18.0), 2048);
-        // past 2048 the viewport is scaled down to it
+        // past the largest the viewport is scaled down to it
         assert_eq!(cover_size(16, 19.0), MAX_COVER_SIZE);
         assert_eq!(cover_size(16, 20.0), MAX_COVER_SIZE);
         assert_eq!(cover_size(3, 3.5), 724);
@@ -467,16 +488,22 @@ mod tests {
         // a second plan of the same view keeps the sizes
         assert_eq!(cache.plan(&twelve, |_| true), Plan::default());
         assert_eq!(cache.next(usize::MAX).len(), 12);
-        // the terrain lets go of four tiles: their covers go, and the cut ones grow back
+        // the terrain lets go of four tiles: their covers go, and the cut ones grow back, a few a frame
         let eight: Vec<Want> = (0..8).map(|x| want(x, 1.0 + f64::from(x))).collect();
         let plan = cache.plan(&eight, |t| t.x < 8);
         assert!(plan.free.contains(&TileIndex::new(11, 0, 14)));
+        let mut grown = plan.allocate;
+        assert_eq!(grown.len(), COVERS_PER_FRAME);
+        while cache.waiting() > 0 {
+            cache.next(usize::MAX);
+            grown.extend(cache.plan(&eight, |t| t.x < 8).allocate);
+        }
         assert!((0..8).all(|x| cache.get(TileIndex::new(x, 0, 14)).unwrap().size == 1024));
         assert_eq!(cache.len(), 8);
-        // grown back, they are drawn again; the others keep their pictures
-        let state = |x| cache.get(TileIndex::new(x, 0, 14)).unwrap().state;
-        assert!(small.iter().all(|&x| state(x) == CoverState::Fresh));
-        assert!((4..8).all(|x| state(x) == CoverState::Drawn));
+        // the others keep their pictures
+        let mut grown: Vec<u32> = grown.iter().map(|(t, _)| t.x).collect();
+        grown.sort_unstable();
+        assert_eq!(grown, small);
     }
 
     /// A budget too small even for the smallest covers leaves the smallest on the screen without.
@@ -529,16 +556,20 @@ mod tests {
         assert!(cache.is_empty() && cache.bytes() == 0);
     }
 
-    /// A cover keeps the size it was first made at while its tile stays (deck makes a tile's
-    /// render viewport once): zooming in past 17.5 does not remake the deepest tiles' covers.
+    /// A cover is drawn again larger when the camera comes closer, and keeps its size when it goes
+    /// away again.
     #[test]
-    fn a_cover_keeps_its_first_size() {
+    fn a_cover_grows_as_the_camera_comes_closer() {
         let mut cache = CoverCache::new(DESKTOP_BUDGET);
         let tile = TileIndex::new(34_000, 23_000, 16);
-        cache.plan(&[Want { tile, size: cover_size(16, cover_zoom(16, 16, 16.2)), weight: 1.0 }], |_| true);
-        let plan = cache.plan(&[Want { tile, size: cover_size(16, cover_zoom(16, 16, 18.4)), weight: 3.0 }], |_| true);
-        assert_eq!(plan, Plan::default());
+        let at = |zoom| [Want { tile, size: cover_size(16, cover_zoom(16, 16, zoom)), weight: 1.0 }];
+        cache.plan(&at(16.2), |_| true);
+        cache.next(1);
         assert_eq!(cache.get(tile).unwrap().size, 1024);
-        assert_eq!(cache.get(tile).unwrap().wanted, 1024);
+        assert_eq!(cache.plan(&at(18.4), |_| true).allocate.len(), 1);
+        assert_eq!(cache.get(tile).unwrap().size, 2048);
+        cache.next(1);
+        assert_eq!(cache.plan(&at(16.2), |_| true), Plan::default());
+        assert_eq!(cache.get(tile).unwrap().size, 2048);
     }
 }

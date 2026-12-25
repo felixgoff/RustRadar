@@ -174,6 +174,15 @@ impl TileFetcher for BackendTiles {
                     let pieces = rustradar_backend::roads::widths(lon, lat).await?;
                     return serde_json::to_vec(&*pieces).map(Some).map_err(|e| e.to_string());
                 }
+                // an aircraft's paint, and the airline's logo for its fin: single files, numbered
+                if &*source == rustradar_map::layers::aircraft::paint::PAINTS {
+                    let Some(url) = rustradar_map::layers::aircraft::paint::paint_url(tile) else { return Ok(None) };
+                    return tiles.get_fixed(&format!("{source}/{}", tile.x), &url).await;
+                }
+                if &*source == rustradar_map::layers::aircraft::paint::LOGOS {
+                    let Some(url) = rustradar_map::layers::aircraft::paint::logo_url(tile) else { return Ok(None) };
+                    return tiles.get(&format!("{source}/{}-{}", tile.x, tile.y), &url, tiles::DEFAULT_FRESH).await;
+                }
                 let source = sources.resolve(&tiles, &source).await?;
                 // Streets GL (R3): only its zoom 16 goes to its server (`sglFetch`)
                 if source.name == rustradar_backend::streets_gl::NAME {
@@ -351,6 +360,18 @@ mod tests {
         let started = Instant::now();
         while count.load(Ordering::SeqCst) < n && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    #[ignore = "asks GitHub and pics.avs.io"]
+    fn live_paint_and_logo() {
+        use rustradar_map::layers::aircraft::paint::{LOGOS, PAINTS};
+        let cache = TempCache::new("live-paint");
+        let (tiles, _) = fetcher(&cache, TileSources::default());
+        for (source, x, y) in [(PAINTS, 0, 0), (LOGOS, u32::from(b'S'), u32::from(b'K'))] {
+            let picture = answer(&mut Fetch::start(&tiles, source.into(), TileIndex::new(x, y, 0))).unwrap().expect(source);
+            assert!(picture.starts_with(b"\x89PNG"), "{source}");
         }
     }
 

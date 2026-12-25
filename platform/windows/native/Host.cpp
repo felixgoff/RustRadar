@@ -632,7 +632,7 @@ struct Host {
             if (to.X == at.X && to.Y == at.Y && to.Width == at.Width && to.Height == at.Height) return;
             at = to;
             source.SiteBridge().MoveAndResize(to);
-            if (trial(L'U')) fill(to.Width, to.Height);
+            fill(to.Width, to.Height);
         }
     };
 
@@ -726,20 +726,9 @@ struct Host {
         made.source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
         if (auto root = content.try_as<FrameworkElement>()) root.RequestedTheme(ElementTheme::Dark);
         made.source.Content(content);
-        if (trial(L'C')) made.source.SystemBackdrop(make<Clear>());  // (WinUI crashes on one set before the content)
+        if (!trial(L'N')) made.source.SystemBackdrop(make<Clear>());  // (WinUI crashes on one set before the content)
         // a layered window: the map shows through it, and it is its own to fill
-        if (trial(L'U')) SetWindowLongPtrW(made.window(), GWL_EXSTYLE, GetWindowLongPtrW(made.window(), GWL_EXSTYLE) | WS_EX_LAYERED);
-        if (trial(L'K')) {
-            SetWindowLongPtrW(made.window(), GWL_EXSTYLE, GetWindowLongPtrW(made.window(), GWL_EXSTYLE) | WS_EX_LAYERED);
-            SetLayeredWindowAttributes(made.window(), 0, 0, LWA_COLORKEY);
-            SetWindowSubclass(made.window(), [](HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) -> LRESULT {
-                if (message != WM_ERASEBKGND) return DefSubclassProc(window, message, w, l);
-                RECT all{};
-                GetClientRect(window, &all);
-                FillRect(reinterpret_cast<HDC>(w), &all, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-                return 1;
-            }, 1, 0);
-        }
+        SetWindowLongPtrW(made.window(), GWL_EXSTYLE, GetWindowLongPtrW(made.window(), GWL_EXSTYLE) | WS_EX_LAYERED);
         made.source.SiteBridge().Hide();
         return made;
     }
@@ -800,11 +789,6 @@ struct Host {
 
     /// Ctrl K takes the keyboard to the search, wherever it is.
     bool shortcut(MSG const& message) {
-        if (message.message == WM_LBUTTONDOWN || message.message == WM_POINTERDOWN || message.message == WM_KEYDOWN) {  // TRIAL
-            wchar_t name[80]{};
-            GetClassNameW(message.hwnd, name, 80);
-            log(("got " + std::to_string(message.message) + " " + to_string(name)).c_str());
-        }
         if (message.message != WM_KEYDOWN || message.wParam != 'K' || GetKeyState(VK_CONTROL) >= 0 || !search) return false;
         search.Focus(FocusState::Keyboard);
         return true;
@@ -891,10 +875,10 @@ struct Host {
         auto [x, y] = *point;
         auto height = static_cast<double>(measure(panel.island.source.Content(), width).Height);
         auto first = x + 44 + width <= w - 14;
-        auto left = (std::min)((std::max)(first ? x + 44 : x - 44 - width, 14.0), w - 14 - width);
-        auto top = (std::min)((std::max)({y - 150, y + 34 - height, BAR + 22}), h - height - 14);
+        auto left = std::fmin(std::fmax(first ? x + 44 : x - 44 - width, 14.0), w - 14 - width);  // (std::min and max here crash as MSVC builds them)
+        auto top = std::fmin(std::fmax(std::fmax(y - 150, y + 34 - height), BAR + 22), h - height - 14);
         panel.island.move(pixels(left, top, width, height));
-        auto middle = (std::min)((std::max)(y, top + 34), top + height - 34);
+        auto middle = std::fmin(std::fmax(y, top + 34), top + height - 34);
         tail.move(pixels(first ? left - 15 : left + width - 1, middle - 14, 16, 28));
         auto way = first ? L"right" : L"left";
         auto frame = tail.source.Content().as<Border>();

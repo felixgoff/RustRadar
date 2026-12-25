@@ -87,7 +87,6 @@ pub fn window_attributes(options: &Options) -> WindowAttributes {
     #[cfg(target_os = "windows")]
     let attributes = {
         use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
-        let attributes = attributes.with_no_redirection_bitmap(std::env::var("RUSTRADAR_TRIAL").is_ok_and(|t| t.contains('R')));
         let icon = || winit::window::Icon::from_resource(32512, None).ok();
         attributes.with_window_icon(icon()).with_taskbar_icon(icon())
     };

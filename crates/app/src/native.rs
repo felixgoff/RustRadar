@@ -64,6 +64,7 @@ pub extern "C" fn rustradar_native_register(attach: Attach, update: Update) {
 unsafe extern "C" {
     safe fn rustradar_native_attach(view: *mut c_void, send: extern "C" fn(*const c_char)) -> bool;
     safe fn rustradar_native_update(json: *const c_char);
+    pub(crate) safe fn rustradar_native_active() -> bool;
 }
 
 /// The WinUI interface's library, there when the app was packaged with it.

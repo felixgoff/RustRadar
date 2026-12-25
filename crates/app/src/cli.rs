@@ -39,6 +39,7 @@
 
 use rustradar_core::geo::Basemap;
 use rustradar_core::settings::{MODES, Mode, RAIL_SHOWS, RailShows, Settings};
+use rustradar_core::theme::BUILT_IN;
 use rustradar_core::weather::{SKIES, Sky};
 
 use crate::state::AppState;
@@ -46,7 +47,7 @@ use crate::state::settings::Store;
 use crate::ui::menus;
 
 /// The keys `--set` takes: every setting, named as the settings file names it, in its order.
-pub const KEYS: [&str; 16] = [
+pub const KEYS: [&str; 17] = [
     "mode",
     "alsoShow",
     "basemap",
@@ -63,6 +64,7 @@ pub const KEYS: [&str; 16] = [
     "tiltShift",
     "terrain",
     "exaggeration",
+    "theme",
 ];
 
 /// The basemaps by their names in the settings.
@@ -89,6 +91,8 @@ pub enum Set {
     TiltShift(bool),
     Terrain(bool),
     Exaggeration(f64),
+    /// A built-in theme.
+    Theme(&'static str),
 }
 
 impl Set {
@@ -138,6 +142,10 @@ impl Set {
                 let v = value.parse::<f64>().ok().filter(|v| (min..=max).contains(v) && (v - min) % step == 0.0);
                 Set::Exaggeration(v.ok_or_else(|| wants(&format!("a whole number from {min} to {max}")))?)
             }
+            "theme" => {
+                let ids = BUILT_IN.map(|(id, _)| id);
+                Set::Theme(ids.into_iter().find(|id| *id == value).ok_or_else(|| wants(&one_of(&ids)))?)
+            }
             _ => return Err(format!("--set: there is no setting {key:?}; the settings: {}", KEYS.join(", "))),
         })
     }
@@ -161,6 +169,7 @@ impl Set {
             Set::TiltShift(_) => "tiltShift",
             Set::Terrain(_) => "terrain",
             Set::Exaggeration(_) => "exaggeration",
+            Set::Theme(_) => "theme",
         }
     }
 
@@ -183,6 +192,7 @@ impl Set {
             Set::TiltShift(v) => settings.tilt_shift = *v,
             Set::Terrain(v) => settings.terrain = *v,
             Set::Exaggeration(v) => settings.exaggeration = *v,
+            Set::Theme(id) => settings.theme = (*id).into(),
         }
     }
 }

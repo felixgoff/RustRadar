@@ -1,0 +1,59 @@
+{
+  "schema": 1,
+  "id": "side-cards", "name": "Side cards",
+  "look": {
+    "radius": 20, "tile": 14, "accent": "#1f6fd6",
+    "windows": { "panel": "#282a30ed", "border": "#ffffff17", "fill": "#ffffff12", "accent": "#60cdff", "onAccent": "#001a26", "radius": 8, "control": 4, "tile": 4, "textSize": 14, "field": 32, "filled": false },
+    "phone": { "panel": "#2c3342cc", "radius": 34, "textSize": 16, "small": 13, "button": 44, "field": 46 }
+  },
+  "wide": {
+    "map": { "left": 304, "right": 334, "top": 50, "none": { "right": 0 }, "folded": { "left": 0 } },
+    "lights": [31, 39],
+    "folded": { "lights": [20, 25] },
+    "bar": { "id": "bar", "fill": "#1c1e24f0", "pieces": [] },
+    "panels": [
+      { "id": "credits", "at": { "left": 320, "bottom": 16, "folded": { "left": 18 } }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
+      { "id": "map", "at": { "right": 348, "top": 14, "none": { "right": 14 }, "windows": { "top": 12 } }, "radius": 26, "windows": { "radius": 8 }, "pieces": ["mapButtons"] },
+      { "id": "list", "at": { "left": 14, "top": 14, "bottom": 14, "width": 290, "windows": { "top": 12 } }, "folded": { "hide": true }, "padding": [14, 10], "gap": 12, "pieces": [
+        { "piece": "row", "items": [{ "piece": "space", "grow": true }, "fold"], "windows": { "hide": true } },
+        { "piece": "row", "gap": 6, "items": [{ "piece": "search", "grow": true }, "filters"] },
+        "modes",
+        "heading",
+        { "piece": "list", "gap": 7, "grow": true }
+      ] },
+      { "id": "folded", "at": { "left": 88, "top": 14, "windows": { "left": 14, "top": 12 } }, "hide": true, "folded": { "hide": false }, "radius": 99, "windows": { "radius": 8 }, "pieces": [["fold", { "piece": "search", "width": 200 }, "filters"]] },
+      { "id": "found", "at": { "left": 88, "top": 66, "width": 290, "height": 460, "windows": { "left": 14, "top": 60 } }, "hide": true, "folded": { "browsing": { "hide": false } }, "padding": [12, 10], "gap": 12, "pieces": ["modes", "heading", { "piece": "list", "gap": 7, "grow": true }] },
+      { "id": "card", "at": { "right": 14, "top": 14, "bottom": 14, "width": 320, "windows": { "top": 12 } }, "none": { "hide": true }, "padding": [14, 16], "gap": 15, "pieces": [
+        { "piece": "photo", "height": 190, "bleed": true, "windows": { "height": 160 } },
+        [{ "piece": "title", "size": 18, "grow": true, "windows": { "size": 19 } }, "close"],
+        { "piece": "route", "size": 24 },
+        { "piece": "numbers", "style": "tiles", "size": 20 },
+        { "piece": "chart", "height": 96, "windows": { "height": 80 } },
+        "actions",
+        "sections"
+      ] }
+    ]
+  },
+  "phone": {
+    "map": { "bottom": 394 },
+    "panels": [
+      { "id": "credits", "at": { "left": 18, "top": 56 }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
+      { "id": "map", "at": { "right": 14, "top": 52 }, "radius": 26, "pieces": [{ "piece": "mapButtons", "style": "tall", "most": 3 }] },
+      { "id": "list", "at": { "left": 8, "right": 8, "bottom": 8, "height": 500, "browsing": { "height": 700 } }, "hide": true, "none": { "hide": false }, "peek": 92, "padding": [22, 14], "gap": 12, "pieces": [
+        { "piece": "row", "gap": 6, "items": [{ "piece": "search", "grow": true }, "filters"] },
+        "modes",
+        "heading",
+        { "piece": "list", "gap": 9, "grow": true }
+      ] },
+      { "id": "card", "at": { "left": 8, "right": 8, "bottom": 8, "height": 500 }, "none": { "hide": true }, "peek": 180, "padding": [12, 18], "gap": 14, "pieces": [
+        { "piece": "photo", "height": 104, "bleed": true },
+        [{ "piece": "title", "size": 21, "grow": true }, "close"],
+        { "piece": "route", "size": 26 },
+        { "piece": "numbers", "style": "tiles", "size": 19 },
+        { "piece": "actions", "most": 3 },
+        "sections"
+      ] },
+      { "id": "found", "at": { "left": 8, "right": 8, "top": 52, "bottom": 8 }, "hide": true, "selected": { "browsing": { "hide": false } }, "padding": [22, 14], "pieces": ["search", { "piece": "list", "gap": 9, "grow": true }] }
+    ]
+  }
+}

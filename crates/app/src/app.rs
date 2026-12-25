@@ -19,6 +19,8 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use rustradar_backend::{Backend, BackendEvent, Dirs, Wake};
+use rustradar_core::geo::{middle, set_middle};
+use rustradar_core::theme::Case;
 use rustradar_map::renderer::Retry;
 use rustradar_map::{Gpu, MapRenderer};
 use rustradar_scene::camera::ViewState;
@@ -151,6 +153,37 @@ pub struct Engine {
     pub shell: bool,
     /// The platform's own interface, drawn over the window in the shell's place (`native`).
     pub native: Option<Native>,
+    middle: Middle,
+}
+
+/// How long the map takes into the open space of another arrangement of the panels, ms.
+const MIDDLE_MS: f64 = 350.0;
+
+/// The map's centre on its way into the open space beside the theme's panels.
+#[derive(Default)]
+struct Middle {
+    /// What it was worked out for.
+    of: Option<(Case, String)>,
+    from: [f64; 2],
+    to: [f64; 2],
+    since_ms: f64,
+}
+
+impl Middle {
+    /// Moves it for `state` at local time `now_ms`; returns whether it moved.
+    fn step(&mut self, state: &AppState, now_ms: f64) -> bool {
+        let of = (state.case(), state.persisted.settings.theme.to_string());
+        if self.of.as_ref() != Some(&of) {
+            // at once in a window just opened or resized
+            let resized = self.of.as_ref().is_none_or(|(case, _)| case.size != of.0.size);
+            self.of = Some(of);
+            self.from = middle();
+            self.to = state.map_middle();
+            self.since_ms = if resized { f64::NEG_INFINITY } else { now_ms };
+        }
+        let left = (1.0 - (now_ms - self.since_ms) / MIDDLE_MS).clamp(0.0, 1.0).powi(3);
+        set_middle([0, 1].map(|i| self.to[i] + (self.from[i] - self.to[i]) * left))
+    }
 }
 
 impl Engine {
@@ -179,6 +212,7 @@ impl Engine {
             behind: false,
             shell: false,
             native: None,
+            middle: Middle::default(),
         }
     }
 
@@ -263,6 +297,9 @@ impl Engine {
         if self.state.controller.size() != size {
             self.state.controller.set_size(size);
         }
+        // the map in the open space beside the panels
+        let gliding = self.shell && self.middle.step(&self.state, local_ms);
+        wants.scene |= gliding;
         // the click and double click whose 300 ms are up, before the camera moves (B8)
         self.input.update(&mut self.state.controller, local_ms);
         // following a train or ship: flown to, then kept in the middle where it was last drawn
@@ -337,12 +374,15 @@ impl Engine {
         if retry == Some(Retry::Rebuild) {
             self.rebuild = true;
         }
+        let beside = self.native.is_some() && self.state.layout().panels.iter().any(|p| p.at.beside.is_some());
+        let clocks = self.state.clocks(local_ms);
+        let picked_at = if beside { self.scene.picked_at(&mut self.state, clocks) } else { None };
         let native_at = self.native.as_mut().map(|n| {
             if shell::take_focus_search(&self.egui) {
                 n.focus_search();
             }
             let error = self.map.error().map(|e| (e.message.clone(), map_error::details(&e, Some(&adapter))));
-            n.show(&self.state, local_ms, card.as_ref(), error)
+            n.show(&self.state, local_ms, card.as_ref(), picked_at, error)
         });
         // what may take the keys as of this pass (B8; the keys dialog and the help turn the map's
         // shortcuts off: U6), and deck's cursor over the map (a pointing hand over anything
@@ -379,7 +419,7 @@ impl Engine {
             at_ms = at_ms.min(local_ms + 50.0);
         }
         // while the rain over the realistic map falls, every frame (R11)
-        if self.map.animating() {
+        if self.map.animating() || gliding {
             at_ms = local_ms;
         }
         if self.behind {

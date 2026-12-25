@@ -52,6 +52,7 @@ use rustradar_core::geo::Basemap;
 use rustradar_core::settings::{Mode, shown_kinds};
 
 use super::flight::SelectOptions;
+use super::theme::Shown;
 use super::{Action, AppState, Cx};
 use crate::input::Modifiers;
 
@@ -284,6 +285,8 @@ impl AppState {
             self.shortcuts.help_open = false;
         } else if self.shortcuts.menu.is_some() {
             self.shortcuts.menu = None;
+        } else if self.themes.show(Shown::Browsing, false) || self.themes.show(Shown::Details, false) {
+            // (closed by the asking)
         } else if self.flight.place().is_some() {
             self.flight.set_place(None);
         } else if self.flight.selected_id().is_some() {
@@ -311,6 +314,8 @@ impl AppState {
         s.keys_open
             || s.help_open
             || s.menu.is_some()
+            || self.themes.shows(Shown::Browsing)
+            || self.themes.shows(Shown::Details)
             || self.flight.place().is_some()
             || self.flight.selected_id().is_some()
             || self.ships.selected_ship_id().is_some()

@@ -58,7 +58,10 @@ fn swift_interface() {
         assert!(out.status.success(), "xcrun {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).expect("a path").trim().to_owned()
     };
-    let (swiftc, sdk) = (xcrun(&["--sdk", "macosx", "--find", "swiftc"]), xcrun(&["--sdk", "macosx", "--show-sdk-path"]));
+    // SDKROOT, as clang takes it: the command line tools alone cannot build SwiftUI on the 27.0 SDK
+    println!("cargo:rerun-if-env-changed=SDKROOT");
+    let swiftc = xcrun(&["--sdk", "macosx", "--find", "swiftc"]);
+    let sdk = env::var("SDKROOT").unwrap_or_else(|_| xcrun(&["--sdk", "macosx", "--show-sdk-path"]));
     let arch = env::var("CARGO_CFG_TARGET_ARCH").expect("cargo sets the target's architecture").replace("aarch64", "arm64");
     // Packager.toml's minimum system version, which a release build passes on
     let system = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".to_owned());

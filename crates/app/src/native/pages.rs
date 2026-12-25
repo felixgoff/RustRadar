@@ -121,6 +121,25 @@ impl Pages {
         }
     }
 
+    /// The first few filters, for a theme that keeps them in sight: checks, and the highest altitude.
+    pub fn quick(&mut self, state: &AppState) -> Vec<Value> {
+        let groups = match state.persisted.settings.mode {
+            Mode::Aircraft => self.aircraft_filters(state),
+            Mode::Trains => train_filters(state),
+            Mode::Ships => ship_filters(state),
+        };
+        let mut items: Vec<Value> = groups.into_iter().flat_map(|mut g| g["items"].as_array_mut().map(std::mem::take).unwrap_or_default()).filter(|i| i["kind"] == "checks" || i["kind"] == "range").collect();
+        // the checks first, few enough for a sidebar
+        items.sort_by_key(|i| i["kind"] == "range");
+        items.truncate(2);
+        for item in &mut items {
+            if let Some(options) = item["options"].as_array_mut() {
+                options.truncate(5);
+            }
+        }
+        items
+    }
+
     fn keys_page(&mut self, state: &AppState) -> Value {
         let form = self.keys.form.clone();
         let idle = !self.keys.busy;

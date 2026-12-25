@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "id": "flight-deck", "name": "Flight deck",
+  "look": {
+    "radius": 26, "tile": 14, "chip": "#2b303b", "accent": "#1f6fd6",
+    "windows": { "panel": "#282a30ed", "border": "#ffffff17", "fill": "#ffffff12", "accent": "#60cdff", "onAccent": "#001a26", "radius": 8, "control": 4, "tile": 4, "textSize": 14, "field": 32, "filled": false },
+    "phone": { "panel": "#2c3342cc", "radius": 34, "textSize": 16, "small": 13, "button": 44, "field": 46 }
+  },
+  "wide": {
+    "map": { "left": 80, "bottom": 50, "none": { "left": 0, "bottom": 0 }, "details": { "left": 0, "right": 334, "bottom": 0 } },
+    "lights": [20, 22],
+    "bar": { "id": "bar", "fill": "#1c1e24f0", "pieces": [{ "piece": "search", "width": 400 }] },
+    "panels": [
+      { "id": "credits", "at": { "right": 16, "bottom": 262, "none": { "bottom": 23 }, "details": { "right": 350, "bottom": 60 } }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
+      { "id": "map", "at": { "right": 14, "top": 14, "windows": { "top": 12 }, "details": { "right": 348 } }, "radius": 26, "windows": { "radius": 8 }, "pieces": ["mapButtons:tall"] },
+      { "id": "chips", "at": { "left": 14, "right": 14, "bottom": 254, "none": { "bottom": 14, "right": 280 }, "details": { "bottom": 14, "right": 348 } }, "bare": true, "padding": [0, 0], "pieces": [{ "piece": "list", "style": "chips", "gap": 8, "most": 6, "none": { "most": 20 } }] },
+      { "id": "dock", "at": { "left": 14, "right": 14, "bottom": 14, "height": 228 }, "none": { "hide": true }, "details": { "hide": true }, "padding": [18, 20], "pieces": [
+        { "piece": "row", "gap": 20, "grow": true, "items": [
+          { "piece": "column", "width": 216, "gap": 12, "items": [{ "piece": "photo", "height": 84 }, { "piece": "title", "size": 18, "width": 216, "windows": { "size": 19 } }, "follow"] },
+          "line",
+          { "piece": "route", "size": 28, "width": 236 },
+          { "piece": "line", "minWidth": 1020 },
+          { "piece": "numbers", "style": "dials", "size": 92, "gap": 14, "minWidth": 1020 },
+          { "piece": "line", "minWidth": 1120 },
+          { "piece": "chart", "height": 96, "grow": true, "minWidth": 1120 }
+        ] }
+      ] },
+      { "id": "card", "at": { "right": 14, "top": 14, "bottom": 14, "width": 320, "windows": { "top": 12 } }, "hide": true, "details": { "hide": false }, "padding": [14, 16], "gap": 15, "pieces": [
+        { "piece": "photo", "height": 190, "bleed": true, "windows": { "height": 160 } },
+        [{ "piece": "title", "size": 18, "grow": true }, "close"],
+        { "piece": "route", "size": 24 },
+        { "piece": "numbers", "style": "tiles", "size": 20 },
+        { "piece": "chart", "height": 96 },
+        "actions",
+        "sections"
+      ] },
+      { "id": "search", "at": { "top": 14, "centre": true }, "windows": { "hide": true }, "radius": 99, "padding": [5, 6], "pieces": [
+        { "piece": "row", "gap": 6, "items": [{ "piece": "search", "width": 330, "bare": true }, { "piece": "modes", "width": 220 }, "filters"] }
+      ] },
+      { "id": "modes", "at": { "left": 14, "top": 12 }, "hide": true, "windows": { "hide": false }, "pieces": [{ "piece": "row", "gap": 4, "items": ["modes", "filters"] }] },
+      { "id": "found", "at": { "top": 66, "centre": true, "width": 460, "height": 440, "windows": { "top": 12 } }, "hide": true, "browsing": { "hide": false }, "radius": 20, "windows": { "radius": 8 }, "padding": [12, 12], "gap": 12, "pieces": ["heading", { "piece": "list", "grow": true }] }
+    ]
+  },
+  "phone": {
+    "map": { "bottom": 464, "none": { "bottom": 100 }, "details": { "bottom": 600 } },
+    "panels": [
+      { "id": "credits", "at": { "left": 18, "top": 56 }, "bare": true, "padding": [0, 0], "pieces": ["credits"] },
+      { "id": "map", "at": { "right": 14, "top": 52 }, "browsing": { "hide": true }, "radius": 26, "pieces": [{ "piece": "mapButtons", "style": "tall", "most": 3 }] },
+      { "id": "chips", "at": { "left": 12, "right": 0, "bottom": 458, "none": { "bottom": 92 } }, "browsing": { "hide": true }, "details": { "hide": true }, "bare": true, "padding": [0, 0], "pieces": [{ "piece": "list", "style": "chips", "gap": 8, "most": 12 }] },
+      { "id": "dock", "at": { "left": 8, "right": 8, "bottom": 8, "height": 436 }, "none": { "hide": true }, "details": { "hide": true }, "peek": 150, "padding": [29, 18], "gap": 14, "pieces": [
+        [{ "piece": "title", "size": 20, "grow": true }, "follow"],
+        { "piece": "route", "size": 24 },
+        { "piece": "numbers", "style": "dials", "size": 78, "gap": 6 },
+        { "piece": "chart", "height": 58 }
+      ] },
+      { "id": "card", "at": { "left": 8, "right": 8, "bottom": 8, "height": 600 }, "hide": true, "details": { "hide": false }, "peek": 170, "padding": [22, 18], "gap": 14, "pieces": [
+        [{ "piece": "title", "size": 21, "grow": true }, "close"],
+        { "piece": "route", "size": 26 },
+        { "piece": "numbers", "style": "tiles", "size": 19 },
+        { "piece": "chart", "height": 70 },
+        { "piece": "actions", "most": 3 },
+        "sections"
+      ] },
+      { "id": "search", "at": { "left": 14, "right": 14, "bottom": 22, "browsing": { "bottom": null, "top": 52 } }, "selected": { "hide": true }, "radius": 32, "padding": [5, 5], "pieces": [
+        { "piece": "row", "gap": 0, "items": [{ "piece": "search", "grow": true, "bare": true }, "filters"] }
+      ] },
+      { "id": "found", "at": { "left": 14, "right": 14, "top": 120, "bottom": 22 }, "hide": true, "browsing": { "hide": false }, "radius": 28, "padding": [14, 12], "gap": 12, "pieces": ["modes", "heading", { "piece": "list", "gap": 9, "grow": true }] }
+    ]
+  }
+}

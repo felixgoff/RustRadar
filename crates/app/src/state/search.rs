@@ -148,6 +148,8 @@ pub enum Row {
     Flight(usize),
     /// The local search's rows ([`local_rows`] for the query as it is).
     Local(usize),
+    /// The same of another kind that is on the map beside the focus.
+    Also(Mode, usize),
     /// The place search's results ([`Search::places`]).
     Place(usize),
 }
@@ -433,13 +435,18 @@ pub fn list_centre(latitude: f64, longitude: f64) -> LatLon {
 /// (`trainsListed`, `shipsListed`: filtered, matched, sorted) at local time `now_ms`; none for the
 /// aircraft or a blank query (`local && query.trim()`).
 pub fn local_rows(state: &AppState, query: &str, now_ms: f64) -> Vec<LocalRow> {
+    rows_of(state, state.persisted.settings.mode, query, now_ms)
+}
+
+/// [`local_rows`] of `mode`, whichever is the focus.
+pub fn rows_of(state: &AppState, mode: Mode, query: &str, now_ms: f64) -> Vec<LocalRow> {
     let q = js_trim(query);
     if q.is_empty() {
         return Vec::new();
     }
     let view = state.controller.view();
     let centre = list_centre(view.latitude, view.longitude);
-    match state.persisted.settings.mode {
+    match mode {
         Mode::Aircraft => Vec::new(),
         Mode::Trains => {
             state
@@ -650,7 +657,7 @@ fn open_board(state: &mut AppState, code: &str, now_ms: f64) {
 /// What a picked row stands for, taken before the box is reset.
 enum Picked {
     Flight(FindEntry),
-    Local(String),
+    Local(Mode, String),
     Place(Place),
 }
 
@@ -685,13 +692,14 @@ impl AppState {
                 let picked = match row {
                     Row::Flight(n) => self.search.flights().results().get(n).cloned().map(Picked::Flight),
                     Row::Place(n) => self.search.places().results().get(n).cloned().map(Picked::Place),
-                    Row::Local(n) => local_rows(self, self.search.query(mode), now_ms).into_iter().nth(n).map(|r| Picked::Local(r.key)),
+                    Row::Local(n) => local_rows(self, self.search.query(mode), now_ms).into_iter().nth(n).map(|r| Picked::Local(mode, r.key)),
+                    Row::Also(kind, n) => rows_of(self, kind, self.search.query(mode), now_ms).into_iter().nth(n).map(|r| Picked::Local(kind, r.key)),
                 };
                 let Some(picked) = picked else { return false };
                 self.search.reset(mode);
                 match picked {
                     Picked::Flight(entry) => self.pick_search(&entry, now_ms),
-                    Picked::Local(key) => self.pick_local(mode, &key, now_ms),
+                    Picked::Local(kind, key) => self.pick_local(kind, &key, now_ms),
                     Picked::Place(place) => self.pick_place(&place, now_ms),
                 }
                 true

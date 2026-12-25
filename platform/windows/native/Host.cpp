@@ -700,8 +700,8 @@ struct Host {
         made.source = DesktopWindowXamlSource();
         made.source.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(window));
         if (auto root = content.try_as<FrameworkElement>()) root.RequestedTheme(ElementTheme::Dark);
-        made.source.SystemBackdrop(make<Clear>());
         made.source.Content(content);
+        made.source.SystemBackdrop(make<Clear>());  // (WinUI crashes on one set before the content)
         made.source.SiteBridge().Hide();
         return made;
     }

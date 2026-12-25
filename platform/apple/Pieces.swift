@@ -186,8 +186,17 @@ extension View {
     /// The settings beside the button they were opened from; a phone has them in a sheet.
     @ViewBuilder func settingsPopover(_ model: Model, _ id: String) -> some View {
         #if os(macOS)
-        popover(isPresented: Binding(get: { model.settingsAt == id }, set: { if !$0 { model.settingsAt = nil } })) {
-            SettingsView(model: model).frame(width: 360, height: 560)
+        modifier(SettingsPopover(model: model, id: id))
+        #else
+        self
+        #endif
+    }
+
+    /// The filters beside their button, the map in sight; a phone has them in a sheet.
+    @ViewBuilder fileprivate func filtersPopover(_ stage: Stage) -> some View {
+        #if os(macOS)
+        popover(isPresented: Binding(get: { stage.document.page?.id == "filters" }, set: { if !$0 { stage.model.closeSheet() } })) {
+            if let page = stage.document.page { PageView(model: stage.model, page: page).modifier(PopoverLook(look: stage.look)) }
         }
         #else
         self
@@ -195,19 +204,35 @@ extension View {
     }
 }
 
-@available(iOS 16.0, macOS 13.0, *)
-extension View {
-    /// The filters beside their button, the map in sight; a phone has them in a sheet.
-    @ViewBuilder fileprivate func filtersPopover(_ stage: Stage) -> some View {
-        #if os(macOS)
-        popover(isPresented: Binding(get: { stage.document.page?.id == "filters" }, set: { if !$0 { stage.model.closeSheet() } })) {
-            if let page = stage.document.page { PageView(model: stage.model, page: page).frame(width: 360, height: 560) }
+#if os(macOS)
+/// Watches the model itself: `settingsAt` is not in the document, and a piece is drawn again only when that changes.
+@available(macOS 13.0, *)
+private struct SettingsPopover: ViewModifier {
+    @ObservedObject var model: Model
+    let id: String
+
+    func body(content: Content) -> some View {
+        content.popover(isPresented: Binding(get: { model.settingsAt == id }, set: { if !$0 { model.settingsAt = nil } })) {
+            if let look = model.document?.look { SettingsView(model: model).modifier(PopoverLook(look: look)) }
         }
-        #else
-        self
-        #endif
     }
 }
+
+/// A popover in the panels' colour, its arrow too, in place of the system's glass; solid, for its text to read well.
+@available(macOS 13.0, *)
+private struct PopoverLook: ViewModifier {
+    let look: Look
+
+    func body(content: Content) -> some View {
+        content
+            .scrollContentBackground(.hidden)
+            .foregroundStyle(look.text.color)
+            .tint(look.accent.color)
+            .frame(width: 360, height: 560)
+            .background(Color(red: look.panel.red, green: look.panel.green, blue: look.panel.blue).padding(-40))
+    }
+}
+#endif
 
 // MARK: finding things
 

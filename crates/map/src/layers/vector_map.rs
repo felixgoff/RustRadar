@@ -77,7 +77,7 @@ use rustradar_core::geo::Basemap;
 use rustradar_scene::tess::vector::{self, FillVertex, VectorTile};
 use rustradar_scene::tiles::VECTOR_TILES;
 
-use super::{ByteSize, DeckSelect, DrawCx, Init, Layer, PrepareCx, Source, TileIndex, TileSet, TileSetOptions};
+use super::{ByteSize, DrawCx, GroundSelect, Init, Layer, PrepareCx, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::FrameSlot;
 use crate::io;
 use crate::jobs::Cancel;
@@ -267,7 +267,7 @@ impl VectorMap {
         let device = &init.gpu.device;
         let tiles = init.tile_set(
             vec![Source::new(io::OPENFREEMAP)],
-            DeckSelect(VECTOR_TILES),
+            GroundSelect::new(VECTOR_TILES),
             TileSetOptions { max_requests: MAX_REQUESTS, ..Default::default() },
             |tile, bytes, cancel| decode(tile, &bytes, cancel),
         );

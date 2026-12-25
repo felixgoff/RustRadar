@@ -203,6 +203,57 @@ impl Select for DeckSelect {
     }
 }
 
+/// [`DeckSelect`] for a map's ground, with the coarser tiles over the view kept ready
+/// ([`Select::round`]): zooming out, one of them stands in where nothing finer is in yet, so the
+/// ground is never bare (the bare ground is land, the sea too).
+pub struct GroundSelect {
+    options: TilesetOptions,
+    /// The finest zoom on the flat map, for a set that only stands in there.
+    flat_max_zoom: Option<f64>,
+    /// The even zooms' tiles over those selected, the world's included.
+    over: Vec<TileIndex>,
+}
+
+impl GroundSelect {
+    pub fn new(options: TilesetOptions) -> Self {
+        GroundSelect { options, flat_max_zoom: None, over: Vec::new() }
+    }
+
+    /// No finer than `zoom` on the flat map.
+    pub fn flat_max_zoom(self, zoom: f64) -> Self {
+        GroundSelect { flat_max_zoom: Some(zoom), ..self }
+    }
+}
+
+impl Select for GroundSelect {
+    fn select(&mut self, viewport: &Viewport, ground: &Ground, cached: &dyn Fn(TileIndex) -> bool) -> Selection {
+        let max_zoom = self.flat_max_zoom.filter(|_| !viewport.is_globe()).or(self.options.max_zoom);
+        let selection = DeckSelect(TilesetOptions { max_zoom, ..self.options }).select(viewport, ground, cached);
+        self.over.clear();
+        for &tile in &selection.tiles {
+            for up in std::iter::successors(tile.parent(), |t| t.parent()).filter(|t| t.z.is_multiple_of(2)) {
+                if self.over.contains(&up) {
+                    break;
+                }
+                self.over.push(up);
+            }
+        }
+        selection
+    }
+
+    fn is_ahead(&self, tile: TileIndex) -> bool {
+        self.over.contains(&tile)
+    }
+
+    fn round(&self) -> &[TileIndex] {
+        &self.over
+    }
+
+    fn min_zoom(&self) -> u32 {
+        tree_min_zoom(self.options.min_zoom)
+    }
+}
+
 /// The distance LOD selection (doc 04 §13.2) with the look-ahead while zooming (§13.3):
 /// `LodTileset.getTileIndices` for a layer with a `lod`.
 #[derive(Debug, Clone, PartialEq)]
@@ -749,10 +800,10 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         self.viewport = None;
     }
 
-    /// deck's `reloadAll`: drops every tile not selected and requests the selected ones again
-    /// (their old content is drawn until the new is in).
+    /// deck's `reloadAll`: drops every tile neither selected nor standing in for one, and requests the
+    /// selected ones again (their old content is drawn until the new is in).
     pub fn reload_all(&mut self) {
-        let keep: Vec<bool> = self.tiles.iter().map(|t| t.is_selected).collect();
+        let keep: Vec<bool> = self.tiles.iter().map(|t| t.is_selected || t.is_visible).collect();
         self.remove(&keep);
         for tile in &mut self.tiles {
             // setNeedsReload: a load under way is abandoned
@@ -763,10 +814,10 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         self.states_dirty = true;
     }
 
-    /// [`Self::reload_all`] for the tiles `wants` names only: those not selected dropped, the
-    /// selected ones requested again (their old content drawn until the new is in).
+    /// [`Self::reload_all`] for the tiles `wants` names only: those neither selected
+    /// nor standing in dropped, the selected ones requested again (their old content drawn until the new is in).
     pub fn reload_where(&mut self, wants: impl Fn(TileIndex) -> bool) {
-        let keep: Vec<bool> = self.tiles.iter().map(|t| t.is_selected || !wants(t.index)).collect();
+        let keep: Vec<bool> = self.tiles.iter().map(|t| t.is_selected || t.is_visible || !wants(t.index)).collect();
         self.remove(&keep);
         for tile in self.tiles.iter_mut().filter(|t| wants(t.index)) {
             tile.load = Load::Idle;
@@ -1672,6 +1723,21 @@ mod tests {
         assert_eq!(h.fake.asked().len(), 5);
         h.load_all();
         assert_eq!(h.visible(), tiles[1..]);
+    }
+
+    /// A tile standing in for a selected one still to come outlives a reload: nothing goes bare.
+    #[test]
+    fn reload_all_keeps_a_tile_standing_in() {
+        let mut h = harness(TileSetOptions::default());
+        let coarse = TileIndex::new(1, 1, 3);
+        h.choose(&[coarse]);
+        h.load_all();
+        h.choose(&[TileIndex::new(2, 2, 4)]);
+        h.update();
+        assert_eq!(h.visible(), [coarse]);
+        h.set.reload_all();
+        h.update();
+        assert_eq!(h.visible(), [coarse]);
     }
 
     // --- uploads -----------------------------------------------------------------------------------

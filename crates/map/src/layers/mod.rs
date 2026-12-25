@@ -118,7 +118,7 @@ use crate::jobs::Cancel;
 use crate::pipelines::mesh::{LightRig, MeshPipeline};
 use crate::renderer::SceneInput;
 use crate::textures::RealisticTextures;
-pub use crate::tiles::{ByteSize, DeckSelect, LodSelect, Refinement, Select, Source, TileIndex, TileRuntime, TileSet, TileSetOptions, UploadBudget};
+pub use crate::tiles::{ByteSize, DeckSelect, GroundSelect, LodSelect, Refinement, Select, Source, TileIndex, TileRuntime, TileSet, TileSetOptions, UploadBudget};
 
 /// How a layer stands on 3D terrain (plan 1.4.12, stage 9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

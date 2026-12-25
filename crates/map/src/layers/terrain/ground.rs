@@ -201,21 +201,16 @@ pub struct Standing {
     buffer: wgpu::Buffer,
     /// What the buffer was raised from (empty: at sea level).
     footing: Footing,
-    /// What each vertex stands on without the terrain (metres: a bridge's deck); empty: 0.
+    /// What each vertex stands on over the ground (metres: a bridge's deck); empty: 0.
     base: Arc<Vec<f32>>,
     /// The heights a worker works out, and what from ([`Self::stand_on`]).
     rising: Option<(Footing, Job<Vec<f32>>)>,
 }
 
-/// The ground under each of `places` in `tile` on `footing`; on none, its `base` (none: 0).
+/// The ground under each of `places` in `tile` on `footing` (none: 0), and its `base` (none: 0).
 fn heights_under(tile: TileIndex, footing: &Footing, places: &[[f32; 2]], base: &[f32]) -> Vec<f32> {
-    if !footing.is_empty() {
-        places.iter().map(|&[u, v]| footing.at(tile, f64::from(u), f64::from(v)) as f32).collect()
-    } else if base.len() == places.len() {
-        base.to_vec()
-    } else {
-        vec![0.0; places.len()]
-    }
+    let base = |i: usize| base.get(i).copied().unwrap_or(0.0);
+    places.iter().enumerate().map(|(i, &[u, v])| footing.at(tile, f64::from(u), f64::from(v)) as f32 + base(i)).collect()
 }
 
 impl Standing {
@@ -235,8 +230,7 @@ impl Standing {
         Standing { places: Arc::new(places), buffer, footing: Footing::default(), base: Arc::default(), rising: None }
     }
 
-    /// Vertices at `(u, v)` each standing on its `base` (metres up: a bridge's deck) without the
-    /// 3D terrain, and on the ground under it on the terrain (where no deck is drawn).
+    /// Vertices at `(u, v)` each standing on its `base` (metres over the ground: a bridge's deck).
     pub fn on_bases(device: &wgpu::Device, places: Vec<[f32; 2]>, base: Vec<f32>) -> Self {
         let mut contents: Vec<u8> = bytemuck::cast_slice(&base).to_vec();
         contents.resize(contents.len().max(16), 0);

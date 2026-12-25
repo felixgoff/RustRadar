@@ -41,6 +41,7 @@ pub mod road_widths;
 pub mod roofs;
 pub mod screen;
 pub mod sdf;
+pub mod sgl_bridges;
 pub mod ship_models;
 pub mod ships;
 pub mod street_lights;

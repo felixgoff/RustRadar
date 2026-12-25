@@ -431,6 +431,22 @@ fn name_of(layer: &[u8]) -> &str {
         .unwrap_or_default()
 }
 
+/// The tile `pbf` with `from`'s layers of this name after its own, as they are.
+pub fn with_layer(mut pbf: Vec<u8>, from: &[u8], name: &str) -> Vec<u8> {
+    for layer in layer_messages(from).filter(|b| name_of(b) == name) {
+        // (field 3, length-delimited, and the length as a varint)
+        pbf.push(3 << 3 | 2);
+        let mut len = layer.len();
+        while len >= 0x80 {
+            pbf.push(len as u8 | 0x80);
+            len >>= 7;
+        }
+        pbf.push(len as u8);
+        pbf.extend_from_slice(layer);
+    }
+    pbf
+}
+
 /// A tile's layers, in the tile's order (empty ones too).
 pub fn layers(pbf: &[u8]) -> impl Iterator<Item = Layer<'_>> {
     layer_messages(pbf).map(Layer::parse)

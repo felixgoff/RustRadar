@@ -42,6 +42,9 @@
 //! ([`decode_surveyed`]) and, as more come, decodes its selected tiles again. Not here: the land
 //! cover under it (R8), the ground rails and platforms over it (R9, `super::rails`).
 //!
+//! On the 3D terrain the tiles are draped into its covers, but for the bridges from zoom
+//! [`STANDING_ZOOM`] on, which stand on it (`super::bridges`).
+//!
 //! Deviations, invisible:
 //! - deck's clip discards by the fragment's own map position, the stencil by where the tile's
 //!   square lies on the screen, at the ground: a raised bridge near a tile's edge is cut where
@@ -75,7 +78,7 @@ use rustradar_scene::lod::{Lod, TILE_SIZE};
 use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::tess::ground::{self as tess, GroundTile};
 
-use super::bridges::{self, BridgeStructures, TileBridges};
+use super::bridges::{self, BridgeStructures, StandingBridges, TileBridges};
 use super::roads::{Roads, Survey};
 use super::vector::Decoded;
 use super::{GroundShader, GroundVertex, LineMesh, LineWidth};
@@ -95,6 +98,10 @@ pub const OMT_ZOOMS: [u32; 6] = [9, 10, 11, 12, 13, 14];
 pub fn ground_lod() -> Lod {
     Lod { levels: vec![9, 10, 11, 12, 13, 14, SGL_ZOOM], bias: 0.5, max_distance: 80_000.0 }
 }
+
+/// The tiles whose bridges stand on the 3D terrain: from the zoom the traffic on them is drawn at
+/// (`scene::traffic::MIN_TILE_ZOOM`).
+pub const STANDING_ZOOM: u32 = 14;
 
 /// The city ground's sources by zoom: OpenFreeMap at [`OMT_ZOOMS`], Streets GL at its zoom.
 pub fn sources() -> Vec<Source> {
@@ -137,6 +144,8 @@ pub struct CityMeshes {
     pub bridge_edges: LineMesh,
     pub bridge_lines: LineMesh,
     pub structures: Option<TileBridges>,
+    /// The bridges for the 3D terrain, from [`STANDING_ZOOM`].
+    pub standing: Option<StandingBridges>,
 }
 
 /// A tile's water's triangles (those of a surface whose layer is −1, as `vs_water` keeps them), as
@@ -162,7 +171,7 @@ pub fn water_areas(decoded: &GroundTile) -> (Vec<GroundVertex>, Vec<u32>) {
 }
 
 /// The upload step, on the main thread.
-pub fn upload(device: &wgpu::Device, decoded: &GroundTile) -> CityMeshes {
+pub fn upload(device: &wgpu::Device, tile: TileIndex, decoded: &GroundTile) -> CityMeshes {
     let (water_vertices, water_indices) = water_areas(decoded);
     CityMeshes {
         areas: fill::Mesh::new(device, "city ground areas", &decoded.vertices, &decoded.indices),
@@ -172,6 +181,7 @@ pub fn upload(device: &wgpu::Device, decoded: &GroundTile) -> CityMeshes {
         bridge_edges: LineMesh::new(device, "city ground bridge edges", &decoded.bridge_edges),
         bridge_lines: LineMesh::new(device, "city ground bridge lines", &decoded.bridge_lines),
         structures: bridges::upload(device, &decoded.structures),
+        standing: (tile.z >= STANDING_ZOOM).then(|| StandingBridges::new(&decoded.structures, &decoded.bridge_edges, &decoded.bridge_lines)).flatten(),
     }
 }
 
@@ -251,6 +261,8 @@ pub struct GroundCity {
     /// The survey's road widths the tiles are decoded with (item R9).
     roads: Roads,
     shown: bool,
+    /// Bridges are still being raised onto the 3D terrain.
+    rising: bool,
     /// This frame's tiles in draw order, each with its frame.
     drawn: Vec<(FrameSlot, TileIndex)>,
 }
@@ -272,10 +284,11 @@ impl GroundCity {
             lines: shader.lines(init, "city ground lines", SQUARE),
             water: shader.water(init, "city ground water", WATER_MARK),
             marks_water: false,
-            structures: BridgeStructures::new(init, "city ground bridges"),
+            structures: BridgeStructures::new(init, "city ground bridges", shader),
             clip: Clip::new(init),
             roads,
             shown: false,
+            rising: false,
             drawn: Vec::new(),
         }
     }
@@ -307,6 +320,7 @@ impl GroundCity {
     pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, shown: bool) {
         self.drawn.clear();
         self.shown = shown;
+        self.rising = false;
         if !shown {
             if !self.tiles.is_empty() {
                 self.tiles.clear();
@@ -317,13 +331,18 @@ impl GroundCity {
         if self.roads.prepare(cx) {
             self.tiles.reload_all();
         }
-        cx.update_tiles(&mut self.tiles, |gpu, _tile, decoded| upload(&gpu.device, &decoded.0));
+        cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| upload(&gpu.device, tile, &decoded.0));
         self.structures.prepare(cx);
         for (tile, _) in self.tiles.visible() {
             self.drawn.push((cx.tile_frame(tile, 0.0), tile));
         }
         for &(_, tile) in &self.drawn {
-            self.structures.shade(&cx.gpu.device, self.tiles.get_mut(tile).and_then(|m| m.structures.as_mut()));
+            let Some(m) = self.tiles.get_mut(tile) else { continue };
+            if !cx.scene.terrain.shown {
+                self.structures.shade(&cx.gpu.device, m.structures.as_mut());
+            } else if let Some(standing) = &mut m.standing {
+                self.rising |= standing.stand(&cx.gpu.device, &cx.tiles.pool, tile, &cx.scene.stands_on);
+            }
         }
     }
 
@@ -348,8 +367,10 @@ impl GroundCity {
                 shader.draw_edges(pass, cx, slot, &m.edges, width);
                 shader.draw_lines(pass, cx, slot, &m.lines);
             }
-            self.structures.draw(pass, cx, slot, m.structures.as_ref());
-            if !m.bridge_edges.is_empty() || !m.bridge_lines.is_empty() {
+            self.structures.draw_shadows(pass, cx, slot, m.structures.as_ref());
+            // (those that stand, on the 3D terrain or without it, are drawn after all the ground)
+            let stands = if cx.scene.terrain.shown { m.standing.is_some() } else { m.structures.is_some() };
+            if !stands && (!m.bridge_edges.is_empty() || !m.bridge_lines.is_empty()) {
                 shader.begin(pass, &self.lines, width);
                 shader.draw_lines(pass, cx, slot, &m.bridge_edges);
                 shader.draw_lines(pass, cx, slot, &m.bridge_lines);
@@ -361,11 +382,26 @@ impl GroundCity {
             clip.reset.draw(pass, cx, slot, &clip.reset_style, &clip.square);
         }
         pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);
+        if !cx.scene.terrain.shown {
+            for &(slot, tile) in &self.drawn {
+                let Some(m) = self.tiles.get(tile) else { continue };
+                self.structures.draw_flat(pass, cx, shader, slot, m.structures.as_ref(), [&m.bridge_edges, &m.bridge_lines], line_width(tile));
+            }
+        }
+    }
+
+    /// The bridges standing on the 3D terrain (the map pass).
+    pub fn draw_standing(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader) {
+        for &(slot, tile) in &self.drawn {
+            if let Some(standing) = self.tiles.get(tile).and_then(|m| m.standing.as_ref()) {
+                self.structures.draw_standing(pass, cx, shader, slot, standing, line_width(tile));
+            }
+        }
     }
 
     /// Whether tiles in view (or the survey's roads) are still to come.
     pub fn pending(&self) -> bool {
-        self.shown && (self.tiles.loading() || self.roads.pending())
+        self.shown && (self.tiles.loading() || self.roads.pending() || self.rising)
     }
 }
 

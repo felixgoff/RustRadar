@@ -45,8 +45,8 @@
 //! `speed_legend_shown`, `next_shown_zoom`, `rail_attribution`.
 //!
 //! **Bridges**: on the flat map each tile's bridges are drawn after its other lines: up on their
-//! decks where the map draws the decks ([`crate::renderer::SceneInput::draws_decks`]: the realistic ground without
-//! the 3D terrain), at the realistic ground's own deck heights, so the rail map rides on the bridge
+//! decks where the map draws the decks ([`crate::renderer::SceneInput::draws_decks`]: the realistic ground; on
+//! the 3D terrain its lines are draped), at the realistic ground's own deck heights, so the rail map rides on the bridge
 //! with the trains rather than showing through under it; elsewhere on the ground. Tunnels are
 //! faint and dashed. The bridges as 3D structures are the realistic ground's
 //! (`rustradar_scene::bridges`, `layers::ground`).
@@ -438,7 +438,7 @@ impl Rail {
         // lines ride on them, on the sleepers between the rails (a band no wider than the track
         // there), rather than lie hidden under the ballast. Far out they are a hand's width over
         // the flat track, which no one can see.
-        let on_track = self.flat && cx.scene.draws_decks();
+        let on_track = self.flat && cx.scene.draws_decks() && !cx.scene.terrain.shown;
         let lift = if on_track { TRACK_BAND_M } else { 0.0 };
         let mut style = line_style(zoom);
         if on_track {

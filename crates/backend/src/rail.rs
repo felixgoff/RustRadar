@@ -2414,7 +2414,7 @@ mod tests {
         let report = Fix { lat: start.0, lon: start.1, t_ms: T0, speed: Some(40.0), heading: Some(90.0) };
         let stops =
             [Stop { lat: station.0, lon: station.1, arrive_ms: Some(T0 + 900_000), depart_ms: None, pass: false }];
-        let sim = motion::simulate(None, &report, None, &stops, T0 + 5_000, Some(&Rail { class: None }));
+        let sim = motion::simulate(None, &report, None, &stops, T0 + 5_000, Some(&Rail { class: None }), motion::Past::default());
         let (first, last) = (sim.frames.first().unwrap(), sim.frames.last().unwrap());
         let gone = distance((first.0, first.1), (last.0, last.1));
         assert!(gone > 1_000.0, "it goes on along the track it has: {gone:.0} m");
@@ -2443,7 +2443,7 @@ mod tests {
             depart_ms: Some(T0 + 660_000),
             pass: false,
         }];
-        let sim = motion::simulate(None, &report, None, &stops, T0 + 5_000, Some(&track));
+        let sim = motion::simulate(None, &report, None, &stops, T0 + 5_000, Some(&track), motion::Past::default());
         // two minutes on it is well past the junction: on the branch, not straight on
         let end = sim.predicted.last().unwrap();
         let (end, j_on) = ((end.0, end.1), distance(j, (end.0, end.1)));
@@ -2581,7 +2581,7 @@ mod tests {
             }
             let Some(l) = latest else { continue };
             if fresh || now - last_sim >= 10_000 {
-                let next = motion::simulate(frames.as_deref(), &l, prev.as_ref(), &stops, now, Some(&track)).frames;
+                let next = motion::simulate(frames.as_deref(), &l, prev.as_ref(), &stops, now, Some(&track), motion::Past::default()).frames;
                 assert!(!next.is_empty());
                 if let Some(old) = &frames {
                     let a = motion::sample(old, now).unwrap().0;

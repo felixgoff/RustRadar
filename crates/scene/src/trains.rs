@@ -113,6 +113,8 @@ const JUMP_LON_DEG: f64 = 0.1;
 /// Drawn more than this far ahead of its new frames (metres), a vehicle holds rather than going
 /// back.
 const HOLD_AHEAD_M: f64 = 0.05;
+/// Drawn further ahead than this it was put elsewhere (the backend's `RESET_M`): no waiting there, metres.
+const HOLD_AHEAD_MAX_M: f64 = 900.0;
 
 // --- Easing (shared with the ships) ---------------------------------------------------------
 
@@ -183,9 +185,10 @@ pub fn ahead_of(p: LatLon, from: LatLon, heading: f64) -> f64 {
 /// The offset from where a vehicle is now expected to be (`to` at `now_ms`) to where it was drawn
 /// (`was`, `[lon, lat]`; none for a vehicle not drawn before), to ease away (`easeFrom`): none for
 /// a new one, one that hasn't moved, or one that jumped further than it could have gone. Never
-/// back: drawn ahead of where its new frames have it, it holds there, but only while those frames
-/// still run on past `now_ms` (else nothing ever comes past the hold, and a stopped train, rebuilt
-/// from where it is held at every new list, would wait off its platform for good: it eases back).
+/// back: drawn so far ahead of where its new frames have it that easing would take it back, it
+/// holds there, but only while those frames still run on past `now_ms` (else nothing ever comes past
+/// the hold, and a stopped train, rebuilt from where it is held at every new list, would wait off its
+/// platform for good: it eases back), and not further ahead than `HOLD_AHEAD_MAX_M`.
 pub fn ease_from(was: Option<[f64; 2]>, to: Way<'_>, now_ms: i64) -> Option<Ease> {
     let [lon, lat] = was?;
     let target = to.position_at(now_ms);
@@ -195,13 +198,28 @@ pub fn ease_from(was: Option<[f64; 2]>, to: Way<'_>, now_ms: i64) -> Option<Ease
         return None;
     }
     let runs_on = to.frames.len() > 1 && to.frames.last().is_some_and(|f| f.2 > now_ms);
+    // how far its frames take it while the offset eases away, at its fastest 1.5 times as fast
+    let on = to.position_at(now_ms + EASE_MS as i64);
     if runs_on
         && let Some(heading) = to.heading_at(now_ms)
-        && ahead_of(LatLon { lat, lon }, target, heading) > HOLD_AHEAD_M
+        && let ahead = ahead_of(LatLon { lat, lon }, target, heading)
+        && (HOLD_AHEAD_M..HOLD_AHEAD_MAX_M).contains(&ahead)
+        && 1.5 * ahead > ahead_of(on, target, heading)
     {
         return Some(Ease { d_lat: 0.0, d_lon: 0.0, from: now_ms, hold: Some(Hold { lat, lon, heading }) });
     }
     Some(Ease { d_lat, d_lon, from: now_ms, hold: None })
+}
+
+/// The easing of a vehicle drawn at `was` at `then` (with `had` left of its easing) onto the frames
+/// of a new list: what it had where they are the same frames, so a list that changes nothing
+/// doesn't show, else a new one from there.
+pub fn carry_on(was: [f64; 2], had: Option<Ease>, to: Way<'_>, then: i64) -> Option<Ease> {
+    let at = eased(to, &mut had.clone(), then);
+    let same = (at.lat - was[1]).abs() < 1e-7 && wrap_lon(at.lon - was[0]).abs() < 1e-7;
+    // (a hold is always where it was drawn: whether it still should be is worked out anew)
+    let held = had.is_some_and(|e| e.hold.is_some());
+    if same && !held { had } else { ease_from(Some(was), to, then) }
 }
 
 /// Where a vehicle is drawn at `now_ms`: along its frames, plus what is left of its easing (a
@@ -288,6 +306,8 @@ fn level_of(train: &Train, at: [f64; 2], heading: Option<f64>) -> Level {
 #[derive(Debug, Clone, Default)]
 pub struct TrainMotion {
     drawn: Drawn,
+    /// When they were drawn there, Unix ms.
+    at_ms: i64,
 }
 
 impl TrainMotion {
@@ -303,8 +323,10 @@ impl TrainMotion {
         let mut data = Drawn::default();
         for (i, &train) in list.iter().enumerate() {
             // a new report moves the train on from where it is drawn, not with a jump
-            let was = old.index_of(&train.id).map(|w| [old.positions[w][0], old.positions[w][1]]);
-            let blend = ease_from(was, Way::of_train(train), now_ms);
+            let blend = old.index_of(&train.id).and_then(|w| {
+                let [lon, lat, _] = old.positions[w];
+                carry_on([lon, lat], old.blends[w], Way::of_train(train), self.at_ms)
+            });
             let heading = train.heading.map(f32_as_js);
             data.positions.push([train.lon, train.lat, 0.0]);
             data.headings.push(heading);
@@ -318,11 +340,13 @@ impl TrainMotion {
             data.blends.push(blend);
         }
         self.drawn = data;
+        self.at_ms = now_ms;
     }
 
     /// Steps the trains with frames on to `now_ms` (`moveTrains`); the rest stay at their reported
     /// positions. `list` is the list last given to [`Self::set_list`].
     pub fn step(&mut self, list: &[&Train], now_ms: i64) {
+        self.at_ms = now_ms;
         let data = &mut self.drawn;
         for &i in &data.moving {
             let Some(&train) = list.get(i) else { continue };

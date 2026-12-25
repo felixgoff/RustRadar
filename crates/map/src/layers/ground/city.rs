@@ -652,8 +652,9 @@ mod tests {
         let bytes = fixtures.read(io::STREETS_GL, sgl).expect("read").expect("a tile");
         let decoded = decode(sgl, &bytes, &Cancel::new()).expect("decoded").expect("ground");
         assert_eq!(decoded.0, tess::tessellate(sgl, &bytes, &SGL_GROUND_LAYERS, true, &|| false).expect("tessellated"));
-        // (OpenMapTiles' layers are not in a Streets GL tile)
-        assert!(matches!(decode(TileIndex::new(sgl.x / 4, sgl.y / 4, 14), &bytes, &Cancel::new()), Ok(None)));
+        // (OpenMapTiles' layers are not in a Streets GL tile as its server sends it, without the bridges)
+        let io::Held::Tile(path) = fixtures.held(io::STREETS_GL, sgl) else { unreachable!() };
+        assert!(matches!(decode(TileIndex::new(sgl.x / 4, sgl.y / 4, 14), &std::fs::read(path).unwrap(), &Cancel::new()), Ok(None)));
         assert!(matches!(decode(omt, &[], &Cancel::new()), Ok(None)));
         let cancel = Cancel::new();
         cancel.cancel();
@@ -983,7 +984,8 @@ mod tests {
                 (scene.local_now_ms, scene.ground, scene.earth) = (MIDSUMMER, ground::Input::SHOWN, earth::Input::SHOWN);
                 scene
             };
-            let land = |image: &Image| image.rgba.chunks_exact(4).filter(|p| p[1] >= p[2]).count();
+            // (the sun's glints on the waves are white, not land)
+            let land = |image: &Image| image.rgba.chunks_exact(4).filter(|p| p[1] >= p[2] && p[2] < 150).count();
             let settled = render_with(&gpu, &mut renderer, &scene(from), 1.0).expect("rendered");
             assert_eq!(land(&settled), 0, "zoom {from} with its tiles in");
             // (the tiles kept ready come after those in view)

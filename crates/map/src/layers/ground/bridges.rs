@@ -80,6 +80,7 @@ pub struct StandingBridges {
     /// On the GPU, and the ground they stand on there.
     stood: Option<(Footing, Shape, [LineMesh; 2])>,
     /// Being raised by a worker, and onto what.
+    #[allow(clippy::type_complexity)]
     rising: Option<(Footing, Job<(Vec<Vertex>, [Vec<PathSegment>; 2])>)>,
 }
 
@@ -205,6 +206,7 @@ impl BridgeStructures {
 
     /// One tile's bridges over the ground without the 3D terrain (the map pass), their edging and
     /// lines (`lines`) at least `width` wide.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_flat(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, slot: FrameSlot, bridges: Option<&TileBridges>, lines: [&LineMesh; 2], width: LineWidth) {
         if let Some(b) = bridges {
             self.draw_raised(pass, cx, shader, slot, &b.shape, lines, width);
@@ -218,6 +220,7 @@ impl BridgeStructures {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_raised(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, slot: FrameSlot, shape: &Shape, lines: [&LineMesh; 2], width: LineWidth) {
         self.standing.draw_local(pass, cx, slot, &self.standing_style, shape);
         shader.begin(pass, &self.standing_lines, width);

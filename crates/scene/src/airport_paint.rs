@@ -632,13 +632,13 @@ mod tests {
         let same = line("1", vec![[13.01005, 55.001], [13.01005, 55.0015]]);
         let lead_in = line("51", vec![[13.0101, 55.001], [13.0101, 55.0015]]);
         let on_grass = line("3", vec![[13.011, 55.001], [13.011, 55.0015]]);
-        assert_eq!(kinds(&[same.clone()], KIND_LINE), 0);
+        assert_eq!(kinds(std::slice::from_ref(&same), KIND_LINE), 0);
         assert_eq!(kinds(&[same, lead_in], KIND_LINE), 1);
         let apron = AirportFeature { kind: AirportFeatureKind::Apron, points: vec![[13.0105, 55.0005], [13.012, 55.0005], [13.012, 55.002], [13.0105, 55.002]], ..on_grass.clone() };
-        assert_eq!(kinds(&[on_grass.clone()], KIND_LINE), 0);
+        assert_eq!(kinds(std::slice::from_ref(&on_grass), KIND_LINE), 0);
         assert_eq!(kinds(&[on_grass, apron], KIND_LINE), 1);
         assert_eq!(kinds(&[line("77", vec![[13.0, 55.0], [13.1, 55.0]])], KIND_LINE), 0, "a type not known");
         let hold = line("4", vec![[13.0098, 55.0009], [13.0102, 55.0009]]);
-        assert_eq!((kinds(&[hold.clone()], KIND_HOLD), kinds(&[hold], KIND_LINE)), (0, 1));
+        assert_eq!((kinds(std::slice::from_ref(&hold), KIND_HOLD), kinds(&[hold], KIND_LINE)), (0, 1));
     }
 }

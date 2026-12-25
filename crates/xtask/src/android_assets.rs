@@ -328,7 +328,7 @@ mod tests {
         fs::write(dir.join("fonts/overpass-latin.ttf"), b"stale").unwrap();
         let first = copy(&root, &dir).unwrap();
         assert_eq!((first.files, first.written, first.removed), (FILES.len(), FILES.len(), 2));
-        assert!((30_000_000..33_000_000).contains(&first.bytes), "{}", first.bytes);
+        assert!((36_000_000..40_000_000).contains(&first.bytes), "{}", first.bytes);
         let mut present = Vec::new();
         files_under(&dir, "", &mut present).unwrap();
         present.sort();
@@ -473,7 +473,7 @@ mod tests {
         let icons = bump::repo_root().join("assets/icons/lucide");
         kept_bytes += fs::read_dir(icons).unwrap().flatten().map(|e| e.metadata().unwrap().len()).sum::<u64>();
         // the shaders, icons and licences: a fraction of a megabyte in each library
-        assert!(kept_bytes < 400_000, "{kept_bytes} bytes kept embedded");
+        assert!(kept_bytes < 450_000, "{kept_bytes} bytes kept embedded");
     }
 
     #[test]

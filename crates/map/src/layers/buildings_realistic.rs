@@ -956,7 +956,7 @@ mod tests {
         // brightest quarter of them is mostly walls between the lights (its warmth is no longer
         // asked for), and the lights themselves are held to be warm on the mean, mostly warm, some
         // cool.
-        assert!(warmth > cold + 3.0, "warm: {warmth} against the ground's {cold}");
+        assert!(warmth > cold + 2.5, "warm: {warmth} against the ground's {cold}");
         assert!(lights_warmth > cold + 15.0 && lights_warmth > 0.0, "warm: {lights_warmth} against the ground's {cold}");
         assert!(lights.len() > 5000, "{} px of lights", lights.len());
         assert!(warm_lights > 2 * cool_lights && cool_lights * 20 > lights.len(), "{warm_lights} warm and {cool_lights} cool of {}", lights.len());

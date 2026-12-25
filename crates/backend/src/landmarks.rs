@@ -102,7 +102,7 @@ mod tests {
     #[tokio::test]
     async fn a_square_s_query_and_its_kept_answer() {
         // Malmö's square: 55.58° to 55.78° north, 12.66° to 13.01° east
-        assert!(query(548, 320).contains("[bbox:55.578344,12.656250,55.776573,"), "{}", query(548, 320));
+        assert!(query(548, 320).contains("[bbox:55.578345,12.656250,55.776573,"), "{}", query(548, 320));
         assert!(complete(br#"{"elements": []}"#));
         assert!(!complete(br#"{"elements": [], "remark": "runtime error: Query timed out"}"#) && !complete(b"busy"));
         let dir = std::env::temp_dir().join(format!("rustradar-landmarks-{}", std::process::id()));

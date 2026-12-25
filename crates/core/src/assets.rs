@@ -297,8 +297,8 @@ mod tests {
             total += on_disk.len();
         }
         // plan 1.6's 27 MB of what was static/, the fonts and the backend's data, plus the
-        // Bluebell aircraft (about 1.5 MB more)
-        assert!((36_000_000..39_000_000).contains(&total), "{total}");
+        // Bluebell aircraft (about 1.5 MB more) and the finer water and night textures (0.8 MB)
+        assert!((36_000_000..40_000_000).contains(&total), "{total}");
         assert!(STH.text().starts_with('{') && FLOW.text().starts_with('{'));
         assert_eq!(&GROUND_COLOR[..4], &[0xab, 0x4b, 0x54, 0x58]);
         assert_eq!(&OVERPASS_LATIN[..4], &[0, 1, 0, 0]);

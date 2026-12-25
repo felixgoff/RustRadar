@@ -177,6 +177,7 @@ impl Builder {
 
     /// A lattice round `at`: `legs` legs leaning from `r0` out at the ground to `r1` at `top`,
     /// crossed in `sections`, banded in `colours`.
+    #[allow(clippy::too_many_arguments)]
     fn lattice(&mut self, at: DVec2, turned: f64, legs: usize, [r0, r1, top]: [f64; 3], sections: usize, width: f64, colours: [[u8; 3]; 2]) {
         let place = |leg: usize, k: usize| {
             let t = k as f64 / sections as f64;
@@ -794,7 +795,7 @@ mod tests {
         sane(&o);
         let wires: Vec<&Strut> = o.struts.iter().filter(|s| s.width_m == WIRE_M as f32).collect();
         // four wires, ten pieces each: two spans whole and the third as far as the edge
-        assert!((80..120).contains(&wires.len()) && wires.len() % 4 == 0, "{}", wires.len());
+        assert!((80..120).contains(&wires.len()) && wires.len().is_multiple_of(4), "{}", wires.len());
         let lowest = wires.iter().map(|s| s.b[2]).fold(f32::MAX, f32::min);
         assert!((10.0..28.0).contains(&lowest), "{lowest}");
         // (the pylon's arms reach north and south of an east-west line)

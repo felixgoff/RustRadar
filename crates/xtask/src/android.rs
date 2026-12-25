@@ -815,7 +815,7 @@ out="$here/app/build/outputs/apk/release"
 mkdir -p "$out"
 if [ -e "$here/keystore.properties" ]; then
   echo "keys $(sed 's/=.*//' "$here/keystore.properties" | tr '\n' ' ')" >> "$here/../../log"
-  echo "keystore of $(wc -c < "$(sed -n 's/^storeFile=//p' "$here/keystore.properties")") bytes" >> "$here/../../log"
+  echo "keystore of $(wc -c < "$(sed -n 's/^storeFile=//p' "$here/keystore.properties")" | tr -d ' ') bytes" >> "$here/../../log"
   cp "$here/../../built.apk" "$out/app-release.apk"
 else
   cp "$here/../../built.apk" "$out/app-release-unsigned.apk"

@@ -1067,9 +1067,9 @@ mod tests {
             elsewhere.1,
             elsewhere.0
         );
-        // the tracks and their ballast, in surfaces of their own
-        assert!(track.len() > 1000 && share(&track) > 0.95, "tracks");
-        assert!(ballast.len() > 500 && share(&ballast) > 0.95, "ballast");
+        // the tracks and their ballast, in surfaces of their own (but where a road's bridge hides them)
+        assert!(track.len() > 1000 && share(&track) > 0.9, "tracks");
+        assert!(ballast.len() > 500 && share(&ballast) > 0.88, "ballast");
         let apart = (0..3).map(|i| (f64::from(t[i]) - f64::from(b[i])).powi(2)).sum::<f64>().sqrt();
         assert!(apart > 20.0, "the ballast {b:?} against the tracks {t:?}");
         // the platforms standing over the ground, paved, lighter than the tracks

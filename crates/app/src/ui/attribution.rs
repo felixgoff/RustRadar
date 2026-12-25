@@ -544,7 +544,7 @@ mod tests {
             8 => Conditions { terrain: true, ..c },
             9..=16 => Conditions { daylight: true, ..realistic([11.0, 15.5, 15.5, 12.0, 14.5, 14.0, 11.0, 10.9][n - 9]) },
             17 => Conditions { sky: Sky::Live, live_weather: true, daylight: true, ..realistic(11.0) },
-            18 => realistic(11.0),
+            18 => Conditions { daylight: true, ..realistic(11.0) },
             _ => c,
         }
     }

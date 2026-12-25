@@ -388,14 +388,14 @@ mod tests {
         assert_eq!(Ground::default().lift([7.0, 46.0, 12.0]), [7.0, 46.0, 12.0]);
     }
 
-    /// A mesh raised by a worker says so while its heights are to come, then stands on the ground
-    /// asked for, on the terrain and back on its bases.
+    /// A mesh raised by a worker says so while its heights are to come, then stands its bases
+    /// over the ground asked for, on the terrain and back at sea level.
     #[test]
     fn a_mesh_raised_by_a_worker_stands_once_its_heights_are_in() {
         let Some(gpu) = gpu() else { return };
         let (tile, pool) = (TileIndex::new(4265, 2894, 13), Pool::new(1));
         let mut mesh = Standing::on_bases(&gpu.device, vec![[0.25, 0.5], [0.75, 0.5]], vec![6.0, 7.0]);
-        for (ground, heights) in [(Ground::new(Heights::new([(tile, sloped(1500.0))])), [1530.0, 1580.0]), (Ground::default(), [6.0, 7.0])] {
+        for (ground, heights) in [(Ground::new(Heights::new([(tile, sloped(1500.0))])), [1536.0, 1587.0]), (Ground::default(), [6.0, 7.0])] {
             assert!(mesh.stand_on(&gpu.queue, &pool, tile, &ground) && mesh.stale(tile, &ground));
             pool.wait_idle();
             assert!(!mesh.stand_on(&gpu.queue, &pool, tile, &ground) && !mesh.stale(tile, &ground));

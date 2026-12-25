@@ -57,6 +57,7 @@
 
 use std::ops::Range;
 
+use rustradar_core::geo::EARTH_RADIUS_M;
 use rustradar_core::num::{clamp_u8, clamp01, js_round};
 use rustradar_core::sun::{SHADOW_MIN_ALPHA, local_sun, shadow_matrix, shadow_opacity, sun_direction};
 use rustradar_scene::aircraft::{AircraftScene, Group, GroupModel, MeshInstance};
@@ -64,6 +65,7 @@ use rustradar_scene::aircraft_models::ModelKind;
 
 use super::assets::{AircraftAssets, AircraftShape};
 use crate::frame::ViewFrame;
+use crate::layers::terrain::cover::map_eye;
 use crate::layers::terrain::ground::Ground;
 use crate::layers::{DrawCx, Init, Pass, PrepareCx};
 use crate::pipelines::mesh::{Instance, Instances, Material, MeshPipeline, Style, StyleUniform};
@@ -79,6 +81,10 @@ pub const SHADOW_COLOR: [u8; 3] = [4, 8, 16];
 /// The shadows' material: `material: false`, which deck 9.4 draws with luma's default Phong
 /// material, lit.
 pub const MATERIAL: Material = Material::DECK_DEFAULT;
+
+/// How far over the highest ground sampled under it a shadow is depth tested, metres: what the
+/// terrain does between the samples ([`Cast::rise`]).
+const TERRAIN_CLEARANCE_M: f64 = 2.0;
 
 /// How far the shadows have faded in at `zoom` (`shadowFade`, G:2807): 0 up to zoom 9, 1 from 11.
 pub fn shadow_fade(zoom: f64) -> f64 {
@@ -109,6 +115,45 @@ impl Cast {
     /// The shadow as a mesh instance in `view`.
     pub fn instance(&self, view: &ViewFrame) -> Instance {
         Instance::from_transform(view, self.position, &self.transform, self.color, Instance::NO_HIGHLIGHT)
+    }
+
+    /// [`Self::instance`] on uneven `ground`, whose rises would cut pieces out of the flat shadow:
+    /// drawn toward the eye until it clears them, so it covers the same pixels, only nearer in depth.
+    pub fn instance_on(&self, view: &ViewFrame, size_m: f64, ground: &Ground) -> Instance {
+        let mut instance = self.instance(view);
+        if ground.is_none() {
+            return instance;
+        }
+        let eye_height = map_eye(view).1 - self.position[2];
+        if eye_height <= 0.0 {
+            return instance;
+        }
+        let keep = 1.0 - (self.rise(size_m, ground) / eye_height).min(0.5);
+        let eye = view.viewport.camera_position - view.common_centre;
+        instance.columns = instance.columns.map(|c| c.map(|v| (f64::from(v) * keep) as f32));
+        for (v, eye) in instance.offset.iter_mut().zip(eye.to_array()) {
+            *v = (eye + (f64::from(*v) - eye) * keep) as f32;
+        }
+        instance
+    }
+
+    /// How far the ground under the shadow of an aircraft `size_m` across rises over the height the
+    /// shadow lies at, with [`TERRAIN_CLEARANCE_M`] to spare, metres.
+    fn rise(&self, size_m: f64, ground: &Ground) -> f64 {
+        let [lon, lat, height] = self.position;
+        let t = &self.transform;
+        let half = size_m / 2.0;
+        let mut highest = height;
+        // the wings' plane and the fin's top, laid on the ground
+        for up in [0.0, half / 2.0] {
+            for (x, y) in [-half, 0.0, half].into_iter().flat_map(|x| [-half, 0.0, half].map(|y| (x, y))) {
+                let east = t[0] * x + t[4] * y + t[8] * up + t[12];
+                let north = t[1] * x + t[5] * y + t[9] * up + t[13];
+                let [dlon, dlat] = [east / lat.to_radians().cos(), north].map(|m| (m / EARTH_RADIUS_M).to_degrees());
+                highest = highest.max(ground.at([lon + dlon, lat + dlat]));
+            }
+        }
+        highest - height + TERRAIN_CLEARANCE_M
     }
 }
 
@@ -224,7 +269,7 @@ impl Shadows {
             if casting.is_empty() {
                 continue;
             }
-            let instances: Vec<Instance> = casting.iter().map(|c| c.instance(cx.view)).collect();
+            let instances: Vec<Instance> = casting.iter().map(|c| c.instance_on(cx.view, group.instances[c.instance].size_m, &cx.scene.stands_on)).collect();
             if self.draws.len() == self.active {
                 self.draws.push(Draw { mesh: mesh.clone(), instances: Instances::new(device, "aircraft shadow instances"), written: Vec::new() });
             }
@@ -447,6 +492,45 @@ mod tests {
                 assert_eq!((land.alpha, land.color), (sea.alpha, sea.color));
             }
         }
+    }
+
+    /// Ground that rises beside the aircraft does not cut its shadow: every corner of it is drawn over
+    /// the ground, at the pixel it had.
+    #[test]
+    fn rising_ground_does_not_cut_a_shadow() {
+        use rustradar_scene::terrain::heights::{GRID_SIDE, HeightGrid, Heights};
+        use rustradar_scene::tiles::TileIndex;
+        let scene = aircraft(&FLAT, &ROWS[..1]);
+        let (group, view) = (&scene.groups[0], ViewFrame::new(&FLAT, SIZE, SCALE, 0.0));
+        let a = &group.instances[0];
+        let [x, y] = rustradar_scene::camera::lng_lat_to_world([a.position[0], a.position[1]]);
+        let extent = crate::frame::tile_extent(10);
+        // the tile's way north, in metres of height: a slope of about 5%
+        let tile = TileIndex::new((x / extent) as u32, ((rustradar_scene::camera::WORLD_SIZE - y) / extent) as u32, 10);
+        let grid = HeightGrid::from_fn(GRID_SIDE, |_, v| 1000.0 * (1.0 - v));
+        let ground = Ground::new(Heights::new([(tile, std::sync::Arc::new(grid))]));
+        let under = ground.at([a.position[0], a.position[1]]);
+        let mut raised = *a;
+        raised.position[2] += under;
+        let c = cast_on(0, &raised, sun_at(NOON_MS), 1.0, under).unwrap();
+        let place = |i: &Instance, p: [f32; 3]| {
+            let [x, y, z] = i.columns.map(|c| DVec3::from(c.map(f64::from)));
+            let [px, py, pz] = p.map(f64::from);
+            view.common_centre + DVec3::from(i.offset.map(f64::from)) + x * px + y * py + z * pz
+        };
+        let (flat, lifted) = (c.instance(&view), c.instance_on(&view, a.size_m, &ground));
+        let mut cut = 0;
+        for p in triangles(group).into_iter().flatten() {
+            let (before, after) = (place(&flat, p), place(&lifted, p));
+            let [lon, lat, h] = view.viewport.unproject_position(before);
+            cut += usize::from(ground.at([lon, lat]) > h);
+            let [lon, lat, h] = view.viewport.unproject_position(after);
+            assert!(h > ground.at([lon, lat]), "{h} m over {} m", ground.at([lon, lat]));
+            let ([ax, ay, _], [bx, by, _]) = (view.viewport.world_to_pixels(before), view.viewport.world_to_pixels(after));
+            assert!((ax - bx).hypot(ay - by) < 0.05, "the same pixel");
+        }
+        assert!(cut > 0, "the slope cuts the flat shadow");
+        assert_eq!(c.instance_on(&view, a.size_m, &Ground::default()), flat, "and without the terrain nothing moves");
     }
 
     /// The colour's alpha rounds from the opacity as a `Float32Array` holds it: just under 13.5 / 255

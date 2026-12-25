@@ -159,6 +159,8 @@ files! {
         /// and borders' atlases (doc 03 §5).
         AIRCRAFT_INDEX = "aircraft/index.json";
         AIRCRAFT_MESHES = "aircraft/meshes.bin";
+        /// The models at full detail, for right in front of the camera.
+        AIRCRAFT_FULL = "aircraft/full.bin";
         AIRCRAFT_ICONS = "aircraft/icons.ktx2";
         AIRCRAFT_OUTLINE = "aircraft/icons-outline.ktx2";
         /// The train cars' models (doc 02 §5).
@@ -271,7 +273,7 @@ mod tests {
     #[test]
     fn the_list_names_each_file_once_by_a_plain_relative_key() {
         assert_eq!(FILES.len(), ALL.len());
-        assert_eq!(FILES.len(), 35);
+        assert_eq!(FILES.len(), 36);
         let mut keys = HashSet::new();
         for (entry, file) in FILES.iter().zip(ALL) {
             assert_eq!((entry.root, entry.key), (file.root, file.key));
@@ -296,7 +298,7 @@ mod tests {
         }
         // plan 1.6's 27 MB of what was static/, the fonts and the backend's data, plus the
         // Bluebell aircraft (about 1.5 MB more)
-        assert!((30_000_000..33_000_000).contains(&total), "{total}");
+        assert!((36_000_000..39_000_000).contains(&total), "{total}");
         assert!(STH.text().starts_with('{') && FLOW.text().starts_with('{'));
         assert_eq!(&GROUND_COLOR[..4], &[0xab, 0x4b, 0x54, 0x58]);
         assert_eq!(&OVERPASS_LATIN[..4], &[0, 1, 0, 0]);

@@ -602,6 +602,9 @@ pub mod twin {
         pub normal_texel: DVec3,
         /// The unevenness: `1 + 0.28 · grain · (noise − 0.5)`.
         pub grain_factor: f64,
+        /// What the grass's and the unmapped land's drift between their greens multiplies the colour
+        /// by (close in only).
+        pub drift: DVec3,
         /// The Earth's picture there (linear, alpha 0 while not loaded) and its lights (as sampled).
         pub earth: DVec4,
         pub night: DVec3,
@@ -623,6 +626,7 @@ pub mod twin {
                 texel: DVec3::ONE,
                 normal_texel: DVec3::new(128.0, 128.0, 255.0) / 255.0,
                 grain_factor: 1.0,
+                drift: DVec3::ONE,
                 earth: DVec4::ZERO,
                 night: DVec3::ZERO,
                 mean: DVec3::ONE,
@@ -651,7 +655,7 @@ pub mod twin {
         let v = rl.eye.normalize();
         let nm = f.normal_texel * 2.0 - 1.0;
         let mut n = DVec3::new(nm.x, nm.y, nm.z.max(0.3)).normalize();
-        let mut albedo = f.texel * tint * f.grain_factor;
+        let mut albedo = f.texel * tint * f.grain_factor * f.drift;
         if let Some(flat) = s.flat {
             albedo = DVec3::from_array(flat) * tint;
             n = DVec3::Z;
@@ -1186,8 +1190,11 @@ mod tests {
         let Some(gpu) = gpu() else { return };
         let view = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 0.0, bearing: 0.0, position: None };
         let anchor = DVec2::from_array(lng_lat_to_world([view.longitude, view.latitude]));
+        // how many levels the unevenness and the tufts may add
+        const UNEVEN: f64 = 6.0;
         let green = [58, 81, 29];
-        let grass = paint(4, green);
+        // (a garden's: the grass itself drifts between its greens)
+        let grass = paint(5, green);
         let road = paint(32, [255, 255, 255]);
         let ice = paint(ICE, [255, 255, 255]);
         let luma = |c: [f64; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
@@ -1218,7 +1225,7 @@ mod tests {
                     let expected = twin::colour(&look, &rl, &fragment);
                     let got = image.pixel(x, y);
                     eprintln!("{name} surface {id} at {x},{y}: {got:?}, CPU {expected:?}");
-                    assert!((0..3).all(|i| (f64::from(got[i]) - expected[i]).abs() <= 3.0), "{name} {id}: {got:?} vs {expected:?}");
+                    assert!((0..3).all(|i| (f64::from(got[i]) - expected[i]).abs() <= UNEVEN), "{name} {id}: {got:?} vs {expected:?}");
                     let bare = twin::colour(&bare, &rl, &fragment);
                     for i in 0..3 {
                         sum[i] += f64::from(got[i]) / 3.0;
@@ -1239,7 +1246,7 @@ mod tests {
                 // in the sun, ice is snow and the grass beside it green
                 let (_, ice, _) = drawn[0];
                 let (_, grass, bare_grass) = drawn[1];
-                assert!((0..3).all(|i| (grass[i] - bare_grass[i]).abs() <= 3.0), "no snow on the grass: {grass:?} vs {bare_grass:?}");
+                assert!((0..3).all(|i| (grass[i] - bare_grass[i]).abs() <= UNEVEN), "no snow on the grass: {grass:?} vs {bare_grass:?}");
                 assert!(luma(ice) > luma(grass) + 40.0 && spread(ice) < 0.5 * spread(grass), "{ice:?} beside {grass:?}");
             }
         }

@@ -227,3 +227,43 @@ fn earth_place(d: vec2<f32>) -> vec2<f32> {
     let lat = degrees(centre_lat + delta_latitude((d.y + globals.mercator.x) * RADIANS_PER_UNIT));
     return vec2<f32>((rlight.anchor.x + degrees(dx * RADIANS_PER_UNIT) + 180.0) / 360.0, (90.0 - lat) / 180.0);
 }
+
+// `rl_noise` for lattices of many thousand cells, where its hash runs out of digits and shows as a
+// weave: hashed in whole numbers.
+fn fine_hash(cell: vec2<f32>, n: f32) -> f32 {
+    let c = vec2<u32>(rl_mod(cell, n));
+    var h = c.x * 0x9E3779B1u ^ c.y * 0x85EBCA77u;
+    h = (h ^ (h >> 15u)) * 0x2C1B3C6Du;
+    h = (h ^ (h >> 12u)) * 0x297A2D39u;
+    return f32((h ^ (h >> 15u)) >> 8u) / 16777216.0;
+}
+
+fn fine_noise(t: vec2<f32>, n: f32) -> f32 {
+    let p = t * n;
+    let i = floor(p);
+    var f = p - i;
+    f = f * f * (3.0 - 2.0 * f);
+    let x = vec2<f32>(1.0, 0.0);
+    return mix(
+        mix(fine_hash(i, n), fine_hash(i + x, n), f.x),
+        mix(fine_hash(i + x.yx, n), fine_hash(i + x.xx, n), f.x),
+        f.y,
+    );
+}
+
+// What the ground's pictures are too coarse for right under the camera: blades and tufts on grass,
+// grit on what is `paved` (0 to 1), as a factor of its colour. `cells` is `rl_cells(t)`: each size
+// goes before a pixel is as large.
+fn close_detail(t: vec2<f32>, cells: f32, paved: f32) -> f32 {
+    let sizes = mix(vec3<f32>(1.3, 0.4, 0.13), vec3<f32>(0.9, 0.2, 0.06), paved);
+    let depth = mix(vec3<f32>(0.14, 0.2, 0.26), vec3<f32>(0.06, 0.09, 0.16), paved);
+    var f = 1.0;
+    for (var i = 0; i < 3; i++) {
+        let n = max(1.0, floor(rlight.period_metres / sizes[i]));
+        let seen = 1.0 - smoothstep(0.3, 1.0, n * cells);
+        if (seen > 0.0) {
+            f += depth[i] * seen * (fine_noise(t, n) - 0.5);
+        }
+    }
+    return f;
+}

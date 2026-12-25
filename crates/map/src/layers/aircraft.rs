@@ -10,6 +10,7 @@
 //! their lights, labels (A7).
 
 pub mod assets;
+pub mod full;
 pub mod icons;
 pub mod labels;
 pub mod lights;
@@ -34,6 +35,8 @@ pub struct Input {
 /// Rows 25–29: shadows, gear and models, icon outlines, icons, aircraft labels.
 pub struct Aircraft {
     assets: assets::AircraftAssets,
+    /// The models at full detail, for the aircraft right in front of the camera.
+    full: full::Full,
     /// Row 25: every group's shadows, before any aircraft.
     shadows: shadows::Shadows,
     /// Row 26: every group's gear and airframes.
@@ -58,6 +61,7 @@ impl Aircraft {
     pub fn with_glow(init: &Init<'_>, glow: crate::pipelines::glow::Glow) -> Self {
         Aircraft {
             assets: assets::AircraftAssets::new(init),
+            full: full::Full::default(),
             shadows: shadows::Shadows::new(init),
             meshes: meshes::Meshes::new(init),
             lights: lights::Lights::with_glow(init, glow),
@@ -103,7 +107,8 @@ impl Layer for Aircraft {
         let scene = &cx.scene.aircraft.scene;
         self.shadows.prepare(cx, &self.assets, scene);
         let lit = self.floodlit.as_ref().map(|f| f.get()).unwrap_or_default();
-        self.meshes.prepare(cx, &self.assets, scene, &lit);
+        self.full.prepare(cx, scene);
+        self.meshes.prepare(cx, &self.assets, &self.full, scene, &lit);
         self.lights.prepare(cx, scene);
         self.icons.prepare(cx, &self.assets, scene);
         self.labels.prepare(cx, &cx.scene.aircraft.labels);
@@ -111,7 +116,7 @@ impl Layer for Aircraft {
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
         self.shadows.draw(pass, cx, &self.assets);
-        self.meshes.draw(pass, cx, &self.assets);
+        self.meshes.draw(pass, cx, &self.assets, &self.full);
         self.lights.draw(pass, cx);
         self.icons.draw(pass, cx);
         self.lights.draw_over_icons(pass, cx);
@@ -119,7 +124,7 @@ impl Layer for Aircraft {
     }
 
     fn pending(&self) -> bool {
-        self.icons.waiting(&self.assets)
+        self.icons.waiting(&self.assets) || self.full.pending()
     }
 
     fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {

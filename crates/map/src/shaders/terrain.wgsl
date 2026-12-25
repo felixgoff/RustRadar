@@ -117,6 +117,47 @@ fn relief(in: Varyings, normal: vec3<f32>) -> f32 {
     return here.g / max(flat_ground.g, 1e-3);
 }
 
+// How much of a draped colour is grass or bare land (not pavement, paint, sand or water).
+fn vegetation(c: vec3<f32>) -> f32 {
+    let g = max(c.g, 1e-3);
+    return smoothstep(0.1, 0.2, (c.g - c.b) / g) * (1.0 - smoothstep(1.12, 1.25, c.r / g));
+}
+
+const EDGE_M: f32 = 7.0;
+
+// The cover's colour `c` at `uv` with one kind of grass running into the next over a few ragged
+// metres, not along the map's straight edges; pavement and paint stay sharp, and grass beside
+// them is worn. `metres` a pixel spans, `per_metre` tile units a metre.
+fn soft_edges(c: vec3<f32>, uv: vec2<f32>, t: vec2<f32>, metres: f32, per_metre: f32) -> vec3<f32> {
+    let own = vegetation(c) * (1.0 - smoothstep(0.6, 2.0, metres));
+    if (own <= 0.0) {
+        return c;
+    }
+    let light = max(c.g, 1e-3);
+    let turn = 6.2832 * rl_noise(t, floor(rlight.period_metres / 1.7));
+    var sum = c;
+    var weight = 1.0;
+    var worn = 0.0;
+    var varied = 0.0;
+    // (outermost first: where the first four are all as here there is no edge near, so no more)
+    for (var i = 11; i >= 0 && (i > 7 || varied > 0.06); i--) {
+        // a spiral out to EDGE_M
+        let a = turn + 2.4 * f32(i);
+        let r = EDGE_M * sqrt((f32(i) + 0.5) / 12.0);
+        let s = textureSampleLevel(cover, cover_sampler, uv + vec2<f32>(cos(a), sin(a)) * r * per_metre, 0.0).rgb;
+        let grass = vegetation(s);
+        varied = max(varied, length(s - c) / light);
+        // (not over a shadow's edge)
+        let ratio = s.g / light;
+        let w = grass * smoothstep(0.6, 0.75, ratio) * (1.0 - smoothstep(1.35, 1.6, ratio));
+        sum += s * w;
+        weight += w;
+        worn += (1.0 - grass) * (1.0 - r / EDGE_M);
+    }
+    let blended = sum / weight * mix(vec3<f32>(1.0), vec3<f32>(0.94, 0.93, 0.87), clamp(worn / 2.5, 0.0, 1.0));
+    return mix(c, blended, own);
+}
+
 // The realistic map's: with what its cover leaves out and the air between the surface and the
 // camera.
 @fragment
@@ -127,6 +168,7 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
     let night = night_picture(earth_night, globe_sampler, in.place, dpdx_place, dpdy_place);
     let dtdx = dpdx(in.t);
     let dtdy = dpdy(in.t);
+    let dpdx_uv = dpdx(in.uv);
     let rl = RlVary(in.eye, in.sun, in.t, in.c);
     let v = normalize(rl.eye);
     // (a cover's alpha: 1 on land, BUILT_COVER on built land, WATER_COVER on water, 0 where nothing is
@@ -134,8 +176,13 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
     let bare = max(1.0 - pixel.a / WATER_COVER, 0.0);
     let water = clamp((WATER_BELOW - pixel.a) / (WATER_BELOW - WATER_COVER), 0.0, 1.0) * (1.0 - bare);
     let built = max(1.0 - abs(pixel.a - BUILT_COVER) / (1.0 - BUILT_COVER), 0.0);
-    let shown = (pixel.rgb + style.color.rgb * bare) * relief(in, unit(in.normal));
+    let cells = rl_cells(in.t);
+    let metres = cells * rlight.period_metres;
+    let per_metre = length(dpdx_uv) / max(length(dtdx) * rlight.period_metres, 1e-12);
+    let soft = soft_edges(pixel.rgb, in.uv, in.t, metres, per_metre);
+    let shown = (soft + style.color.rgb * bare) * relief(in, unit(in.normal));
     var lit = rl_linear(shown) / max(rlight.exposure, 1e-6);
+    lit *= mix(close_detail(in.t, cells, 1.0 - vegetation(pixel.rgb)), 1.0, water);
     if (water > 0.0) {
         let waves = water_waves(water_normal, repeat_sampler, in.t, dtdx, dtdy);
         lit += water * (water_light(rl, vec3<f32>(0.0), waves, v, WATER_ROUGH) + water_night(rl, waves.normal, v));

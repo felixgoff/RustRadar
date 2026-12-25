@@ -644,7 +644,7 @@ impl Covers {
             .visible()
             .map(|(tile, gpu)| Want {
                 tile,
-                size: cover_size(tile.z, cover_zoom(tile.z, MAX_ZOOM, zoom)),
+                size: cover_size(tile.z, cover_zoom(tile.z, MAX_ZOOM, zoom)).min(cx.gpu.device.limits().max_texture_dimension_2d),
                 weight: screen_weight(cx.view, tile, gpu.z_range()),
             })
             .collect();

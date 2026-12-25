@@ -19,7 +19,7 @@ is beside them (`*.license.txt`). <https://github.com/microsoft/WindowsAppSDK>
 | Scanned materials from Poly Haven (<https://polyhaven.com>), laid into the building and ground textures by `scripts/pbr-textures.py`, which names each | `assets/realistic/building.*.ktx2`, `ground.*.ktx2`, `textures/realistic/` | CC0 |
 | Basis Universal transcoder (Binomial LLC), compiled in through the crate `basisu_c_sys` | the app binary | Apache-2.0 |
 | fr24 (© Abraham Cheung), ported to Rust as `crates/fr24`, its `.proto` files used verbatim | `crates/fr24/` | MIT, `crates/fr24/LICENSE-fr24` |
-| Aircraft models from Flightradar24's 3D models (in turn from FlightGear), reduced by `scripts/aircraft/build.mjs` | `assets/aircraft/` | **GPL-2.0**: these generated files are a derivative work and carry that licence. Delete the folder (built-in shapes take over) if that does not suit you |
+| Aircraft models from Flightradar24's 3D models (in turn from FlightGear), reduced by `scripts/aircraft/build.mjs` and, for close up, packed whole by `scripts/aircraft/full.mjs` | `assets/aircraft/` | **GPL-2.0**: these generated files are a derivative work and carry that licence. Delete the folder (built-in shapes take over) if that does not suit you |
 | 3D train models by Lardman (3D Warehouse), used with his permission and credited in the app | `assets/trains/` | by permission |
 | NASA Blue Marble: Next Generation (Reto Stöckli) and Black Marble 2016 (NASA Earth Observatory) | `assets/realistic/earth.*.ktx2` | public domain |
 | Natural Earth 1:10m railroads | `assets/rail/railroads.bin` | public domain |

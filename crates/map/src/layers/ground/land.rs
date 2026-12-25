@@ -24,7 +24,7 @@
 //! `realistic-v3-1440x900.png` (V3 at the reference clock, its land where today's has no water)
 //! that land averaged (124, 150, 123) where today's textured land averages (128, 145, 130).
 
-use glam::DVec2;
+use glam::{DVec2, DVec3};
 use rustradar_core::geo::Basemap;
 use rustradar_scene::camera::WORLD_SIZE;
 use rustradar_scene::ground::LAND;
@@ -52,7 +52,9 @@ pub fn lit_colour(look: &Look, view: &ViewFrame, xy: [f64; 2]) -> Option<[f64; 3
 /// The range of the land's colour at `xy` as [`lit_colour`] has it, over the unevenness the GPU
 /// may add there: `1 + 0.28 · grain · (noise − 0.5)` with the grain from how many of its cells a
 /// pixel spans (`rl_cells(rl_t · 32)`, taken here from the neighbouring pixels' places, with a
-/// margin of a quarter either way) and any noise: the low and the high colour.
+/// margin of a quarter either way) and any noise: the low and the high colour. Close in also over
+/// the drift between the land's olive and the grass's green (white, in the stand-in textures) and
+/// the tufts.
 pub fn lit_range(look: &Look, view: &ViewFrame, xy: [f64; 2]) -> Option<([f64; 3], [f64; 3])> {
     let rl = land_vary(look, view, xy)?;
     let right = land_vary(look, view, [xy[0] + 1.0, xy[1]])?;
@@ -64,8 +66,16 @@ pub fn lit_range(look: &Look, view: &ViewFrame, xy: [f64; 2]) -> Option<([f64; 3
         t * t * (3.0 - 2.0 * t)
     };
     let grain = 1.0 - smoothstep(0.25, 1.0, 32.0 * cells * 0.75);
-    let at = |factor: f64| twin::colour(look, &rl, &Fragment { grain_factor: factor, ..Fragment::stand_in(0, [LAND[0], LAND[1], LAND[2]]) });
-    Some((at(1.0 - 0.14 * grain), at(1.0 + 0.14 * grain)))
+    let metres = cells * f64::from(RLight::new(look, view, 0.0).period_metres);
+    // (`GRASS_DRIFT`; the olive is the land's own paint; `close_detail`)
+    let drift = 0.65 * (1.0 - smoothstep(3.0, 12.0, metres * 0.75));
+    let paint = look::twin::linear(DVec3::from_array([0, 1, 2].map(|i| f64::from(LAND[i]))) / 255.0);
+    let uneven = 0.14 * grain + 0.3 * (1.0 - smoothstep(0.3, 1.0, metres * 0.75 / 1.3));
+    let at = |factor: f64, green: f64| {
+        let drift = DVec3::ONE.lerp(DVec3::ONE.lerp(paint.recip(), green), drift);
+        twin::colour(look, &rl, &Fragment { grain_factor: factor, drift, ..Fragment::stand_in(0, [LAND[0], LAND[1], LAND[2]]) })
+    };
+    Some((at(1.0 - uneven, 0.0), at(1.0 + uneven, 1.0)))
 }
 
 /// The light's varyings where the pixel `xy` meets the land.

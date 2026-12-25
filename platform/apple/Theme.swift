@@ -131,8 +131,12 @@ struct ThemeView: View {
         // a phone on its side: the panels in a column, the map beside them
         let room = CGSize(width: document.column ?? size.width, height: size.height)
         let phone = document.column != nil || size.width < 744
-        // the themes were drawn under a 47 px status bar
-        let shift = phone && document.column == nil ? max(0, edges.top - 47) : 0
+        // the themes were drawn under a phone's 47 px status bar, and with none in a window
+        #if os(macOS)
+        let shift: CGFloat = 0
+        #else
+        let shift = document.column != nil ? 0 : phone ? max(0, edges.top - 47) : edges.top
+        #endif
         let hole = document.layout.window.map { box($0, room, shift) }
         if let hole {
             Surround(hole: hole, radius: document.look.radius == 0 ? 0 : 24)
@@ -250,6 +254,11 @@ private struct PanelBox: View {
         // over the keyboard, if it reaches it
         let bottom = at.bottom.map { max($0, keyboard > 0 ? keyboard + 8 : 0) }
         let width = at.width ?? (at.left != nil && at.right != nil ? room.width - left - right : nil)
+        // short of what stands to its right
+        let limit = at.left != nil && width == nil ? stage.document.layout.panels.reduce(room.width - left - 74) { limit, other in
+            guard let wide = other.at.width, let edge = other.at.right, other.at.left == nil, other.at.bottom != nil else { return limit }
+            return min(limit, room.width - edge - wide - 14 - left)
+        } : nil
         let most = max(60, room.height - (top ?? 52 + shift) - (bottom ?? 14))
         let height = (at.height ?? (top != nil && bottom != nil ? most : nil)).map { min($0, most) }.map { sheet($0, most) }
 
@@ -257,10 +266,11 @@ private struct PanelBox: View {
             .padding(.vertical, panel.padding[0] + border)
             .padding(.horizontal, panel.padding[1] + border)
             .frame(width: width, height: height, alignment: .top)
-            .modifier(Backed(look: stage.look, panel: panel))
+            .modifier(Backed(look: stage.look, panel: panel, over: at.top == 0 ? shift : 0))
             .overlay(alignment: .top) { if panel.peek != nil { handle } }
             .covering(panel.id, stage.model)
-            .fixedSize(horizontal: width == nil, vertical: height == nil)
+            .modifier(Fitted(limit: limit))
+            .fixedSize(horizontal: width == nil && limit == nil, vertical: height == nil)
             .accessibilityElement(children: .contain)
             .padding(.leading, at.left != nil ? left : 0)
             .padding(.trailing, at.left == nil ? right : 0)
@@ -318,11 +328,38 @@ private struct PanelBox: View {
     }
 }
 
+/// As wide as its content wants to be, up to `limit`.
+@available(iOS 16.0, macOS 13.0, *)
+private struct Fitted: ViewModifier {
+    let limit: CGFloat?
+
+    func body(content: Content) -> some View {
+        if let limit { AtMost(limit: limit) { content } } else { content }
+    }
+}
+
+@available(iOS 16.0, macOS 13.0, *)
+private struct AtMost: Layout {
+    let limit: CGFloat
+
+    private func asked(_ proposal: ProposedViewSize, _ subviews: Subviews) -> ProposedViewSize {
+        ProposedViewSize(width: min(limit, subviews[0].sizeThatFits(.unspecified).width), height: proposal.height)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize { subviews[0].sizeThatFits(asked(proposal, subviews)) }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: bounds.origin, proposal: asked(proposal, subviews))
+    }
+}
+
 /// A panel's own background and shape.
 @available(iOS 16.0, macOS 13.0, *)
 private struct Backed: ViewModifier {
     let look: Look
     let panel: Panel
+    /// How far a docked panel's colour goes on above it, behind the status bar.
+    var over: CGFloat = 0
 
     func body(content: Content) -> some View {
         let radius = panel.radius ?? look.radius
@@ -330,8 +367,8 @@ private struct Backed: ViewModifier {
             content
         } else if let edge = panel.edge {
             content
-                .background((panel.fill ?? look.panel).color)
                 .clipped()
+                .background((panel.fill ?? look.panel).color.padding(.top, -over))
                 .overlay(alignment: edge == "left" ? .leading : edge == "right" ? .trailing : edge == "top" ? .top : .bottom) {
                     let upright = edge == "left" || edge == "right"
                     Rectangle().fill(look.border.color).frame(width: upright ? 1 : nil, height: upright ? nil : 1)

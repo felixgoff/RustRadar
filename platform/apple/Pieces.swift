@@ -48,7 +48,8 @@ struct PiecesView: View {
 
     private func one(_ piece: Piece, first: Bool) -> some View {
         PieceView(stage: stage, panel: panel, piece: piece, across: across)
-            .frame(width: piece.width)
+            // (a search field gives way in a small window)
+            .frame(minWidth: piece.piece == "search" ? min(90, piece.width ?? 0) : piece.width, idealWidth: piece.width, maxWidth: piece.width)
             .frame(maxWidth: piece.grow && across ? .infinity : nil, maxHeight: piece.grow && !across ? .infinity : nil, alignment: .topLeading)
             .padding(.horizontal, piece.bleed ? -panel.padding[1] : 0)
             .padding(.top, piece.bleed && first ? -panel.padding[0] : 0)

@@ -67,6 +67,8 @@ jobs:
             done
             xcrun simctl shutdown "$id"
           done
+          # a tenth of the size to download
+          sips -s format jpeg -s formatOptions 80 -Z 1700 shots/*.png --out shots >/dev/null && rm shots/*.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -103,6 +105,7 @@ jobs:
             killall -9 rustradar || true
           done
           otool -L target/debug/rustradar > shots/mac-libraries.txt
+          sips -s format jpeg -s formatOptions 80 shots/*.png --out shots >/dev/null && rm shots/*.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -141,7 +144,7 @@ jobs:
             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
             $image = New-Object System.Drawing.Bitmap $b.Width, $b.Height
             [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
-            $image.Save("$PWD/shots/windows-$show.png")
+            $image.Save("$PWD/shots/windows-$show.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
             "exited: $($app.HasExited) $($app.ExitCode)"
             if ($app.HasExited) { Get-WinEvent -FilterHashtable @{ LogName = "Application"; Level = 2 } -MaxEvents 3 | Format-List TimeCreated, ProviderName, Message }
             taskkill /F /IM rustradar.exe

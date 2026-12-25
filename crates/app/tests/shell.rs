@@ -398,10 +398,8 @@ fn the_shell_over_the_map() {
     w.engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
     let image = w.settle(&gpu, NOW_MS);
     save(&image, "u6-shell-v1.png");
-    assert!(painted(&image, Rect::new(0, 0, 400, 400), theme::LINE).is_some(), "the primary card's border");
-    assert_eq!(pixel(&image, 100, 25), rgb(theme::SURFACE), "its fill");
-    // the brand: the radar in --amber
-    assert!(bounds(&image, Rect::new(17, 17, 60, 50), |p| p[2] > 200 && p[0] < 120).is_some(), "the radar icon");
+    let search = common::panel(&w.engine.egui, "search");
+    assert_eq!(pixel(&image, search.center().x as u32, search.top() as u32 + 3), rgb(common::PANEL), "the search panel's fill");
     // the globe beside it is the map's
     assert!(lum(pixel(&image, 720, 450)) > lum(rgb(theme::INK)) + 4.0, "the globe at the centre");
     // the pointer over the card is the UI's, over the map the map's
@@ -498,16 +496,17 @@ fn the_keys_through_the_window() {
     let e = &mut w.engine;
     assert!(e.input.handle(tilt, false, &mut e.state.controller, NOW_MS + 900.0), "t tilts again");
 
-    // f opens the filters; 2 shows the satellite map; Escape closes the flight, then the filters
+    // f opens the filters; 2 shows the satellite map; Escape closes the filters, which lie over the
+    // rest, then the flight
     w.key(&gpu, Key::F, Some("f"), false, NOW_MS + 1000.0);
     assert!(w.engine.state.shortcuts.filters_open());
     w.key(&gpu, Key::Num2, Some("2"), false, NOW_MS + 1100.0);
     assert_eq!(w.engine.state.basemap(), Basemap::Satellite);
     w.key(&gpu, Key::Escape, None, false, NOW_MS + 1200.0);
-    assert_eq!(w.engine.state.flight.selected_id(), None);
-    assert!(w.engine.state.shortcuts.filters_open());
-    w.key(&gpu, Key::Escape, None, false, NOW_MS + 1300.0);
     assert!(!w.engine.state.shortcuts.filters_open());
+    assert_eq!(w.engine.state.flight.selected_id(), Some(42));
+    w.key(&gpu, Key::Escape, None, false, NOW_MS + 1300.0);
+    assert_eq!(w.engine.state.flight.selected_id(), None);
     assert!(!w.engine.state.closable());
 }
 
@@ -517,11 +516,11 @@ fn the_keys_through_the_window() {
 fn the_filters_button_takes_a_click() {
     let Some(gpu) = gpu() else { return };
     let mut w = Window::new(&gpu, state());
-    // the app's own slots: the search box (U8) 12 below the brand, the toolbar 12 below it
-    // (y 119–151)
-    let at = Pos2::new(76.0, 135.0);
+    for _ in 0..3 {
+        w.frame(&gpu, Vec::new(), NOW_MS);
+    }
+    let at = common::placed(&w.engine.egui, common::piece("search", &[0, 1])).expect("the Filters button").center();
     let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
-    w.frame(&gpu, Vec::new(), NOW_MS);
     w.frame(&gpu, vec![Event::PointerMoved(at)], NOW_MS + 16.0);
     w.frame(&gpu, vec![Event::PointerMoved(at)], NOW_MS + 32.0);
     assert!(w.engine.egui.is_pointer_over_egui(), "over the card");

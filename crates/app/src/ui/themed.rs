@@ -17,6 +17,7 @@ use egui::{
     Vec2, WidgetInfo, pos2, vec2,
 };
 use rustradar_core::theme::{At, Color, Edge, Kind, Look, Node, Panel, Side, Style as As};
+use rustradar_core::settings::Mode;
 use serde_json::{Value, json};
 
 use super::icons::{self, Icon, STROKE_THIN};
@@ -37,6 +38,8 @@ use crate::state::{Action, AppState};
 const CARD: Vec2 = vec2(360.0, 560.0);
 /// The status bar the phone layouts were drawn under.
 const STATUS_BAR: f32 = 47.0;
+
+// (each `Area` is told the whole window: by itself it draws nothing over a phone's notch and home bar)
 
 /// The interface between frames.
 #[derive(Default)]
@@ -137,7 +140,10 @@ impl Themed {
         let phone = column.is_some() || window.width() < PHONE_WIDTH as f32;
         let room = vec2(column.unwrap_or(window.width()), window.height());
         let shift = if phone && column.is_none() { (ctx.input(|i| i.safe_area_insets().0.top) - STATUS_BAR).max(0.0) } else { 0.0 };
+        // a phone on its side: its column clear of a notch there
+        let left = if column.is_some() { ctx.input(|i| i.safe_area_insets().0.left) } else { 0.0 };
         let mut draw = Draw {
+            left,
             look: &look,
             doc: &document,
             state,
@@ -151,7 +157,7 @@ impl Themed {
         let mut front = Vec::new();
         let mut covered = 0.0_f32;
         if let Some(at) = &layout.window {
-            front.extend(surround(ctx, place(at, room, shift), window, &look));
+            front.extend(surround(ctx, place(at, room, shift).translate(vec2(left, 0.0)), window, &look));
         }
         for panel in &layout.panels {
             let id = Id::unique(("rustradar::themed", &panel.id));
@@ -215,7 +221,7 @@ fn surround(ctx: &Context, hole: Rect, window: Rect, look: &Look) -> Vec<LayerId
     let mut layers = Vec::new();
     for (n, strip) in strips.into_iter().enumerate().filter(|(_, s)| s.is_positive()) {
         let id = Id::unique(("rustradar::themed::page", n));
-        Area::new(id).order(Order::Middle).fixed_pos(strip.min).constrain(false).fade_in(false).show(ctx, |ui| {
+        Area::new(id).order(Order::Middle).fixed_pos(strip.min).constrain_to(ctx.viewport_rect()).constrain(false).fade_in(false).show(ctx, |ui| {
             ui.allocate_rect(strip, Sense::click_and_drag());
             ui.painter().rect_filled(strip, 0, page);
             if n == 0 && look.radius > 0.0 {
@@ -239,6 +245,8 @@ enum Press {
 }
 
 struct Draw<'a> {
+    /// Where the panels' room starts.
+    left: f32,
     look: &'a Look,
     doc: &'a Value,
     state: &'a AppState,
@@ -319,7 +327,7 @@ impl Draw<'_> {
         let size = vec2(width.unwrap_or(last.map_or(0.0, |s| s.x)), height.unwrap_or(last.map_or(0.0, |s| s.y)));
         let x = if at.centre { (room.x - size.x) / 2.0 } else { at.left.unwrap_or_else(|| room.x - at.right.unwrap_or(0.0) - size.x) };
         let y = top.unwrap_or_else(|| room.y - at.bottom.unwrap_or(0.0) - size.y);
-        let rect = Rect::from_min_size(pos2(x, y), size);
+        let rect = Rect::from_min_size(pos2(self.left + x, y), size);
         self.framed(ctx, id, panel, rect, width, height, panel.peek.map(|_| sheet));
         rect
     }
@@ -327,6 +335,8 @@ impl Draw<'_> {
     /// The card beside what is picked on the map (`point`), or above it, with a tail to it; on the
     /// other side where it would leave the window.
     fn held(&mut self, ctx: &Context, id: Id, panel: &Panel, side: Side, point: Pos2, room: Vec2) -> Rect {
+        let start = vec2(self.left, 0.0);
+        let point = point - start;
         let margin = panel.at.left.unwrap_or(14.0);
         let width = if side == Side::Above { room.x - 2.0 * margin } else { panel.at.width.unwrap_or(316.0) };
         let height = self.sizes.get(&id).map_or(0.0, |s| s.y);
@@ -343,11 +353,11 @@ impl Draw<'_> {
             let (base, tip) = if first { (left, left - 15.0) } else { (left + width, left + width + 15.0) };
             (pos2(left, top), [vec2(base, y - 15.0), vec2(tip, y), vec2(base, y + 15.0)])
         };
-        let rect = Rect::from_min_size(min, vec2(width, height));
+        let rect = Rect::from_min_size(min + start, vec2(width, height));
         self.framed(ctx, id, panel, rect, Some(width), None, None);
         if height > 0.0 {
             let fill = self.solid(panel.fill.unwrap_or(self.look.panel));
-            ctx.layer_painter(LayerId::new(Order::Middle, id)).add(Shape::convex_polygon(tail.map(Vec2::to_pos2).to_vec(), fill, Stroke::NONE));
+            ctx.layer_painter(LayerId::new(Order::Middle, id)).add(Shape::convex_polygon(tail.map(|t| (t + start).to_pos2()).to_vec(), fill, Stroke::NONE));
         }
         rect
     }
@@ -368,7 +378,7 @@ impl Draw<'_> {
         let radius = if panel.edge.is_some() { 0.0 } else { panel.radius.unwrap_or(self.look.radius) };
         let fresh = (width.is_none() || height.is_none()) && !self.sizes.contains_key(&id);
         let only_credits = panel.pieces.iter().all(|n| n.piece == Kind::Credits);
-        Area::new(id).order(Order::Middle).fixed_pos(rect.min).constrain(false).fade_in(false).interactable(!only_credits).show(ctx, |ui| {
+        Area::new(id).order(Order::Middle).fixed_pos(rect.min).constrain_to(ctx.viewport_rect()).constrain(false).fade_in(false).interactable(!only_credits).show(ctx, |ui| {
             if fresh {
                 ui.multiply_opacity(0.0);
                 ctx.request_repaint();
@@ -990,7 +1000,7 @@ impl Draw<'_> {
         let results = list(found, "results");
         let rows = list(list_, "rows");
         let mut rect = Rect::from_min_size(at, size);
-        let searching = node.style != As::Chips && !word(found, "query").is_empty() && !results.is_empty();
+        let searching = node.style != As::Chips && !word(found, "query").is_empty() && (!results.is_empty() || !word(found, "message").is_empty());
         let listed = !searching && word(list_, "phase") == "rows" && doc["error"].is_null();
         let table = node.style == As::Table;
         if listed && table {
@@ -1013,6 +1023,7 @@ impl Draw<'_> {
             } else if !listed {
                 self.message(ui, id);
             } else {
+                let mut over = "";
                 for (n, row) in rows.iter().enumerate() {
                     let id = id.with(word(row, "id"));
                     let high = if table { 30.0 } else { (self.two_lines() + 2.0 * node.gap.unwrap_or(8.0)).max(32.0) };
@@ -1031,12 +1042,21 @@ impl Draw<'_> {
                     } else {
                         self.entry(ui, rect, row, on, r.hovered());
                     }
-                    if r.hovered() && ui.input(|i| i.pointer.is_moving()) {
-                        self.send_id("hover", word(row, "id"));
+                    if r.hovered() {
+                        over = word(row, "id");
                     }
                     if r.clicked() {
                         self.send_id("pick", word(row, "id"));
                     }
+                }
+                // the row under the pointer is highlighted on the map, until the pointer leaves it
+                let lit = match self.state.persisted.settings.mode {
+                    Mode::Aircraft => over.to_owned(),
+                    Mode::Trains => self.state.hovered_train.clone().unwrap_or_default(),
+                    Mode::Ships => self.state.hovered_ship.map_or_else(String::new, |id| id.to_string()),
+                };
+                if over != lit {
+                    self.send_id("hover", over);
                 }
                 let more = number(list_, "total") - rows.len() as f32;
                 if more > 0.0 && !rows.is_empty() {
@@ -1141,6 +1161,10 @@ impl Draw<'_> {
     fn found(&mut self, ui: &mut Ui, id: Id, results: &[Value]) {
         let small = self.look.small;
         let width = ui.available_width();
+        let message = word(&self.doc["search"], "message");
+        if !message.is_empty() {
+            self.say(ui, message);
+        }
         let mut group = "";
         for result in results {
             if word(result, "group") != group {
@@ -1160,6 +1184,15 @@ impl Draw<'_> {
         }
     }
 
+    /// `words` in a list's place, on as many lines as they need.
+    fn say(&self, ui: &mut Ui, words: &str) {
+        let width = ui.available_width();
+        let galley = ui.painter().layout_job(text::wrapped(words, &Style::ui(self.look.text_size, 400, self.muted()), width - 20.0));
+        let (rect, r) = ui.allocate_exact_size(vec2(width, galley.size().y + 12.0), Sense::hover());
+        r.widget_info(|| WidgetInfo::labeled(Role::Label, true, words));
+        ui.painter().galley(rect.min + vec2(10.0, 4.0), galley, self.muted());
+    }
+
     /// Why there is no list, and what to do about it.
     fn message(&mut self, ui: &mut Ui, id: Id) {
         let list_ = &self.doc["list"];
@@ -1170,11 +1203,7 @@ impl Draw<'_> {
             ui.vertical_centered(|ui| spinner::show(ui, 24.0, self.muted()));
             return;
         }
-        let said = error.unwrap_or(word(list_, "message"));
-        let galley = ui.painter().layout_job(text::wrapped(said, &Style::ui(self.look.text_size, 400, self.muted()), width - 20.0));
-        let (rect, r) = ui.allocate_exact_size(vec2(width, galley.size().y + 12.0), Sense::hover());
-        r.widget_info(|| WidgetInfo::labeled(Role::Label, true, said));
-        ui.painter().galley(rect.min + vec2(10.0, 4.0), galley, self.muted());
+        self.say(ui, error.unwrap_or(word(list_, "message")));
         let all = list_["showAll"].as_str().filter(|_| error.is_none());
         let (label, what) = match (error, all) {
             (Some(_), _) => ("Try again", "retryFeed"),
@@ -1465,10 +1494,15 @@ impl Draw<'_> {
         let (size, small) = (self.look.text_size, self.look.small);
         let line = size * 1.35;
         let points = list(chart, "points");
-        let empty = chart["empty"].as_str();
-        let mut said = empty.unwrap_or(word(chart, "zone"));
+        let mut said = word(chart, "zone");
         self.text(ui, at, "Altitude", size, 600, self.ink(), plot.x);
-        let (Some(first), Some(last), None) = (points.first(), points.last(), empty) else {
+        if let Some(empty) = chart["empty"].as_str() {
+            let galley = ui.painter().layout_job(text::wrapped(empty, &Style::ui(small, 400, self.muted()), plot.x));
+            let took = vec2(plot.x, line + 2.0 + galley.size().y);
+            ui.painter().galley(at + vec2(0.0, line + 2.0), galley, self.muted());
+            return took;
+        }
+        let (Some(first), Some(last)) = (points.first(), points.last()) else {
             self.right(ui, pos2(at.x + plot.x, at.y + (size - small) * 0.675), said, small, 400, self.muted());
             return vec2(plot.x, line);
         };
@@ -1764,9 +1798,10 @@ impl Draw<'_> {
         } else {
             let height = CARD.y.min(room.y - 70.0);
             Rect::from_min_size(pos2(room.x - 14.0 - CARD.x, 56.0), vec2(CARD.x, height))
-        };
+        }
+        .translate(vec2(self.left, 0.0));
         let look = self.look;
-        Area::new(id).order(Order::Middle).fixed_pos(rect.min).constrain(false).fade_in(false).show(ctx, |ui| {
+        Area::new(id).order(Order::Middle).fixed_pos(rect.min).constrain_to(ctx.viewport_rect()).constrain(false).fade_in(false).show(ctx, |ui| {
             ui.allocate_rect(rect, Sense::click_and_drag());
             let round = corner(look.radius.min(20.0), rect.size());
             ui.painter().add(Shadow { offset: [0, 14], blur: 40, spread: 0, color: Color32::from_black_alpha(theme::alpha(0.38)) }.as_shape(rect, round));
@@ -1891,7 +1926,6 @@ fn scroll(ui: &mut Ui) -> ScrollArea {
 #[cfg(test)]
 mod tests {
     use rustradar_core::model::{LiveFlight, Ship, Train};
-    use rustradar_core::settings::Mode;
     use rustradar_map::gpu::Gpu;
 
     use super::*;

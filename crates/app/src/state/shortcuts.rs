@@ -274,8 +274,9 @@ impl AppState {
     }
 
     /// `closeTop()` at local time `now_ms` (Escape, Android's back gesture): closes the first of
-    /// the keys dialog, the shortcuts help, the map controls' menu, the place marker, the selected
-    /// flight, ship and train, the airport board and the filter panel that is open. Returns
+    /// the keys dialog, the shortcuts help, the map controls' menu, the filters, what the theme shows
+    /// for a while, the place marker, the selected flight, ship and train and the airport board that
+    /// is open. Returns
     /// whether anything was (on Android the app leaves when nothing was). Last, on a phone, a
     /// raised bottom sheet goes down to its peek detent (U19).
     pub fn close_top(&mut self, now_ms: f64) -> bool {

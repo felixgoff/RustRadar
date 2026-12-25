@@ -4,14 +4,8 @@
 //! its fixture has and never asks the network for the others.
 //!
 //! - `f2-flight-photo.png`: `--screenshot --ui --fixture DIR --select ID` at 1440 × 900 on the
-//!   dark map, the flight panel's photo (`cdn.jetphotos.com`) and the airline's logo
-//!   (`cdn.flightradar24.com`) read from the folder: the picture's sky and ground in the photo
-//!   block under the strip, its credit, the logo's dark blue bar in its light tile;
-//! - `f2-flight-no-photo.png`: the same folder without `images/`: the photo block is the flat
-//!   `--surface-raised` block and the logo is left out, as today when they do not load.
-//!
-//! Compared by eye with `u10-flight-live.png` (item U10's shot of the same panel, its pictures
-//! from a test's loader): the same photo block, credit, count and logo tile on the same pixels.
+//!   dark map, the photo of the flight's card (`cdn.jetphotos.com`) read from the folder;
+//! - `f2-flight-no-photo.png`: the same folder without `images/`: a flat block in its place.
 //!
 //! The GPU tests need a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without
 //! one they print `skipped: …` and pass.
@@ -22,17 +16,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::NOW_MS;
-use common::shots::{Rect, bounds, count, gpu, pixel, save};
+use common::shots::{gpu, pixel, save};
 use egui::Color32;
 use rustradar_app::images::FIXTURE_IMAGES;
 use rustradar_app::state::aircraft::{FIXTURE_LIVE, FIXTURE_REFERENCE, FIXTURE_TOP};
 use rustradar_app::state::flight::FIXTURE_DETAILS;
-use rustradar_app::ui::theme;
 use rustradar_app::Options;
 use rustradar_core::geo::Basemap;
 use rustradar_core::model::{
     AircraftImage, AircraftInfo, Airline, Airport, FlightDetails, FlightInfo, FlightProgress, LiveFlight, LiveSnapshot, ReferenceData,
-    ScheduleInfo, TrailPoint, airline_logo_url,
+    ScheduleInfo, TrailPoint,
 };
 use rustradar_map::Gpu;
 use rustradar_map::headless::Image;
@@ -177,21 +170,6 @@ fn photo(n: usize) -> Vec<u8> {
     png(w, h, &rgba)
 }
 
-/// The logo's dark blue.
-const LOGO_BLUE: Color32 = Color32::from_rgb(0, 48, 135);
-
-/// A 200 × 60 airline logo: a dark blue bar on transparency.
-fn logo() -> Vec<u8> {
-    let (w, h) = (200usize, 60usize);
-    let mut rgba = vec![0u8; w * h * 4];
-    for y in 10..=50 {
-        for x in 10..=190 {
-            rgba[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&[LOGO_BLUE.r(), LOGO_BLUE.g(), LOGO_BLUE.b(), 255]);
-        }
-    }
-    png(w, h, &rgba)
-}
-
 /// The fixture's picture for `url` at the path the loader reads it from (`images/<host>/<path>`).
 fn put_picture(dir: &Path, url: &str, bytes: &[u8]) {
     let file = rustradar_app::images::fixture_file(dir, url).expect("a fixture path");
@@ -200,8 +178,7 @@ fn put_picture(dir: &Path, url: &str, bytes: &[u8]) {
     std::fs::write(file, bytes).unwrap();
 }
 
-/// A `--fixture` folder named `name` with the flight, its details and, if `pictures`, its photos
-/// and its airline's logo.
+/// A `--fixture` folder named `name` with the flight, its details and, if `pictures`, its photos.
 fn folder(name: &str, pictures: bool) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
@@ -215,7 +192,6 @@ fn folder(name: &str, pictures: bool) -> PathBuf {
         for n in 1..=3 {
             put_picture(&dir, &photo_url(n), &photo(n - 1));
         }
-        put_picture(&dir, &airline_logo_url(LOGO_ID), &logo());
     }
     dir
 }
@@ -234,7 +210,7 @@ fn shot(gpu: &Gpu, dir: PathBuf) -> Image {
         wait: Some(Duration::from_secs(30)),
         ..Default::default()
     };
-    common::app_shot(gpu, &options)
+    common::app_shot_with(gpu, &options, |s| s.persisted.settings.theme = "side-cards".into())
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -244,50 +220,27 @@ fn rgb(c: Color32) -> [u8; 4] {
     [c.r(), c.g(), c.b(), 255]
 }
 
-fn close(p: [u8; 4], c: Color32, tolerance: u8) -> bool {
-    (0..3).all(|i| p[i].abs_diff(rgb(c)[i]) <= tolerance)
-}
-
-/// The flight panel's top border: the first `--line` row down its left part (x 1100 and 1150; the
-/// dev readout of a debug build covers its top right), from the top; the panel is 360 wide inside
-/// its border at right 16 (x 1062–1424, item U10).
-fn panel_top(image: &Image) -> u32 {
-    (0..400).find(|&y| close(pixel(image, 1100, y), theme::LINE, 2) && close(pixel(image, 1150, y), theme::LINE, 2)).expect("the panel's top border")
-}
+/// The photo in the flight's card: 318 × 190 from the card's top (`side-cards`), read at x 1200.
+const SKY: [u32; 2] = [1200, 40];
+const GROUND: [u32; 2] = [1200, 180];
 
 #[test]
-fn the_flight_panel_s_photo_and_logo_come_from_the_fixture_folder() {
+fn the_flight_s_photo_comes_from_the_fixture_folder() {
     let Some(gpu) = gpu() else { return };
     let image = shot(&gpu, folder("f2-photos", true));
     save(&image, "f2-flight-photo.png");
-    let top = panel_top(&image);
-    // the panel's border at U10's columns
-    assert!(close(pixel(&image, 1062, top + 300), theme::LINE, 2) && close(pixel(&image, 1423, top + 300), theme::LINE, 2), "the panel's sides");
-    // the strip's rule 68 under the border, the photo's 180 px under it: its sky, then its ground
-    let photo_top = top + 1 + 68;
-    assert!(close(pixel(&image, 1100, photo_top - 1), theme::LINE, 2), "the strip's rule");
-    let sky = pixel(&image, 1100, photo_top + 40);
+    let sky = pixel(&image, SKY[0], SKY[1]);
     assert!(sky[2] > sky[0] + 60, "the sky of the fixture's picture: {sky:?}");
-    assert!(close(pixel(&image, 1100, photo_top + 175), Color32::from_rgb(70, 80, 70), 6), "its ground");
-    // the credit at its bottom right in --text-1 over the picture
-    let credit = Rect { x0: 1300, y0: photo_top + 150, x1: 1415, y1: photo_top + 178 };
-    assert!(count(&image, credit, |p| close(p, theme::TEXT_1, 40)) > 20, "the credit");
-    // the airline row under the photo: the logo's dark blue bar in its light tile
-    let airline = Rect { x0: 1063, y0: photo_top + 180, x1: 1423, y1: photo_top + 180 + 60 };
-    let tile = bounds(&image, airline, |p| close(p, theme::TEXT_1, 3)).expect("the logo tile");
-    assert!(count(&image, tile, |p| close(p, LOGO_BLUE, 12)) > 200, "the logo in its tile: {tile:?}");
+    let ground = pixel(&image, GROUND[0], GROUND[1]);
+    assert!(ground[1] >= ground[2] && ground[2] < 90, "its ground: {ground:?}");
 }
 
 #[test]
-fn without_the_pictures_the_photo_is_its_block_and_the_logo_is_left_out() {
+fn without_the_pictures_the_photo_is_its_block() {
     let Some(gpu) = gpu() else { return };
     let image = shot(&gpu, folder("f2-no-photos", false));
     save(&image, "f2-flight-no-photo.png");
-    let top = panel_top(&image);
-    let photo_top = top + 1 + 68;
-    for y in [photo_top + 40, photo_top + 175] {
-        assert_eq!(pixel(&image, 1100, y), rgb(theme::SURFACE_RAISED), "the flat block at {y}");
-    }
-    let airline = Rect { x0: 1063, y0: photo_top + 180, x1: 1423, y1: photo_top + 180 + 60 };
-    assert_eq!(count(&image, airline, |p| close(p, LOGO_BLUE, 12)), 0, "no logo");
+    let [sky, ground] = [SKY, GROUND].map(|[x, y]| pixel(&image, x, y));
+    assert!(sky.iter().zip(ground).all(|(a, b)| a.abs_diff(b) <= 1), "a flat block: {sky:?}, {ground:?}");
+    assert_ne!(sky, rgb(common::PANEL), "lighter than the card");
 }

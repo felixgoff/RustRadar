@@ -273,17 +273,16 @@ fn android_on_a_phone() {
     assert!(!t.restarting, "Android's button stays enabled");
 }
 
-/// Through the window's engine: the toast over the bottom of the sidebar's column (the filter panel
-/// open), still on top after the sidebar is clicked; under the keys dialog's backdrop while it is
-/// open.
+/// Through the window's engine: the toast over the bottom of the list's card, still on top after the
+/// card is clicked; under the keys dialog's backdrop while it is open.
 #[test]
 fn the_toast_through_the_window() {
     let Some(gpu) = gpu() else { return };
     let now = common::NOW_MS;
     let mut state = AppState::new(Startup { basemap: Some(Basemap::Dark), ..Default::default() }, None, None, None, ViewState::INITIAL, DESKTOP.map(f64::from));
     state.update_ready = Some(VERSION.into());
-    // the filter panel open: the sidebar's column reaches 40 above the bottom, under the toast
-    state.apply(Action::Open(Open::Filters, true), now);
+    // a theme whose list's card reaches down under the toast
+    state.persisted.settings.theme = "side-cards".into();
     let mut engine = Engine::new(&gpu, FORMAT, state);
     engine.map.set_tiles(io::offline(), None);
     engine.shell = true;
@@ -305,12 +304,13 @@ fn the_toast_through_the_window() {
         frame(&mut engine, Vec::new(), f64::from(t) * 100.0);
     }
     let image = target.read(&gpu).expect("read back");
-    assert_ne!(rgb(&image, 24, 790), INK, "the sidebar's column behind the toast");
-    let accent = |image: &Image| count(image, (16, 600), (700, 900), |p| p == AMBER);
+    assert!(common::panel(&engine.egui, "list").bottom() > 880.0, "the list's card behind the toast");
+    // in the theme's colours
+    let accent = |image: &Image| count(image, (16, 600), (700, 900), |p| p == [common::ACCENT.r(), common::ACCENT.g(), common::ACCENT.b()]);
     let before = accent(&image);
     assert!(before > 500, "the toast's button: {before} px");
-    // a click on the sidebar's card (which comes to the top of its layer)
-    let at = Pos2::new(200.0, 60.0);
+    // a click on the card
+    let at = Pos2::new(150.0, 20.0);
     let press = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
     frame(&mut engine, vec![Event::PointerMoved(at), press(true)], 500.0);
     frame(&mut engine, vec![press(false)], 600.0);
@@ -319,7 +319,7 @@ fn the_toast_through_the_window() {
     }
     let image = target.read(&gpu).expect("read back");
     save(&image, "u20-toast-window.png");
-    assert_eq!(accent(&image), before, "the toast still over the sidebar");
+    assert_eq!(accent(&image), before, "the toast still over the card");
 
     // the keys dialog: the toast under its backdrop, dimmed
     engine.state.apply(Action::Open(Open::Keys, true), now + 1000.0);

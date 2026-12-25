@@ -29,8 +29,8 @@
 //! The list itself is the one in `rustradar_core::assets`, the same macro that embeds the files on
 //! the other platforms, so the two cannot drift; the tests here also refuse an `include_bytes!` or
 //! `include_str!` of a file anywhere else in the libraries' sources but the few kept embedded on
-//! purpose (their `KEPT_EMBEDDED`: the WGSL shaders, the Lucide icons and the two licences, under
-//! 0.2 MB).
+//! purpose (their `KEPT_EMBEDDED`: the WGSL shaders, the Lucide icons, the themes and the two
+//! licences, under 0.4 MB).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -303,10 +303,11 @@ mod tests {
 
     /// What stays `include_bytes!`/`include_str!` in the libraries on every platform, by path
     /// prefix from the repository root, and why: code, or a few kilobytes the UI draws at once.
-    const KEPT_EMBEDDED: [(&str, &str); 3] = [
+    const KEPT_EMBEDDED: [(&str, &str); 4] = [
         ("crates/map/src/shaders/", "the WGSL shaders (code)"),
         ("assets/icons/lucide/", "the Lucide icons and their licence"),
         ("assets/fonts/OFL.txt", "the fonts' licence"),
+        ("themes/", "the built-in themes: a few kB, read by the core crate, which has no asset files"),
     ];
 
     fn temp(name: &str) -> PathBuf {

@@ -148,10 +148,10 @@ pub struct CoverLook {
     /// On the realistic map its light's night, in [`NIGHT_STEPS`]ths: the ground's covers darken
     /// with the evening (the port's own; the light is the local clock's).
     realistic_night: Option<i64>,
-    /// The realistic light on white ground as the screen shows it, how wet it is and its snow, in
+    /// The realistic light on white ground as the screen shows it, how wet it is, its snow and the season, in
     /// [`NIGHT_STEPS`]ths: it changes as the camera climbs out of the weather and across the
     /// globe's day, and squares drawn under different light would not match.
-    realistic_light: Option<[i64; 5]>,
+    realistic_light: Option<[i64; 6]>,
     /// The realistic textures are still loading (the ground draws with stand-ins until then).
     textures_pending: bool,
 }
@@ -178,7 +178,7 @@ pub fn cover_look(scene: &SceneInput, view: &ViewFrame, look: &crate::look::Look
         realistic_light: (scene.basemap == Basemap::Realistic).then(|| {
             let white = look.sun_color.map(|c| look.ambient + c * look.sun_up.max(0.0));
             let [r, g, b] = display_rgb(white, look.exposure).map(|c| f64::from(c) / 255.0);
-            [r, g, b, look.wet, look.snow].map(|v| (v * NIGHT_STEPS).round() as i64)
+            [r, g, b, look.wet, look.snow, look.season].map(|v| (v * NIGHT_STEPS).round() as i64)
         }),
         textures_pending,
     }

@@ -15,7 +15,7 @@
 
 use rustradar_core::weather::{Conditions, Sky};
 use rustradar_map::SceneInput;
-use rustradar_map::layers::{clouds, ground, sky, trees};
+use rustradar_map::layers::{clouds, ground, lightning, sky, trees};
 use rustradar_map::post;
 
 use crate::state::AppState;
@@ -45,7 +45,10 @@ impl Realistic {
         // comes with the night
         scene.post = post::Input { tilt_shift: settings.tilt_shift, rain: true, bloom: true, occlusion: true };
         // the ground's tiles and textures (R2; drawn on the realistic basemap only)
-        scene.ground = ground::Input::SHOWN;
+        // with today's snow and sea ice while the sky is today's too
+        let snow = state.snow.picture().filter(|_| settings.sky == Sky::Live).map(|m| ground::Snow(m.0.clone()));
+        scene.ground = ground::Input { snow, ..ground::Input::SHOWN };
+        scene.lightning = lightning::Input(state.lightning.picture().filter(|_| settings.sky == Sky::Live).cloned());
         // the latest cloud picture (R10; `cloudPicture`'s, the bytes shared): the map draws it on
         // the realistic basemap while the zoom shows the clouds
         scene.clouds = clouds::Input { picture: state.clouds.picture().map(|p| clouds::Picture(p.jpeg.clone())) };
@@ -56,6 +59,7 @@ impl Realistic {
 
 #[cfg(test)]
 mod tests {
+    use rustradar_backend::clouds::{CLOUDS, Feed};
     use rustradar_core::geo::Basemap;
     use rustradar_core::weather::PRESETS;
     use rustradar_map::frame::ViewFrame;
@@ -123,7 +127,7 @@ mod tests {
         let clocks = Clocks { local_ms: MIDSUMMER, feed_ms: MIDSUMMER };
         let scene = SceneBuilder::default().build(&mut state, clocks, 1.0);
         assert!(scene.clouds.picture.is_none());
-        state.clouds = rustradar_backend::clouds::Feed::fixture(fixture_dir());
+        state.clouds = Feed::new(CLOUDS, Some(&fixture_dir()), None);
         assert!(state.clouds.poll(MIDSUMMER, true), "the fixture's picture is in at the ask");
         let scene = SceneBuilder::default().build(&mut state, clocks, 1.0);
         let picture = scene.clouds.picture.expect("the picture handed over");

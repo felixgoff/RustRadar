@@ -5,7 +5,7 @@
 //!   pylons and poles with their wires sagging between them, storage tanks, silos, gas holders,
 //!   water towers, radio and phone masts;
 //! - [`marks`]: from an Overpass answer (what Overture leaves out): chimneys, lighthouses, buoys
-//!   and beacons with their lights;
+//!   and beacons with their lights, and the level crossings ([`crate::crossings`]);
 //! - [`details`]: from Streets GL's tiles, close in: walls, fences, hedges, benches, statues,
 //!   memorials, fountains, flagpoles, advertising columns, hydrants, picnic tables, bus stops.
 //!
@@ -25,6 +25,7 @@ use crate::airport_models::{CONCRETE, DARK, Material, ModelVertex, PAINTED, STEE
 pub use crate::bridges::TileIndex;
 use crate::bridges::metres_per_unit;
 use crate::camera::lng_lat_to_world;
+use crate::crossings::{self, Crossing};
 
 /// The zoom of Overture's `base` tiles, and of the squares [`marks`] are asked for in.
 pub const LANDMARKS_ZOOM: u32 = 13;
@@ -65,6 +66,8 @@ pub struct Objects {
     pub feet: Vec<[f32; 2]>,
     pub struts: Vec<Strut>,
     pub lights: Vec<Light>,
+    /// The level crossings with lights or barriers; what of them stands still is in the rest.
+    pub crossings: Vec<Crossing>,
 }
 
 impl Objects {
@@ -99,7 +102,7 @@ const WIRE_M: f64 = 0.12;
 const USUAL_SPAN_M: f64 = 300.0;
 
 /// Models being made: in metres round the tile's corner.
-struct Builder {
+pub(crate) struct Builder {
     size_m: f64,
     mesh: Mesh,
     out: Objects,
@@ -123,12 +126,17 @@ impl Builder {
         [(p.x / self.size_m) as f32, (-p.y / self.size_m) as f32]
     }
 
+    /// `p` in the tile's units, to work on with.
+    pub(crate) fn tile_units(&self, p: DVec2) -> DVec2 {
+        DVec2::new(p.x, -p.y) / self.size_m
+    }
+
     /// Whether `p` is in this tile (its neighbours draw what is not).
-    fn mine(&self, p: DVec2) -> bool {
+    pub(crate) fn mine(&self, p: DVec2) -> bool {
         (0.0..self.size_m).contains(&p.x) && (0.0..self.size_m).contains(&-p.y)
     }
 
-    fn full(&self) -> bool {
+    pub(crate) fn full(&self) -> bool {
         self.mesh.vertices.len() > MAX_VERTICES || self.out.struts.len() > MAX_STRUTS
     }
 
@@ -150,7 +158,7 @@ impl Builder {
         Objects { vertices: self.mesh.vertices, indices: self.mesh.indices, ..self.out }
     }
 
-    fn strut(&mut self, a: DVec3, b: DVec3, width_m: f64, colour: [u8; 3], foot: DVec2) {
+    pub(crate) fn strut(&mut self, a: DVec3, b: DVec3, width_m: f64, colour: [u8; 3], foot: DVec2) {
         self.hang(a, b, width_m, colour, [foot, foot], [0.0; 2]);
     }
 
@@ -608,18 +616,22 @@ fn colour_of(name: &str) -> Option<[u8; 3]> {
     })
 }
 
-/// The chimneys, lighthouses and sea marks of an Overpass answer (`out tags bb`), those in
-/// `tile`. None for what is not one.
+/// The chimneys, lighthouses, sea marks and level crossings of an Overpass answer
+/// (`backend::landmarks::query`), those in `tile`. None for what is not one.
 pub fn marks(tile: TileIndex, json: &[u8]) -> Option<Objects> {
     let json: Value = serde_json::from_slice(json).ok()?;
     let mut b = Builder::new(tile);
     let n = f64::from(1u32 << tile.z.min(30));
-    for e in json["elements"].as_array()? {
+    let place = |lon_lat: [f64; 2]| {
+        let [x, y] = lng_lat_to_world(lon_lat);
+        DVec2::new(x / 512.0 * n - f64::from(tile.x), f64::from(tile.y) - (512.0 - y) / 512.0 * n)
+    };
+    let elements = json["elements"].as_array()?;
+    for e in elements {
         let [south, north, west, east] = ["minlat", "maxlat", "minlon", "maxlon"].map(|k| e["bounds"][k].as_f64());
         let middle = |a: Option<f64>, b: Option<f64>| Some(0.5 * (a? + b?));
         let (Some(lat), Some(lon)) = (e["lat"].as_f64().or(middle(south, north)), e["lon"].as_f64().or(middle(west, east))) else { continue };
-        let [x, y] = lng_lat_to_world([lon, lat]);
-        let at = DVec2::new(x / 512.0 * n - f64::from(tile.x), f64::from(tile.y) - (512.0 - y) / 512.0 * n) * b.size_m;
+        let at = place([lon, lat]) * b.size_m;
         if !b.mine(at) || b.full() {
             continue;
         }
@@ -655,6 +667,8 @@ pub fn marks(tile: TileIndex, json: &[u8]) -> Option<Objects> {
             b.sea_mark(at, true, true, &[if c == YELLOW { WHITE } else { c }, WHITE], lit);
         }
     }
+    let size = b.size_m;
+    b.out.crossings = crossings::build(&mut b, elements, |p| place(p) * size);
     Some(b.finish())
 }
 

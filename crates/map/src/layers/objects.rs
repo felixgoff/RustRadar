@@ -1,6 +1,7 @@
 //! The realistic map's landmarks and street furniture (`scene::objects`): wind turbines, power
 //! lines on their pylons, tanks, masts, chimneys, lighthouses and sea marks, and close in walls,
-//! fences, hedges and benches. Solid parts are drawn in the airport models' shader
+//! fences, hedges and benches, and the level crossings, whose barriers close for the trains drawn
+//! ([`Closing`]). Solid parts are drawn in the airport models' shader
 //! ([`super::airport_models::ModelShader`]), thin ones as struts (`shaders/strut.wgsl`), their lights
 //! as glows.
 //!
@@ -16,9 +17,11 @@
 //! footprints as the airport models do if they look afloat.
 
 use rustradar_core::geo::Basemap;
+use rustradar_scene::crossings::Crossing;
 use rustradar_scene::lod::{Lod, TILE_SIZE};
 use rustradar_scene::objects::{self, LANDMARKS_ZOOM, MARKS_ZOOM, Objects, Strut};
 use rustradar_scene::streets_gl::SGL_ZOOM;
+use rustradar_scene::trains::DrawnCar;
 
 use super::airport_models::{LIGHT_PIXELS, ModelShader};
 use super::terrain::ground::Footing;
@@ -54,6 +57,58 @@ const SETS: [Set; 3] = [
 /// The lights flash every so many seconds, a third of it on, each in one of three turns: so the map
 /// is drawn again once a second for all of them together.
 const FLASH_S: f64 = 3.0;
+
+/// A crossing's arms take so long to come down or go up, and its two lights each stay on so long, ms.
+const ARMS_MS: f64 = 6000.0;
+const BLINK_MS: f64 = 500.0;
+/// A train that has come no nearer for so long stands (at a platform by the road): it opens again, ms.
+const STANDS_MS: f64 = 15_000.0;
+/// A train on a bridge this high passes over the road, metres.
+const OVER_M: f64 = 2.5;
+
+/// How far down a crossing's arms are, and the train it is closed for.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Closing {
+    /// 0 upright to 1 down.
+    down: f64,
+    closed: bool,
+    /// The nearest train on its way, how far off it was when it last came nearer (metres), and when.
+    nearest: Option<(f64, f64)>,
+    /// The clock at the last step (none: not looked at yet).
+    at_ms: Option<f64>,
+}
+
+impl Closing {
+    /// On to `now_ms`, with the `cars` drawn then.
+    fn step(&mut self, crossing: &Crossing, cars: &[DrawnCar], now_ms: f64) {
+        let near = cars
+            .iter()
+            .filter(|c| !c.level.tunnel && c.level.height < OVER_M)
+            .filter_map(|c| crossing.train_in(c.at, c.heading, c.length))
+            .reduce(f64::min);
+        self.nearest = near.map(|d| match self.nearest {
+            // (further off than it was: the next train's)
+            Some((was, since)) if (was - 1.0..was + 30.0).contains(&d) => (was, since),
+            _ => (d, now_ms),
+        });
+        self.closed = self.nearest.is_some_and(|(d, since)| d <= 0.0 || now_ms - since < STANDS_MS);
+        let goal = f64::from(u8::from(self.closed));
+        self.down = match self.at_ms {
+            Some(at) => self.down + (goal - self.down).clamp(-(now_ms - at).abs() / ARMS_MS, (now_ms - at).abs() / ARMS_MS),
+            None => goal,
+        };
+        self.at_ms = Some(now_ms);
+    }
+
+    fn moves(&self) -> bool {
+        self.down != f64::from(u8::from(self.closed))
+    }
+}
+
+/// Which of a crossing's two lights is on at `now_ms`: of the second.
+fn second_lit(now_ms: f64) -> bool {
+    (now_ms / BLINK_MS).rem_euclid(2.0) >= 1.0
+}
 
 impl crate::tiles::ByteSize for Objects {
     fn byte_size(&self) -> usize {
@@ -91,6 +146,12 @@ struct TileObjects {
     ground: Option<wgpu::Buffer>,
     struts: Option<wgpu::Buffer>,
     lights: Option<wgpu::Buffer>,
+    /// The crossings' moving parts and lamps, how closed each is, and whether they are drawn as they
+    /// are now.
+    arms: Option<wgpu::Buffer>,
+    lamps: Option<wgpu::Buffer>,
+    closings: Vec<Closing>,
+    counts: [u32; 2],
     stood_on: Footing,
 }
 
@@ -111,7 +172,14 @@ impl TileObjects {
             })
         };
         let mesh = (!of.indices.is_empty()).then(|| Mesh::new(&gpu.device, "objects", &of.vertices, &of.indices));
+        let mut moving = Vec::new();
+        of.crossings.iter().for_each(|c| c.struts(0.0, None, &mut moving));
+        let counts = [moving.len(), of.crossings.iter().flat_map(Crossing::lamps).count()];
         let mut t = TileObjects {
+            arms: buffer("crossings: arms", size_of::<StrutInstance>() * counts[0]),
+            lamps: buffer("crossings: lamps", size_of::<Instance>() * counts[1]),
+            closings: vec![Closing::default(); of.crossings.len()],
+            counts: counts.map(|n| n as u32),
             mesh,
             ground: buffer("objects: ground", 16 * of.vertices.len()),
             struts: buffer("objects: struts", size_of::<StrutInstance>() * of.struts.len()),
@@ -160,6 +228,38 @@ impl TileObjects {
             gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&lights));
         }
         self.stood_on = footing;
+        self.stand_arms(gpu, tile, None);
+    }
+
+    /// The crossings on to `now_ms` with the `cars` drawn: their arms and lights again if any is or was
+    /// closed.
+    fn step(&mut self, gpu: &Gpu, tile: TileIndex, cars: &[DrawnCar], now_ms: f64) {
+        let mut busy = false;
+        for (closing, crossing) in self.closings.iter_mut().zip(&self.of.crossings) {
+            busy |= closing.down > 0.0;
+            closing.step(crossing, cars, now_ms);
+            busy |= closing.down > 0.0 || closing.closed;
+        }
+        if busy {
+            self.stand_arms(gpu, tile, Some(now_ms));
+        }
+    }
+
+    fn stand_arms(&self, gpu: &Gpu, tile: TileIndex, now_ms: Option<f64>) {
+        let (Some(arms), Some(lamps)) = (&self.arms, &self.lamps) else { return };
+        let ground = |at: [f32; 2]| if self.stood_on.is_empty() { 0.0 } else { self.stood_on.at(tile, f64::from(at[0]), f64::from(at[1])) as f32 };
+        let (mut struts, mut lights) = (Vec::new(), Vec::new());
+        let second = now_ms.is_some_and(second_lit);
+        for (closing, crossing) in self.closings.iter().zip(&self.of.crossings) {
+            crossing.struts(closing.down, closing.closed.then_some(second), &mut struts);
+            lights.extend(crossing.lamps().map(|l| {
+                let on = closing.closed && l.second == second;
+                Instance::new([l.at[0], l.at[1], l.height_m + ground(l.at)], [255, 40, 28], 1.2, f64::from(u8::from(on)))
+            }));
+        }
+        let struts: Vec<StrutInstance> = struts.iter().map(|s| instance(s, ground)).collect();
+        gpu.queue.write_buffer(arms, 0, bytemuck::cast_slice(&struts));
+        gpu.queue.write_buffer(lamps, 0, bytemuck::cast_slice(&lights));
     }
 }
 
@@ -263,6 +363,11 @@ impl Layer for MapObjects {
                         }
                     }
                 }
+                if let Some(t) = set.get_mut(tile)
+                    && !t.closings.is_empty()
+                {
+                    t.step(cx.gpu, tile, &scene.trains.scene.car_layers.cars, cx.local_now_ms);
+                }
                 self.drawn.push((k, cx.tile_frame(tile, 0.0), tile));
             }
         }
@@ -290,16 +395,20 @@ impl Layer for MapObjects {
         pass.set_pipeline(&self.struts);
         self.light.bind(pass);
         for (slot, t) in self.tiles() {
-            let Some(struts) = &t.struts else { continue };
-            cx.bind_frame(pass, slot);
-            pass.set_vertex_buffer(0, struts.slice(..));
-            pass.draw(0..4, 0..t.of.struts.len() as u32);
+            for (struts, count) in [(&t.struts, t.of.struts.len() as u32), (&t.arms, t.counts[0])] {
+                let Some(struts) = struts else { continue };
+                cx.bind_frame(pass, slot);
+                pass.set_vertex_buffer(0, struts.slice(..));
+                pass.draw(0..4, 0..count);
+            }
         }
         if self.lamps.gain() > 0.0 {
             self.lamps.bind(pass, &self.glow);
             for (slot, t) in self.tiles() {
-                let Some(lights) = &t.lights else { continue };
-                Sprites::draw_bound(pass, cx, slot, lights, t.of.lights.len() as u32);
+                for (lights, count) in [(&t.lights, t.of.lights.len() as u32), (&t.lamps, t.counts[1])] {
+                    let Some(lights) = lights else { continue };
+                    Sprites::draw_bound(pass, cx, slot, lights, count);
+                }
             }
         }
     }
@@ -310,10 +419,77 @@ impl Layer for MapObjects {
 
     fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
         let lit = self.lamps.gain() > 0.0 && self.tiles().any(|(_, t)| !t.of.lights.is_empty());
-        lit.then(|| (0..3).filter_map(|k| glow::next_flash_ms([FLASH_S, f64::from(k) / 3.0, 1.0 / 3.0, 0.0], now_ms)).reduce(f64::min))?
+        let flash = lit.then(|| (0..3).filter_map(|k| glow::next_flash_ms([FLASH_S, f64::from(k) / 3.0, 1.0 / 3.0, 0.0], now_ms)).reduce(f64::min)).flatten();
+        // the crossings: every frame while an arm moves, at each blink while one is closed
+        let closings = || self.tiles().flat_map(|(_, t)| &t.closings);
+        let crossing = if closings().any(Closing::moves) {
+            Some(now_ms)
+        } else {
+            closings().any(|c| c.closed).then(|| ((now_ms / BLINK_MS).floor() + 1.0) * BLINK_MS)
+        };
+        [flash, crossing].into_iter().flatten().reduce(f64::min)
     }
 
     fn pending(&self) -> bool {
         self.behind || (!self.drawn.is_empty() && self.solid.textures_loading) || self.sets.iter().any(TileSet::loading)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustradar_core::model::TrainShape;
+    use rustradar_scene::bridges::GROUND;
+    use rustradar_scene::trains::CarShape;
+
+    use super::*;
+
+    /// A train comes, passes and leaves: down in time, up once it is past; one that stops lets it open.
+    #[test]
+    fn a_crossing_closes_for_a_train_and_opens_behind_it() {
+        // a track north over a road east at 55.6° north, 12.9° east
+        let json = r#"{"elements": [
+            {"type": "node", "lat": 55.6, "lon": 12.9, "tags": {"railway": "level_crossing"}},
+            {"type": "way", "tags": {"highway": "tertiary"}, "geometry": [{"lat": 55.6, "lon": 12.899}, {"lat": 55.6, "lon": 12.9}, {"lat": 55.6, "lon": 12.901}]},
+            {"type": "way", "tags": {"railway": "rail"}, "geometry": [{"lat": 55.599, "lon": 12.9}, {"lat": 55.6, "lon": 12.9}, {"lat": 55.601, "lon": 12.9}]}]}"#;
+        let made = objects::marks(objects::TileIndex { x: 548, y: 320, z: MARKS_ZOOM }, json.as_bytes()).expect("an answer");
+        let crossing = &made.crossings[0];
+        let car = |north: f64| DrawnCar {
+            at: [12.9, 55.6 + north / 111_320.0],
+            heading: 0.0,
+            length: 25.0,
+            train: 0,
+            mesh: CarShape::Plain { lead: true, shape: TrainShape::HighSpeed },
+            modelled: false,
+            level: GROUND,
+            pitch: 0.0,
+            color: [255; 4],
+            highlighted: false,
+        };
+        let mut c = Closing::default();
+        c.step(crossing, &[car(-2000.0)], 0.0);
+        assert_eq!((c.down, c.closed), (0.0, false));
+        // 30 m/s, a frame each half second
+        let run = |c: &mut Closing, from: f64, to: f64, t: &mut f64| {
+            let mut north = from;
+            while north < to {
+                *t += 500.0;
+                north += 15.0;
+                c.step(crossing, &[car(north), car(north - 26.0)], *t);
+            }
+        };
+        let mut t = 0.0;
+        run(&mut c, -2000.0, -300.0, &mut t);
+        assert_eq!((c.down, c.closed), (1.0, true), "down well before the train");
+        run(&mut c, -300.0, 15.0, &mut t);
+        assert!(c.closed, "its last car still on it");
+        run(&mut c, 15.0, 60.0, &mut t);
+        assert!(!c.closed && c.moves(), "opening behind it");
+        run(&mut c, 60.0, 400.0, &mut t);
+        assert_eq!(c.down, 0.0);
+        // a train at a stop 200 m short of it
+        for k in 0..60 {
+            c.step(crossing, &[car(-200.0)], t + 500.0 * f64::from(k));
+        }
+        assert_eq!((c.down, c.closed), (0.0, false));
     }
 }

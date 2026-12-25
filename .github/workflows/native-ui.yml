@@ -137,8 +137,12 @@ jobs:
           # its screen is smaller than the window the pictures show
           Set-DisplayResolution -Width 1920 -Height 1080 -Force -ErrorAction Continue
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-          foreach ($show in $env:SHOWS -split " ") {
+          foreach ($trial in "L", "K", "R", "V", "LV", "KV") {
+            $show = "flight-deck.aircraft-detail"
             $theme, $env:RUSTRADAR_SHOW = $show -split "\.", 2
+            $env:RUSTRADAR_TRIAL = $trial
+            $env:WGPU_DX12_PRESENTATION_SYSTEM = if ($trial -like "*V*") { "DxgiFromVisual" } else { "DxgiFromHwnd" }
+            $show = "trial-$trial"
             $app = Start-Process target/debug/rustradar.exe -ArgumentList "--size", "1200x750", "--set", "theme=$theme", "--basemap", "satellite" -PassThru -RedirectStandardError "shots/windows-$show.log"
             Start-Sleep 20
             $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds

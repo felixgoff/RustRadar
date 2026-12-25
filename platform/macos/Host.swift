@@ -31,7 +31,7 @@ func rustradarNativeActive() -> Bool {
 @MainActor
 final class Host {
     static let shared = Host()
-    private weak var window: NSWindow?
+    private(set) weak var window: NSWindow?
     private var watching: [AnyCancellable] = []
 
     func start(over map: NSView) {

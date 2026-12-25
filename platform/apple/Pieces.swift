@@ -113,7 +113,7 @@ struct PieceView: View {
     private func icon(_ image: String, _ name: String, _ action: @escaping () -> Void) -> some View { IconButton(look: look, image: image, name: name, action: action) }
 
     private var settings: some View {
-        Button { model.settingsAt = "settings" } label: {
+        Button { model.openSettings("settings") } label: {
             HStack(spacing: 10) {
                 Image(systemName: "gearshape").font(.system(size: 14)).frame(width: 17)
                 Text("Settings")
@@ -122,7 +122,7 @@ struct PieceView: View {
             .padding(.horizontal, 10).frame(height: 34).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .settingsPopover(model, "settings")
+        .opensSettings(model, "settings")
     }
 
     @ViewBuilder private var back: some View {
@@ -183,10 +183,13 @@ struct IconButton: View {
 
 @available(iOS 16.0, macOS 13.0, *)
 extension View {
-    /// The settings beside the button they were opened from; a phone has them in a sheet.
-    @ViewBuilder func settingsPopover(_ model: Model, _ id: String) -> some View {
+    /// The button `id` for the settings, which grow out of it on a Mac (`SettingsPanel`); a phone has them in a sheet.
+    @ViewBuilder func opensSettings(_ model: Model, _ id: String) -> some View {
         #if os(macOS)
-        modifier(SettingsPopover(model: model, id: id))
+        background(GeometryReader { space in
+            let frame = space.frame(in: .global)
+            Color.clear.onAppear { model.settingsButtons[id] = frame }.onChange(of: frame) { model.settingsButtons[id] = $0 }
+        })
         #else
         self
         #endif
@@ -205,19 +208,6 @@ extension View {
 }
 
 #if os(macOS)
-/// Watches the model itself: `settingsAt` is not in the document, and a piece is drawn again only when that changes.
-@available(macOS 13.0, *)
-private struct SettingsPopover: ViewModifier {
-    @ObservedObject var model: Model
-    let id: String
-
-    func body(content: Content) -> some View {
-        content.popover(isPresented: Binding(get: { model.settingsAt == id }, set: { if !$0 { model.settingsAt = nil } })) {
-            if let look = model.document?.look { SettingsView(model: model).modifier(PopoverLook(look: look)) }
-        }
-    }
-}
-
 /// A popover in the panels' colour, its arrow too, in place of the system's glass; solid, for its text to read well.
 @available(macOS 13.0, *)
 private struct PopoverLook: ViewModifier {
@@ -1312,7 +1302,7 @@ private struct MapButtons: View {
         let most = piece.most ?? 5
         let look = stage.look, model = stage.model
         shape {
-            IconButton(look: look, image: "map", name: "Map style and settings") { model.settingsAt = "map" }.settingsPopover(model, "map")
+            IconButton(look: look, image: "map", name: "Map style and settings") { model.openSettings("map") }.opensSettings(model, "map")
             let tilted = stage.document.tilted
             Button { model.send("tilt") } label: { Text(tilted ? "2D" : "3D").fontWeight(.semibold) }
                 .buttonStyle(ThemeButton(look: look, kind: .bare, icon: true))

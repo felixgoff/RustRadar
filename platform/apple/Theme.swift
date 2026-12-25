@@ -156,6 +156,9 @@ struct ThemeView: View {
                 }
             }
             notices(stage, shift: shift)
+            #if os(macOS)
+            SettingsPanel(model: model, look: document.look, open: model.settingsAt != nil, room: size)
+            #endif
         }
         .font(.system(size: scaled(document.look.textSize)))
         .foregroundStyle(document.look.text.color)
@@ -233,6 +236,87 @@ struct Backing: View {
         }
     }
 }
+
+#if os(macOS)
+/// The settings, grown out of the button they were opened from. They stay there while another theme is tried.
+@available(macOS 13.0, *)
+private struct SettingsPanel: View {
+    let model: Model
+    let look: Look
+    let open: Bool
+    let room: CGSize
+    @State private var watch: Any?
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    var body: some View {
+        let from = model.settingsFrom
+        let height = min(560, room.height - 28)
+        // over the button: from its left or right edge, down from its top or as low as there is room
+        let to = CGRect(x: from.midX > room.width / 2 ? from.maxX - 360 : from.minX, y: max(min(14, from.minY), min(from.minY, room.height - 14 - height)), width: 360, height: height)
+        ZStack(alignment: .topLeading) {
+            if open {
+                SettingsView(model: model)
+                    .scrollContentBackground(.hidden)
+                    .frame(width: to.width, height: to.height)
+                    .covering("settings", model)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityAddTraits(.isModal)
+                    .accessibilityAction(.escape) { model.settingsAt = nil }
+                    .onAppear { watch = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown], handler: closes) }
+                    .onDisappear { watch.map(NSEvent.removeMonitor) }
+                    .transition(still ? .modifier(active: Grown(look: look, from: to, to: to, done: 0), identity: Grown(look: look, from: to, to: to, done: 1))
+                        : .modifier(active: Grown(look: look, from: from, to: to, done: 0), identity: Grown(look: look, from: from, to: to, done: 1)))
+            }
+        }
+        .frame(width: room.width, height: room.height, alignment: .topLeading)
+        .animation(still ? .easeOut(duration: 0.15) : .spring(response: 0.36, dampingFraction: 0.84), value: open)
+    }
+
+    /// Escape and a press beside the settings close them; the press goes on to what it was for.
+    private func closes(_ event: NSEvent) -> NSEvent? {
+        guard model.settingsAt != nil, let window = Host.shared.window, event.window === window, let view = window.contentView else { return event }
+        if event.type == .keyDown {
+            guard event.keyCode == 53 else { return event }
+            model.settingsAt = nil
+            return nil
+        }
+        let at = CGPoint(x: event.locationInWindow.x, y: view.bounds.height - event.locationInWindow.y)
+        if model.covered["settings"]?.contains(at) == false { model.settingsAt = nil }
+        return event
+    }
+}
+
+/// A panel on its way from `from` (`done` 0) to `to` (1): it grows, and what is in it comes in once there is room.
+@available(macOS 13.0, *)
+private struct Grown: ViewModifier, Animatable {
+    let look: Look
+    let from, to: CGRect
+    var done: CGFloat
+    var animatableData: CGFloat {
+        get { done }
+        set { done = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        let between = { (a: CGFloat, b: CGFloat) in a + (b - a) * done }
+        let now = CGRect(x: between(from.minX, to.minX), y: between(from.minY, to.minY), width: max(0, between(from.width, to.width)), height: max(0, between(from.height, to.height)))
+        let radius = between(min(look.radius, min(from.width, from.height) / 2), look.radius == 0 ? look.tile : min(look.radius, 20))
+        ZStack(alignment: .topLeading) {
+            Backing(look: solid, radius: max(0, radius)).frame(width: now.width, height: now.height).offset(x: now.minX, y: now.minY).opacity(min(1, done * 5))
+            content.offset(x: to.minX, y: to.minY).opacity(min(1, max(0, done * 2 - 0.8)))
+                .mask(alignment: .topLeading) { RoundedRectangle(cornerRadius: max(0, radius), style: .circular).frame(width: now.width, height: now.height).offset(x: now.minX, y: now.minY) }
+        }
+    }
+
+    /// The panels' colour, not see-through: there is much to read.
+    private var solid: Look {
+        var solid = look
+        solid.panel.alpha = 1
+        solid.blur = false
+        return solid
+    }
+}
+#endif
 
 /// One panel in its place.
 @available(iOS 16.0, macOS 13.0, *)

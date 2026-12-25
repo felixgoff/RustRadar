@@ -14,11 +14,16 @@
 //! - edge lines 0.9 m wide on runways 30 m wide or more;
 //! - for a displaced threshold, arrows along the centreline before it and a bar across it.
 //!
+//! Where X-Plane's Scenery Gateway has the airport (`AirportFeatureKind::PaintLine`), its own lines
+//! too ([`line_style`]): the taxiways' edges, the real holding positions (in place of the bars
+//! guessed from the taxi lines), the stands' lead-ins, the service roads' white lines. A centreline
+//! OpenStreetMap has as well is left to it: the aircraft follow OpenStreetMap's.
+//!
 //! Vertices are in one local Mercator frame round everything drawn ([`PaintMesh::local`]).
 
 use glam::DVec2;
 use rustradar_core::geo::EARTH_CIRCUMFERENCE_M;
-use rustradar_core::model::{Runway, TaxiKind, TaxiLine};
+use rustradar_core::model::{AirportFeature, AirportFeatureKind, Runway, TaxiKind, TaxiLine};
 
 use crate::camera::lng_lat_to_world;
 use crate::geom::path::LocalMercator;
@@ -30,11 +35,122 @@ pub const TAXI_LINE_WIDTH_M: f64 = 0.3;
 /// Shorter runways (or bad data) are not drawn, metres.
 const MIN_LENGTH_M: f64 = 100.0;
 const FEET: f64 = 0.3048;
+/// A line's black border, metres each side (`airport_paint.wgsl`'s `LINE_BORDER_M`).
+pub const LINE_BORDER_M: f64 = 0.15;
 
 /// What a vertex belongs to (`code[0]`'s low four bits).
 pub const KIND_RUNWAY: u32 = 0;
 pub const KIND_TAXI: u32 = 1;
 pub const KIND_HOLD: u32 = 2;
+/// A line of X-Plane's: `code[0]` also has its pattern (`<< 4`), colour (`<< 8`) and whether it has
+/// a black border (`<< 12`); `dims` its half width (its border's too), its dashes' period and
+/// length.
+pub const KIND_LINE: u32 = 3;
+
+/// [`KIND_LINE`]'s patterns: one line; two; the holding positions, their dashed side to the left
+/// (the runway's): two dashed and two solid, one of each; an ILS critical area's ladder; a
+/// chequerboard; a line between two dashed ones.
+pub const ONE: u32 = 0;
+pub const TWO: u32 = 1;
+pub const RUNWAY_HOLD: u32 = 2;
+pub const OTHER_HOLD: u32 = 3;
+pub const LADDER: u32 = 4;
+pub const CHEQUERED: u32 = 5;
+pub const DASHED_SIDES: u32 = 6;
+/// ...and colours.
+pub const YELLOW: u32 = 0;
+pub const WHITE: u32 = 1;
+pub const RED: u32 = 2;
+
+/// Nearer than this to one of OpenStreetMap's taxi lines, X-Plane's centreline is the same, metres.
+const SAME_LINE_M: f64 = 4.0;
+/// The taxiways are drawn about this wide to each side ([`crate::streets_gl`]'s 20 m, and a little):
+/// a line beside one further out than this, off the aprons, would be painted on the grass.
+const PAVED_M: f64 = 12.0;
+/// A hold-short bar guessed this near a real holding position is not painted, metres.
+const REAL_HOLD_M: f64 = 60.0;
+
+/// How a line of X-Plane's is painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LineStyle {
+    pub pattern: u32,
+    pub colour: u32,
+    /// Across, without the border, metres.
+    pub half_m: f64,
+    /// The dashes' period and length, metres (0: solid).
+    pub dash: [f64; 2],
+    pub border: bool,
+    /// Whether it is a centreline ([`SAME_LINE_M`]).
+    pub centre: bool,
+}
+
+/// The paint of apt.dat's line type `code` (1 to 32; 51 to 82 the same with a black border), none
+/// for one the app does not know. 1 to 9 and 20 to 22 are the specification's; the others are
+/// newer than its text, told from what the airports use them for (10 and 11 along the taxiways, 12
+/// to 14 across them as 4 to 6, 23 to 25 along roads, 30 to 32 red).
+pub fn line_style(code: u32) -> Option<LineStyle> {
+    let border = code > 50;
+    let one = |colour, half_m: f64, dash| LineStyle { pattern: ONE, colour, half_m, dash, border, centre: false };
+    let hold = |pattern, half_m| LineStyle { pattern, ..one(YELLOW, half_m, [1.8, 0.9]) };
+    Some(match if border { code - 50 } else { code } {
+        1 | 10 | 11 => LineStyle { centre: true, ..one(YELLOW, 0.5 * TAXI_LINE_WIDTH_M, [0.0; 2]) },
+        2 => one(YELLOW, 0.075, [2.0, 1.0]),
+        3 => LineStyle { pattern: TWO, ..one(YELLOW, 0.225, [0.0; 2]) },
+        4 | 12 => hold(RUNWAY_HOLD, 1.05),
+        5 | 13 => hold(OTHER_HOLD, 0.45),
+        6 | 14 => LineStyle { pattern: LADDER, ..one(YELLOW, 0.6, [3.0, 0.3]) },
+        7 => LineStyle { pattern: DASHED_SIDES, centre: true, ..one(YELLOW, 0.6, [6.0, 3.0]) },
+        8 => one(YELLOW, 0.075, [6.0, 2.0]),
+        9 => LineStyle { pattern: TWO, ..one(YELLOW, 0.225, [6.0, 2.0]) },
+        20 | 24 | 25 => one(WHITE, 0.075, [0.0; 2]),
+        21 => LineStyle { pattern: CHEQUERED, ..one(WHITE, 0.3, [1.2, 0.6]) },
+        22 | 23 => one(WHITE, 0.075, [2.0, 1.0]),
+        30 => one(RED, 0.1, [0.0; 2]),
+        31 | 32 => one(RED, 0.1, [2.0, 1.0]),
+        _ => return None,
+    })
+}
+
+/// The segments of `lines`, metres north and east at `k`'s latitude, by the [`Near::CELL_M`]
+/// squares they pass.
+struct Near {
+    squares: std::collections::HashMap<[i64; 2], Vec<[DVec2; 2]>>,
+    k: DVec2,
+}
+
+impl Near {
+    /// The furthest [`Self::holds`] can tell, metres.
+    const CELL_M: f64 = 16.0;
+
+    fn of(lines: &[&TaxiLine]) -> Near {
+        let lat = lines.iter().find_map(|l| l.points.first()).map_or(0.0, |p| p[1]);
+        let k = DVec2::new(111_320.0 * lat.to_radians().cos(), 111_320.0);
+        let mut squares: std::collections::HashMap<[i64; 2], Vec<[DVec2; 2]>> = Default::default();
+        for w in lines.iter().flat_map(|l| l.points.windows(2)) {
+            let [a, b] = [w[0], w[1]].map(|p| DVec2::from(p) * k);
+            let steps = (2.0 * a.distance(b) / Self::CELL_M).ceil().clamp(1.0, 10_000.0) as usize;
+            for i in 0..=steps {
+                let square = squares.entry((a.lerp(b, i as f64 / steps as f64) / Self::CELL_M).floor().as_i64vec2().to_array()).or_default();
+                if square.last() != Some(&[a, b]) {
+                    square.push([a, b]);
+                }
+            }
+        }
+        Near { squares, k }
+    }
+
+    /// Whether a line passes `p` within `reach` metres.
+    fn holds(&self, p: [f64; 2], reach: f64) -> bool {
+        let p = DVec2::from(p) * self.k;
+        // (the square it is in and the eight round it)
+        let [x, y] = (p / Self::CELL_M).floor().as_i64vec2().to_array();
+        (0..9).filter_map(|i| self.squares.get(&[x + i % 3 - 1, y + i / 3 - 1])).flatten().any(|[a, b]| {
+            let d = *b - *a;
+            let t = ((p - *a).dot(d) / d.length_squared().max(1e-9)).clamp(0.0, 1.0);
+            p.distance(*a + d * t) < reach
+        })
+    }
+}
 
 /// One vertex of the paint (48 bytes; `airport_paint.wgsl`'s vertex input).
 #[repr(C)]
@@ -228,14 +344,20 @@ pub fn hold_points(quad: &RunwayQuad, lines: &[TaxiLine]) -> Vec<(DVec2, f64)> {
     out
 }
 
-/// The paint of `runways` and `lines`: the taxi lines first, then the runways over them, then the
-/// hold-short bars.
-pub fn build(runways: &[Runway], lines: &[TaxiLine]) -> PaintMesh {
+/// The paint of `runways`, `lines` and X-Plane's lines among `features`: X-Plane's first, then the
+/// taxi lines, the runways over them, and the hold-short bars.
+pub fn build(runways: &[Runway], lines: &[TaxiLine], features: &[AirportFeature]) -> PaintMesh {
     let quads: Vec<(RunwayQuad, &Runway)> = runways.iter().filter_map(|r| RunwayQuad::of(r).map(|q| (q, r))).collect();
     let taxi: Vec<&TaxiLine> = lines.iter().filter(|l| l.kind != TaxiKind::Runway && l.points.len() >= 2).collect();
+    let own: Vec<(&AirportFeature, LineStyle)> = features
+        .iter()
+        .filter(|f| f.kind == AirportFeatureKind::PaintLine && f.points.len() >= 2)
+        .filter_map(|f| Some((f, line_style(f.r#ref.as_deref()?.parse().ok()?)?)))
+        .collect();
     // the frame: round everything
     let mut world: Vec<DVec2> = quads.iter().flat_map(|(q, _)| q.corners()).collect();
     world.extend(taxi.iter().flat_map(|l| l.points.iter().map(|p| DVec2::from(lng_lat_to_world(*p)))));
+    world.extend(own.iter().flat_map(|(f, _)| f.points.iter().map(|p| DVec2::from(lng_lat_to_world(*p)))));
     let Some(first) = world.first().copied() else {
         return PaintMesh { local: LocalMercator::new(DVec2::ZERO, 1.0), vertices: Vec::new(), indices: Vec::new(), bounds: None };
     };
@@ -260,12 +382,13 @@ pub fn build(runways: &[Runway], lines: &[TaxiLine]) -> PaintMesh {
         mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
     };
 
-    // the taxiways' centrelines: a quad a segment, widened in the shader
-    for line in &taxi {
-        let pts: Vec<DVec2> = line.points.iter().map(|p| near(DVec2::from(lng_lat_to_world(*p)))).collect();
-        let k = world_per_metre(line.points[0][1]);
+    // the lines: a quad a segment, widened in the shader (`skip`: a segment not painted, by its
+    // middle)
+    let stroke = |mesh: &mut PaintMesh, points: &[[f64; 2]], dims: [f32; 4], code: u32, skip: &dyn Fn([f64; 2]) -> bool| {
+        let pts: Vec<DVec2> = points.iter().map(|p| near(DVec2::from(lng_lat_to_world(*p)))).collect();
+        let k = world_per_metre(points[0][1]);
         let mut along = 0.0;
-        for w in pts.windows(2) {
+        for (i, w) in pts.windows(2).enumerate() {
             let d = w[1] - w[0];
             let len = d.length() / k;
             if len < 1e-3 {
@@ -274,12 +397,32 @@ pub fn build(runways: &[Runway], lines: &[TaxiLine]) -> PaintMesh {
             // right of the segment, local units per metre (local v runs south)
             let r = DVec2::new(d.y, -d.x).normalize() * k / local.scale;
             let across = [r.x as f32, -r.y as f32];
-            let code = [KIND_TAXI, 0];
-            let dims = [(0.5 * TAXI_LINE_WIDTH_M) as f32, 0.0, 0.0, 0.0];
-            let v = |p: DVec2, s: f64, side: f32| PaintVertex { pos: to_local(p), across, st: [s as f32, side], dims, code };
-            quad(&mut mesh, [v(w[0], along, -1.0), v(w[0], along, 1.0), v(w[1], along + len, 1.0), v(w[1], along + len, -1.0)]);
+            let v = |p: DVec2, s: f64, side: f32| PaintVertex { pos: to_local(p), across, st: [s as f32, side], dims, code: [code, 0] };
+            if !skip([0, 1].map(|c| 0.5 * (points[i][c] + points[i + 1][c]))) {
+                quad(mesh, [v(w[0], along, -1.0), v(w[0], along, 1.0), v(w[1], along + len, 1.0), v(w[1], along + len, -1.0)]);
+            }
             along += len;
         }
+    };
+    let mapped = Near::of(&taxi);
+    let aprons: Vec<&AirportFeature> = features.iter().filter(|f| f.kind == AirportFeatureKind::Apron).collect();
+    let paved_at = |p: [f64; 2]| {
+        mapped.holds(p, PAVED_M)
+            || aprons.iter().any(|a| rustradar_core::airport_osm::contains(&a.points, p))
+            || quads.iter().any(|(q, _)| {
+                let m = q.runway_metres(near(DVec2::from(lng_lat_to_world(p))));
+                m.y.abs() < 0.5 * q.width_m && (0.0..=q.length_m).contains(&m.x)
+            })
+    };
+    for (f, style) in &own {
+        let code = KIND_LINE | style.pattern << 4 | style.colour << 8 | u32::from(style.border) << 12;
+        let half = style.half_m + if style.border { LINE_BORDER_M } else { 0.0 };
+        let dims = [half as f32, style.dash[0] as f32, style.dash[1] as f32, 0.0];
+        stroke(&mut mesh, &f.points, dims, code, &|p| (style.centre && mapped.holds(p, SAME_LINE_M)) || !paved_at(p));
+    }
+    // the taxiways' centrelines
+    for line in &taxi {
+        stroke(&mut mesh, &line.points, [(0.5 * TAXI_LINE_WIDTH_M) as f32, 0.0, 0.0, 0.0], KIND_TAXI, &|_| false);
     }
 
     // the runways
@@ -294,12 +437,16 @@ pub fn build(runways: &[Runway], lines: &[TaxiLine]) -> PaintMesh {
         quad(&mut mesh, std::array::from_fn(|i| PaintVertex { pos: to_local(c[i]), across: [0.0; 2], st: st[i], dims, code: [kind, idents] }));
     }
 
+    let real_holds: Vec<DVec2> = own.iter().filter(|(_, s)| s.pattern == RUNWAY_HOLD).flat_map(|(f, _)| f.points.iter().map(|p| near(DVec2::from(lng_lat_to_world(*p))))).collect();
     // the hold-short bars: four lines along the runway across the taxiway, the dashed two on the
     // runway's side
     for (q, _) in &quads {
         let half = (0.25 * q.width_m).clamp(5.0, 12.0);
         let depth = 1.2;
         for (p, side) in hold_points(q, lines) {
+            if real_holds.iter().any(|h| h.distance(near(p)) < REAL_HOLD_M * world_per_metre(crate::camera::world_to_lng_lat(p.to_array())[1])) {
+                continue;
+            }
             let out = q.right * side;
             let corner = |a: f64, b: f64| near(p + q.along * a + out * b);
             let dims = [half as f32, depth as f32, 0.0, 0.0];
@@ -408,7 +555,7 @@ mod tests {
         // heading east, its right is south: the right corners lie below the ends
         let c = q.corners();
         assert!(c[1].y < q.ends[0].y && c[0].y > q.ends[0].y);
-        let mesh = build(&[r], &[]);
+        let mesh = build(&[r], &[], &[]);
         assert_eq!((mesh.vertices.len(), mesh.indices.len()), (4, 6));
         let v = mesh.vertices[0];
         assert_eq!(v.code[0], KIND_RUNWAY | 1 << 4 | 8 << 8);
@@ -439,7 +586,7 @@ mod tests {
         let m = q.runway_metres(holds[0].0);
         assert!((m.y - 75.0).abs() < 0.01 && (m.x - 1631.25).abs() < 0.01, "{m:?}");
         assert_eq!(holds[0].1, 1.0);
-        let mesh = build(&[r], &lines);
+        let mesh = build(&[r], &lines, &[]);
         // two taxi segments, the runway, one hold-short bar; the runway's centreline from OSM is not
         // painted yellow
         assert_eq!(mesh.vertices.len(), 4 * 4);
@@ -456,7 +603,42 @@ mod tests {
 
     #[test]
     fn nothing_builds_nothing() {
-        let mesh = build(&[], &[]);
+        let mesh = build(&[], &[], &[]);
         assert!(mesh.vertices.is_empty() && mesh.indices.is_empty() && mesh.bounds.is_none());
+    }
+
+    /// X-Plane's lines: a centreline OpenStreetMap has too is left out, an edge and a real holding
+    /// position painted, the guessed bar by it not.
+    #[test]
+    fn x_plane_s_lines_join_openstreetmap_s() {
+        let end = |ident: &str, lon: f64| RunwayEnd { ident: ident.into(), lat: 55.0, lon, elevation_ft: None, displaced_ft: 0.0, lights: None };
+        let runway = Runway { length_ft: Some(6000.0), width_ft: Some(148.0), surface: "ASP".into(), ends: [end("09", 13.0), end("27", 13.03)], lighted: None };
+        let taxi = [TaxiLine { kind: TaxiKind::Taxiway, r#ref: None, points: vec![[13.01, 55.0], [13.01, 55.002]] }];
+        let line = |code: &str, points: Vec<[f64; 2]>| AirportFeature {
+            kind: AirportFeatureKind::PaintLine,
+            r#ref: Some(code.into()),
+            height_m: None,
+            levels: None,
+            min_height_m: None,
+            roof: None,
+            roof_height_m: None,
+            points,
+            area: false,
+            holes: Vec::new(),
+        };
+        let kinds = |features: &[AirportFeature], kind: u32| build(std::slice::from_ref(&runway), &taxi, features).vertices.iter().filter(|v| v.code[0] & 15 == kind).count() / 4;
+        assert_eq!((kinds(&[], KIND_HOLD), kinds(&[], KIND_LINE)), (1, 0));
+        // (3 m beside OpenStreetMap's; then 6 m off it; then 60 m, on the grass, and with an apron there)
+        let same = line("1", vec![[13.01005, 55.001], [13.01005, 55.0015]]);
+        let lead_in = line("51", vec![[13.0101, 55.001], [13.0101, 55.0015]]);
+        let on_grass = line("3", vec![[13.011, 55.001], [13.011, 55.0015]]);
+        assert_eq!(kinds(&[same.clone()], KIND_LINE), 0);
+        assert_eq!(kinds(&[same, lead_in], KIND_LINE), 1);
+        let apron = AirportFeature { kind: AirportFeatureKind::Apron, points: vec![[13.0105, 55.0005], [13.012, 55.0005], [13.012, 55.002], [13.0105, 55.002]], ..on_grass.clone() };
+        assert_eq!(kinds(&[on_grass.clone()], KIND_LINE), 0);
+        assert_eq!(kinds(&[on_grass, apron], KIND_LINE), 1);
+        assert_eq!(kinds(&[line("77", vec![[13.0, 55.0], [13.1, 55.0]])], KIND_LINE), 0, "a type not known");
+        let hold = line("4", vec![[13.0098, 55.0009], [13.0102, 55.0009]]);
+        assert_eq!((kinds(&[hold.clone()], KIND_HOLD), kinds(&[hold], KIND_LINE)), (0, 1));
     }
 }

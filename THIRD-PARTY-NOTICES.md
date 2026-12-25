@@ -42,12 +42,13 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Ships © VesselFinder | VesselFinder |
 | Radar: NOAA MRMS, RainViewer | NOAA MRMS (`noaa-mrms-pds`, open data), RainViewer |
 | Imagery: Esri, Maxar, Earthstar Geographics | Esri World Imagery |
-| Map, names and buildings: OpenFreeMap, © OpenMapTiles, © OpenStreetMap contributors | OpenFreeMap vector tiles (OpenStreetMap data, ODbL) |
+| Map, names and buildings: OpenFreeMap, © OpenMapTiles, © OpenStreetMap contributors | OpenFreeMap vector tiles (OpenStreetMap data, ODbL); chimneys, lighthouses, sea marks and airports through the Overpass API |
 | Rail overlay: © OpenStreetMap contributors, style CC-BY-SA 2.0 OpenRailwayMap | OpenRailwayMap |
 | Terrain: © Mapterhorn (Lantmäteriet, Kartverket, Copernicus GLO-30 and others); Mapzen Terrain Tiles (AWS Open Data): USGS 3DEP, SRTM, GMTED2010; NOAA ETOPO1; Copernicus EU-DEM; and others | Mapterhorn, Mapzen Terrain Tiles |
 | Textures: Streets GL (MIT) | see above |
 | Map data close in: Streets GL (tiles.streets.gl), © OpenStreetMap contributors | Streets GL tiles |
-| Building heights: © Overture Maps Foundation, © OpenStreetMap (ODbL) | Overture Maps buildings |
+| Building heights and landmarks: © Overture Maps Foundation, © OpenStreetMap (ODbL) | Overture Maps, themes `buildings` and `base` |
+| Airport signs and lines: X-Plane Scenery Gateway | X-Plane Scenery Gateway airports by its contributors (GNU GPL), downloaded by the app from <https://gateway.x-plane.com>, none in this repository |
 | Land cover: NMD2023 Naturvårdsverket · ESA WorldCover 2021 | Naturvårdsverket NMD, ESA WorldCover (CC BY 4.0) |
 | Canopy height: Meta & WRI (CC BY 4.0), via TGE Labs | Meta/WRI canopy height map v2 |
 | Street trees: Malmö stad, Umeå kommun (CC0) | see above |

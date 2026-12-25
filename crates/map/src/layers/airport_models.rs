@@ -157,16 +157,22 @@ struct OnGpu {
     corners: Vec<[[f64; 2]; 2]>,
 }
 
-/// The airport models.
-pub struct AirportModels {
+/// `airport_model.wgsl`'s pipeline and its group 3 (its params and the buildings' scanned
+/// materials), for a layer that draws `ModelVertex`es: the airport models and `layers::objects`.
+pub(super) struct ModelShader {
     pipeline: wgpu::RenderPipeline,
-    light: LightUniform,
     params: wgpu::Buffer,
     params_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// Group 3, and whether it was made with the real textures.
     params_group: Option<(bool, wgpu::BindGroup)>,
-    textures_loading: bool,
+    pub(super) textures_loading: bool,
+}
+
+/// The airport models.
+pub struct AirportModels {
+    shader: ModelShader,
+    light: LightUniform,
     floodlit: Floodlit,
     replaced: Replaced,
     shown_to: ModelsShown,
@@ -192,12 +198,9 @@ pub struct AirportModels {
     slot: Option<FrameSlot>,
 }
 
-impl AirportModels {
-    /// Handing its masks to `replaced` (the realistic buildings') and its lights to `shown_to`,
-    /// lit at night by the apron floodlights of `floodlit`.
-    pub fn new(init: &Init<'_>, replaced: Replaced, shown_to: ModelsShown, floodlit: Floodlit) -> Self {
+impl ModelShader {
+    pub(super) fn new(init: &Init<'_>, label: &str, light: &LightUniform) -> Self {
         let device = &init.gpu.device;
-        let light = LightUniform::new(device);
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -209,7 +212,7 @@ impl AirportModels {
             count: None,
         };
         let params_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("airport models: params"),
+            label: Some(label),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
@@ -233,16 +236,16 @@ impl AirportModels {
             ],
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("airport models: params"),
+            label: Some(label),
             size: size_of::<ModelParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let module = shaders::module(device, "airport models", SHADER);
+        let module = shaders::module(device, label, SHADER);
         let pipeline = build(
             init,
             &Desc {
-                label: "airport models",
+                label,
                 module: &module,
                 vertex_entry: "vs_model",
                 fragment_entry: "fs_model",
@@ -252,14 +255,50 @@ impl AirportModels {
                 groups: &[light.layout(), &params_layout],
             },
         );
+        ModelShader { pipeline, params, params_layout, sampler: Sampling::Repeat.sampler(device), params_group: None, textures_loading: false }
+    }
+
+    /// Its group for this frame, the floodlights' light taken `flood` strong.
+    pub(super) fn prepare(&mut self, cx: &mut PrepareCx<'_>, flood: f32) {
+        load_textures(cx);
+        self.textures_loading = cx.textures.pending();
+        let ready = cx.textures.ready;
+        if self.params_group.as_ref().is_none_or(|(with, _)| *with != ready) {
+            let t = &cx.textures.buildings;
+            let group = cx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("models: params"),
+                layout: &self.params_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&t.color.view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t.normal.view) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&t.mask.view) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                ],
+            });
+            self.params_group = Some((ready, group));
+        }
+        cx.gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&ModelParams { flood, pad: [0.0; 3] }));
+    }
+
+    /// Sets the pipeline and its groups; false before the first [`Self::prepare`].
+    pub(super) fn bind(&self, pass: &mut wgpu::RenderPass<'_>, light: &LightUniform) -> bool {
+        let Some((_, params)) = &self.params_group else { return false };
+        pass.set_pipeline(&self.pipeline);
+        light.bind(pass);
+        pass.set_bind_group(3, params, &[]);
+        true
+    }
+}
+
+impl AirportModels {
+    /// Handing its masks to `replaced` (the realistic buildings') and its lights to `shown_to`,
+    /// lit at night by the apron floodlights of `floodlit`.
+    pub fn new(init: &Init<'_>, replaced: Replaced, shown_to: ModelsShown, floodlit: Floodlit) -> Self {
+        let light = LightUniform::new(&init.gpu.device);
         AirportModels {
-            pipeline,
+            shader: ModelShader::new(init, "airport models", &light),
             light,
-            params,
-            params_layout,
-            sampler: Sampling::Repeat.sampler(device),
-            params_group: None,
-            textures_loading: false,
             floodlit,
             replaced,
             shown_to,
@@ -527,26 +566,8 @@ impl Layer for AirportModels {
             }
             self.stood_on = Some((version, lit.lights.clone()));
         }
-        load_textures(cx);
-        self.textures_loading = cx.textures.pending();
-        let ready = cx.textures.ready;
-        if self.params_group.as_ref().is_none_or(|(with, _)| *with != ready) {
-            let t = &cx.textures.buildings;
-            let group = cx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("airport models"),
-                layout: &self.params_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&t.color.view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&t.normal.view) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&t.mask.view) },
-                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                ],
-            });
-            self.params_group = Some((ready, group));
-        }
         let flood_gain = if lit.lights.is_some() { (lit.gain * FLOOD_SHARE) as f32 } else { 0.0 };
-        cx.gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&ModelParams { flood: flood_gain, pad: [0.0; 3] }));
+        self.shader.prepare(cx, flood_gain);
         let lights = g.lights.clone();
         self.show_masks(true);
         self.shown_to.set(Some((lights, on.anchor, ground.clone())));
@@ -555,17 +576,14 @@ impl Layer for AirportModels {
     }
 
     fn pending(&self) -> bool {
-        self.building.is_some() || self.fresh_masks || self.waiting || (self.slot.is_some() && self.textures_loading)
+        self.building.is_some() || self.fresh_masks || self.waiting || (self.slot.is_some() && self.shader.textures_loading)
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-        let (Some(slot), Some(g), Some((_, params))) = (self.slot, &self.gpu, &self.params_group) else { return };
-        if !cx.pass.draws(self.drape()) || g.mesh.index_count() == 0 {
+        let (Some(slot), Some(g)) = (self.slot, &self.gpu) else { return };
+        if !cx.pass.draws(self.drape()) || g.mesh.index_count() == 0 || !self.shader.bind(pass, &self.light) {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
-        self.light.bind(pass);
-        pass.set_bind_group(3, params, &[]);
         cx.bind_frame(pass, slot);
         pass.set_vertex_buffer(1, g.ground.slice(..));
         g.mesh.draw(pass);
@@ -710,12 +728,16 @@ mod tests {
             ("MAT_DECK_TOP", models::DECK_TOP),
             ("MAT_CAR", models::CAR),
             ("MAT_SKYLIGHT", models::SKYLIGHT),
+            ("MAT_SIGN", models::SIGN),
+            ("MAT_PAINTED", models::PAINTED),
             ("FLAG_FLOODLIT", models::FLOODLIT),
             ("FLAG_CABIN", models::CABIN),
             ("FLAG_DECK_LIT", models::DECK_LIT),
         ] {
             assert_eq!(constant(name), u32::from(value), "{name}");
         }
+        // the signs' letters: one for each of the scene's
+        assert!(SHADER.contains(&format!("array<vec2<u32>, {}>(", models::signs::GLYPHS.chars().count())));
         // the car parks' roof lamps' grid, from the deck's frame's origin
         use crate::pipelines::fill::tests::wgsl_const;
         assert_eq!(wgsl_const(SHADER, "DECK_LAMP_SPACING_M"), [models::DECK_LAMP_SPACING_M]);

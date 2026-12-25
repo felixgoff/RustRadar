@@ -158,6 +158,13 @@ impl TileFetcher for BackendTiles {
                 if &*source == rustradar_map::layers::roofs::OVERTURE {
                     return rustradar_backend::overture::tile(tile.z, tile.x, tile.y).await;
                 }
+                // the landmarks (`layers::objects`): Overture's `base` theme, and what only Overpass has
+                if &*source == rustradar_map::layers::objects::OVERTURE_BASE {
+                    return rustradar_backend::overture::base_tile(tile.z, tile.x, tile.y).await;
+                }
+                if &*source == rustradar_map::layers::objects::OSM_MARKS {
+                    return rustradar_backend::landmarks::tile(tiles.root(), tile.z, tile.x, tile.y).await;
+                }
                 // the trees' canopy heights (R7): `backend::canopy` reads the canopy height map's
                 // files with range requests (`--fixture` folders: `DirTiles` reads their recording)
                 if &*source == rustradar_map::layers::trees::CANOPY {

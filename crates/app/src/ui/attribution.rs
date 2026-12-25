@@ -9,7 +9,7 @@
 //! trains on the map (`trainCredits(trainsOnMap)` while trains are on it), so the ellipsis cannot
 //! hide them, as links (`--text-2`, underlined in white at 25 % 2 px under the baseline, `--text-1`
 //! under the pointer, a click opens the page in the system's browser); then, in the page's order,
-//! each credit whose condition holds ([`credits`], the 18 rows of doc 06 §2.6), all joined by
+//! each credit whose condition holds ([`credits`], the 19 rows of doc 06 §2.6), all joined by
 //! `" · "`. On phones ([`Place`]) it sits on the bottom sheet across the window at 7 px with square
 //! corners, or (landscape) at the bottom right clear of 360 px, measured in the whole window
 //! (`viewport-fit=cover`); item U19 places it there.
@@ -93,11 +93,15 @@ pub const EARTH_DAY_NIGHT: &str = "Earth: NASA Blue Marble, Black Marble";
 pub const EARTH_DAY: &str = "Earth: NASA Blue Marble";
 /// Row 17.
 pub const WEATHER: &str = "Weather: MET Norway";
-/// Row 18: always.
+/// Row 18: the realistic map's airports (`backend::xplane`).
+pub const AIRPORT_SIGNS: &str = "Airport signs and lines: X-Plane Scenery Gateway";
+/// Row 19: always.
 pub const MAP: &str = "Map, names and buildings: OpenFreeMap, © OpenMapTiles, © OpenStreetMap contributors";
 
 /// From this zoom the realistic map's land cover is credited (row 12).
 pub const LANDCOVER_ZOOM: f64 = 12.0;
+/// From this zoom the landmarks and the airports' signs are (rows 11 and 18).
+pub const LANDMARKS_ZOOM: f64 = 11.0;
 /// From this zoom the trees close in are (row 13: Globe's `TREES_ZOOM`).
 pub const TREES_ZOOM: f64 = 14.5;
 /// From this zoom the road widths are (row 14).
@@ -214,7 +218,7 @@ impl Conditions {
 pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
     let realistic = c.basemap == Basemap::Realistic;
     let close_in = realistic && c.zoom >= f64::from(SGL_ZOOM) - 0.5;
-    let rows: [Option<Cow<'static, str>>; 18] = [
+    let rows: [Option<Cow<'static, str>>; 19] = [
         c.aircraft_on.then_some(Cow::Borrowed(if c.authenticated { FLIGHT_DATA_SIGNED_IN } else { FLIGHT_DATA })),
         c.weather.then_some(Cow::Borrowed(RADAR)),
         (c.basemap == Basemap::Satellite).then_some(Cow::Borrowed(IMAGERY)),
@@ -226,7 +230,7 @@ pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
         c.terrain.then_some(Cow::Borrowed(TERRAIN_ATTRIBUTION)),
         realistic.then_some(Cow::Borrowed(TEXTURES)),
         close_in.then_some(Cow::Borrowed(SGL_ATTRIBUTION)),
-        close_in.then_some(Cow::Borrowed(OVERTURE_ATTRIBUTION)),
+        (realistic && c.zoom >= LANDMARKS_ZOOM).then_some(Cow::Borrowed(OVERTURE_ATTRIBUTION)),
         // the ground where the map leaves it unmapped, and what plants the trees close in
         (realistic && c.zoom >= LANDCOVER_ZOOM).then_some(Cow::Borrowed(LANDCOVER_ATTRIBUTION)),
         (realistic && c.zoom >= TREES_ZOOM).then(|| Cow::Owned(format!("{CANOPY_ATTRIBUTION}{SEPARATOR}{STREET_TREES_ATTRIBUTION}"))),
@@ -234,6 +238,7 @@ pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
         realistic.then_some(Cow::Borrowed(if c.daylight { EARTH_DAY_NIGHT } else { EARTH_DAY })),
         (realistic && c.zoom < CLOUDS_ZOOM).then_some(Cow::Borrowed(CLOUDS_ATTRIBUTION)),
         (c.weather_live() && c.live_weather).then_some(Cow::Borrowed(WEATHER)),
+        (realistic && c.zoom >= LANDMARKS_ZOOM).then_some(Cow::Borrowed(AIRPORT_SIGNS)),
         Some(Cow::Borrowed(MAP)),
     ];
     rows.into_iter().flatten().collect()
@@ -501,7 +506,7 @@ mod tests {
     use super::*;
 
     /// Every row of doc 06 §2.6 with its condition, in the documented order.
-    const ROWS: [&str; 18] = [
+    const ROWS: [&str; 19] = [
         FLIGHT_DATA,
         RADAR,
         IMAGERY,
@@ -519,6 +524,7 @@ mod tests {
         EARTH_DAY_NIGHT,
         CLOUDS_ATTRIBUTION,
         WEATHER,
+        AIRPORT_SIGNS,
         MAP,
     ];
 
@@ -538,6 +544,7 @@ mod tests {
             8 => Conditions { terrain: true, ..c },
             9..=16 => Conditions { daylight: true, ..realistic([11.0, 15.5, 15.5, 12.0, 14.5, 14.0, 11.0, 10.9][n - 9]) },
             17 => Conditions { sky: Sky::Live, live_weather: true, daylight: true, ..realistic(11.0) },
+            18 => realistic(11.0),
             _ => c,
         }
     }
@@ -552,8 +559,8 @@ mod tests {
     }
 
     #[test]
-    fn each_of_the_18_conditions_brings_its_credit_in_the_documented_order() {
-        for n in 1..=18 {
+    fn each_of_the_19_conditions_brings_its_credit_in_the_documented_order() {
+        for n in 1..=19 {
             let got = credits(&only(n));
             assert!(got.iter().any(|c| c == ROWS[n - 1]), "row {n}: {got:?}");
             in_order(&got);
@@ -587,11 +594,11 @@ mod tests {
         assert_eq!(got, want);
         // far out: the clouds, none of the close-in rows
         let got = credits(&Conditions { zoom: 5.0, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13].contains(i)).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13, 17].contains(i)).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
         // on satellite: the imagery, none of the realistic rows
         let got = credits(&Conditions { basemap: Basemap::Satellite, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 17).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 18).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
     }
 
@@ -614,7 +621,7 @@ mod tests {
         // the realistic rows only there
         for basemap in [Basemap::Dark, Basemap::Satellite] {
             let got = credits(&Conditions { basemap, zoom: 16.0, daylight: true, ..Default::default() });
-            assert!(got.iter().all(|c| !ROWS[8..17].contains(&c.as_ref())), "{basemap:?}: {got:?}");
+            assert!(got.iter().all(|c| !ROWS[8..18].contains(&c.as_ref())), "{basemap:?}: {got:?}");
         }
     }
 

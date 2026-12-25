@@ -14,6 +14,7 @@ futures-util = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 flate2 = { workspace = true }
+base64 = "0.23"
 image = { workspace = true }
 contour = { workspace = true }
 pmtiles = { workspace = true }

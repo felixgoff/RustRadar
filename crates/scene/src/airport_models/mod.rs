@@ -35,6 +35,7 @@
 //!   [`bridges::CONTACT_M`] of a terminal, nose in): a rotunda on its column, a telescoping tunnel
 //!   in three sections on a drive bogie sloping down to a cab with its dark bellows at the
 //!   aircraft's forward left door.
+//! - **Taxiway signs** ([`signs`], X-Plane's): their panels letter by letter, lit at night.
 //!
 //! **Standing in for the tile buildings**: the map's tiles hold the same buildings (OpenStreetMap
 //! as Streets GL and OpenFreeMap serve it), so the buildings the models stand in for are left out:
@@ -48,6 +49,7 @@
 pub mod bridges;
 mod buildings;
 pub mod mesh;
+pub mod signs;
 
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
@@ -106,6 +108,10 @@ pub const DECK_TOP: u8 = 14;
 pub const CAR: u8 = 15;
 /// A rooflight's glass.
 pub const SKYLIGHT: u8 = 16;
+/// A sign's panel with one letter ([`signs`]: `seed` its glyph, `flags` its colours).
+pub const SIGN: u8 = 17;
+/// Paint in the tint's colour.
+pub const PAINTED: u8 = 18;
 
 /// [`ModelVertex::material`]'s third byte: a face floodlit at night (a tower's shaft).
 pub const FLOODLIT: u8 = 1;
@@ -494,6 +500,8 @@ pub fn build(features: &[AirportFeature]) -> AirportModels {
         let foot = disc(at, 0.3);
         cast(vec![foot.points.as_slice()], m.height_m, false);
     }
+
+    signs::build(&mut mesh, &local, features);
 
     AirportModels { origin, vertices: mesh.vertices, indices: mesh.indices, lights, masks: masks(&local, &replaced), casters, counts }
 }

@@ -29,6 +29,8 @@
 // - The apron floodlights' light (`ModelParams::flood`, the light on the ground under a vertex)
 //   on walls and sides, none on roofs (it is the ground's light under them, not theirs).
 //
+// - Taxiway signs: a letter a panel, in dots (`SIGN_GLYPHS`), lit from inside at night.
+//
 // Fine lines are filtered over the pixel (`fwidth`, taken where the control flow is uniform),
 // fading to their mean light where they crowd, so far off a wall is its mean colour.
 
@@ -49,6 +51,8 @@ const MAT_DECK: u32 = 13u;
 const MAT_DECK_TOP: u32 = 14u;
 const MAT_CAR: u32 = 15u;
 const MAT_SKYLIGHT: u32 = 16u;
+const MAT_SIGN: u32 = 17u;
+const MAT_PAINTED: u32 = 18u;
 const FLAG_FLOODLIT: u32 = 1u;
 const FLAG_CABIN: u32 = 2u;
 const FLAG_DECK_LIT: u32 = 4u;
@@ -227,6 +231,45 @@ struct Surface {
 
 fn surface(albedo: vec3<f32>, rough: f32, metal: f32) -> Surface {
     return Surface(albedo, rough, metal, vec3<f32>(0.0));
+}
+
+// `airport_models::signs::GLYPHS`' letters, 5 wide and 7 tall, their rows from the top: the first
+// four rows' bits in `x`, the last three's in `y`.
+var<private> SIGN_GLYPHS: array<vec2<u32>, 50> = array<vec2<u32>, 50>(
+    vec2<u32>(0u, 0u), vec2<u32>(714286u, 14899u), vec2<u32>(135364u, 14468u), vec2<u32>(410158u, 31778u), vec2<u32>(410158u, 14896u), vec2<u32>(305544u, 8479u),
+    vec2<u32>(539711u, 14896u), vec2<u32>(492620u, 14897u), vec2<u32>(139807u, 2114u), vec2<u32>(476718u, 14897u), vec2<u32>(1001006u, 6416u), vec2<u32>(1033774u, 17969u),
+    vec2<u32>(509487u, 15921u), vec2<u32>(34350u, 14881u), vec2<u32>(575023u, 15921u), vec2<u32>(492607u, 31777u), vec2<u32>(492607u, 1057u), vec2<u32>(951854u, 14897u),
+    vec2<u32>(1033777u, 17969u), vec2<u32>(135310u, 14468u), vec2<u32>(270620u, 6440u), vec2<u32>(103729u, 17701u), vec2<u32>(33825u, 31777u), vec2<u32>(710513u, 17969u),
+    vec2<u32>(841329u, 17969u), vec2<u32>(575022u, 14897u), vec2<u32>(509487u, 1057u), vec2<u32>(575022u, 22837u), vec2<u32>(509487u, 17701u), vec2<u32>(459838u, 15888u),
+    vec2<u32>(135327u, 4228u), vec2<u32>(575025u, 14897u), vec2<u32>(575025u, 4433u), vec2<u32>(706097u, 18293u), vec2<u32>(141873u, 17962u), vec2<u32>(141873u, 4228u),
+    vec2<u32>(139807u, 31778u), vec2<u32>(1015808u, 0u), vec2<u32>(139792u, 1058u), vec2<u32>(0u, 4224u), vec2<u32>(135300u, 4228u), vec2<u32>(1017984u, 130u),
+    vec2<u32>(1024128u, 136u), vec2<u32>(153028u, 132u), vec2<u32>(135296u, 4565u), vec2<u32>(167392u, 521u), vec2<u32>(680896u, 50u), vec2<u32>(173568u, 483u),
+    vec2<u32>(673824u, 984u), vec2<u32>(589806u, 15359u),
+);
+// how bright a sign's panel is at night, lit from inside
+const SIGN_LIGHT: f32 = 0.55;
+
+fn sign_dot(glyph: u32, at: vec2<i32>) -> f32 {
+    if (at.x < 0 || at.y < 0 || at.x > 4 || at.y > 6) {
+        return 0.0;
+    }
+    let bits = SIGN_GLYPHS[min(glyph, 49u)];
+    let i = u32(at.y * 5 + at.x);
+    return f32(select((bits.y >> (i - 20u)) & 1u, (bits.x >> i) & 1u, i < 20u));
+}
+
+// How much of a letter's ink is at `uv` of its panel (from its bottom left), a pixel `fw` of it.
+fn sign_ink(glyph: u32, uv: vec2<f32>, fw: vec2<f32>) -> f32 {
+    let p = vec2<f32>((uv.x - 0.12) / 0.76 * 5.0, (0.82 - uv.y) / 0.64 * 7.0) - 0.5;
+    let i = vec2<i32>(floor(p));
+    let f = fract(p);
+    let top = mix(sign_dot(glyph, i), sign_dot(glyph, i + vec2<i32>(1, 0)), f.x);
+    let low = mix(sign_dot(glyph, i + vec2<i32>(0, 1)), sign_dot(glyph, i + vec2<i32>(1, 1)), f.x);
+    // (sharp near, soft where a dot is about a pixel, its mean where they are less)
+    let dots = max(fw.x / 0.76 * 5.0, fw.y / 0.64 * 7.0);
+    let soft = clamp(0.5 * dots, 0.06, 0.5);
+    let ink = smoothstep(0.5 - soft, 0.5 + soft, mix(top, low, f.y));
+    return mix(ink, select(0.2, 0.0, glyph == 0u), smoothstep(1.0, 3.0, dots));
 }
 
 // The scanned material of a face: its layer, the metres a repeat covers, how much its colour and
@@ -610,6 +653,25 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
             c = mix(pane, rl_shade(rl, vec3<f32>(0.5, 0.52, 0.54), n, v, 0.35, 0.5, 1.0, sun, 1.0), bars);
             s.albedo = vec3<f32>(0.0);
             done = true;
+        }
+        case MAT_SIGN: {
+            // its colours (`signs::LOCATION`, `DIRECTION`, `MANDATORY`, `DISTANCE`)
+            let yellow = vec3<f32>(0.85, 0.52, 0.02);
+            var panel = vec3<f32>(0.012);
+            var ink = vec3<f32>(0.85);
+            if (flags == 0u) {
+                ink = yellow;
+            } else if (flags == 1u) {
+                panel = yellow;
+                ink = vec3<f32>(0.012);
+            } else if (flags == 2u) {
+                panel = vec3<f32>(0.5, 0.012, 0.02);
+            }
+            s = surface(mix(panel, ink, sign_ink(seed, o.uv, fw)), 0.55, 0.0);
+            s.emit = s.albedo * (SIGN_LIGHT * night);
+        }
+        case MAT_PAINTED: {
+            s = surface(tint, 0.55, 0.0);
         }
         default: {}
     }

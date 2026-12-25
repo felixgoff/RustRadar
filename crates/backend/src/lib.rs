@@ -21,6 +21,7 @@ pub mod geocode;
 pub mod images;
 pub mod keys;
 pub mod landcover;
+pub mod landmarks;
 pub mod lines;
 pub mod liveries;
 pub mod mobile_update;
@@ -48,6 +49,7 @@ pub mod train_class;
 pub mod train_media;
 pub mod trains;
 pub mod weather;
+pub mod xplane;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;

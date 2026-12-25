@@ -1,7 +1,7 @@
 //! The realistic map's painted airport surfaces: every paved runway near the view drawn as
 //! asphalt or concrete with its ICAO / FAA markings (threshold stripes, designators, centreline,
-//! touchdown zone and aiming point, edges, displaced thresholds), the taxiways' yellow
-//! centrelines and the hold-short bars where they meet a runway's strip. The geometry is
+//! touchdown zone and aiming point, edges, displaced thresholds), X-Plane's painted lines where the
+//! airport's bundle has them (`SceneInput::airport_osm`), the taxiways' yellow centrelines and the hold-short bars where they meet a runway's strip. The geometry is
 //! `scene::airport_paint`'s (one quad a runway, a quad a taxi segment, a quad a hold-short bar),
 //! the painting `shaders/airport_paint.wgsl`'s, all procedural.
 //!
@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use rustradar_core::geo::Basemap;
-use rustradar_core::model::{Runway, TaxiLine};
+use rustradar_core::model::{AirportFeature, Runway, TaxiLine};
 use rustradar_scene::airport_paint::{PaintMesh, PaintVertex, build};
 use rustradar_scene::geom::path::LocalMercator;
 
@@ -47,8 +47,8 @@ const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x2, 3 => Float32x4, 4 => Uint32x2],
 };
 
-/// The runways and lines a mesh was made from.
-type Built = (Arc<Vec<Runway>>, Arc<Vec<TaxiLine>>);
+/// The runways, lines and airport bundles a mesh was made from.
+type Built = (Arc<Vec<Runway>>, Arc<Vec<TaxiLine>>, Arc<Vec<AirportFeature>>);
 
 /// The paint: its pipeline and light, and the mesh of the last input.
 pub struct AirportPaint {
@@ -110,13 +110,14 @@ impl Layer for AirportPaint {
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
         let scene = cx.scene;
         let input = &scene.airport_paint;
+        let features = &scene.airport_osm.features;
         let shown = scene.ground.shown && scene.basemap == Basemap::Realistic && scene.view.zoom >= MIN_ZOOM && !(input.runways.is_empty() && input.taxi_lines.is_empty());
-        let fresh = self.built.as_ref().is_some_and(|(r, t)| Arc::ptr_eq(r, &input.runways) && Arc::ptr_eq(t, &input.taxi_lines));
+        let fresh = self.built.as_ref().is_some_and(|(r, t, f)| Arc::ptr_eq(r, &input.runways) && Arc::ptr_eq(t, &input.taxi_lines) && Arc::ptr_eq(f, features));
         if shown && !fresh {
-            let made = build(&input.runways, &input.taxi_lines);
+            let made = build(&input.runways, &input.taxi_lines, features);
             self.mesh = Mesh::new(&cx.gpu.device, "airport paint", &made.vertices, &made.indices);
             self.local = made.local;
-            self.built = Some((input.runways.clone(), input.taxi_lines.clone()));
+            self.built = Some((input.runways.clone(), input.taxi_lines.clone(), features.clone()));
             // the covers it was in, and those it is in now, are drawn again
             if let Some(was) = self.area.take() {
                 note_drawn_area(was);

@@ -147,31 +147,39 @@ jobs:
             $image.Save("$PWD/shots/windows-$name.jpg", [System.Drawing.Imaging.ImageFormat]::Jpeg)
           }
           $env:RUSTRADAR_SHOW = "aircraft-detail"
-          foreach ($trial in "C", "P", "RVC", "RV", "R", "CU") {
+          Add-Type -Namespace Win -Name At -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(long p); [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, System.Text.StringBuilder s, int n); [DllImport("user32.dll")] public static extern bool GetCursorPos(int[] p); [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint f);'
+          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+          foreach ($run in 1..4) { foreach ($trial in "P", "CK", "CU") {
+            if ($trial -eq "P" -and $run -gt 1) { continue }
             $env:RUSTRADAR_TRIAL = $trial
-            $env:WGPU_DX12_PRESENTATION_SYSTEM = if ($trial -like "*V*") { "DxgiFromVisual" } else { "DxgiFromHwnd" }
-            $app = Start-Process target/debug/rustradar.exe -ArgumentList "--size", "1200x750", "--set", "theme=flight-deck", "--basemap", "satellite" -PassThru
-            Start-Sleep 22; Shot "$trial-1"
+            $theme = if ($run % 2) { "flight-deck" } else { "callout" }
+            $app = Start-Process target/debug/rustradar.exe -ArgumentList "--size", "1200x750", "--set", "theme=$theme", "--basemap", "satellite" -PassThru -RedirectStandardError "shots/windows-$trial-$run.log"
+            Start-Sleep 22; Shot "$trial-$run"
             $app.Refresh(); $rect = New-Object int[] 4
-            "$trial exited: $($app.HasExited) window: $([Win.Api]::GetWindowRect($app.MainWindowHandle, $rect)) $rect front: $([Win.Api]::GetForegroundWindow() -eq $app.MainWindowHandle)"
-            foreach ($press in @(123, 75, ""), @(500, 20, "KLM")) {
-              [Win.Api]::SetCursorPos($rect[0] + $press[0], $rect[1] + $press[1]) | Out-Null; Start-Sleep 1
-              [Win.Api]::mouse_event(1, 1, 1, 0, [UIntPtr]::Zero); Start-Sleep 1
-              [Win.Api]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200; [Win.Api]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 2
-              if ($press[2]) { [System.Windows.Forms.SendKeys]::SendWait($press[2]) }
-              Start-Sleep 7; Shot "$trial-press-$($press[0])"
+            "$trial $run exited: $($app.HasExited) window: $([Win.Api]::GetWindowRect($app.MainWindowHandle, $rect)) $rect front: $([Win.Api]::GetForegroundWindow() -eq $app.MainWindowHandle)"
+            if ($run -eq 1) {
+              foreach ($press in @(123, 75, ""), @(500, 20, "KLM"), @(600, 300, "")) {
+                $x = $rect[0] + $press[0]; $y = $rect[1] + $press[1]
+                [Win.Api]::SetCursorPos($x, $y) | Out-Null; Start-Sleep 1
+                $under = [Win.At]::WindowFromPoint(([long]$y -shl 32) -bor $x); $class = New-Object System.Text.StringBuilder 100; [Win.At]::GetClassName($under, $class, 100) | Out-Null
+                $cursor = New-Object int[] 2; [Win.At]::GetCursorPos($cursor) | Out-Null
+                "$trial press $x $y cursor $cursor under: $class ours: $([Win.At]::GetAncestor($under, 2) -eq $app.MainWindowHandle)"
+                [Win.Api]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 200; [Win.Api]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep 2
+                if ($press[2]) { [System.Windows.Forms.SendKeys]::SendWait($press[2]) }
+                Start-Sleep 6; Shot "$trial-press-$($press[0])"
+              }
+              try {
+                $root = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+                $buttons = $root.FindAll("Descendants", (New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::Button)))
+                "$trial buttons: $(($buttons | ForEach-Object { $_.Current.Name }) -join ' | ')"
+                $trains = $buttons | Where-Object { $_.Current.Name -eq "Trains" } | Select-Object -First 1
+                $trains.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+                Start-Sleep 7; Shot "$trial-invoked"
+              } catch { "$trial automation: $_" }
             }
             taskkill /F /IM rustradar.exe
-          }
-          foreach ($n in 1..8) { foreach ($trial in "C", "RV") {
-            $env:RUSTRADAR_TRIAL = $trial
-            $env:WGPU_DX12_PRESENTATION_SYSTEM = if ($trial -like "*V*") { "DxgiFromVisual" } else { "DxgiFromHwnd" }
-            $debugger = Start-Process $cdb -ArgumentList "-hd", "-g", "-G", "-c", "`".lines;kn 40;q`"", "target/debug/rustradar.exe", "--size", "1200x750", "--set", "theme=callout", "--basemap", "satellite" -PassThru -RedirectStandardOutput "shots/crash-$trial-$n.log"
-            "$trial $n stopped by itself: $($debugger.WaitForExit(20000))"
-            taskkill /F /IM rustradar.exe
-            Start-Sleep 1; if (-not $debugger.HasExited) { $debugger.Kill() }
           } }
-          Get-Content shots/*.log | Select-Object -First 60
+          Get-Content shots/*.log | Select-String "native interface" | Select-Object -First 80
       - uses: actions/upload-artifact@v4
         if: always()
         with:

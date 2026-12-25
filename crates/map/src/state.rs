@@ -19,8 +19,8 @@
 //! |---|---|---|---|---|
 //! | [`DrawState::DEFAULT`] | back | on | less-equal | – |
 //! | [`DrawState::NO_CULL`] | none | on | less-equal | – |
-//! | [`DrawState::SURFACE`] | back | off | less-equal | – |
-//! | [`DrawState::SURFACE_NO_CULL`], `RADAR_LIFTED`, `SHIP`, `TRAIN`, `CLOUD` | none | off | less-equal | – |
+//! | [`DrawState::SURFACE`], `CLOUD` | back | off | less-equal | – |
+//! | [`DrawState::SURFACE_NO_CULL`], `RADAR_LIFTED`, `SHIP`, `TRAIN` | none | off | less-equal | – |
 //! | [`DrawState::LABEL`], `THROUGH_GROUND`, `RAISED_NO_CULL` | none | off | always | – |
 //! | [`DrawState::SHADOW`] | none | off | less-equal | equal to 0, pass increment-clamp |
 
@@ -112,8 +112,9 @@ impl DrawState {
     pub const SHIP: DrawState = Self::SURFACE_NO_CULL;
     /// `TRAIN_PARAMETERS` (G:1882).
     pub const TRAIN: DrawState = Self::SURFACE_NO_CULL;
-    /// `CLOUD_PARAMETERS`.
-    pub const CLOUD: DrawState = Self::SURFACE_NO_CULL;
+    /// The clouds, unlike `CLOUD_PARAMETERS` culled: the earth sphere is smaller than the ground, so
+    /// it does not hide the far side's just inside the globe's edge.
+    pub const CLOUD: DrawState = Self::SURFACE;
     /// `LABEL_PARAMETERS` (G:724): text ignores depth entirely (far-side labels are filtered on
     /// the CPU).
     pub const LABEL: DrawState = DrawState {
@@ -185,8 +186,10 @@ mod tests {
         let row = |s: DrawState| (s.cull, s.depth_write, s.depth_compare, s.stencil.is_some());
         assert_eq!(row(DrawState::DEFAULT), (Some(wgpu::Face::Back), true, LessEqual, false));
         assert_eq!(row(DrawState::NO_CULL), (None, true, LessEqual, false));
-        assert_eq!(row(DrawState::SURFACE), (Some(wgpu::Face::Back), false, LessEqual, false));
-        for s in [DrawState::SURFACE_NO_CULL, DrawState::RADAR_LIFTED, DrawState::SHIP, DrawState::TRAIN, DrawState::CLOUD] {
+        for s in [DrawState::SURFACE, DrawState::CLOUD] {
+            assert_eq!(row(s), (Some(wgpu::Face::Back), false, LessEqual, false));
+        }
+        for s in [DrawState::SURFACE_NO_CULL, DrawState::RADAR_LIFTED, DrawState::SHIP, DrawState::TRAIN] {
             assert_eq!(row(s), (None, false, LessEqual, false));
         }
         for s in [DrawState::LABEL, DrawState::THROUGH_GROUND, DrawState::RAISED_NO_CULL] {

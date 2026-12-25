@@ -55,8 +55,8 @@ const RL_AFTERGLOW_MIX: f32 = 0.5;
 const RL_AFTERGLOW_DEG: f32 = 7.0;
 const RL_AFTERGLOW_POWER: f32 = 2.0;
 
-// `look::RLight`: doc 04 §4.1's block, member for member (208 bytes; `globe` at 160, `cover` at 164,
-// `haze_aerial` at 168, `twilight` at 172, `tone` at 176, `rooms` at 192).
+// `look::RLight`: doc 04 §4.1's block, member for member (224 bytes; `globe` at 160, `cover` at 164,
+// `haze_aerial` at 168, `twilight` at 172, `tone` at 176, `rooms` at 192, `lamps` at 208).
 struct RLight {
     sun_dir: vec3<f32>,
     sun_up: f32,
@@ -89,14 +89,16 @@ struct RLight {
     haze_aerial: f32,
     // the blue hour, 0 to 1 (`scene::look::Look::twilight`; in doc 04's block a spare slot)
     twilight: f32,
-    // x: the day's soft highlights, 0 to 1 (`scene::look::Look::shoulder`); y: how much of the
-    // street lamps shows, 0 to 1 (`layers::PrepareCx::street_lamps`)
+    // x: the day's soft highlights, 0 to 1 (`scene::look::Look::shoulder`); y: how far through the year
+    // it is, 0 to 1 (`scene::look::Look::season`)
     tone: vec3<f32>,
     // the blue hour's afterglow, 0 to 1 (`scene::look::afterglow`; the sky's `top.a`)
     afterglow: f32,
     // the share of rooms lit at the place's hour by kind of building: homes, offices, shops, halls
     // (`scene::night_windows::rooms_lit`; `building.wgsl`'s windows at night)
     rooms: vec4<f32>,
+    // x: how much of the street lamps shows, 0 to 1 (`layers::PrepareCx::street_lamps`)
+    lamps: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> rlight: RLight;

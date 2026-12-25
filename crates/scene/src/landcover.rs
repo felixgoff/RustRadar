@@ -194,6 +194,11 @@ pub fn in_sweden(x: u32, y: u32, z: u32) -> bool {
     let lon = ((f64::from(x) + 0.5) / n) * 360.0 - 180.0;
     let lat = ((std::f64::consts::PI * (1.0 - (2.0 * (f64::from(y) + 0.5)) / n)).sinh().atan() * 180.0)
         / std::f64::consts::PI;
+    in_sweden_at(lon, lat)
+}
+
+/// Whether a place is in that box.
+pub fn in_sweden_at(lon: f64, lat: f64) -> bool {
     lon > 10.5 && lon < 24.5 && lat > 55.0 && lat < 69.2
 }
 

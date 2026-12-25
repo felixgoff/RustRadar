@@ -68,6 +68,9 @@ pub const GROUND_DARK: [u8; 3] = [37, 38, 40];
 pub const GROUND_SATELLITE: [u8; 3] = [25, 80, 112];
 /// On the realistic map: lit, about its sea seen from far out.
 pub const GROUND_REALISTIC: [u8; 3] = [129, 154, 185];
+/// The North Pole's cap when the sea there is frozen: lit by the rig's warm sun, about the ground
+/// shader's ice beside it.
+const POLAR_ICE: [u8; 4] = [229, 240, 255, 255];
 
 /// The land rectangle's fill (`LAND`, G:499).
 pub const LAND: [u8; 4] = [50, 50, 50, 255];
@@ -250,9 +253,20 @@ impl Layer for Earth {
         // the view's centre)
         self.pipeline.set_lights(&cx.gpu.queue, cx.lights(), cx.view);
         let mut earth = earth_instance(cx.view, cx.scene.basemap);
-        // on the realistic map the polar cap (all that shows of it) has the pole's own day and night
-        if cx.scene.basemap == Basemap::Realistic && cx.scene.sky.daylight {
-            let light = pole_light(sun_direction(cx.scene.local_now_ms), cx.view.view.latitude);
+        if cx.scene.basemap == Basemap::Realistic {
+            // (the ice's map ends where the ground does: the North Pole's cap is ice as far as that has it)
+            let ice = cx.view.view.latitude > 0.0 && cx.scene.ground.snow.is_some();
+            if ice {
+                earth.color = POLAR_ICE;
+            }
+            // the polar cap (all that shows of the sphere) has the pole's own day and night
+            let light = match (cx.scene.sky.daylight, pole_light(sun_direction(cx.scene.local_now_ms), cx.view.view.latitude)) {
+                // (the ice beside it is darker at night than the sea)
+                (true, light) if ice => light - 0.05 * (1.0 - light) / 0.85,
+                (true, light) => light,
+                (false, _) if ice => 0.8,
+                (false, _) => 1.0,
+            };
             for c in &mut earth.color[..3] {
                 *c = (f64::from(*c) * light).round() as u8;
             }

@@ -55,7 +55,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustradar_backend::{Backend, BackendEvent};
+use rustradar_backend::clouds::{self, Feed};
+use rustradar_backend::{Backend, BackendEvent, lightning, snow};
 use rustradar_core::filters::Filters;
 use rustradar_core::train_list::TrainFilters;
 use rustradar_core::ship_list::ShipFilters;
@@ -311,7 +312,11 @@ pub struct AppState {
     pub radar: radar::Radar,
     /// The realistic globe's cloud picture (R10; `clouds.ts`'s `cloudPicture`): the `--fixture`
     /// folder's, else EUMETSAT's through the runtime, asked for while the clouds show.
-    pub clouds: rustradar_backend::clouds::Feed,
+    pub clouds: Feed,
+    /// Where snow lies and the sea is frozen today, had the same way.
+    pub snow: Feed<snow::Map>,
+    /// The last minutes' lightning.
+    pub lightning: Feed<lightning::Places>,
     pub search: search::Search,
     /// The aircraft filter panel's new filters, for the [`Action::SetFilters`] it pushes with
     /// them (the action is `Copy`).
@@ -352,7 +357,10 @@ impl AppState {
         // the saved settings from the backend's config folder, `--basemap` over them (U5)
         let (settings, persisted) = settings::Store::open(backend.as_ref().map(Backend::dirs), &startup);
         let themes = theme::Themes::open(backend.as_ref().map(|b| b.dirs().config_file("")));
-        let clouds = rustradar_backend::clouds::Feed::new(startup.fixture.as_deref(), requests.as_ref().map(|r| (r.rt().clone(), r.wake())));
+        let (fixture, network) = (startup.fixture.clone(), requests.as_ref().map(|r| (r.rt().clone(), r.wake())));
+        let clouds = Feed::new(clouds::CLOUDS, fixture.as_deref(), network.clone());
+        let snow = Feed::new(snow::FEED, fixture.as_deref(), network.clone());
+        let lightning = Feed::new(lightning::FEED, fixture.as_deref(), network);
         let mut controller = Controller::new(view, size);
         // `createDeck` starts free (`controllerFor(false)`) with the basemap's limits
         controller.set_limits(cam::limits(persisted.settings.basemap, None), cam::max_zoom_now(None));
@@ -381,6 +389,8 @@ impl AppState {
             weather: Default::default(),
             radar: Default::default(),
             clouds,
+            snow,
+            lightning,
             search: Default::default(),
             filters_handed: Cell::new(None),
             train_filters_handed: Cell::new(None),
@@ -453,6 +463,11 @@ impl AppState {
         // `buildLayers`), a new one rebuilding the scene (`onLoad`)
         let clouds_shown = self.basemap() == Basemap::Realistic && rustradar_scene::clouds::cloud_opacity(self.controller.view().zoom) > 0.0;
         wants.scene |= self.clouds.poll(local_ms, clouds_shown);
+        // today's snow and ice, and the last minutes' lightning, on the realistic map while its sky is today's
+        let today = weather::weather_live(self.basemap(), self.persisted.settings.sky);
+        wants.scene |= self.snow.poll(local_ms, today);
+        let from_afar = self.controller.view().zoom < rustradar_map::layers::lightning::GONE_ZOOM;
+        wants.scene |= self.lightning.poll(local_ms, today && from_afar);
         // the phone's sheet lowers as a detail opens and rises again as the details close (U19)
         let board_alone = self.airport.code().is_some() && self.flight.selected().is_none();
         self.sheet.follow(crate::ui::shell::detail_open(self), board_alone);

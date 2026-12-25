@@ -20,6 +20,8 @@ pub mod camera;
 pub mod canopy;
 pub mod clouds;
 pub mod controller;
+pub mod crop_fields;
+pub mod crossings;
 pub mod declutter;
 pub mod geom;
 pub mod gpu_types;

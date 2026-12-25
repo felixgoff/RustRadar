@@ -39,6 +39,7 @@ sfo-bay|US|37.6150,-122.3870,15,75,330|night
 sfo-airfield|US|37.6150,-122.3800,13.6,60,190|night
 sfo-approach|US|37.6140,-122.3560,15,75,282|night
 sfo-us101|US|37.6300,-122.4020,16,70,150|night
+lund-fields|EU|55.6400,13.3000,13.6,55,20|night
 basel-region|EU|47.5500,7.6000,8.6,30,0|night
 basel-towns|EU|47.5300,7.6200,10.6,45,0|night
 basel-city|EU|47.5550,7.5950,12.4,55,0|night

@@ -105,7 +105,7 @@ fn far_lamps(rl: RlVary) -> f32 {
     if (globals.mercator.y > 0.5) {
         return select(far, 1.0, globals.mode != MODE_FLAT) * dark;
     }
-    return max(far, 1.0 - rlight.tone.y) * dark;
+    return max(far, 1.0 - rlight.lamps.x) * dark;
 }
 
 // The Black Marble's colour at `place` (`earth_place`; its derivatives `dx`, `dy`), smooth (a cubic

@@ -28,7 +28,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use rustradar_scene::tiles::TileIndex;
-use rustradar_scene::{bridges, sgl_bridges};
+use rustradar_scene::{bridges, crop_fields, sgl_bridges};
 
 use crate::jobs::Cancel;
 
@@ -233,17 +233,22 @@ impl DirTiles {
                 Ok(None)
             });
         }
+        // Sweden's crop fields, where the folder has some, as the app's fetcher adds them
+        let with_fields = |bytes: Vec<u8>| match crop_fields::square(tile).filter(|_| source == OPENFREEMAP || source == STREETS_GL).map(|s| self.held(crop_fields::LAYER, s)) {
+            Some(Held::Tile(fields)) => crop_fields::with_fields(tile, bytes, &fs::read(fields).unwrap_or_default()),
+            _ => bytes,
+        };
         match self.held(source, tile) {
             // Streets GL's roads with the bridges under them, as the app's fetcher hands them
             Held::Tile(path) if source == STREETS_GL => {
                 let bytes = fs::read(&path).map_err(|e| FetchError::Failed(format!("{}: {e}", path.display())))?;
                 let over = sgl_bridges::parent(bridges::TileIndex { x: tile.x, y: tile.y, z: tile.z });
-                Ok(Some(match self.held(OPENFREEMAP, TileIndex::new(over.x, over.y, over.z)) {
+                Ok(Some(with_fields(match self.held(OPENFREEMAP, TileIndex::new(over.x, over.y, over.z)) {
                     Held::Tile(roads) => sgl_bridges::with_bridges(bytes, &fs::read(roads).unwrap_or_default()),
                     _ => bytes,
-                }))
+                })))
             }
-            Held::Tile(path) => fs::read(&path).map(Some).map_err(|e| FetchError::Failed(format!("{}: {e}", path.display()))),
+            Held::Tile(path) => fs::read(&path).map(with_fields).map(Some).map_err(|e| FetchError::Failed(format!("{}: {e}", path.display()))),
             // the 3D surface's stand-in (Z1, `terrainFetch` as `backend::terrain` has it): where
             // Mapterhorn had nothing, Mapzen's terrarium tile of the same z/x/y, which a fixture
             // set keeps beside it to Mapzen's deepest zoom

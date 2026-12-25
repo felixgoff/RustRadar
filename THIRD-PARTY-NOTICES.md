@@ -53,8 +53,11 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Canopy height: Meta & WRI (CC BY 4.0), via TGE Labs | Meta/WRI canopy height map v2 |
 | Street trees: Malmö stad, Umeå kommun (CC0) | see above |
 | Road widths: Trafikverket NVDB | Trafikverket NVDB |
+| Crop fields: Jordbruksverket | Jordbruksverket's `Jordbruksskiften` (the fields farmers report each year), published as open data |
 | Earth: NASA Blue Marble, Black Marble | see above |
 | Clouds: © EUMETSAT | EUMETView world cloud map, EUMETSAT data policy |
+| Snow and sea ice: U.S. National Ice Center, NSIDC (IMS) | U.S. National Ice Center. 2008, updated daily. *IMS Daily Northern Hemisphere Snow and Ice Analysis at 1 km, 4 km, and 24 km Resolutions, Version 1*. Boulder, Colorado USA. National Snow and Ice Data Center. <https://doi.org/10.7265/N52R3PMC> |
+| Lightning: © EUMETSAT | EUMETView, Meteosat Third Generation Lightning Imager (`mtg_fd:li_afa`), EUMETSAT data policy |
 | Weather: MET Norway | MET Norway Locationforecast (CC BY 4.0) |
 
 Aircraft close up wear paint by FlightGear's painters, fetched while one is close from

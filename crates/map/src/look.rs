@@ -8,7 +8,7 @@
 //!   runs in the layers' `prepare`, not in the scene refresh, so the light keeps up with the camera
 //!   between refreshes as today's `onBeforeRender` does. What it is made from is the scene's
 //!   [`crate::layers::sky::Input`] (the chosen or live weather and the *daylight* setting).
-//! - **The uniform** ([`RLight`]): doc 04 §4.1's `rlightUniforms` block and the rooms lit at night, 208 bytes, `lib/rlight.wgsl`'s
+//! - **The uniform** ([`RLight`]): doc 04 §4.1's `rlightUniforms` block and the rooms lit at night, 224 bytes, `lib/rlight.wgsl`'s
 //!   `RLight`, made by [`RLight::new`] from the look and the frame's view (`rlightProps`,
 //!   `realistic.ts:493-554`); [`LightUniform`] holds it on the GPU as bind group 2 of every realistic
 //!   pipeline ([`RLIGHT_GROUP`]) and writes it each frame ([`LightUniform::prepare`]).
@@ -109,6 +109,7 @@ pub fn frame_look(input: &sky::Input, view: &ViewState, size: [f64; 2], now_ms: 
     let weather = weather_here(input.weather, camera_altitude(view, size[1]));
     let mut look = look_for(&weather, sun, camera_metres(view, size[1]));
     look.rooms_lit = rooms_lit(solar_hour(now_ms, view.longitude));
+    look.season = (now_ms / 86_400_000.0 / 365.2425).rem_euclid(1.0);
     look
 }
 
@@ -163,8 +164,8 @@ pub struct RLight {
     pub haze_aerial: f32,
     /// The blue hour (`Look::twilight`; doc 04's block had a spare slot here).
     pub twilight: f32,
-    /// The day's soft highlights (`Look::shoulder`), how much of the street lamps shows
-    /// ([`LightUniform::prepare`]), and one spare.
+    /// The day's soft highlights (`Look::shoulder`), the time of the year (`Look::season`), the snow that
+    /// falls (`Look::snow`; `snow` counts what lies in the middle of the view too).
     pub tone: [f32; 3],
     /// The blue hour's afterglow, 0 to 1 (`scene::look::afterglow`; the port's own, in the
     /// padding after `eye`).
@@ -172,6 +173,8 @@ pub struct RLight {
     /// The share of rooms lit by kind of building (`Look::rooms_lit`: homes, offices, shops,
     /// halls), for `building.wgsl`'s windows at night (the port's own, after doc 04's block).
     pub rooms: [f32; 4],
+    /// How much of the street lamps shows ([`LightUniform::prepare`]), and three spare.
+    pub lamps: [f32; 4],
 }
 
 fn f3(v: [f64; 3]) -> [f32; 3] {
@@ -209,7 +212,7 @@ impl RLight {
             haze_color: f3(look.haze_color),
             wet: look.wet as f32,
             ground_color: f3(look.ground_color),
-            snow: look.snow as f32,
+            snow: look.snow.max(look.lying) as f32,
             sun_globe: f3(sun_globe.to_array()),
             haze_start: look.haze_start as f32,
             origin: [modulo(at.x, PERIOD) as f32, modulo(at.y, PERIOD) as f32],
@@ -225,9 +228,10 @@ impl RLight {
             cover: 0.0,
             haze_aerial: look.haze_aerial as f32,
             twilight: look.twilight as f32,
-            tone: [look.shoulder as f32, 0.0, 0.0],
+            tone: [look.shoulder as f32, look.season as f32, look.snow as f32],
             afterglow: rustradar_scene::look::afterglow(look) as f32,
             rooms: look.rooms_lit.map(|r| r as f32),
+            lamps: [0.0; 4],
         }
     }
 }
@@ -258,7 +262,7 @@ impl LightUniform {
         let look = cx.look;
         let mut light = RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]));
         light.cover = f32::from(u8::from(cx.scene.hillshade.terrain));
-        light.tone[1] = cx.street_lamps;
+        light.lamps[0] = cx.street_lamps;
         cx.gpu.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&light));
         look
     }
@@ -500,13 +504,13 @@ mod tests {
     /// doc 04 §4.1: the block's members at their std140 offsets (`globe` 160, `cover` 164, `eye`
     /// 176), the Rust struct's the same; the port's `twilight` in the block's spare slot at 172, so
     /// every offset of doc 04's stays; after its 192 bytes the port's own `rooms` (the rooms lit
-    /// at night by kind of building, the lit-windows rework), 208 bytes in all; the blue hour's
+    /// at night by kind of building, the lit-windows rework) and `lamps`, 224 bytes in all; the blue hour's
     /// afterglow in the padding after `eye`, at 188.
     #[test]
     fn the_uniform_is_the_block_of_doc_04() {
         let (size, members) = wgsl_members(shaders::RLIGHT, "RLight");
-        assert_eq!(size, 208);
-        assert_eq!(size_of::<RLight>(), 208);
+        assert_eq!(size, 224);
+        assert_eq!(size_of::<RLight>(), 224);
         let offset = |name: &str| members.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
         assert_eq!((offset("globe"), offset("cover"), offset("twilight"), offset("tone"), offset("rooms")), (160, 164, 172, 176, 192));
         macro_rules! same {
@@ -517,7 +521,7 @@ mod tests {
         }
         same!(sun_dir, sun_up, sun_color, ambient, sky_zenith, exposure, sky_horizon, haze_density, haze_color, wet,
             ground_color, snow, sun_globe, haze_start, origin, period, period_metres, cloud_origin, cloud_period,
-            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, tone, afterglow, rooms);
+            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, tone, afterglow, rooms, lamps);
     }
 
     /// The weather gives way to a fine day between 3 and 10 km up (G:3656), and `None` (no sky yet,
@@ -559,6 +563,9 @@ mod tests {
         let mut expected = look_for(&weather_here(Some(PRESETS.cloudy), camera_altitude(&v, 900.0)), fixed, camera_metres(&v, 900.0));
         // (noon in Stockholm, by its sun: offices full, few homes lit)
         expected.rooms_lit = rustradar_scene::night_windows::rooms_lit(rustradar_scene::night_windows::solar_hour(MIDSUMMER, 18.07));
+        // (a little before the year's middle)
+        assert!((0.46..0.48).contains(&look.season), "{}", look.season);
+        expected.season = look.season;
         assert_eq!(look, expected);
         assert!(look.rooms_lit[1] > 0.7 && look.rooms_lit[0] < 0.2, "{:?}", look.rooms_lit);
         // close in, under the clouds: the chosen weather's own grey sky

@@ -102,6 +102,8 @@ pub struct SceneInput {
     pub airport_osm: layers::apron_lights::Input,
     pub hillshade: layers::hillshade::Input,
     pub clouds: layers::clouds::Input,
+    /// The last minutes' lightning.
+    pub lightning: layers::lightning::Input,
     pub vector_map: layers::vector_map::Input,
     pub rail: layers::rail::Input,
     pub radar: layers::radar::Input,
@@ -150,6 +152,7 @@ impl SceneInput {
             airport_osm: Default::default(),
             hillshade: Default::default(),
             clouds: Default::default(),
+            lightning: Default::default(),
             vector_map: Default::default(),
             rail: Default::default(),
             radar: Default::default(),
@@ -703,7 +706,10 @@ impl MapRenderer {
         self.frames.clear();
         // (a fresh copy each frame: nothing is taken from the stored one)
         let mut budget = self.upload_budget;
-        let frame_look = crate::look::frame_look(&self.scene.sky, &self.view.view, self.view.size, local_now_ms);
+        let mut frame_look = crate::look::frame_look(&self.scene.sky, &self.view.view, self.view.size, local_now_ms);
+        let snow = self.scene.ground.snow.as_ref();
+        frame_look.lying = snow.map_or(0.0, |s| s.at(self.view.view.longitude, self.view.view.latitude));
+        self.textures.set_snow(&gpu.device, &gpu.queue, snow);
         self.look = frame_look;
         let stand_ins = !self.textures.ready;
         let mut cx = PrepareCx {

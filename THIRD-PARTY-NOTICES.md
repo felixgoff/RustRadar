@@ -60,6 +60,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Lightning: © EUMETSAT | EUMETView, Meteosat Third Generation Lightning Imager (`mtg_fd:li_afa`), EUMETSAT data policy |
 | Lightning statistics: SMHI | SMHI open data, lightning archive (CC BY 4.0), worked up into the strokes, gaps and strengths in `crates/scene/src/lightning.rs`; no records are shipped |
 | Northern lights: NOAA SWPC | NOAA Space Weather Prediction Center, OVATION aurora forecast (public domain) |
+| Rocket launches: The Space Devs | Launch Library 2 ("free to use the data in any way, shape, or form"; no formal licence) |
 | Weather: MET Norway | MET Norway Locationforecast and Oceanforecast (CC BY 4.0) |
 
 Aircraft close up wear paint by FlightGear's painters, fetched while one is close from

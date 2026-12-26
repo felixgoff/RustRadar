@@ -26,6 +26,7 @@
 //! | [`apron_lights::ApronLightMaps`] | the realistic airports' floodlights' light on the aprons (lighting the ground's colour) | — |
 //! | [`clouds::Clouds`] | 3h `clouds-*` | R10 |
 //! | [`lightning::Lightning`] | the port's own | |
+//! | [`rockets::Rockets`] | the port's own | |
 //! | [`vector_map::VectorMap`] | 3k `map-*`, 3l `aeroway-true-*` | B2, B3 |
 //! | [`rail::Rail`] | 4 rail network | T4, T7 |
 //! | [`radar::Radar`] | 5a, 5b radar tiles, lifted radar, measured volumes | W1–W4 |
@@ -95,6 +96,7 @@ pub mod lightning;
 pub mod objects;
 pub mod radar;
 pub mod rail;
+pub mod rockets;
 pub mod roofs;
 pub mod route;
 pub mod ship_models;
@@ -491,6 +493,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(objects::MapObjects::new(init, glow.clone())),
         Box::new(traffic::Traffic::with_glow(init, &glow)),
         Box::new(lightning::Lightning::new(init, glow.clone(), cloud_picture)),
+        Box::new(rockets::Rockets::new(init)),
         Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
         Box::new(apron_lights::ApronLights::with_glow(init, glow.clone(), floodlit.clone())),
         Box::new(street_lights::StreetLights::with_glow(init, glow.clone())),

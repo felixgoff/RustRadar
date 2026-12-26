@@ -25,6 +25,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use rustradar_backend::clouds::{self, Feed};
+use rustradar_backend::launches::Launches;
 use rustradar_backend::{Dirs, aurora, lightning, snow};
 use rustradar_map::Gpu;
 pub use rustradar_map::headless::{FORMAT, Image, MAX_WAIT, Offscreen, max_wait};
@@ -153,6 +154,7 @@ pub fn render_on_with(gpu: &Gpu, options: &Options, setup: impl FnOnce(&mut AppS
         state.snow = Feed::new(snow::FEED, None, None);
         state.lightning = Feed::new(lightning::FEED, None, None);
         state.aurora = Feed::new(aurora::FEED, None, None);
+        state.launches = Launches::new(None, None, None);
         // nor MET Norway's weather for the live sky (R11): a fine day
         state.weather = crate::state::weather::Weather::with_feed(None);
     }

@@ -98,7 +98,8 @@ struct RLight {
     // (`scene::night_windows::rooms_lit`; `building.wgsl`'s windows at night)
     rooms: vec4<f32>,
     // x: how much of the street lamps shows, 0 to 1 (`layers::PrepareCx::street_lamps`);
-    // y, z: how steep the water's ripples and the sea's waves are, 1 the usual (`look::sea_of`)
+    // y, z: how steep the water's ripples and the sea's waves are, 1 the usual (`look::sea_of`);
+    // w: 1 while `flash` is a rocket's flame (`scene::look::Look::fire`)
     lamps: vec4<f32>,
     // the lightning lighting the land (`scene::look::Look::flash`): from the camera to it, metres east,
     // north and up, and how bright, 0 for none
@@ -319,6 +320,8 @@ fn rl_env_brdf(n_dot_v: f32, roughness: f32) -> vec2<f32> {
 
 // the lightning's colour (`look::twin::FLASH`)
 const RL_FLASH: vec3<f32> = vec3<f32>(0.8, 0.88, 1.15);
+// ...and a rocket's flame's (`FIRE`)
+const RL_FIRE: vec3<f32> = vec3<f32>(1.5, 0.72, 0.26);
 
 // a flash of lightning's light on a surface: from the bolt, strong within a kilometre; from the clouds
 // it lights, faint and wide; and its glint on what is wet or smooth. As bright on the screen however
@@ -337,7 +340,7 @@ fn rl_flash(rl: RlVary, diffuse: vec3<f32>, n: vec3<f32>, v: vec3<f32>, roughnes
     let fresnel = 0.04 + 0.96 * pow(max(1.0 - dot(v, h), 0.0), 5.0);
     let glint = fresnel * (sharp + 2.0) / 8.0 * pow(max(dot(n, h), 0.0), sharp) * max(dot(n, l), 0.0) * wide;
     let lit = diffuse * (near * max(dot(n, l), 0.0) + wide * (0.5 + 0.5 * n.z)) + vec3<f32>(glint);
-    return lit * RL_FLASH * rlight.flash.w / max(rlight.exposure, 1e-6);
+    return lit * mix(RL_FLASH, RL_FIRE, rlight.lamps.w) * rlight.flash.w / max(rlight.exposure, 1e-6);
 }
 
 // a surface lit by the sun (where `sun_visible`) and the sky: GGX, Smith-Schlick, Schlick's

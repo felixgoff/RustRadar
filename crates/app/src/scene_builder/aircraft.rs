@@ -141,7 +141,8 @@ mod tests {
     use rustradar_core::model::{BoundingBox, LiveSnapshot, SessionInfo, TopFlight};
     use rustradar_scene::aircraft::{GroupModel, ICON_FILL};
     use rustradar_scene::aircraft_models::{ModelKind, model_size};
-    use rustradar_scene::camera::ViewState;
+    use rustradar_core::geo::elevation;
+    use rustradar_scene::camera::{ViewState, viewport_for};
     use serde_json::Value;
 
     use super::fixtures::{self, ARLANDA, STOCKHOLM, WORLD};
@@ -241,8 +242,8 @@ mod tests {
         assert!(f.use_icons && !f.flat);
         assert_eq!((f.depth, f.livery_amount, f.detail), (0.0, 0.0, 0));
         // the near side of the globe: published models as icons, the rest as flat built-in meshes
-        assert_eq!(scene.icons.len(), 134);
-        assert_eq!(groups(&scene), owned(&[("k-balloon", 9, 0), ("k-ground", 10, 0), ("k-narrow", 22, 0)]));
+        assert_eq!(scene.icons.len(), 78);
+        assert_eq!(groups(&scene), owned(&[("k-narrow", 15, 0), ("k-balloon", 8, 0), ("k-ground", 5, 0)]));
         assert!(scene.labelled.is_empty(), "below zoom 4 only the selected aircraft is labelled");
         assert!(scene.taxi_wanted.is_empty());
     }
@@ -312,6 +313,27 @@ mod tests {
         ours == recorded || (ours.starts_with("t-") == recorded.starts_with("t-") && NEW_MODELS.contains(&name(ours).as_str()))
     }
 
+    /// Leaves out of the record `r` the flights `hidden`, which today's loop still drew.
+    fn without(r: &mut Value, hidden: impl Fn(u32) -> bool, order: impl Fn(u32) -> usize) {
+        let gone = |id: &Value| hidden(id.as_u64().unwrap() as u32);
+        for list in ["icons", "labelled"] {
+            r[list].as_array_mut().unwrap().retain(|v| !gone(&v["id"]));
+        }
+        r["taxi"].as_array_mut().unwrap().retain(|id| !gone(id));
+        let groups = r["groups"].as_array_mut().unwrap();
+        for g in groups.iter_mut() {
+            let shown: Vec<bool> = g["ids"].as_array().unwrap().iter().map(|id| !gone(id)).collect();
+            for list in ["ids", "z"] {
+                let mut shown = shown.iter();
+                g[list].as_array_mut().unwrap().retain(|_| *shown.next().unwrap());
+            }
+            g["gear"].as_array_mut().unwrap().retain(|id| !gone(id));
+        }
+        groups.retain(|g| !g["ids"].as_array().unwrap().is_empty());
+        // the groups come in the order of their first flights
+        groups.sort_by_key(|g| order(g["ids"][0].as_u64().unwrap() as u32));
+    }
+
     /// Every view of `tests/data/aircraft-scene.json`, which today's loop wrote for the same
     /// snapshot under bun (`scripts/port/aircraft-scene.ts`): the same icons, groups, heights,
     /// gear, labels and taxiway asks, sizes and angles to 1e-9.
@@ -326,7 +348,7 @@ mod tests {
     /// ids, angles, heights, gear, taxiways) is the record's.
     #[test]
     fn matches_todays_loop_on_the_synthetic_snapshot() {
-        let records: Vec<Value> = serde_json::from_str(include_str!("../../tests/data/aircraft-scene.json")).unwrap();
+        let mut records: Vec<Value> = serde_json::from_str(include_str!("../../tests/data/aircraft-scene.json")).unwrap();
         assert_eq!(records.len(), 6);
         let snapshot = fixtures::synthetic_snapshot(NOW_MS);
         let models = assets::published().unwrap();
@@ -336,16 +358,22 @@ mod tests {
             models.for_flight(&f.typecode, &f.icon).ok_or_else(|| rustradar_scene::aircraft_models::size_of(&f.icon))
         };
         let (mut renamed, mut resized) = (0, 0);
-        for r in &records {
+        for r in &mut records {
             // per flight drawn as a published model, the slack its height has for the record's
             // other wheels (below)
             let mut wheel_slack: HashMap<u32, f64> = HashMap::new();
-            let name = r["name"].as_str().unwrap();
+            let name = r["name"].as_str().unwrap().to_owned();
             assert_eq!((r["width"].as_f64(), r["height"].as_f64(), r["exaggeration"].as_f64()), (Some(1100.0), Some(720.0), Some(10.0)));
-            let v = &r["view"];
+            let v = r["view"].clone();
             let at = |k: &str| v[k].as_f64().unwrap();
             let scene = scene_at((at("latitude"), at("longitude"), at("zoom"), at("pitch"), at("bearing")));
             let f = scene.frame;
+            // (ours leaves out what is past the globe's horizon)
+            let viewport = viewport_for(&ViewState { longitude: f.longitude, latitude: f.latitude, zoom: f.zoom, pitch: f.pitch, bearing: f.bearing, position: None }, [1100.0, 720.0]);
+            without(r, |id| {
+                let flight = snapshot.flights.iter().find(|f| f.id == id).unwrap();
+                viewport.past_horizon([f64::from(flight.lon), f64::from(flight.lat), elevation(f64::from(flight.alt), f.exaggeration)])
+            }, |id| snapshot.flights.iter().position(|f| f.id == id).unwrap());
             assert_eq!(f.flat, r["flat"].as_bool().unwrap(), "{name}");
             assert_eq!(f.depth, r["depth"].as_f64().unwrap(), "{name}");
             assert_eq!(f.detail as u64, r["detail"].as_u64().unwrap(), "{name}");

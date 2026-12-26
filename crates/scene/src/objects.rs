@@ -5,7 +5,8 @@
 //!   pylons and poles with their wires sagging between them, storage tanks, silos, gas holders,
 //!   water towers, radio and phone masts;
 //! - [`marks`]: from an Overpass answer (what Overture leaves out): chimneys, lighthouses, buoys
-//!   and beacons with their lights, and the level crossings ([`crate::crossings`]);
+//!   and beacons with their lights, and the level crossings ([`crate::crossings`]); Sweden's tall ones of
+//!   both are as high and as lit as `crate::obstacles` has them;
 //! - [`details`]: from Streets GL's tiles, close in: walls, fences, hedges, benches, statues,
 //!   memorials, fountains, flagpoles, advertising columns, hydrants, picnic tables, bus stops.
 //!
@@ -26,6 +27,7 @@ pub use crate::bridges::TileIndex;
 use crate::bridges::metres_per_unit;
 use crate::camera::lng_lat_to_world;
 use crate::crossings::{self, Crossing};
+use crate::obstacles::{self, Kind, Lit, OTHER_M, TURBINE_M};
 
 /// The zoom of Overture's `base` tiles, and of the squares [`marks`] are asked for in.
 pub const LANDMARKS_ZOOM: u32 = 13;
@@ -45,7 +47,7 @@ pub struct Strut {
     pub mix: [f32; 2],
 }
 
-/// A light on a model, flashing at night.
+/// A light on a model, flashing or steady, at night or by day.
 /// shortcut: every light flashes in the same time (the map's layer has it) and not as its own
 /// `seamark:light:period` says, so the map is drawn again once a second at night, not at every
 /// buoy's own moments; keep the periods if they should be true.
@@ -55,6 +57,16 @@ pub struct Light {
     pub height_m: f32,
     pub colour: [u8; 3],
     pub size_m: f32,
+    pub steady: bool,
+    pub shows: Shows,
+}
+
+/// When a light is lit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shows {
+    Night,
+    Day,
+    Always,
 }
 
 /// A tile's models.
@@ -116,6 +128,7 @@ const GALVANISED: [u8; 3] = [92, 98, 102];
 const WOOD: [u8; 3] = [112, 88, 66];
 /// Obstruction lights.
 const RED_LIGHT: [u8; 3] = [255, 40, 28];
+const WHITE_LIGHT: [u8; 3] = [240, 246, 255];
 
 /// Things at least this high carry a red light, metres.
 const LIT_FROM_M: f64 = 60.0;
@@ -198,15 +211,28 @@ impl Builder {
         self.out.struts.push(strut);
     }
 
+    /// A light that flashes at night.
     fn light(&mut self, at: DVec2, height_m: f64, colour: [u8; 3], size_m: f64) {
-        let at = self.units(at);
-        self.out.lights.push(Light { at, height_m: height_m as f32, colour, size_m: size_m as f32 });
+        self.lamp(at, height_m, colour, size_m, false, Shows::Night);
     }
 
-    /// The red light of something `height` high, if it is high enough.
-    fn obstruction(&mut self, at: DVec2, height: f64) {
-        if height >= LIT_FROM_M {
-            self.light(at, height + 1.0, RED_LIGHT, 5.0);
+    fn lamp(&mut self, at: DVec2, height_m: f64, colour: [u8; 3], size_m: f64, steady: bool, shows: Shows) {
+        let at = self.units(at);
+        self.out.lights.push(Light { at, height_m: height_m as f32, colour, size_m: size_m as f32, steady, shows });
+    }
+
+    /// The light, `z` metres up, of something `height` high: a flashing red one where it is not known
+    /// which it carries, if it is high enough.
+    fn obstruction(&mut self, at: DVec2, height: f64, z: f64, lit: Lit) {
+        match lit {
+            Lit::Unknown if height < LIT_FROM_M => {}
+            Lit::Unknown | Lit::FlashingRed => self.light(at, z, RED_LIGHT, 5.0),
+            Lit::Red => self.lamp(at, z, RED_LIGHT, 5.0, true, Shows::Night),
+            Lit::FlashingWhite => self.lamp(at, z, WHITE_LIGHT, 8.0, false, Shows::Always),
+            Lit::WhiteThenRed => {
+                self.lamp(at, z, WHITE_LIGHT, 8.0, false, Shows::Day);
+                self.lamp(at, z, RED_LIGHT, 5.0, true, Shows::Night);
+            }
         }
     }
 
@@ -238,16 +264,14 @@ impl Builder {
     }
 
     /// A wind turbine's tower (its head and blades turn: [`turned`]); `sea`: on a yellow foundation.
-    fn turbine(&mut self, at: DVec2, hub: f64, rotor: f64, sea: bool) {
+    fn turbine(&mut self, at: DVec2, hub: f64, rotor: f64, sea: bool, lit: Lit) {
         let foot = (0.022 * hub).clamp(0.4, 4.0);
         if sea {
             self.mesh.prism(at, 1.5 * foot, 1.5 * foot, 0.0, 12.0, 16, true, [0.0; 2], paint(YELLOW));
         }
         self.mesh.prism(at, foot, 0.55 * foot, 0.0, hub, 16, true, [0.0; 2], paint(WHITE));
         self.stand(Some(at));
-        if hub + 0.5 * rotor >= LIT_FROM_M {
-            self.light(at, hub + 0.025 * rotor, RED_LIGHT, 6.0);
-        }
+        self.obstruction(at, hub + 0.5 * rotor, hub + 0.025 * rotor, lit);
         self.out.turbines.push(Turbine { at, hub, rotor });
     }
 
@@ -298,11 +322,11 @@ impl Builder {
         self.mesh.prism(at, r, r, 0.8 * h, 0.96 * h, 28, false, [0.0; 2], concrete);
         self.mesh.prism(at, r, 0.05 * r, 0.96 * h, h, 28, true, [0.0; 2], concrete);
         self.stand(Some(at));
-        self.obstruction(at, h);
+        self.obstruction(at, h, h + 1.0, Lit::Unknown);
     }
 
     /// A radio mast: a lattice in red and white, dishes on it.
-    fn mast(&mut self, at: DVec2, h: f64) {
+    fn mast(&mut self, at: DVec2, h: f64, lit: Lit) {
         let r = (0.03 * h).clamp(0.5, 5.0);
         self.lattice(at, TAU * seed(at), 3, [r, 0.35, h], ((h / 4.0) as usize).clamp(6, 24), 0.18, [RED, WHITE]);
         for (k, z) in [0.72, 0.8, 0.9].into_iter().enumerate() {
@@ -310,21 +334,21 @@ impl Builder {
             self.mesh.cuboid(at + way * (0.02 * h + 0.6), way, [0.25, 0.8], z * h, z * h + 1.6, true, paint(WHITE));
         }
         self.stand(Some(at));
-        self.obstruction(at, h);
+        self.obstruction(at, h, h + 1.0, lit);
     }
 
     /// A phone mast: a pole with its antennas round the top.
-    fn phone_mast(&mut self, at: DVec2, h: f64) {
+    fn phone_mast(&mut self, at: DVec2, h: f64, lit: Lit) {
         self.mesh.prism(at, 0.45, 0.25, 0.0, h, 10, true, [0.0; 2], Material::new(STEEL, 0));
         for k in 0..3 {
             let way = DVec2::from_angle(TAU * (seed(at) + f64::from(k) / 3.0));
             self.mesh.cuboid(at + way * 0.9, way, [0.12, 0.22], h - 2.4, h - 0.2, true, paint(WHITE));
         }
         self.stand(Some(at));
-        self.obstruction(at, h);
+        self.obstruction(at, h, h + 1.0, lit);
     }
 
-    fn chimney(&mut self, at: DVec2, h: f64, r: f64) {
+    fn chimney(&mut self, at: DVec2, h: f64, r: f64, lit: Lit) {
         self.mesh.prism(at, 1.3 * r, r, 0.0, 0.8 * h, 20, false, [0.0; 2], Material::new(CONCRETE, 0));
         // (a tall one's top banded for aircraft)
         let top = if h >= LIT_FROM_M { [RED, WHITE, RED] } else { [[150, 146, 140]; 3] };
@@ -334,7 +358,7 @@ impl Builder {
         }
         self.mesh.polygon(&circle(at, r, 20), &[], h - 0.5, true, [0.0; 2], Material::new(DARK, 0));
         self.stand(Some(at));
-        self.obstruction(at, h);
+        self.obstruction(at, h, h + 1.0, lit);
     }
 
     fn lighthouse(&mut self, at: DVec2, h: f64, light: [u8; 3]) {
@@ -631,8 +655,12 @@ fn round(f: &Feature<'_>, k: f64) -> Option<(DVec2, f64)> {
 /// The landmarks of Overture's `base` tile `tile`.
 pub fn landmarks(tile: TileIndex, bytes: &[u8]) -> Objects {
     let mut b = Builder::new(tile);
+    let listed = obstacles::in_tile(bytes, b.size_m);
     let mut pylons = Vec::new();
     let mut lines = Vec::new();
+    // (where, how high, its hub, its rotor, whether at sea; where, how high, whether a phone mast, on a roof)
+    let mut turbines = Vec::new();
+    let mut masts = Vec::new();
     for layer in mvt::layers_named(bytes, &["infrastructure"]) {
         let k = b.size_m / layer.extent;
         for f in layer.features() {
@@ -664,19 +692,28 @@ pub fn landmarks(tile: TileIndex, bytes: &[u8]) -> Objects {
                 pylons.push((at, metres(tag("height")).filter(|h| (4.0..=350.0).contains(h)), pole));
                 continue;
             }
-            if !b.mine(at) {
-                continue;
-            }
+            // (what the list has may stand in the tile beside: these are told apart below)
             match class {
                 "generator" if tag("generator:source") == "wind" => {
                     let rotor = metres(tag("rotor:diameter")).filter(|d| (1.0..=300.0).contains(d));
                     let top = metres(tag("height")).filter(|h| (5.0..=400.0).contains(h));
-                    let hub = metres(tag("height:hub")).or(top.zip(rotor).map(|(t, r)| t - 0.5 * r)).filter(|h| *h > 3.0);
-                    // (its tip is well over the ground: a usual one's proportions from what is tagged)
-                    let hub = hub.or(top.map(|t| 0.64 * t)).or(rotor.map(|r| 0.95 * r)).unwrap_or(80.0);
                     let sea = tags.as_object().is_some_and(|t| t.keys().any(|k| k.starts_with("seamark:"))) || tag("offshore") == "yes";
-                    b.turbine(at, hub, rotor.unwrap_or(1.05 * hub).min(1.8 * hub), sea);
+                    turbines.push((at, top, metres(tag("height:hub")), rotor, sea));
+                    continue;
                 }
+                "communication_tower" | "mobile_phone_tower" => {
+                    let phone = class == "mobile_phone_tower";
+                    // (one on a roof is part of its building)
+                    let roof = tag("antenna:mount") == "roof" || tag("location").contains("roof");
+                    masts.push((at, if phone { tall(6.0, 30.0) } else { tall(10.0, 60.0) }, phone, roof));
+                    continue;
+                }
+                _ => {}
+            }
+            if !b.mine(at) {
+                continue;
+            }
+            match class {
                 // (grown a little: over the plain building the same outline is drawn as elsewhere)
                 "storage_tank" | "gasometer" => {
                     let r = if r > 0.0 { 1.02 * r + 0.5 } else { 6.0 };
@@ -687,12 +724,45 @@ pub fn landmarks(tile: TileIndex, bytes: &[u8]) -> Objects {
                     b.tank(at, r, tall(4.0, (4.0 * r).clamp(9.0, 35.0)));
                 }
                 "water_tower" => b.water_tower(at, tall(8.0, 35.0)),
-                // (one on a roof is part of its building)
-                "communication_tower" | "mobile_phone_tower" if tag("antenna:mount") == "roof" || tag("location").contains("roof") => {}
-                "communication_tower" => b.mast(at, tall(10.0, 60.0)),
-                "mobile_phone_tower" => b.phone_mast(at, tall(6.0, 30.0)),
                 _ => {}
             }
+        }
+    }
+    // Sweden's tall ones as they are listed, and those the map lacks
+    let places: Vec<DVec2> = turbines.iter().map(|t| t.0).collect();
+    let pairs = obstacles::pair(&places, &listed, Kind::Turbine, TURBINE_M);
+    let more = obstacles::unmapped(&listed, Kind::Turbine, &pairs).into_iter().map(|o| ((o.at, None, None, None, false), Some(o)));
+    for ((at, top, hub, rotor, sea), o) in turbines.into_iter().zip(pairs.iter().map(|l| l.map(|l| &listed[l]))).chain(more) {
+        if !b.mine(at) || b.full() {
+            continue;
+        }
+        let top = o.map(|o| o.height).or(top);
+        let (hub, rotor) = o.and_then(|o| o.hub_and_rotor).map_or((hub, rotor), |[hub, rotor]| (Some(hub), Some(rotor)));
+        let hub = hub.or(top.zip(rotor).map(|(t, r)| t - 0.5 * r)).filter(|h| *h > 3.0);
+        // (its tip is well over the ground: a usual one's proportions from what is known)
+        let hub = hub.or(top.map(|t| 0.64 * t)).or(rotor.map(|r| 0.95 * r)).unwrap_or(80.0);
+        b.turbine(at, hub, rotor.unwrap_or(1.05 * hub).min(1.8 * hub), sea, o.map_or(Lit::Unknown, |o| o.lit));
+    }
+    let places: Vec<DVec2> = masts.iter().map(|m| m.0).collect();
+    let pairs = obstacles::pair(&places, &listed, Kind::Mast, OTHER_M);
+    let more = obstacles::unmapped(&listed, Kind::Mast, &pairs).into_iter().map(|o| ((o.at, o.height, false, false), Some(o)));
+    for ((at, h, phone, roof), o) in masts.into_iter().zip(pairs.iter().map(|l| l.map(|l| &listed[l]))).chain(more) {
+        if !b.mine(at) || b.full() {
+            continue;
+        }
+        let lit = o.map_or(Lit::Unknown, |o| o.lit);
+        match o {
+            Some(o) if roof => b.obstruction(at, o.height, o.height + 1.0, lit),
+            None if roof => {}
+            // (a phone mast as high as those listed is a lattice too)
+            Some(o) => b.mast(at, o.height, lit),
+            None if phone => b.phone_mast(at, h, lit),
+            None => b.mast(at, h, lit),
+        }
+    }
+    for o in listed.iter().filter(|o| o.kind == Kind::Other) {
+        if b.mine(o.at) {
+            b.obstruction(o.at, o.height, o.height + 1.0, o.lit);
         }
     }
     b.power(&pylons, &lines);
@@ -723,6 +793,7 @@ pub fn marks(tile: TileIndex, json_bytes: &[u8]) -> Option<Objects> {
         DVec2::new(x / 512.0 * n - f64::from(tile.x), f64::from(tile.y) - (512.0 - y) / 512.0 * n)
     };
     let elements = json["elements"].as_array()?;
+    let mut chimneys = Vec::new();
     for e in elements {
         let [south, north, west, east] = ["minlat", "maxlat", "minlon", "maxlon"].map(|k| e["bounds"][k].as_f64());
         let middle = |a: Option<f64>, b: Option<f64>| Some(0.5 * (a? + b?));
@@ -742,9 +813,7 @@ pub fn marks(tile: TileIndex, json_bytes: &[u8]) -> Option<Objects> {
                 continue;
             }
             let mapped = south.zip(north).map(|(s, n)| (n - s) * 111_320.0).filter(|d| *d > 0.0);
-            let h = height.filter(|h| *h >= 5.0).unwrap_or(40.0);
-            let r = metres(tag("diameter")).or(mapped).map_or((0.03 * h).clamp(0.6, 5.0), |d| (0.5 * d).clamp(0.3, 15.0));
-            b.chimney(at, h, r);
+            chimneys.push((at, height.filter(|h| *h >= 5.0), metres(tag("diameter")).or(mapped)));
         } else if tag("man_made") == "lighthouse" || kind == "light_major" {
             b.lighthouse(at, height.filter(|h| *h >= 5.0).unwrap_or(18.0), lit.unwrap_or(WHITE));
         } else if let Some(what) = kind.strip_prefix("buoy_").or(kind.strip_prefix("beacon_")) {
@@ -764,6 +833,20 @@ pub fn marks(tile: TileIndex, json_bytes: &[u8]) -> Option<Objects> {
         }
     }
     let size = b.size_m;
+    let listed = obstacles::in_answer(&json, size);
+    let places: Vec<DVec2> = chimneys.iter().map(|c| c.0).collect();
+    let pairs = obstacles::pair(&places, &listed, Kind::Chimney, OTHER_M);
+    for ((at, height, wide), o) in chimneys.into_iter().zip(pairs.iter().map(|l| l.map(|l| &listed[l]))) {
+        let h = o.map(|o| o.height).or(height).unwrap_or(40.0);
+        let r = wide.map_or((0.03 * h).clamp(0.6, 5.0), |d| (0.5 * d).clamp(0.3, 15.0));
+        b.chimney(at, h, r, o.map_or(Lit::Unknown, |o| o.lit));
+    }
+    // (nearly every one is mapped, some as a building, which is drawn with the others: only its light)
+    for o in obstacles::unmapped(&listed, Kind::Chimney, &pairs) {
+        if b.mine(o.at) {
+            b.obstruction(o.at, o.height, o.height + 1.0, o.lit);
+        }
+    }
     let lifts: Vec<&Value> = elements.iter().filter(|e| e["tags"]["aerialway"].is_string()).collect();
     let point = |p: &Value| Some(place([p["lon"].as_f64()?, p["lat"].as_f64()?]) * size);
     let pylons: Vec<DVec2> = lifts.iter().filter_map(|e| point(e)).collect();
@@ -955,12 +1038,12 @@ mod tests {
         for kind in ["wall", "fence", "hedge", "ditch"] {
             b.barrier(kind, p, p + DVec2::new(9.0, 0.0), None);
         }
-        b.turbine(p, 80.0, 90.0, true);
+        b.turbine(p, 80.0, 90.0, true, Lit::Unknown);
         b.turbine_head(&Turbine { at: p, hub: 80.0, rotor: 90.0 }, 1.0, 5.0);
         b.tank(p, 10.0, 12.0);
         b.water_tower(p, 35.0);
-        b.mast(p, 100.0);
-        b.phone_mast(p, 30.0);
+        b.mast(p, 100.0, Lit::Unknown);
+        b.phone_mast(p, 30.0, Lit::Unknown);
         b.lighthouse(p, 20.0, WHITE);
         let o = b.finish();
         sane(&o);
@@ -1006,5 +1089,71 @@ mod tests {
         // three spans, a chair every 25 m on both (a hanger and a seat)
         assert_eq!(chairs.struts.len(), 4 * 2 + 3 * 2 * 4 + 40 * 2 * 2);
         assert_eq!(lift("t-bar").struts.len(), 4 * 2 + 3 * 2 * 4 + 50 * 2);
+    }
+
+    /// A list's `rows` round the middle of [`TILE`]: how far east of it (metres), kind, light, height, hub and
+    /// rotor.
+    fn listed(rows: &[[f64; 6]]) -> Vec<u8> {
+        let n = f64::from(1u32 << TILE.z);
+        let lat = (std::f64::consts::PI * (1.0 - 2.0 * (f64::from(TILE.y) + 0.5) / n)).sinh().atan().to_degrees();
+        let lon = |east: f64| (f64::from(TILE.x) + 0.5 + east / metres_per_unit(TILE)) / n * 360.0 - 180.0;
+        serde_json::to_vec(&rows.iter().map(|&[east, rest @ ..]| [lon(east), lat, rest[0], rest[1], rest[2], rest[3], rest[4]]).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn listed_obstacles_stand_in_the_one_tile_they_are_in() {
+        let size = metres_per_unit(TILE);
+        let edge = 0.5 * size + 20.0;
+        let list = listed(&[
+            [0.0, 0.0, 3.0, 200.0, 125.0, 150.0],
+            [500.0, 0.0, 4.0, 150.0, 0.0, 0.0],
+            [900.0, 1.0, 1.0, 335.0, 0.0, 0.0],
+            [-900.0, 3.0, 2.0, 107.0, 0.0, 0.0],
+            [edge, 1.0, 1.0, 300.0, 0.0, 0.0],
+            [100.0, 2.0, 1.0, 140.0, 0.0, 0.0],
+        ]);
+        // (nothing mapped here)
+        let tile = obstacles::with_obstacles(TILE, None, &list).expect("obstacles");
+        assert_eq!(obstacles::in_tile(&tile, size).len(), 5, "the one over the edge too, the chimney not");
+        let o = landmarks(TILE, &tile);
+        sane(&o);
+        assert_eq!(o.turbines.iter().map(|t| (t.hub, t.rotor)).collect::<Vec<_>>()[0], (125.0, 150.0));
+        assert!((o.turbines[1].hub - 96.0).abs() < 1e-9 && o.turbines.len() == 2);
+        assert!((o.turbines[0].at - DVec2::new(0.5, -0.5) * size).length() < 2.0);
+        let lights: Vec<_> = o.lights.iter().map(|l| (l.colour, l.steady, l.shows)).collect();
+        let night = Shows::Night;
+        assert_eq!(lights, [(WHITE_LIGHT, false, Shows::Always), (WHITE_LIGHT, false, Shows::Day), (RED_LIGHT, true, night), (RED_LIGHT, true, night), (RED_LIGHT, false, night)]);
+        let top = |o: &Objects| o.struts.iter().map(|s| s.b[2]).fold(0.0, f32::max);
+        assert!((top(&o) - 335.0).abs() < 0.1);
+        // the tile beside draws the one over the edge, and no other
+        let beside = TileIndex { x: TILE.x + 1, ..TILE };
+        let o = landmarks(beside, &obstacles::with_obstacles(beside, None, &list).unwrap());
+        assert_eq!((o.turbines.len(), o.lights.len(), top(&o)), (0, 1, 300.0));
+        // one far off keeps its bytes
+        assert_eq!(obstacles::with_obstacles(TileIndex { x: 1, ..TILE }, Some(vec![7]), &list), Some(vec![7]));
+    }
+
+    #[test]
+    fn what_is_mapped_is_paired_with_the_nearest_listed_once() {
+        let o = |x: f64, kind| obstacles::Obstacle { at: DVec2::new(x, 0.0), kind, lit: Lit::Red, height: 100.0, hub_and_rotor: None };
+        let listed = [o(0.0, Kind::Turbine), o(80.0, Kind::Turbine), o(5.0, Kind::Mast), o(500.0, Kind::Turbine)];
+        // both mapped ones are nearest the first listed: the nearer has it, the other the next
+        let mapped = [DVec2::new(30.0, 0.0), DVec2::new(10.0, 0.0), DVec2::new(350.0, 0.0)];
+        let pairs = obstacles::pair(&mapped, &listed, Kind::Turbine, TURBINE_M);
+        assert_eq!(pairs, [Some(1), Some(0), None]);
+        assert_eq!(obstacles::unmapped(&listed, Kind::Turbine, &pairs), [&listed[3]]);
+    }
+
+    #[test]
+    fn a_mapped_chimney_takes_its_listed_height_and_light() {
+        let tile = TileIndex { x: 548, y: 320, z: MARKS_ZOOM };
+        let answer = br#"{"elements": [{"type": "node", "lat": 55.6, "lon": 12.93, "tags": {"man_made": "chimney"}}]}"#;
+        // the mapped one, and one that is mapped as a building
+        let list = b"[[12.9302,55.6,2,1,130,0,0],[12.95,55.61,2,4,120,0,0],[12.93,55.6,1,1,300,0,0]]";
+        let o = marks(tile, &obstacles::with_chimneys(tile, answer.to_vec(), list)).expect("an answer");
+        sane(&o);
+        assert!((o.vertices.iter().map(|v| v.position[2]).fold(0.0, f32::max) - 130.0).abs() < 0.01);
+        assert_eq!(o.lights.iter().map(|l| (l.height_m, l.steady)).collect::<Vec<_>>(), [(131.0, true), (121.0, false), (121.0, true)]);
+        assert_eq!(obstacles::with_chimneys(tile, answer.to_vec(), b"[]"), answer);
     }
 }

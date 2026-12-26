@@ -36,6 +36,7 @@ pub mod lod;
 pub mod look;
 pub mod night_windows;
 pub mod objects;
+pub mod obstacles;
 pub mod overture;
 pub mod pick;
 pub mod pistes;

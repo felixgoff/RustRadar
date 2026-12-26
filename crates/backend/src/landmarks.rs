@@ -84,6 +84,9 @@ async fn fetch(x: u32, y: u32) -> CmdResult<Vec<u8>> {
         .get_or_init(|| fr24::client_builder().user_agent(crate::USER_AGENT).timeout(REQUEST_TIMEOUT).gzip(true).build().ok())
         .as_ref()
         .ok_or("no HTTP client")?;
+    // the squares queue among themselves, so an airport waits for one of them at most
+    static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _queue = QUEUE.lock().await;
     let _slot = overpass_slot().await;
     if FAILED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|at| at.elapsed() < RETRY_AFTER) {
         return Err("Overpass failed a moment ago".into());

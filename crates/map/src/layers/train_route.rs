@@ -16,8 +16,8 @@
 //!
 //! All in today's `ground` and the rings' parameters, `{cullMode: "none", depthWriteEnabled:
 //! false, depthCompare: "always"}` ([`STATE`], [`DrawState::LABEL`]): over everything drawn before
-//! them, the globe included (nothing hides the route on the globe's far side; the ring is left out
-//! there by [`ring_of`], as today). Widths and radii are in pixels; the paths lie on the ground at
+//! them, except past the globe's horizon (the lines are cut there by `path.wgsl`, the discs left out).
+//! Widths and radii are in pixels; the paths lie on the ground at
 //! height 0 (deck's PathLayer, `billboard: false`); dash arrays count half line widths, as the path
 //! pipeline reads deck's `dashUnits: "widths"`, so [`TRAIN_ROUTE_DASHES`] on the 3 px route is 3.3 px
 //! on and 2.4 px off. Despite its name [`TRAIN_ROUTE_CASING`] is only the stations' fill: no
@@ -389,8 +389,9 @@ impl SelectedTrain {
         }
 
         let (device, queue) = (&cx.gpu.device, &cx.gpu.queue);
+        let seen = |at: [f64; 2]| !cx.view.viewport.past_horizon([at[0], at[1], 0.0]);
         let spot: Vec<circle::Instance> = match input.to_stop.last() {
-            Some(&at) if input.to_stop.len() >= 2 => {
+            Some(&at) if input.to_stop.len() >= 2 && seen(at) => {
                 vec![circle::Instance::at(cx.view, at, cx.scene.stands_on.at(at)).radius(STOP_SPOT_RADIUS).fill(STOP_SPOT_FILL).line(TRAIN_TO_STOP, STOP_SPOT_LINE)]
             }
             _ => Vec::new(),
@@ -399,14 +400,16 @@ impl SelectedTrain {
         let stations: Vec<circle::Instance> = input
             .stations
             .iter()
+            .filter(|&&at| seen(at))
             .map(|&at| circle::Instance::at(cx.view, at, cx.scene.stands_on.at(at)).radius(STOP_RADIUS).fill(TRAIN_ROUTE_CASING).line(TRAIN_ROUTE_DASH, STOP_LINE))
             .collect();
         self.stations.write(device, queue, &stations);
         // (the stops and the ring on the 3D terrain, raised by the ground under them: Z3)
         let at = |ring: &Ring| circle::Instance::at(cx.view, ring.at, cx.scene.stands_on.at(ring.at)).radius(ring.radius_px);
-        let halo: Vec<circle::Instance> = input.ring.iter().map(|r| at(r).fill(HALO_COLOR)).collect();
+        let ring = input.ring.iter().filter(|r| seen(r.at));
+        let halo: Vec<circle::Instance> = ring.clone().map(|r| at(r).fill(HALO_COLOR)).collect();
         self.halo.write(device, queue, &halo);
-        let ring: Vec<circle::Instance> = input.ring.iter().map(|r| at(r).line(RING_COLOR, RING_WIDTH)).collect();
+        let ring: Vec<circle::Instance> = ring.map(|r| at(r).line(RING_COLOR, RING_WIDTH)).collect();
         self.ring.write(device, queue, &ring);
     }
 

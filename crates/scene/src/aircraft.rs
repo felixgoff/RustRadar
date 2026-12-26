@@ -61,7 +61,7 @@ use rustradar_core::reference::airline_icao;
 use crate::aircraft_assets::{AircraftModel, AircraftModels};
 use crate::aircraft_lights;
 use crate::aircraft_models::{self, ModelKind, model_for, model_size, size_of};
-use crate::camera::{FLAT_ABOVE_ZOOM, GlobeViewport, ViewState, Viewport};
+use crate::camera::{FLAT_ABOVE_ZOOM, GlobeViewport, ViewState, Viewport, viewport_for};
 use crate::pick::{DepthTest, OrientedBox, PickList};
 use crate::screen::screen_angle;
 
@@ -726,6 +726,7 @@ impl AircraftBuilder {
         let mut label_at: Vec<Option<(usize, usize)>> = Vec::new();
 
         if inputs.show_aircraft {
+            let viewport = viewport_for(&inputs.view, inputs.size);
             let mut reported = HashMap::with_capacity(self.reported.len());
             for (row, f) in flights.into_iter().enumerate() {
                 let bits = [f.lon.to_bits(), f.lat.to_bits()];
@@ -735,7 +736,7 @@ impl AircraftBuilder {
                 };
                 reported.insert(f.id, (bits, [lon, lat]));
                 let facing = cos_angle(lon, lat, c_lon, c_lat);
-                if Some(f.id) != locked_on && facing <= frame.min_cos {
+                if Some(f.id) != locked_on && (facing <= frame.min_cos || viewport.past_horizon([lon, lat, elevation(f64::from(f.alt), frame.exaggeration)])) {
                     continue;
                 }
                 let real = models.and_then(|m| m.for_flight(&f.typecode, &f.icon));
@@ -1347,13 +1348,13 @@ mod tests {
         let scene = build(&i, Some(&models), &flights);
         assert_eq!(scene.icons.len() + scene.mesh_count(), 4, "all drawn");
         assert_eq!(ids(&scene), [2], "below zoom 4: the selected, past the horizon filter because it is locked on");
-        // tilted to 60° the cull radius at zoom 5 is about 84°
+        // tilted to 60° the cull radius at zoom 5 is about 84°, but the far one is past the horizon
         i.view.zoom = 5.0;
         i.view.pitch = 60.0;
         i.follow = false;
         i.selected = None;
         let scene = build(&i, Some(&models), &flights);
-        assert_eq!(scene.icons.len() + scene.mesh_count(), 4);
+        assert_eq!(scene.icons.len() + scene.mesh_count(), 3);
         assert_eq!(ids(&scene), [1, 4], "zoom ≤ 6: only short of the horizon; never without a name");
         i.selected = Some(2);
         assert_eq!(ids(&build(&i, Some(&models), &flights)), [1, 4], "selected, still past the horizon filter");

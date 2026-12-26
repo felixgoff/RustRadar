@@ -104,6 +104,8 @@ pub struct SceneInput {
     pub clouds: layers::clouds::Input,
     /// The last minutes' lightning.
     pub lightning: layers::lightning::Input,
+    /// The coming rocket launches.
+    pub launches: layers::rockets::Input,
     /// The northern and southern lights.
     pub aurora: layers::sky::Aurora,
     pub vector_map: layers::vector_map::Input,
@@ -155,6 +157,7 @@ impl SceneInput {
             hillshade: Default::default(),
             clouds: Default::default(),
             lightning: Default::default(),
+            launches: Default::default(),
             aurora: Default::default(),
             vector_map: Default::default(),
             rail: Default::default(),
@@ -718,6 +721,11 @@ impl MapRenderer {
         self.textures.set_snow(&gpu.device, &gpu.queue, snow);
         self.flashes.update(&self.scene, &self.view, local_now_ms);
         frame_look.flash = self.flashes.light(&self.view, &self.scene.stands_on, local_now_ms);
+        if frame_look.flash[3] <= 0.0
+            && let Some(fire) = layers::rockets::light(&self.scene, &self.view, &frame_look, local_now_ms)
+        {
+            (frame_look.flash, frame_look.fire) = (fire, 1.0);
+        }
         self.look = frame_look;
         let stand_ins = !self.textures.ready;
         let mut cx = PrepareCx {

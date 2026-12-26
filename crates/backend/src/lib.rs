@@ -24,6 +24,7 @@ pub mod images;
 pub mod keys;
 pub mod landcover;
 pub mod landmarks;
+pub mod launches;
 pub mod lines;
 pub mod lightning;
 pub mod liveries;

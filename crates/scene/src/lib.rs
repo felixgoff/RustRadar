@@ -44,6 +44,7 @@ pub mod radar;
 pub mod rail;
 pub mod rail_overview;
 pub mod road_widths;
+pub mod rockets;
 pub mod roofs;
 pub mod screen;
 pub mod sdf;

@@ -127,7 +127,7 @@ fn group(
 
 /// `texts` laid out in `atlas` in `face`, again from scratch if the atlas packed itself anew
 /// meanwhile (which moves the glyphs).
-fn lay_out<'a>(atlas: &mut GlyphAtlas, face: Face, texts: impl Iterator<Item = &'a str> + Clone) -> Vec<LaidText> {
+pub(super) fn lay_out<'a>(atlas: &mut GlyphAtlas, face: Face, texts: impl Iterator<Item = &'a str> + Clone) -> Vec<LaidText> {
     let mut laid = Vec::new();
     for _ in 0..4 {
         let generation = atlas.generation();

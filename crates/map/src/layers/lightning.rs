@@ -77,7 +77,7 @@ impl CloudPicture {
     }
 }
 
-fn km_apart([lon, lat]: [f64; 2], view: &ViewState) -> f64 {
+pub(super) fn km_apart([lon, lat]: [f64; 2], view: &ViewState) -> f64 {
     let (a, b) = (lat.to_radians(), view.latitude.to_radians());
     let half = |d: f64| (0.5 * d).sin().powi(2);
     let h = half(a - b) + a.cos() * b.cos() * half((lon - view.longitude).to_radians());
@@ -206,13 +206,13 @@ const PATCH_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout
 };
 
 /// Instances made anew each frame.
-struct Buffer {
-    label: &'static str,
-    buffer: Option<wgpu::Buffer>,
+pub(super) struct Buffer {
+    pub(super) label: &'static str,
+    pub(super) buffer: Option<wgpu::Buffer>,
 }
 
 impl Buffer {
-    fn write<T: Pod>(&mut self, cx: &PrepareCx<'_>, of: &[T]) {
+    pub(super) fn write<T: Pod>(&mut self, cx: &PrepareCx<'_>, of: &[T]) {
         let bytes: &[u8] = bytemuck::cast_slice(of);
         if self.buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
             self.buffer = Some(cx.gpu.device.create_buffer(&wgpu::BufferDescriptor {

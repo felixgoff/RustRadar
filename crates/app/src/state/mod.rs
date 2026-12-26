@@ -56,6 +56,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustradar_backend::clouds::{self, Feed};
+use rustradar_backend::launches::Launches;
 use rustradar_backend::{Backend, BackendEvent, aurora, lightning, snow};
 use rustradar_core::filters::Filters;
 use rustradar_core::train_list::TrainFilters;
@@ -319,6 +320,8 @@ pub struct AppState {
     pub lightning: Feed<lightning::Places>,
     /// The northern and southern lights.
     pub aurora: Feed<aurora::Oval>,
+    /// The coming rocket launches.
+    pub launches: Launches,
     pub search: search::Search,
     /// The aircraft filter panel's new filters, for the [`Action::SetFilters`] it pushes with
     /// them (the action is `Copy`).
@@ -363,7 +366,8 @@ impl AppState {
         let clouds = Feed::new(clouds::CLOUDS, fixture.as_deref(), network.clone());
         let snow = Feed::new(snow::FEED, fixture.as_deref(), network.clone());
         let lightning = Feed::new(lightning::FEED, fixture.as_deref(), network.clone());
-        let aurora = Feed::new(aurora::FEED, fixture.as_deref(), network);
+        let aurora = Feed::new(aurora::FEED, fixture.as_deref(), network.clone());
+        let launches = Launches::new(fixture.as_deref(), network, backend.as_ref().map(|b| b.dirs().cache.clone()));
         let mut controller = Controller::new(view, size);
         // `createDeck` starts free (`controllerFor(false)`) with the basemap's limits
         controller.set_limits(cam::limits(persisted.settings.basemap, None), cam::max_zoom_now(None));
@@ -395,6 +399,7 @@ impl AppState {
             snow,
             lightning,
             aurora,
+            launches,
             search: Default::default(),
             filters_handed: Cell::new(None),
             train_filters_handed: Cell::new(None),
@@ -467,10 +472,11 @@ impl AppState {
         // `buildLayers`), a new one rebuilding the scene (`onLoad`)
         let clouds_shown = self.basemap() == Basemap::Realistic && rustradar_scene::clouds::cloud_opacity(self.controller.view().zoom) > 0.0;
         wants.scene |= self.clouds.poll(local_ms, clouds_shown);
-        // today's snow and ice, and the last minutes' lightning, on the realistic map while its sky is today's
+        // today's snow and ice, the last minutes' lightning and the rocket launches, on the realistic map while its sky is today's
         let today = weather::weather_live(self.basemap(), self.persisted.settings.sky);
         wants.scene |= self.snow.poll(local_ms, today);
         wants.scene |= self.lightning.poll(local_ms, today);
+        wants.scene |= self.launches.poll(local_ms, today);
         // the northern lights, where some may be in sight
         let from_afar = self.controller.view().zoom < 10.0;
         let far_north = self.controller.view().latitude.abs() > 45.0;

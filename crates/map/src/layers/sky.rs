@@ -459,7 +459,8 @@ impl Layer for Sky {
         let look = &cx.look;
         let sky = gradient(look, &cx.view.view, cx.view.size);
         let night = night(look, &cx.view.view, cx.view.size);
-        let flash = look.flash.map(|v| v as f32);
+        // (a rocket's flame lights the land, not the clouds from inside)
+        let flash = if look.fire > 0.0 { [0.0; 4] } else { look.flash.map(|v| v as f32) };
         let uniform = SkyUniform { flash, ..SkyUniform::new(&sky, &night, &cx.view.view, cx.view.size[1], look.sun_dir) };
         self.visible = cx.scene.sky.shown && cx.scene.basemap == Basemap::Realistic && (self.name == "sky" || uniform.middle[2] > 0.0);
         if !self.visible {

@@ -15,7 +15,7 @@
 
 use rustradar_core::weather::{Conditions, Sky};
 use rustradar_map::SceneInput;
-use rustradar_map::layers::{clouds, ground, lightning, sky, trees};
+use rustradar_map::layers::{clouds, ground, lightning, rockets, sky, trees};
 use rustradar_map::post;
 
 use crate::state::AppState;
@@ -49,6 +49,7 @@ impl Realistic {
         let snow = state.snow.picture().filter(|_| settings.sky == Sky::Live).map(|m| ground::Snow(m.0.clone()));
         scene.ground = ground::Input { snow, conditions: settings.sky == Sky::Live, ..ground::Input::SHOWN };
         scene.lightning = lightning::Input(state.lightning.picture().filter(|_| settings.sky == Sky::Live).cloned());
+        scene.launches = rockets::Input(state.launches.list().filter(|_| settings.sky == Sky::Live).cloned());
         scene.aurora = sky::Aurora(state.aurora.picture().filter(|_| settings.sky == Sky::Live).cloned());
         // the latest cloud picture (R10; `cloudPicture`'s, the bytes shared): the map draws it on
         // the realistic basemap while the zoom shows the clouds

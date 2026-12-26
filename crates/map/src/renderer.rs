@@ -104,6 +104,8 @@ pub struct SceneInput {
     pub clouds: layers::clouds::Input,
     /// The last minutes' lightning.
     pub lightning: layers::lightning::Input,
+    /// The northern and southern lights.
+    pub aurora: layers::sky::Aurora,
     pub vector_map: layers::vector_map::Input,
     pub rail: layers::rail::Input,
     pub radar: layers::radar::Input,
@@ -153,6 +155,7 @@ impl SceneInput {
             hillshade: Default::default(),
             clouds: Default::default(),
             lightning: Default::default(),
+            aurora: Default::default(),
             vector_map: Default::default(),
             rail: Default::default(),
             radar: Default::default(),

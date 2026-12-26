@@ -11,8 +11,8 @@
 //! ask (no answer, a status that is not ok, a body that is no picture) keeps the picture there
 //! was, as today's `.catch(() => {})` does.
 //!
-//! The daily snow map ([`crate::snow`]) and the lightning ([`crate::lightning`]) are had the same way,
-//! each by its [`Spec`].
+//! The daily snow map ([`crate::snow`]), the lightning ([`crate::lightning`]) and the northern lights
+//! ([`crate::aurora`]) are had the same way, each by its [`Spec`].
 //!
 //! Sources: the network ([`Source::Network`]: [`URL`] through the app's HTTP client on the
 //! runtime, waking the main thread when the answer is in), a `--fixture` folder ([`Source::Fixture`]:
@@ -116,6 +116,8 @@ fn client() -> Option<&'static reqwest::Client> {
         fr24::client_builder()
             .user_agent(crate::USER_AGENT)
             .timeout(TIMEOUT)
+            // (the northern lights' numbers are a sixth as large)
+            .gzip(true)
             .build()
             .ok()
     })

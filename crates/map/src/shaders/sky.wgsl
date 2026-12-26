@@ -94,6 +94,44 @@ const LUM: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 // and a sampler round the world, not over the poles
 @group(2) @binding(1) var earth_night: texture_2d<f32>;
 @group(2) @binding(2) var globe_sampler: sampler;
+// how strong the northern and southern lights are (`layers::sky::Aurora`)
+@group(2) @binding(3) var aurora: texture_2d<f32>;
+
+// The northern lights: green, and red high up. In the night sky they hang in curtains about so far off,
+// km, from `AURORA_KM` over the ground; seen from space they lie over the night side.
+const AURORA_GREEN: vec3<f32> = vec3<f32>(0.35, 1.0, 0.6);
+const AURORA_RED: vec3<f32> = vec3<f32>(0.8, 0.3, 0.55);
+const AURORA_KM: f32 = 100.0;
+const CURTAINS_KM: vec3<f32> = vec3<f32>(760.0, 430.0, 230.0);
+const EARTH_KM: f32 = 6371.0;
+
+// How likely they are to be seen over a place (radians), 0 to 1.
+fn aurora_over(lon: f32, lat: f32) -> f32 {
+    let uv = vec2<f32>((degrees(lon) + 0.5) / 360.0, (90.5 - degrees(lat)) / 181.0);
+    return textureSampleLevel(aurora, globe_sampler, uv, 0.0).r;
+}
+
+// Their curtains over `rgb`, looking towards `azimuth` and `elevation` (radians).
+fn curtains(rgb_in: vec3<f32>, azimuth: f32, elevation: f32) -> vec3<f32> {
+    var rgb = rgb_in;
+    let here = radians(sky.night.zw);
+    for (var k = 0; k < 3; k++) {
+        // (whole waves round the horizon: no seam)
+        let a = azimuth + 1.7 * f32(k);
+        let off = CURTAINS_KM[k] * (1.0 + 0.16 * sin(3.0 * a) + 0.07 * sin(11.0 * a + 2.0 * sin(5.0 * a))) / EARTH_KM;
+        // how high the line of sight is there
+        let high = EARTH_KM * (cos(elevation) / max(cos(elevation + off), 0.05) - 1.0);
+        let rays = 0.62 + 0.38 * sin(83.0 * a + 3.0 * sin(17.0 * a)) * sin(131.0 * a + 2.0 * sin(29.0 * a));
+        let up = smoothstep(AURORA_KM - 10.0, AURORA_KM + 8.0, high) * exp(-max(high - AURORA_KM, 0.0) / (30.0 + 60.0 * rays));
+        let north = sin(here.y) * cos(off) + cos(here.y) * sin(off) * cos(azimuth);
+        let lat = asin(clamp(north, -1.0, 1.0));
+        let lon = here.x + atan2(sin(azimuth) * sin(off) * cos(here.y), cos(off) - sin(here.y) * north);
+        let folds = 0.6 + 0.4 * sin(7.0 * a + 2.0 * sin(4.0 * a));
+        let light = 0.75 * pow(clamp(2.5 * aurora_over(lon, lat) - 0.05, 0.0, 1.0), 0.6) * up * rays * folds;
+        rgb += (mix(AURORA_GREEN, AURORA_RED, smoothstep(130.0, 220.0, high)) - rgb) * light;
+    }
+    return rgb;
+}
 
 // One triangle that covers the screen.
 @vertex
@@ -180,6 +218,10 @@ fn night_sky(rgb_in: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
         let strength = sky.night.y * (CITY_GLOW_FLOOR + (1.0 - CITY_GLOW_FLOOR) * lights_towards(azimuth));
         rgb = mix(rgb, CITY_GLOW, strength * CITY_GLOW_MIX * exp(-abs(elevation) / CITY_GLOW_DEG));
     }
+    // (hidden by day and behind cloud as the stars are)
+    if (sky.night.x > 0.0 && elevation > 0.0) {
+        rgb = mix(rgb, curtains(rgb, azimuth, radians(elevation)), min(sky.night.x, 1.0));
+    }
     // the stars of the pixel's cell and its neighbours (each somewhere in its cell's middle, some
     // much brighter than others), their light over the pixel's square; the lattice is the Earth's
     // longitude and latitude, so they stay put while the map moves, each row of it cut into whole
@@ -254,7 +296,15 @@ fn air(css: vec2<f32>, all: bool) -> vec4<f32> {
     let day = smoothstep(-0.15, 0.2, sun_up);
     let dusk = 0.7 * exp(-sun_up * sun_up / 0.012);
     let colour = mix(mix(AIR_NIGHT, AIR_DAY, day), AIR_DUSK, dusk);
-    return vec4<f32>(colour, AIR_EDGE * thick * mix(0.25, 1.0, day) * sky.middle.z);
+    let all_air = AIR_EDGE * thick * mix(0.25, 1.0, day) * sky.middle.z;
+    // the northern lights over the night side, and a little past its edge
+    let n = normalize(at);
+    let lat0 = radians(sky.night.w);
+    let place = vec2<f32>(atan2(n.x, -n.y * cos(lat0) - n.z * sin(lat0)), asin(clamp(n.z * cos(lat0) - n.y * sin(lat0), -1.0, 1.0)));
+    let dark = 1.0 - smoothstep(-0.2, -0.05, sun_up);
+    let lights = 0.5 * dark * (1.0 - exp(-3.0 * aurora_over(place.x + radians(sky.night.z), place.y))) * exp(-max(height, 0.0) / (0.5 * AIR_THIN.x)) * sky.middle.z;
+    let both = lights + all_air * (1.0 - lights);
+    return vec4<f32>((AURORA_GREEN * lights + colour * all_air * (1.0 - lights)) / max(both, 1e-5), both);
 }
 
 // The blue hour's afterglow over `rgb` at the CSS pixel `css` (`layers::sky::night_twin`'s last

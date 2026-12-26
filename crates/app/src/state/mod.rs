@@ -56,7 +56,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustradar_backend::clouds::{self, Feed};
-use rustradar_backend::{Backend, BackendEvent, lightning, snow};
+use rustradar_backend::{Backend, BackendEvent, aurora, lightning, snow};
 use rustradar_core::filters::Filters;
 use rustradar_core::train_list::TrainFilters;
 use rustradar_core::ship_list::ShipFilters;
@@ -317,6 +317,8 @@ pub struct AppState {
     pub snow: Feed<snow::Map>,
     /// The last minutes' lightning.
     pub lightning: Feed<lightning::Places>,
+    /// The northern and southern lights.
+    pub aurora: Feed<aurora::Oval>,
     pub search: search::Search,
     /// The aircraft filter panel's new filters, for the [`Action::SetFilters`] it pushes with
     /// them (the action is `Copy`).
@@ -360,7 +362,8 @@ impl AppState {
         let (fixture, network) = (startup.fixture.clone(), requests.as_ref().map(|r| (r.rt().clone(), r.wake())));
         let clouds = Feed::new(clouds::CLOUDS, fixture.as_deref(), network.clone());
         let snow = Feed::new(snow::FEED, fixture.as_deref(), network.clone());
-        let lightning = Feed::new(lightning::FEED, fixture.as_deref(), network);
+        let lightning = Feed::new(lightning::FEED, fixture.as_deref(), network.clone());
+        let aurora = Feed::new(aurora::FEED, fixture.as_deref(), network);
         let mut controller = Controller::new(view, size);
         // `createDeck` starts free (`controllerFor(false)`) with the basemap's limits
         controller.set_limits(cam::limits(persisted.settings.basemap, None), cam::max_zoom_now(None));
@@ -391,6 +394,7 @@ impl AppState {
             clouds,
             snow,
             lightning,
+            aurora,
             search: Default::default(),
             filters_handed: Cell::new(None),
             train_filters_handed: Cell::new(None),
@@ -468,6 +472,9 @@ impl AppState {
         wants.scene |= self.snow.poll(local_ms, today);
         let from_afar = self.controller.view().zoom < rustradar_map::layers::lightning::GONE_ZOOM;
         wants.scene |= self.lightning.poll(local_ms, today && from_afar);
+        // the northern lights, where some may be in sight
+        let far_north = self.controller.view().latitude.abs() > 45.0;
+        wants.scene |= self.aurora.poll(local_ms, today && (from_afar || far_north));
         // the phone's sheet lowers as a detail opens and rises again as the details close (U19)
         let board_alone = self.airport.code().is_some() && self.flight.selected().is_none();
         self.sheet.follow(crate::ui::shell::detail_open(self), board_alone);

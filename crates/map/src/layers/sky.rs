@@ -49,6 +49,46 @@ pub struct Input {
     pub daylight: bool,
 }
 
+/// How strong the northern and southern lights are (`backend::aurora::Oval`: percent, a value for each
+/// whole degree, [`AURORA_SIZE`]); none: none are drawn.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Aurora(pub Option<std::sync::Arc<[u8]>>);
+
+/// Longitudes 0° to 359°, and latitudes from 90° to −90°.
+pub const AURORA_SIZE: [u32; 2] = [360, 181];
+
+/// The values as a texture's (255 for 100 %), each the mean of those round it: the forecast's whole
+/// degrees and whole percents show as steps otherwise.
+fn smoothed(percent: &[u8]) -> Vec<u8> {
+    let [w, h] = AURORA_SIZE.map(|n| n as i32);
+    let mean = |x: i32, y: i32| {
+        let round = (-2..=2).flat_map(|dy| (-4..=4).map(move |dx| ((y + dy).clamp(0, h - 1) * w + (x + dx).rem_euclid(w)) as usize));
+        (round.map(|i| f32::from(percent[i])).sum::<f32>() / 45.0 * 2.55).round() as u8
+    };
+    (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| mean(x, y)).collect()
+}
+
+/// [`Aurora`] as a texture (one black pixel for none).
+fn aurora_texture(gpu: &crate::gpu::Gpu, aurora: &Aurora) -> wgpu::TextureView {
+    let [w, h] = AURORA_SIZE;
+    let (size, values) = match &aurora.0 {
+        Some(v) if v.len() == (w * h) as usize => ([w, h], smoothed(v)),
+        _ => ([1, 1], vec![0]),
+    };
+    let descriptor = wgpu::TextureDescriptor {
+        label: Some("aurora"),
+        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    };
+    let texture = wgpu::util::DeviceExt::create_texture_with_data(&gpu.device, &gpu.queue, &descriptor, wgpu::util::TextureDataOrder::LayerMajor, &values);
+    texture.create_view(&Default::default())
+}
+
 /// `sky.wgsl`'s `Sky`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
@@ -321,9 +361,9 @@ pub struct Sky {
     buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
     /// Group 2: the uniform, the Earth's lights at night (made again when the realistic textures
-    /// swap in: `bound` says whether they were in) and their sampler.
+    /// swap in: `bound` says whether they were in, and which northern lights) and their sampler.
     group: Option<wgpu::BindGroup>,
-    bound: Option<bool>,
+    bound: Option<(bool, Aurora)>,
     /// Whether this frame draws it.
     visible: bool,
 }
@@ -367,6 +407,16 @@ impl Sky {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -413,7 +463,8 @@ impl Layer for Sky {
             return;
         }
         let ready = cx.textures.ready;
-        if self.bound != Some(ready) {
+        if self.bound.as_ref().is_none_or(|(r, a)| *r != ready || *a != cx.scene.aurora) {
+            let aurora = aurora_texture(cx.gpu, &cx.scene.aurora);
             self.group = Some(cx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("sky"),
                 layout: &self.layout,
@@ -421,9 +472,10 @@ impl Layer for Sky {
                     wgpu::BindGroupEntry { binding: 0, resource: self.buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&cx.textures.night.view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&aurora) },
                 ],
             }));
-            self.bound = Some(ready);
+            self.bound = Some((ready, cx.scene.aurora.clone()));
         }
         cx.gpu.queue.write_buffer(&self.buffer, 0, bytemuck::bytes_of(&uniform));
     }
@@ -846,6 +898,33 @@ mod tests {
             return;
         };
         assert!(night.stars < 0.01 && night.glow == 1.0, "{night:?}");
+    }
+
+    /// Strong northern lights over northern Sweden stand green in the night sky, and round the globe's
+    /// night side; none by day.
+    #[test]
+    fn the_northern_lights_are_green_at_night() {
+        let Some(gpu) = gpu() else { return };
+        let input = Input { shown: true, weather: None, daylight: true };
+        let oval: Vec<u8> = (0..AURORA_SIZE[1]).flat_map(|row| [if (20..26).contains(&row) { 60 } else { 0 }; AURORA_SIZE[0] as usize]).collect();
+        let green = |view: ViewState, now_ms: f64, aurora: Aurora, name: &str| {
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            let mut scene = SceneInput::new(view, SIZE, 1.0, Basemap::Realistic);
+            (scene.local_now_ms, scene.sky, scene.aurora) = (now_ms, input, aurora);
+            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            save(&image, format!("sky-aurora-{name}.png"));
+            let pixels = (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y)));
+            pixels.map(|(x, y)| image.pixel(x, y)).map(|p| (f64::from(p[1]) - 0.5 * (f64::from(p[0]) + f64::from(p[2]))).max(0.0)).sum::<f64>()
+        };
+        let kiruna = ViewState { latitude: 64.5, longitude: 20.2, zoom: 13.0, pitch: 85.0, bearing: 0.0, position: None };
+        let globe = ViewState { latitude: 60.0, longitude: 20.0, zoom: 1.5, pitch: 0.0, bearing: 0.0, position: None };
+        let on = Aurora(Some(oval.into()));
+        for (view, name) in [(kiruna, "ground"), (globe, "globe")] {
+            let [lit, unlit] = [on.clone(), Aurora(None)].map(|a| green(view, MIDWINTER_NIGHT, a, name));
+            assert!(lit > 2.0 * unlit + 100_000.0, "{name}: {lit} over {unlit}");
+        }
+        let [lit, unlit] = [on, Aurora(None)].map(|a| green(kiruna, MIDSUMMER_NOON, a, "day"));
+        assert_eq!(lit, unlit);
     }
 
     /// With the realistic textures in, the towns' glow over San Francisco at night is the Black

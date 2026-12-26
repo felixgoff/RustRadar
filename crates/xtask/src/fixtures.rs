@@ -124,7 +124,7 @@ use rustradar_core::geo::meters_per_pixel;
 use rustradar_scene::camera::{CAMERA_HEIGHTS, ViewState, viewport_for};
 use rustradar_scene::canopy::{is_mask, pick_image, place_in_file, window};
 use rustradar_scene::clouds::CLOUD_URL;
-use rustradar_backend::{landmarks, lightning, snow};
+use rustradar_backend::{aurora, landmarks, lightning, snow};
 use rustradar_scene::crop_fields;
 use rustradar_scene::ground_rails::{RAIL_TILES, platform_lod};
 use rustradar_scene::hillshade::{
@@ -670,8 +670,8 @@ pub fn download_night(out: &Path) -> Result<(), String> {
     }
     let tilejson = fixtures_dir().join(OPENFREEMAP).join("tilejson.json");
     write(&tiles_staging.join(OPENFREEMAP).join("tilejson.json"), &fs::read(&tilejson).map_err(|e| format!("cannot read {}: {e}", tilejson.display()))?)?;
-    // the day's snow and ice and the last minutes' lightning, for the live sky
-    for (file, urls) in [(snow::FEED.fixture, snow::FEED.urls), (lightning::FEED.fixture, lightning::FEED.urls)] {
+    // the day's snow and ice and the last minutes' lightning and northern lights, for the live sky
+    for (file, urls) in [(snow::FEED.fixture, snow::FEED.urls), (lightning::FEED.fixture, lightning::FEED.urls), (aurora::FEED.fixture, aurora::FEED.urls)] {
         if !out.join(file).exists() {
             let answer = urls(now() as f64 * 1000.0).iter().find_map(|url| get(url).ok()).ok_or_else(|| format!("no {file}"))?;
             write(&staging.join(file), &answer)?;

@@ -49,6 +49,7 @@ impl Realistic {
         let snow = state.snow.picture().filter(|_| settings.sky == Sky::Live).map(|m| ground::Snow(m.0.clone()));
         scene.ground = ground::Input { snow, ..ground::Input::SHOWN };
         scene.lightning = lightning::Input(state.lightning.picture().filter(|_| settings.sky == Sky::Live).cloned());
+        scene.aurora = sky::Aurora(state.aurora.picture().filter(|_| settings.sky == Sky::Live).cloned());
         // the latest cloud picture (R10; `cloudPicture`'s, the bytes shared): the map draws it on
         // the realistic basemap while the zoom shows the clouds
         scene.clouds = clouds::Input { picture: state.clouds.picture().map(|p| clouds::Picture(p.jpeg.clone())) };

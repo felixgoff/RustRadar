@@ -9,6 +9,7 @@
 
 pub mod adsblol;
 pub mod airport_osm;
+pub mod aurora;
 pub mod board;
 pub mod building_lod;
 pub mod canopy;

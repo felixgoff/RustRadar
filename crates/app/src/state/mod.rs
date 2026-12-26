@@ -57,7 +57,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustradar_backend::clouds::{self, Feed};
 use rustradar_backend::launches::Launches;
-use rustradar_backend::{Backend, BackendEvent, aurora, lightning, snow};
+use rustradar_backend::{Backend, BackendEvent, aurora, greenness, lightning, snow};
 use rustradar_core::filters::Filters;
 use rustradar_core::train_list::TrainFilters;
 use rustradar_core::ship_list::ShipFilters;
@@ -316,6 +316,8 @@ pub struct AppState {
     pub clouds: Feed,
     /// Where snow lies and the sea is frozen today, had the same way.
     pub snow: Feed<snow::Map>,
+    /// How green the land is these weeks.
+    pub greenness: Feed<greenness::Map>,
     /// The last minutes' lightning.
     pub lightning: Feed<lightning::Places>,
     /// The northern and southern lights.
@@ -365,6 +367,7 @@ impl AppState {
         let (fixture, network) = (startup.fixture.clone(), requests.as_ref().map(|r| (r.rt().clone(), r.wake())));
         let clouds = Feed::new(clouds::CLOUDS, fixture.as_deref(), network.clone());
         let snow = Feed::new(snow::FEED, fixture.as_deref(), network.clone());
+        let greenness = Feed::new(greenness::FEED, fixture.as_deref(), network.clone());
         let lightning = Feed::new(lightning::FEED, fixture.as_deref(), network.clone());
         let aurora = Feed::new(aurora::FEED, fixture.as_deref(), network.clone());
         let launches = Launches::new(fixture.as_deref(), network, backend.as_ref().map(|b| b.dirs().cache.clone()));
@@ -397,6 +400,7 @@ impl AppState {
             radar: Default::default(),
             clouds,
             snow,
+            greenness,
             lightning,
             aurora,
             launches,
@@ -475,6 +479,7 @@ impl AppState {
         // today's snow and ice, the last minutes' lightning and the rocket launches, on the realistic map while its sky is today's
         let today = weather::weather_live(self.basemap(), self.persisted.settings.sky);
         wants.scene |= self.snow.poll(local_ms, today);
+        wants.scene |= self.greenness.poll(local_ms, today);
         wants.scene |= self.lightning.poll(local_ms, today);
         wants.scene |= self.launches.poll(local_ms, today);
         // the northern lights, where some may be in sight

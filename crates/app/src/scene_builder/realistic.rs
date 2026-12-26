@@ -45,9 +45,10 @@ impl Realistic {
         // comes with the night
         scene.post = post::Input { tilt_shift: settings.tilt_shift, rain: true, bloom: true, occlusion: true };
         // the ground's tiles and textures (R2; drawn on the realistic basemap only)
-        // with today's snow and sea ice while the sky is today's too
+        // with today's snow and sea ice and these weeks' plants while the sky is today's too
         let snow = state.snow.picture().filter(|_| settings.sky == Sky::Live).map(|m| ground::Snow(m.0.clone()));
-        scene.ground = ground::Input { snow, conditions: settings.sky == Sky::Live, ..ground::Input::SHOWN };
+        let plants = state.greenness.picture().filter(|_| settings.sky == Sky::Live).map(|m| ground::Plants(m.clone()));
+        scene.ground = ground::Input { snow, plants, conditions: settings.sky == Sky::Live, ..ground::Input::SHOWN };
         scene.lightning = lightning::Input(state.lightning.picture().filter(|_| settings.sky == Sky::Live).cloned());
         scene.launches = rockets::Input(state.launches.list().filter(|_| settings.sky == Sky::Live).cloned());
         scene.aurora = sky::Aurora(state.aurora.picture().filter(|_| settings.sky == Sky::Live).cloned());

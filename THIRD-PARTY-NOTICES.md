@@ -23,6 +23,7 @@ is beside them (`*.license.txt`). <https://github.com/microsoft/WindowsAppSDK>
 | FlightGear's A320 family (Josh Davidson and the A320-family authors, <https://github.com/legoboyvdlp/A320-family>), its airframe and CFM engines, packed by `scripts/aircraft/full.mjs` | `assets/aircraft/full.bin` | **GPL-2.0**, as above |
 | 3D train models by Lardman (3D Warehouse), used with his permission and credited in the app | `assets/trains/` | by permission |
 | NASA Blue Marble: Next Generation (Reto Stöckli) and Black Marble 2016 (NASA Earth Observatory) | `assets/realistic/earth.*.ktx2` | public domain |
+| NASA vegetation index of 12 July 2026 (VIIRS on NOAA-20, 16 days, `VIIRS_NOAA20_L3_NDVI_16Day`), as drawn by NASA GIBS | `assets/realistic/plants.july.png` | public domain |
 | Natural Earth 1:10m land, islands and lakes (the distance to the shore) | `assets/realistic/earth.night.ktx2` (alpha) | public domain |
 | Natural Earth 1:10m railroads | `assets/rail/railroads.bin` | public domain |
 | Street trees of Malmö stad and Umeå kommun | `assets/street-trees/` | CC0 |
@@ -59,6 +60,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Earth: NASA Blue Marble, Black Marble | see above |
 | Clouds: © EUMETSAT | EUMETView world cloud map, EUMETSAT data policy |
 | Snow and sea ice: U.S. National Ice Center, NSIDC (IMS) | U.S. National Ice Center. 2008, updated daily. *IMS Daily Northern Hemisphere Snow and Ice Analysis at 1 km, 4 km, and 24 km Resolutions, Version 1*. Boulder, Colorado USA. National Snow and Ice Data Center. <https://doi.org/10.7265/N52R3PMC> |
+| Plant colour: NASA GIBS (VIIRS) | NASA Global Imagery Browse Services (GIBS), part of NASA's Earth Science Data and Information System (ESDIS): `VIIRS_NOAA20_L3_NDVI_16Day` (public domain) |
 | Lightning: © EUMETSAT | EUMETView, Meteosat Third Generation Lightning Imager (`mtg_fd:li_afa`), EUMETSAT data policy |
 | Lightning statistics: SMHI | SMHI open data, lightning archive (CC BY 4.0), worked up into the strokes, gaps and strengths in `crates/scene/src/lightning.rs`; no records are shipped |
 | Northern lights: NOAA SWPC | NOAA Space Weather Prediction Center, OVATION aurora forecast (public domain) |

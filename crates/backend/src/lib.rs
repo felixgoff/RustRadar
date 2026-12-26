@@ -20,6 +20,7 @@ pub mod export;
 pub mod fields;
 pub mod flow;
 pub mod geocode;
+pub mod greenness;
 pub mod images;
 pub mod keys;
 pub mod landcover;

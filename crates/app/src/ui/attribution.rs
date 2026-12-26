@@ -235,7 +235,7 @@ impl Conditions {
 pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
     let realistic = c.basemap == Basemap::Realistic;
     let close_in = realistic && c.zoom >= f64::from(SGL_ZOOM) - 0.5;
-    let rows: [Option<Cow<'static, str>>; 25] = [
+    let rows: [Option<Cow<'static, str>>; 26] = [
         c.aircraft_on.then_some(Cow::Borrowed(if c.authenticated { FLIGHT_DATA_SIGNED_IN } else { FLIGHT_DATA })),
         c.weather.then_some(Cow::Borrowed(RADAR)),
         (c.basemap == Basemap::Satellite).then_some(Cow::Borrowed(IMAGERY)),
@@ -259,6 +259,7 @@ pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
         (realistic && c.zoom >= FIELDS_ZOOM && c.in_sweden).then_some(Cow::Borrowed(FIELDS)),
         (realistic && c.zoom >= LANDMARKS_ZOOM && c.in_sweden).then_some(Cow::Borrowed(OBSTACLES)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::snow::ATTRIBUTION)),
+        c.weather_live().then_some(Cow::Borrowed(rustradar_backend::greenness::ATTRIBUTION)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::lightning::ATTRIBUTION)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::aurora::ATTRIBUTION)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::launches::ATTRIBUTION)),
@@ -529,7 +530,7 @@ mod tests {
     use super::*;
 
     /// Every row of doc 06 §2.6 with its condition, in the documented order.
-    const ROWS: [&str; 25] = [
+    const ROWS: [&str; 26] = [
         FLIGHT_DATA,
         RADAR,
         IMAGERY,
@@ -551,6 +552,7 @@ mod tests {
         FIELDS,
         OBSTACLES,
         rustradar_backend::snow::ATTRIBUTION,
+        rustradar_backend::greenness::ATTRIBUTION,
         rustradar_backend::lightning::ATTRIBUTION,
         rustradar_backend::aurora::ATTRIBUTION,
         rustradar_backend::launches::ATTRIBUTION,
@@ -576,7 +578,7 @@ mod tests {
             18 => Conditions { daylight: true, ..realistic(11.0) },
             19 => Conditions { daylight: true, in_sweden: true, ..realistic(12.0) },
             20 => Conditions { daylight: true, in_sweden: true, ..realistic(11.0) },
-            21..=24 => Conditions { sky: Sky::Live, daylight: true, ..realistic(11.0) },
+            21..=25 => Conditions { sky: Sky::Live, daylight: true, ..realistic(11.0) },
             _ => c,
         }
     }
@@ -592,7 +594,7 @@ mod tests {
 
     #[test]
     fn each_of_the_19_conditions_brings_its_credit_in_the_documented_order() {
-        for n in 1..=25 {
+        for n in 1..=26 {
             let got = credits(&only(n));
             assert!(got.iter().any(|c| c == ROWS[n - 1]), "row {n}: {got:?}");
             in_order(&got);
@@ -632,7 +634,7 @@ mod tests {
         assert_eq!(got, want);
         // on satellite: the imagery, none of the realistic rows
         let got = credits(&Conditions { basemap: Basemap::Satellite, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 24).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 25).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
     }
 

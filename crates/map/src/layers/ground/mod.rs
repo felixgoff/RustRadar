@@ -92,6 +92,21 @@ impl std::fmt::Debug for Snow {
     }
 }
 
+/// How the plants are, for the ground (`backend::greenness::Map`): [`Plants::SIZE`] texels of the whole
+/// world, two bytes each: how much greener than in July (128 as green), and how dry (0 green, 255 straw).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Plants(pub Arc<[u8]>);
+
+impl Plants {
+    pub const SIZE: [u32; 2] = [2048, 1024];
+}
+
+impl std::fmt::Debug for Plants {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Plants({} bytes)", self.0.len())
+    }
+}
+
 /// What the scene builder hands the ground (`SceneInput`'s field of the same name).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Input {
@@ -101,13 +116,15 @@ pub struct Input {
     pub shown: bool,
     /// The day's snow and sea ice, on the ground whatever the weather.
     pub snow: Option<Snow>,
+    /// How green the land is these weeks (else as in July).
+    pub plants: Option<Plants>,
     /// Whether Sweden's main roads are as they are reported to be now (wet, snow, ice).
     pub conditions: bool,
 }
 
 impl Input {
     /// The ground drawn, no snow lying.
-    pub const SHOWN: Input = Input { shown: true, snow: None, conditions: false };
+    pub const SHOWN: Input = Input { shown: true, snow: None, plants: None, conditions: false };
 }
 
 // ------------------------------------------------------------------ the surface table
@@ -281,7 +298,7 @@ pub struct GroundShader {
     globe: wgpu::Sampler,
     /// Group 3 for each [`LineWidth`], made from the textures as they were (`bound`).
     groups: Option<[wgpu::BindGroup; 2]>,
-    bound: Option<(bool, Option<Snow>)>,
+    bound: Option<(bool, Option<Snow>, Option<Plants>)>,
     corners: wgpu::Buffer,
     corner_indices: wgpu::Buffer,
 }
@@ -328,6 +345,7 @@ impl GroundShader {
                 sampler(6),
                 sampler(7),
                 texture(8, wgpu::TextureViewDimension::D2),
+                texture(9, wgpu::TextureViewDimension::D2),
             ],
         });
         let uniform = |width| {
@@ -440,7 +458,7 @@ impl GroundShader {
     /// This frame's light (written, and returned for what the layer works out on the CPU), and
     /// group 3 made again if the textures have swapped since.
     pub fn prepare(&mut self, cx: &PrepareCx<'_>) -> Look {
-        if self.bound.as_ref().is_none_or(|(ready, snow)| (*ready, snow) != (cx.textures.ready, &cx.textures.snow_shown)) {
+        if self.bound.as_ref().is_none_or(|(ready, snow, plants)| (*ready, snow, plants) != (cx.textures.ready, &cx.textures.snow_shown, &cx.textures.plants_shown)) {
             let device = &cx.gpu.device;
             let t = &*cx.textures;
             let group = |uniform: &wgpu::Buffer| {
@@ -457,11 +475,12 @@ impl GroundShader {
                         wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.repeat) },
                         wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.globe) },
                         wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&t.snow.view) },
+                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&t.plants.view) },
                     ],
                 })
             };
             self.groups = Some([group(&self.uniforms[0]), group(&self.uniforms[1])]);
-            self.bound = Some((cx.textures.ready, cx.textures.snow_shown.clone()));
+            self.bound = Some((cx.textures.ready, cx.textures.snow_shown.clone(), cx.textures.plants_shown.clone()));
         }
         self.light.prepare(cx)
     }
@@ -1214,6 +1233,50 @@ mod tests {
         eprintln!("the road under the rain's light: dry {road_dry:?}, wet {road_wet:?}, drawn {:?}", rain[0]);
         assert!(road_wet[0] < road_dry[0] - 3.0, "wet asphalt is darker: {road_wet:?} vs {road_dry:?}");
         assert!((rain[0].x - road_wet[0]).abs() <= 3.0 && rain[0].x < road_dry[0] - 3.0);
+    }
+
+    /// The plants' picture: as in July it changes nothing, to the pixel; in a drought a meadow turns to
+    /// straw, a road and the water stay as they are; and from far off the Earth goes browner or greener.
+    #[test]
+    fn the_land_dries_and_greens_with_its_plants() {
+        use glam::DVec3;
+        use rustradar_scene::ground::{area, paint};
+        use rustradar_scene::tess::ground::explicit;
+        let Some(gpu) = gpu() else { return };
+        let view = ViewState { latitude: 59.3293, longitude: 18.0686, zoom: 15.5, pitch: 0.0, bearing: 0.0, position: None };
+        let anchor = DVec2::from_array(lng_lat_to_world([view.longitude, view.latitude]));
+        let everywhere = |texel: [u8; 2]| Some(Plants(texel.repeat((Plants::SIZE[0] * Plants::SIZE[1]) as usize).into()));
+        let mean = |image: &crate::headless::Image, [x0, y0, x1, y1]: [u32; 4]| {
+            let mut sum = DVec3::ZERO;
+            (y0..y1).for_each(|y| (x0..x1).for_each(|x| sum += DVec3::from_array([0, 1, 2].map(|i| f64::from(image.pixel(x, y)[i])))));
+            sum / f64::from((x1 - x0) * (y1 - y0))
+        };
+        let near = |right: [u8; 4], plants: Option<Plants>| {
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            renderer.add_layer(Box::new(Patches::new(&renderer.init(&gpu), anchor, explicit(paint(4, [58, 81, 29])), explicit(right))));
+            let mut scene = SceneInput::new(view, SIZE, 1.0, Basemap::Realistic);
+            scene.local_now_ms = MIDSUMMER;
+            scene.sky = sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+            scene.ground.plants = plants;
+            let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+            [mean(&image, [340, 300, 460, 420]), mean(&image, [640, 300, 760, 420])]
+        };
+        for right in [paint(32, [255, 255, 255]), area::WATER] {
+            let [today, july, dry] = [None, everywhere([128, 0]), everywhere([128, 255])].map(|p| near(right, p));
+            assert_eq!(today, july);
+            assert_eq!(today[1], dry[1], "no road or water dries");
+            assert!(dry[0].x > dry[0].y && dry[0].z / dry[0].x + 0.05 < today[0].z / today[0].x, "a meadow {} to {}", today[0], dry[0]);
+        }
+        let far = |plants: Option<Plants>| {
+            let mut scene = realistic(V2, V2_NOON, Some(PRESETS.sunny));
+            scene.ground.plants = plants;
+            let image = render_with(&gpu, &mut MapRenderer::new(&gpu, FORMAT), &scene, 1.0).expect("rendered");
+            mean(&image, [450, 260, 650, 460])
+        };
+        let [today, july, bare, lush] = [None, everywhere([128, 0]), everywhere([90, 0]), everywhere([166, 0])].map(far);
+        assert_eq!(today, july);
+        let red = |c: DVec3| c.x / c.y;
+        assert!(red(lush) + 0.01 < red(today) && red(today) + 0.01 < red(bare), "{lush} {today} {bare}");
     }
 
     /// Doc 04 §6.8's snow: under the snow preset the land lies white (grass in the land's green,

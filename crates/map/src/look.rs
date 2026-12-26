@@ -176,6 +176,8 @@ pub struct RLight {
     /// How much of the street lamps shows ([`LightUniform::prepare`]); how high the ripples and the sea's
     /// waves are, of the usual ([`sea_of`]); one spare.
     pub lamps: [f32; 4],
+    /// The lightning (`Look::flash`).
+    pub flash: [f32; 4],
 }
 
 /// How steep the ripples (by the wind) and the sea's waves (by their height) are, of the usual wind's.
@@ -239,6 +241,7 @@ impl RLight {
             afterglow: rustradar_scene::look::afterglow(look) as f32,
             rooms: look.rooms_lit.map(|r| r as f32),
             lamps: [0.0, sea_of(look)[0], sea_of(look)[1], 0.0],
+            flash: look.flash.map(|v| v as f32),
         }
     }
 }
@@ -304,6 +307,17 @@ pub mod twin {
         let up = p.normalize();
         let east = (DVec3::new(-up.y, up.x, 0.0) + DVec3::new(1e-9, 0.0, 0.0)).normalize();
         [east, up.cross(east), up]
+    }
+
+    /// From `[lon, lat, h]` to the camera, metres east, north and up there (`rl_eye`).
+    pub fn to_camera(view: &ViewFrame, at: [f64; 3]) -> DVec3 {
+        let vp = &view.viewport;
+        let p = vp.project_position(at);
+        let to = (vp.camera_position - p) / vp.distance_scales.units_per_meter[0];
+        match vp {
+            Viewport::Globe(_) => DVec3::from_array(enu(p).map(|axis| to.dot(axis))),
+            Viewport::Mercator(_) => to,
+        }
     }
 
     /// The varyings at `[lon, lat, h]` (degrees, metres) in `view` with the light `light`, as deck's
@@ -454,8 +468,30 @@ pub mod twin {
         let rough_sky = mix(1.0, look.ambient / SKY_LIGHT, look.night);
         let env = sky(look, rl, r).lerp(irradiance(look, rl, r) / look.ambient.max(1e-3) * rough_sky, roughness);
         let specular = env * (f0 * brdf.x + DVec3::splat(brdf.y)) * (1.0 - 0.5 * roughness);
-        direct + (diffuse * irradiance(look, rl, n) + specular) * ao
+        direct + (diffuse * irradiance(look, rl, n) + specular) * ao + flash(look, rl, diffuse, n, v, roughness)
     }
+
+    /// `rl_flash`.
+    pub fn flash(look: &Look, rl: &Vary, diffuse: DVec3, n: DVec3, v: DVec3, roughness: f64) -> DVec3 {
+        let [x, y, z, bright] = look.flash;
+        if bright <= 0.0 {
+            return DVec3::ZERO;
+        }
+        let to = DVec3::new(x, y, z) + rl.eye;
+        let d2 = to.length_squared();
+        let l = to / d2.sqrt().max(1.0);
+        let h = (l + v).normalize();
+        let near = 1.0 / (1.0 + d2 / 1e6);
+        let wide = 0.25 / (1.0 + d2 / 3e7);
+        let sharp = (2.0 / roughness.powi(4) - 2.0).clamp(1.0, 90.0);
+        let fresnel = 0.04 + 0.96 * (1.0 - v.dot(h).max(0.0)).powf(5.0);
+        let glint = fresnel * (sharp + 2.0) / 8.0 * n.dot(h).max(0.0).powf(sharp) * n.dot(l).max(0.0) * wide;
+        let lit = diffuse * (near * n.dot(l).max(0.0) + wide * (0.5 + 0.5 * n.z)) + DVec3::splat(glint);
+        lit * DVec3::from_array(FLASH) * bright / look.exposure.max(1e-6)
+    }
+
+    /// `RL_FLASH`.
+    pub const FLASH: [f64; 3] = [0.8, 0.88, 1.15];
 
     /// `rl_clear` (never draped here: `cover` is 0).
     pub fn clear(look: &Look, rl: &Vary) -> f64 {
@@ -500,6 +536,7 @@ mod tests {
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SHADE_TINT"), twin::SHADE_TINT.to_array());
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SKY_LIGHT"), [twin::SKY_LIGHT]);
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_AERIAL_GREY"), [twin::AERIAL_GREY]);
+        assert_eq!(wgsl_const(shaders::RLIGHT, "RL_FLASH"), twin::FLASH);
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SHOULDER_FROM"), [rustradar_scene::look::SHOULDER_FROM]);
         // the afterglow the sky's (sky.wgsl's `AFTERGLOW*`)
         use crate::layers::sky::{AFTERGLOW, AFTERGLOW_DEG, AFTERGLOW_MIX, AFTERGLOW_POWER};
@@ -511,13 +548,13 @@ mod tests {
     /// doc 04 §4.1: the block's members at their std140 offsets (`globe` 160, `cover` 164, `eye`
     /// 176), the Rust struct's the same; the port's `twilight` in the block's spare slot at 172, so
     /// every offset of doc 04's stays; after its 192 bytes the port's own `rooms` (the rooms lit
-    /// at night by kind of building, the lit-windows rework) and `lamps`, 224 bytes in all; the blue hour's
+    /// at night by kind of building, the lit-windows rework) and `lamps` and the lightning's `flash`, 240 bytes in all; the blue hour's
     /// afterglow in the padding after `eye`, at 188.
     #[test]
     fn the_uniform_is_the_block_of_doc_04() {
         let (size, members) = wgsl_members(shaders::RLIGHT, "RLight");
-        assert_eq!(size, 224);
-        assert_eq!(size_of::<RLight>(), 224);
+        assert_eq!(size, 240);
+        assert_eq!(size_of::<RLight>(), 240);
         let offset = |name: &str| members.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("no {name}")).1;
         assert_eq!((offset("globe"), offset("cover"), offset("twilight"), offset("tone"), offset("rooms")), (160, 164, 172, 176, 192));
         macro_rules! same {
@@ -528,7 +565,7 @@ mod tests {
         }
         same!(sun_dir, sun_up, sun_color, ambient, sky_zenith, exposure, sky_horizon, haze_density, haze_color, wet,
             ground_color, snow, sun_globe, haze_start, origin, period, period_metres, cloud_origin, cloud_period,
-            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, tone, afterglow, rooms, lamps);
+            cloud_shadow, anchor, night, time, globe, cover, haze_aerial, twilight, tone, afterglow, rooms, lamps, flash);
     }
 
     /// The weather gives way to a fine day between 3 and 10 km up (G:3656), and `None` (no sky yet,

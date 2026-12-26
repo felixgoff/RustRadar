@@ -55,7 +55,7 @@ const RL_AFTERGLOW_MIX: f32 = 0.5;
 const RL_AFTERGLOW_DEG: f32 = 7.0;
 const RL_AFTERGLOW_POWER: f32 = 2.0;
 
-// `look::RLight`: doc 04 §4.1's block, member for member (224 bytes; `globe` at 160, `cover` at 164,
+// `look::RLight`: doc 04 §4.1's block, member for member (240 bytes; `globe` at 160, `cover` at 164,
 // `haze_aerial` at 168, `twilight` at 172, `tone` at 176, `rooms` at 192, `lamps` at 208).
 struct RLight {
     sun_dir: vec3<f32>,
@@ -100,6 +100,9 @@ struct RLight {
     // x: how much of the street lamps shows, 0 to 1 (`layers::PrepareCx::street_lamps`);
     // y, z: how steep the water's ripples and the sea's waves are, 1 the usual (`look::sea_of`)
     lamps: vec4<f32>,
+    // the lightning lighting the land (`scene::look::Look::flash`): from the camera to it, metres east,
+    // north and up, and how bright, 0 for none
+    flash: vec4<f32>,
 }
 
 @group(2) @binding(0) var<uniform> rlight: RLight;
@@ -314,6 +317,29 @@ fn rl_env_brdf(n_dot_v: f32, roughness: f32) -> vec2<f32> {
     return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
 }
 
+// the lightning's colour (`look::twin::FLASH`)
+const RL_FLASH: vec3<f32> = vec3<f32>(0.8, 0.88, 1.15);
+
+// a flash of lightning's light on a surface: from the bolt, strong within a kilometre; from the clouds
+// it lights, faint and wide; and its glint on what is wet or smooth. As bright on the screen however
+// bright the night is taken. (None in a terrain cover, which is kept: its surface adds it.)
+fn rl_flash(rl: RlVary, diffuse: vec3<f32>, n: vec3<f32>, v: vec3<f32>, roughness: f32) -> vec3<f32> {
+    if (rlight.flash.w <= 0.0 || globals.mercator.y > 0.5) {
+        return vec3<f32>(0.0);
+    }
+    let to = rlight.flash.xyz + rl.eye;
+    let d2 = dot(to, to);
+    let l = to / max(sqrt(d2), 1.0);
+    let h = normalize(l + v);
+    let near = 1.0 / (1.0 + d2 / 1e6);
+    let wide = 0.25 / (1.0 + d2 / 3e7);
+    let sharp = clamp(2.0 / (roughness * roughness * roughness * roughness) - 2.0, 1.0, 90.0);
+    let fresnel = 0.04 + 0.96 * pow(max(1.0 - dot(v, h), 0.0), 5.0);
+    let glint = fresnel * (sharp + 2.0) / 8.0 * pow(max(dot(n, h), 0.0), sharp) * max(dot(n, l), 0.0) * wide;
+    let lit = diffuse * (near * max(dot(n, l), 0.0) + wide * (0.5 + 0.5 * n.z)) + vec3<f32>(glint);
+    return lit * RL_FLASH * rlight.flash.w / max(rlight.exposure, 1e-6);
+}
+
 // a surface lit by the sun (where `sun_visible`) and the sky: GGX, Smith-Schlick, Schlick's
 // Fresnel; `glint` is how much of the sun's own reflection it shows (the GLSL's global `rl_glint`,
 // 1 but where the water lowers it)
@@ -350,7 +376,11 @@ fn rl_shade(
     let rough_sky = mix(1.0, rlight.ambient / RL_SKY_LIGHT, rlight.night);
     let env = mix(rl_sky(rl, r), rl_irradiance(rl, r) / max(rlight.ambient, 1e-3) * rough_sky, roughness);
     let specular = env * (f0 * brdf.x + brdf.y) * (1.0 - 0.5 * roughness);
-    return direct + (diffuse * rl_irradiance(rl, n) + specular) * ao;
+    let lit = direct + (diffuse * rl_irradiance(rl, n) + specular) * ao;
+    if (rlight.flash.w <= 0.0) {
+        return lit;
+    }
+    return lit + rl_flash(rl, diffuse, n, v, roughness);
 }
 
 // how much of what is here gets through the air to the camera (`Look::clear_at`): the weather's

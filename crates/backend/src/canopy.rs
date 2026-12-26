@@ -156,6 +156,8 @@ pub fn window(width: u32, place: &PlaceInFile) -> Window {
 /// One image of a TIFF: what reading its pixels takes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TiffImage {
+    /// Whether the file's numbers are little-endian.
+    pub little: bool,
     /// `NewSubfileType` (254); a mask has the 4 bit set.
     pub new_subfile_type: Option<u32>,
     pub width: u32,
@@ -248,6 +250,7 @@ pub fn parse_tiff(bytes: &[u8]) -> Result<Vec<TiffImage>, TiffError> {
         let one = |tag: u16| all(tag).and_then(|v| v.first().copied()).map(|v| v as u32);
         let missing = |what: &str| TiffError::Bad(format!("an image without {what}"));
         let image = TiffImage {
+            little,
             new_subfile_type: one(254),
             width: one(256).ok_or_else(|| missing("ImageWidth"))?,
             height: one(257).ok_or_else(|| missing("ImageLength"))?,
@@ -281,18 +284,7 @@ pub fn decode_tile(image: &TiffImage, stored: &[u8]) -> Result<Vec<u8>, String> 
     // (planar images keep each sample's tile apart: the first sample's are the first tiles)
     let per_pixel = if image.planar == 2 { 1 } else { samples };
     let want = w * h * per_pixel;
-    let mut raw = match image.compression {
-        1 => stored.to_vec(),
-        8 | 32946 => {
-            let mut out = Vec::with_capacity(want);
-            flate2::read::ZlibDecoder::new(stored).read_to_end(&mut out).map_err(|e| format!("a tile that does not inflate: {e}"))?;
-            out
-        }
-        c => return Err(format!("compression {c}")),
-    };
-    if raw.len() < want {
-        return Err(format!("a tile of {} bytes where {want} are wanted", raw.len()));
-    }
+    let mut raw = inflate(image, stored, want)?;
     match image.predictor {
         1 => {}
         2 => {
@@ -309,6 +301,56 @@ pub fn decode_tile(image: &TiffImage, stored: &[u8]) -> Result<Vec<u8>, String> 
         return Ok(raw);
     }
     Ok(raw[..want].chunks_exact(per_pixel).map(|px| px[0]).collect())
+}
+
+/// An internal tile's `want` bytes, its compression undone.
+fn inflate(image: &TiffImage, stored: &[u8], want: usize) -> Result<Vec<u8>, String> {
+    let mut raw = Vec::with_capacity(want);
+    match image.compression {
+        1 => raw.extend_from_slice(stored),
+        // (no more than a byte over what is wanted, whatever the file says)
+        8 | 32946 => {
+            flate2::read::ZlibDecoder::new(stored).take(want as u64 + 1).read_to_end(&mut raw).map_err(|e| format!("a tile that does not inflate: {e}"))?;
+        }
+        c => return Err(format!("compression {c}")),
+    }
+    if raw.len() < want {
+        return Err(format!("a tile of {} bytes where {want} are wanted", raw.len()));
+    }
+    Ok(raw)
+}
+
+/// [`decode_tile`] for an image of one 32-bit float a pixel (Lantmäteriet's heights), its
+/// differencing none, between whole numbers (`Predictor` 2) or between bytes (3).
+pub fn decode_floats(image: &TiffImage, stored: &[u8]) -> Result<Vec<f32>, String> {
+    if (image.bits, image.sample_format, image.samples) != (32, 3, 1) {
+        return Err(format!("{} {}-bit samples of format {}", image.samples, image.bits, image.sample_format));
+    }
+    let (w, h) = (image.tile_width as usize, image.tile_height as usize);
+    let mut raw = inflate(image, stored, w * h * 4)?;
+    let word = |b: [u8; 4]| if image.little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
+    let mut out = Vec::with_capacity(w * h);
+    for row in raw[..w * h * 4].chunks_exact_mut(w * 4) {
+        match image.predictor {
+            1 | 2 => {
+                let mut before = 0u32;
+                for b in row.as_chunks::<4>().0 {
+                    before = word(*b).wrapping_add(if image.predictor == 2 { before } else { 0 });
+                    out.push(f32::from_bits(before));
+                }
+            }
+            // (each row its floats' first bytes, then their second ones..., highest first whatever
+            // the file's order)
+            3 => {
+                for i in 1..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - 1]);
+                }
+                out.extend((0..w).map(|i| f32::from_be_bytes([row[i], row[w + i], row[2 * w + i], row[3 * w + i]])));
+            }
+            p => return Err(format!("predictor {p}")),
+        }
+    }
+    Ok(out)
 }
 
 /// The internal tiles a window of `image` touches: each one's index among the image's tiles, and
@@ -669,6 +711,7 @@ mod tests {
     #[test]
     fn deflate_and_differencing_come_undone_and_windows_are_put_together() {
         let image = TiffImage {
+            little: true,
             new_subfile_type: None,
             width: 6,
             height: 5,
@@ -704,6 +747,47 @@ mod tests {
         let tile = |v: u8| vec![v; 16];
         let grid = assemble(&image, win, &[(0, 0, pixels.clone()), (1, 0, tile(7)), (0, 1, tile(9))]);
         assert_eq!(grid, Grid { size: 3, heights: vec![22, 23, 7, 32, 33, 7, 9, 9, 0] });
+    }
+
+    /// Heights over the sea as floats, whichever way they are differenced, in either byte order.
+    #[test]
+    fn floats_come_back_from_every_differencing() {
+        let heights: Vec<f32> = (0..16).map(|i| if i == 5 { -9999.0 } else { 28.25 + i as f32 * 0.37 }).collect();
+        for (little, predictor) in [(true, 1), (true, 2), (true, 3), (false, 1), (false, 2), (false, 3)] {
+            let mut raw = Vec::new();
+            for row in heights.as_chunks::<4>().0 {
+                if predictor == 3 {
+                    let planes: Vec<u8> = (0..4).flat_map(|k| row.iter().map(move |v| v.to_be_bytes()[k])).collect();
+                    raw.extend((0..planes.len()).map(|i| planes[i].wrapping_sub(if i > 0 { planes[i - 1] } else { 0 })));
+                    continue;
+                }
+                for i in 0..4 {
+                    let before = if predictor == 2 && i > 0 { row[i - 1].to_bits() } else { 0 };
+                    let v = row[i].to_bits().wrapping_sub(before);
+                    raw.extend(if little { v.to_le_bytes() } else { v.to_be_bytes() });
+                }
+            }
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut z, &raw).unwrap();
+            let image = TiffImage {
+                little,
+                new_subfile_type: None,
+                width: 4,
+                height: 4,
+                tile_width: 4,
+                tile_height: 4,
+                bits: 32,
+                samples: 1,
+                planar: 1,
+                sample_format: 3,
+                compression: 8,
+                predictor,
+                offsets: vec![0],
+                byte_counts: vec![1],
+            };
+            assert_eq!(decode_floats(&image, &z.finish().unwrap()).unwrap(), heights, "little {little}, predictor {predictor}");
+            assert!(decode_floats(&TiffImage { bits: 8, ..image }, &raw).is_err());
+        }
     }
 
     /// Every tile the recording was made for reads from it: 512 px across (a 64th of the 32768 px

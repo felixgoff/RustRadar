@@ -249,6 +249,20 @@ fn area_of(r: &[P]) -> f64 {
     r.iter().enumerate().fold(0.0, |a, (i, &p)| a + cross([0.0, 0.0], p, r[(i + 1) % r.len()])) / 2.0
 }
 
+/// How far up a roof is over a point, 0 at its eaves to 1 at its top, as [`roof_parts`] builds it
+/// (`base` and `height` are not looked at); none when it has no shape to build.
+pub fn rise_over(input: &RoofInput) -> Option<impl Fn(P) -> f64 + use<>> {
+    let mut ring = open(input.ring).to_vec();
+    if ring.len() < 3 {
+        return None;
+    }
+    if area_of(&ring) < 0.0 {
+        ring.reverse();
+    }
+    let planes = planes_of(input, &ring);
+    (!planes.is_empty()).then_some(move |q: P| js_max(0.0, planes.iter().fold(f64::INFINITY, |m, p| js_min(m, at(p, q)))))
+}
+
 /// A roof's triangles; none when it has no shape to build (flat, too small, a ring that isn't
 /// one).
 pub fn roof_parts(input: &RoofInput) -> RoofParts {

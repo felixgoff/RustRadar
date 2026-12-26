@@ -22,12 +22,20 @@ fn trimmed(keys: Keys) -> Keys {
         trafiklab_gtfs_static: keys.trafiklab_gtfs_static.trim().to_owned(),
         trafiklab_oxyfi: keys.trafiklab_oxyfi.trim().to_owned(),
         trafikverket: keys.trafikverket.trim().to_owned(),
+        lantmateriet_user: keys.lantmateriet_user.trim().to_owned(),
+        lantmateriet_password: keys.lantmateriet_password,
     }
 }
 
 pub(crate) fn cell() -> &'static RwLock<Keys> {
     static KEYS: OnceLock<RwLock<Keys>> = OnceLock::new();
     KEYS.get_or_init(Default::default)
+}
+
+/// Moves on with each [`save`]: what waits for a login looks again.
+pub(crate) fn saves() -> &'static tokio::sync::watch::Sender<u64> {
+    static SAVES: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+    SAVES.get_or_init(|| tokio::sync::watch::Sender::new(0))
 }
 
 /// The keys in use now.
@@ -64,6 +72,7 @@ pub fn save(dirs: &Dirs, keys: Keys) -> Result<Keys, String> {
         .and_then(|()| std::fs::rename(&tmp, &path))
         .map_err(|e| format!("Couldn't save {}: {e}", path.display()))?;
     *cell().write().unwrap() = keys.clone();
+    saves().send_modify(|n| *n += 1);
     Ok(keys)
 }
 

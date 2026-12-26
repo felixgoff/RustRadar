@@ -2147,8 +2147,8 @@
       {"data":"flight is no longer live","event":"ended"}
     ],
     "Keys": [
-      {"fr24Email":"pilot@example.com","fr24Password":" placeholder password ","trafiklabGtfs":"placeholder-gtfs","trafiklabGtfsStatic":"","trafiklabOxyfi":"placeholder-oxyfi","trafikverket":"placeholder-trafikverket"},
-      {"fr24Email":"","fr24Password":"","trafiklabGtfs":"","trafiklabGtfsStatic":"","trafiklabOxyfi":"","trafikverket":""}
+      {"fr24Email":"pilot@example.com","fr24Password":" placeholder password ","trafiklabGtfs":"placeholder-gtfs","trafiklabGtfsStatic":"","trafiklabOxyfi":"placeholder-oxyfi","trafikverket":"placeholder-trafikverket","lantmaterietUser":"","lantmaterietPassword":""},
+      {"fr24Email":"","fr24Password":"","trafiklabGtfs":"","trafiklabGtfsStatic":"","trafiklabOxyfi":"","trafikverket":"","lantmaterietUser":"","lantmaterietPassword":""}
     ],
     "LiveFlight": [
       {

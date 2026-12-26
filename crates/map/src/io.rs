@@ -233,6 +233,10 @@ impl DirTiles {
                 Err(_) => kept,
             });
         }
+        // Sweden's measured heights: none where the fixture folder has none, not a miss
+        if source == rustradar_core::lm_heights::SOURCE && !self.root.join(format!("{source}/{}/{}/{}.bin", tile.z, tile.x, tile.y)).is_file() {
+            return Ok(None);
+        }
         // the trees' canopy heights (R7): the fixture folder's recorded ranges of the canopy
         // files, read as `backend::canopy` reads the network (a tile they do not hold is a miss)
         if source == crate::layers::trees::CANOPY {

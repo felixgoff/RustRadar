@@ -34,6 +34,7 @@ pub mod landcover_ground;
 pub mod lightning;
 pub mod lod;
 pub mod look;
+pub mod measured_roofs;
 pub mod night_windows;
 pub mod objects;
 pub mod obstacles;

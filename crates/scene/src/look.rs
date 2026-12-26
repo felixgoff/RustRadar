@@ -300,7 +300,7 @@ impl Look {
 /// to the east, south of it, 47° up.
 impl Default for Look {
     fn default() -> Self {
-        let fine = Conditions { sun: 1.0, cloud: 0.05, haze: 2e-5, wet: 0.0, snow: 0.0, cloud_shadows: 0.0, rain: 0.0, wind: USUAL_WIND, waves: USUAL_WAVES };
+        let fine = Conditions { sun: 1.0, cloud: 0.05, haze: 2e-5, wet: 0.0, snow: 0.0, cloud_shadows: 0.0, rain: 0.0, wind: USUAL_WIND, waves: USUAL_WAVES, thunder: 0.0 };
         look_for(&fine, [0.4, -0.55, 0.73], DEFAULT_CAMERA_M)
     }
 }

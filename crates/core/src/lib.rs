@@ -15,6 +15,7 @@ pub mod geo;
 pub mod hover;
 pub mod keys_file;
 pub mod labels;
+pub mod lm_heights;
 pub mod liveries;
 pub mod model;
 pub mod motion;

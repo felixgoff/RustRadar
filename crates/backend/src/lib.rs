@@ -26,6 +26,7 @@ pub mod landcover;
 pub mod landmarks;
 pub mod lines;
 pub mod lightning;
+pub mod lm_heights;
 pub mod liveries;
 pub mod mobile_update;
 pub mod mrms;
@@ -946,6 +947,12 @@ impl Backend {
     /// Saves the keys to `keys.json` and puts them in use. Blocking file I/O.
     pub fn save_keys(&self, keys: keys::Keys) -> CmdResult<keys::Keys> {
         keys::save(&self.inner.dirs, keys)
+    }
+
+    /// Whether Lantmäteriet takes the login saved now, for both its height models
+    /// (`lm_heights::check`).
+    pub async fn check_lantmateriet(&self) -> CmdResult<()> {
+        lm_heights::check().await
     }
 
     // ------------------------------------------------------------ radar

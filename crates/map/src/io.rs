@@ -222,9 +222,9 @@ impl DirTiles {
         if [ROAD_WIDTHS, ROAD_TRAFFIC, ROAD_CONDITIONS].contains(&source) {
             return Ok(None);
         }
-        // the landmarks: none where the fixture folder has none, not a miss
-        if [crate::layers::objects::OVERTURE_BASE, crate::layers::objects::OSM_MARKS].contains(&source)
-            && !["pbf", "json"].iter().any(|ext| self.root.join(format!("{source}/{}/{}/{}.{ext}", tile.z, tile.x, tile.y)).is_file())
+        // the landmarks and Sweden's measured heights: none where the fixture folder has none, not a miss
+        if [crate::layers::objects::OVERTURE_BASE, crate::layers::objects::OSM_MARKS, rustradar_core::lm_heights::SOURCE].contains(&source)
+            && !["pbf", "json", "bin"].iter().any(|ext| self.root.join(format!("{source}/{}/{}/{}.{ext}", tile.z, tile.x, tile.y)).is_file())
         {
             return Ok(None);
         }

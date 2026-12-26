@@ -48,6 +48,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Textures: Streets GL (MIT) | see above |
 | Map data close in: Streets GL (tiles.streets.gl), © OpenStreetMap contributors | Streets GL tiles |
 | Building heights and landmarks: © Overture Maps Foundation, © OpenStreetMap (ODbL) | Overture Maps, themes `buildings` and `base` |
+| Building heights: Ythöjdmodell and Markhöjdmodell © Lantmäteriet, processed (CC BY 4.0) | Lantmäteriet's surface and ground height models, licensed CC BY 4.0 (<https://creativecommons.org/licenses/by/4.0/>), read by the app with the user's own login and worked into building heights and roof shapes; none in this repository |
 | Airport signs and lines: X-Plane Scenery Gateway | X-Plane Scenery Gateway airports by its contributors (GNU GPL), downloaded by the app from <https://gateway.x-plane.com>, none in this repository |
 | Land cover: NMD2023 Naturvårdsverket · ESA WorldCover 2021 | Naturvårdsverket NMD, ESA WorldCover (CC BY 4.0) |
 | Canopy height: Meta & WRI (CC BY 4.0), via TGE Labs | Meta/WRI canopy height map v2 |

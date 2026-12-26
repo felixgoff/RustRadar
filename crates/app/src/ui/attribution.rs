@@ -159,6 +159,8 @@ pub struct Conditions {
     pub zoom: f64,
     /// The view's middle is in Sweden's box (`scene::landcover::in_sweden`).
     pub in_sweden: bool,
+    /// Sweden's buildings are measured (a Lantmäteriet login is saved).
+    pub measured_buildings: bool,
     /// `settings.daylight`.
     pub daylight: bool,
     /// `settings.sky`.
@@ -184,6 +186,7 @@ impl Default for Conditions {
             terrain: false,
             zoom: 0.0,
             in_sweden: false,
+            measured_buildings: false,
             daylight: false,
             sky: Sky::Sunny,
             live_weather: false,
@@ -213,6 +216,7 @@ impl Conditions {
                 let view = state.controller.view();
                 in_sweden_at(view.longitude, view.latitude)
             },
+            measured_buildings: rustradar_backend::lm_heights::has_login(),
             daylight: settings.daylight,
             sky: settings.sky,
             // (R11: `liveWeather`, once MET Norway has answered)
@@ -233,7 +237,7 @@ impl Conditions {
 pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
     let realistic = c.basemap == Basemap::Realistic;
     let close_in = realistic && c.zoom >= f64::from(SGL_ZOOM) - 0.5;
-    let rows: [Option<Cow<'static, str>>; 23] = [
+    let rows: [Option<Cow<'static, str>>; 24] = [
         c.aircraft_on.then_some(Cow::Borrowed(if c.authenticated { FLIGHT_DATA_SIGNED_IN } else { FLIGHT_DATA })),
         c.weather.then_some(Cow::Borrowed(RADAR)),
         (c.basemap == Basemap::Satellite).then_some(Cow::Borrowed(IMAGERY)),
@@ -258,6 +262,7 @@ pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::snow::ATTRIBUTION)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::lightning::ATTRIBUTION)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::aurora::ATTRIBUTION)),
+        (close_in && c.in_sweden && c.measured_buildings).then_some(Cow::Borrowed(rustradar_backend::lm_heights::ATTRIBUTION)),
         Some(Cow::Borrowed(MAP)),
     ];
     rows.into_iter().flatten().collect()
@@ -525,7 +530,7 @@ mod tests {
     use super::*;
 
     /// Every row of doc 06 §2.6 with its condition, in the documented order.
-    const ROWS: [&str; 23] = [
+    const ROWS: [&str; 24] = [
         FLIGHT_DATA,
         RADAR,
         IMAGERY,
@@ -548,6 +553,7 @@ mod tests {
         rustradar_backend::snow::ATTRIBUTION,
         rustradar_backend::lightning::ATTRIBUTION,
         rustradar_backend::aurora::ATTRIBUTION,
+        rustradar_backend::lm_heights::ATTRIBUTION,
         MAP,
     ];
 
@@ -570,6 +576,7 @@ mod tests {
             18 => Conditions { daylight: true, ..realistic(11.0) },
             19 => Conditions { daylight: true, in_sweden: true, ..realistic(12.0) },
             20..=22 => Conditions { sky: Sky::Live, daylight: true, ..realistic(11.0) },
+            23 => Conditions { daylight: true, in_sweden: true, measured_buildings: true, ..realistic(15.5) },
             _ => c,
         }
     }
@@ -585,7 +592,7 @@ mod tests {
 
     #[test]
     fn each_of_the_19_conditions_brings_its_credit_in_the_documented_order() {
-        for n in 1..=23 {
+        for n in 1..=24 {
             let got = credits(&only(n));
             assert!(got.iter().any(|c| c == ROWS[n - 1]), "row {n}: {got:?}");
             in_order(&got);
@@ -610,6 +617,7 @@ mod tests {
             terrain: true,
             zoom: 16.0,
             in_sweden: true,
+            measured_buildings: true,
             daylight: true,
             sky: Sky::Live,
             live_weather: true,
@@ -621,11 +629,11 @@ mod tests {
         assert_eq!(got, want);
         // far out: the clouds, none of the close-in rows
         let got = credits(&Conditions { zoom: 5.0, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13, 17, 18].contains(i)).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13, 17, 18, 22].contains(i)).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
         // on satellite: the imagery, none of the realistic rows
         let got = credits(&Conditions { basemap: Basemap::Satellite, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 22).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 23).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
     }
 

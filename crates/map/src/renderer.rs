@@ -430,6 +430,8 @@ pub struct MapRenderer {
     handed: Option<SceneInput>,
     /// This frame's realistic light, made by `prepare` (`PrepareCx::look`).
     look: crate::look::Look,
+    /// The lightning of the last frame drawn.
+    flashes: layers::lightning::Flashes,
     /// Whether the ground marked water this frame (`PrepareCx::water`), for the draws.
     water: bool,
     /// How much of the street lamps shows (`PrepareCx::street_lamps`), for the next frame's ground.
@@ -457,6 +459,7 @@ impl MapRenderer {
             camera: scene.view,
             camera_size: scene.size,
             look: crate::look::Look::default(),
+            flashes: Default::default(),
             water: false,
             street_lamps: 0.0,
             view: scene_view.clone(),
@@ -713,6 +716,8 @@ impl MapRenderer {
         let snow = self.scene.ground.snow.as_ref();
         frame_look.lying = snow.map_or(0.0, |s| s.at(self.view.view.longitude, self.view.view.latitude));
         self.textures.set_snow(&gpu.device, &gpu.queue, snow);
+        self.flashes.update(&self.scene, &self.view, local_now_ms);
+        frame_look.flash = self.flashes.light(&self.view, &self.scene.stands_on, local_now_ms);
         self.look = frame_look;
         let stand_ins = !self.textures.ready;
         let mut cx = PrepareCx {
@@ -725,6 +730,7 @@ impl MapRenderer {
             budget: &mut budget,
             textures: &mut self.textures,
             look: frame_look,
+            flashes: &self.flashes,
             water: false,
             street_lamps: self.street_lamps,
         };
@@ -806,7 +812,7 @@ impl MapRenderer {
         if self.errors.stopped() {
             return None;
         }
-        self.layers.iter().filter_map(|l| l.next_frame_ms(now_ms)).reduce(f64::min)
+        self.layers.iter().filter_map(|l| l.next_frame_ms(now_ms)).chain(self.flashes.next_frame_ms(now_ms)).reduce(f64::min)
     }
 
     /// Records the map pass and the composite pass onto `surface` (`surface_size` pixels). While

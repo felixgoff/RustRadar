@@ -58,6 +58,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Clouds: © EUMETSAT | EUMETView world cloud map, EUMETSAT data policy |
 | Snow and sea ice: U.S. National Ice Center, NSIDC (IMS) | U.S. National Ice Center. 2008, updated daily. *IMS Daily Northern Hemisphere Snow and Ice Analysis at 1 km, 4 km, and 24 km Resolutions, Version 1*. Boulder, Colorado USA. National Snow and Ice Data Center. <https://doi.org/10.7265/N52R3PMC> |
 | Lightning: © EUMETSAT | EUMETView, Meteosat Third Generation Lightning Imager (`mtg_fd:li_afa`), EUMETSAT data policy |
+| Lightning statistics: SMHI | SMHI open data, lightning archive (CC BY 4.0), worked up into the strokes, gaps and strengths in `crates/scene/src/lightning.rs`; no records are shipped |
 | Northern lights: NOAA SWPC | NOAA Space Weather Prediction Center, OVATION aurora forecast (public domain) |
 | Weather: MET Norway | MET Norway Locationforecast and Oceanforecast (CC BY 4.0) |
 

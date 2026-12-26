@@ -237,6 +237,7 @@ mod tests {
         ];
         for (weather, want) in cases {
             assert_eq!(fields(conditions_of(&weather)), want, "{weather:?}");
+            assert_eq!(conditions_of(&weather).thunder > 0.0, weather.symbol.contains("thunder"));
         }
     }
 

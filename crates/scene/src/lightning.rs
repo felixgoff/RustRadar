@@ -211,7 +211,7 @@ impl Flash {
         let t = now_ms - self.start_ms;
         let pulse = |s: &Stroke| {
             let t = t - s.at_ms;
-            if t < 0.0 { (1.0 + t / 15.0).max(0.0) } else { (-t / 45.0).exp() }
+            if t < 0.0 { (1.0 + t / 15.0).max(0.0) } else { (-t / 90.0).exp() }
         };
         let last = (1.0 - (t - self.last_ms()) / LIGHT_GONE_MS).clamp(0.0, 1.0);
         self.strokes.iter().map(|s| s.strength * pulse(s)).fold(0.0, f64::max) * last.min(1.0)
@@ -296,7 +296,8 @@ fn wander(r: &mut Random, a: Point, b: Point, finest: f64, out: &mut Vec<Point>)
         return;
     }
     let mut m = mix(a, b, r.between(0.38, 0.62));
-    let aside = 0.13 * length;
+    // (sharper in its small kinks than in its large bends)
+    let aside = if length < 300.0 { 0.14 } else { 0.12 } * length;
     for (i, share) in [1.0, 1.0, 0.35].into_iter().enumerate() {
         m[i] += r.normal().clamp(-2.0, 2.0) * aside * share;
     }
@@ -325,9 +326,11 @@ pub fn channel(flash: &Flash, base_m: f64) -> Vec<Piece> {
     // a branch and its own, from `at` towards `way`, never down to the ground
     fn branch(r: &mut Random, at: Point, way: Point, length: f64, finest: f64) -> Vec<Point> {
         let mut end: Point = std::array::from_fn(|i| at[i] + way[i] * length);
-        end[2] = end[2].max(0.12 * at[2]);
+        let lowest = 0.12 * at[2];
+        end[2] = end[2].max(lowest);
         let mut line = vec![at];
         wander(r, at, end, finest, &mut line);
+        line.iter_mut().for_each(|p| p[2] = p[2].max(lowest));
         line
     }
     match flash.kind {
@@ -353,7 +356,7 @@ pub fn channel(flash: &Flash, base_m: f64) -> Vec<Piece> {
             }
         }
         Kind::Negative | Kind::Positive => {
-            let finest = 45.0;
+            let finest = 22.0;
             let round = r.between(0.0, std::f64::consts::TAU);
             let lean = base_m * r.between(0.03, 0.36);
             let top = [round.sin() * lean, round.cos() * lean, base_m];
@@ -463,7 +466,7 @@ mod tests {
     fn a_bolt_reaches_the_ground_and_its_branches_go_down_but_not_to_it() {
         for flash in flashes(400).iter().filter(|f| f.kind.to_ground()) {
             let pieces = channel(flash, 1500.0);
-            assert!(pieces.len() < 900, "{}", pieces.len());
+            assert!(pieces.len() < 1800, "{}", pieces.len());
             let main: Vec<&Piece> = pieces.iter().filter(|p| p.order == 0).collect();
             assert_eq!(main[0].a[2], 1500.0);
             assert!(main.iter().any(|p| p.b == [0.0; 3]));
@@ -479,7 +482,8 @@ mod tests {
                     f64::from(way(w[0]).angle_between(way(w[1]))).to_degrees()
                 })
                 .collect();
-            assert!((8.0..45.0).contains(&middle(turns)));
+            let turn = middle(turns);
+            assert!((8.0..45.0).contains(&turn), "{turn}");
         }
     }
 

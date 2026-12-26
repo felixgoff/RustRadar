@@ -891,6 +891,7 @@ mod tests {
         // buildings) would count as the buildings' pixels; the lamps have their own test
         // (`street_lights::tests::v5_s_lamps_light_the_night_and_are_off_by_day`).
         renderer.remove_layer("street-lights");
+        renderer.add_layer(Box::new(crate::layers::street_lights::Unlit));
         let mut shot = |now: f64, buildings: bool, name: &str| {
             let image = render_with(&gpu, &mut renderer, &realistic(V5, V5_SIZE, now, buildings), 1.0).expect("rendered");
             assert!(!renderer.pending(), "{:?}", renderer.pending_layers());

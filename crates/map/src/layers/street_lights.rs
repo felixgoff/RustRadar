@@ -470,6 +470,23 @@ impl Layer for StreetLights {
     }
 }
 
+/// In the lamps' place: neither them nor the ground's far lights, which show while the lamps don't.
+#[cfg(test)]
+pub(crate) struct Unlit;
+
+#[cfg(test)]
+impl Layer for Unlit {
+    fn name(&self) -> &'static str {
+        "unlit"
+    }
+
+    fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
+        cx.street_lamps = 1.0;
+    }
+
+    fn draw(&self, _pass: &mut wgpu::RenderPass<'_>, _cx: &DrawCx<'_>) {}
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -482,7 +499,7 @@ mod tests {
 
     use super::*;
     use crate::gpu::testing::gpu;
-    use crate::headless::{FORMAT, Image, render_with};
+    use crate::headless::{FORMAT, Image, render_waiting};
     use crate::io::DirTiles;
     use crate::layers::{earth, ground, sky};
     use crate::pipelines::fill::tests::{wgsl_const, wgsl_members};
@@ -692,8 +709,11 @@ mod tests {
         if lit {
             let lights = StreetLights::new(&renderer.init(&gpu));
             renderer.add_layer(Box::new(Probe { lights, lamps: lamps.clone(), on_terrain: on_terrain.clone(), mirrored }));
+        } else {
+            renderer.add_layer(Box::new(Unlit));
         }
-        let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+        // (the lamps show once all are in, which the 3D terrain takes minutes to on a software GPU)
+        let image = render_waiting(&gpu, &mut renderer, &scene, 1.0, std::time::Duration::from_secs(600)).expect("rendered");
         image.save_png(&shots_dir().join(name)).expect("png");
         let pending = renderer.pending_layers().contains(&"street-lights");
         Some((image, lamps.get(), on_terrain.get(), pending))

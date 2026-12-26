@@ -980,7 +980,9 @@ impl TerrainPipeline {
         queue.write_buffer(&self.rise, 0, bytemuck::bytes_of(&[rise as f32; 4]));
         queue.write_buffer(&self.lights, 0, bytemuck::bytes_of(&LightsUniform::new(cx.lights(), cx.view)));
         let look = cx.look;
-        queue.write_buffer(&self.rlight, 0, bytemuck::bytes_of(&RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]))));
+        let mut light = RLight::new(&look, cx.view, f64::from(cx.view.globals.viewport[3]));
+        light.lamps[0] = cx.street_lamps;
+        queue.write_buffer(&self.rlight, 0, bytemuck::bytes_of(&light));
     }
 
     /// Draws each tile in its frame with its cover; with the air over it on the realistic map, and

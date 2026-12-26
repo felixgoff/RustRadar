@@ -54,8 +54,6 @@ const MAX_AGE_MS: i64 = 10 * 60_000;
 const MAX_LAG_MS: i64 = 180_000;
 const STEP_MS: i64 = 1000;
 const DT: f64 = STEP_MS as f64 / 1000.0;
-/// A frame every this many steps while moving (and at every stop and start).
-const FRAME_EVERY: i64 = 1;
 
 /// The predicted train, as a passenger train runs: m/s².
 const ACCEL: f64 = 0.4;
@@ -1196,10 +1194,8 @@ fn follow(
     // how far along the last frame is
     let mut pushed = s;
     let mut t = now_ms;
-    let mut steps = 0;
     while t < until {
         t += STEP_MS;
-        steps += 1;
         let before = s;
         if wait_until.is_some_and(|w| t < w) {
             v = 0.0;
@@ -1287,7 +1283,7 @@ fn follow(
             push(&mut out, pos(before), t - STEP_MS);
             pushed = before;
         }
-        if !still && (steps % FRAME_EVERY == 0 || cuts_bend(path, pushed, s)) {
+        if !still {
             push(&mut out, pos(s), t);
             pushed = s;
         }
@@ -1328,7 +1324,7 @@ fn predicted_frames(path: &Path, pred: &Predicted, now_ms: i64, until: i64) -> V
         if t >= until {
             return out;
         }
-        t = (t + FRAME_EVERY * STEP_MS).min(until);
+        t = (t + STEP_MS).min(until);
     }
 }
 

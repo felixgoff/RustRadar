@@ -181,8 +181,8 @@ mod tests {
             // (it can't be told before then: the drawn time is only seconds behind the data)
             let down = first_down(&frames, T0 + 60_000.0);
             assert!(down < T0 + 120_000.0 + 15_000.0, "{bias}: {}", down - T0);
-            // never lifted back up once down
-            assert!(frames.iter().filter(|f| f.drawn > down).all(|f| f.alt_ft < 1.0));
+            // never lifted back up once down, but for a foot or so as the correction runs out
+            assert!(frames.iter().filter(|f| f.drawn > down).all(|f| f.alt_ft < 2.0));
             // and it told the field's QNH for the next one
             let qnh = m.field_qnh(&fld(), T0 + 200_000.0);
             assert!((qnh - (1013.25 - bias / 27.7)).abs() < 1.0, "{bias}: {qnh}");

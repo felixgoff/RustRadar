@@ -202,18 +202,15 @@ mod tests {
         for k in 2..6 {
             assert_eq!(start[k].position, on[k].position);
         }
-        // the next second's list is taken in again: each train eases on from where it is drawn, so
-        // at first it is still there
+        // the next second's list is taken in again: it changes nothing, so the trains run on as they were
         let next = build(&mut state, &mut builder, NOW_MS + 1000.0).trains.scene.icons;
         assert!(builder.trains.list_key.is_some_and(|(_, s)| s == NOW_MS as i64 / 1000 + 1));
-        for k in 0..2 {
-            assert!(metres(&on[k].position, &next[k].position) < 1e-6, "{k}");
+        for (k, gone) in [1.4, 2.2].into_iter().enumerate() {
+            assert!((metres(&on[k].position, &next[k].position) - gone).abs() < 0.01, "{k}");
         }
-        // and then on, never back, catching up with its frames (2.1 m on them in 150 ms, less the
-        // 1.4 m eased away)
         let after = build(&mut state, &mut builder, NOW_MS + 1050.0).trains.scene.icons;
         let gone = metres(&on[0].position, &after[0].position);
-        assert!(gone > 0.5 && gone < 0.8, "{gone}");
+        assert!((gone - 2.1).abs() < 0.01, "{gone}");
         // hovered in the list: highlighted
         builder.trains.hovered = Some("trafikverket:demo:2".into());
         let icons = build(&mut state, &mut builder, NOW_MS + 1100.0).trains.scene.icons;

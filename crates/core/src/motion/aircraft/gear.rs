@@ -396,8 +396,8 @@ mod tests {
         assert_eq!(at(T0 + 9_900.0).alt_ft, 0.0);
         let airborne = at(T0 + 20_000.0);
         assert_eq!(airborne.phase, Phase::InitialClimb);
-        // 10 s at 1800 fpm, less the ~33 ft the lift-off's curve (the flare's, mirrored) takes
-        assert_close!(airborne.alt_ft, 300.0 - 100.0 / 3.0, 0);
+        // 10 s at 1800 fpm, less the 75 ft (half LIFTOFF_S of it) the rate takes to grow from none
+        assert_close!(airborne.alt_ft, 300.0 - 75.0, 0);
         assert!(airborne.pitch > rotating, "{} {rotating}", airborne.pitch);
         assert_eq!(airborne.gear, 1.0); // still below 400 ft
     }

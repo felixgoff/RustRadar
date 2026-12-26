@@ -112,7 +112,7 @@ mod tests {
         let mut state = AppState::new(Startup { basemap: Some(Basemap::Realistic), ..Default::default() }, None, None, None, V2, [1100.0, 720.0]);
         let clocks = Clocks { local_ms: V2_NOON, feed_ms: V2_NOON };
         let scene = SceneBuilder::default().build(&mut state, clocks, 1.0);
-        assert_eq!(scene.ground, ground::Input::SHOWN);
+        assert_eq!(scene.ground, ground::Input { conditions: true, ..ground::Input::SHOWN });
     }
 
     /// The committed fixture folder, which holds a cloud picture (`clouds/`, item X1).

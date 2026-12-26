@@ -289,6 +289,8 @@ pub struct Clouds {
     slots: Vec<FrameSlot>,
     flat: bool,
     look: Option<Look>,
+    /// Where the lightning reads the picture shown.
+    picture: super::lightning::CloudPicture,
 }
 
 /// `frame` moved `dx` world units east, its offset split again into hi + lo.
@@ -300,6 +302,11 @@ fn shifted(frame: &Frame, dx: f64) -> Frame {
 
 impl Clouds {
     pub fn new(init: &Init<'_>) -> Self {
+        Self::with_picture(init, Default::default())
+    }
+
+    /// [`Self::new`], handing its picture on in `picture`.
+    pub fn with_picture(init: &Init<'_>, picture: super::lightning::CloudPicture) -> Self {
         let device = &init.gpu.device;
         let light = LightUniform::new(device);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -382,6 +389,7 @@ impl Clouds {
             slots: Vec::new(),
             flat: false,
             look: None,
+            picture,
         }
     }
 
@@ -428,6 +436,7 @@ impl Clouds {
                 wgpu::BindGroupEntry { binding: 2, resource: self.uniform.as_entire_binding() },
             ],
         });
+        self.picture.set(Some(view));
         self.shown = Some(Shown { picture: picture.clone(), group, height: decoded.rows });
         self.decoding = None;
     }
@@ -445,6 +454,7 @@ impl Layer for Clouds {
         let picture = cx.scene.clouds.picture.as_ref().filter(|_| cx.scene.basemap == Basemap::Realistic);
         let Some(picture) = picture else {
             self.shown = None;
+            self.picture.set(None);
             self.decoding = None;
             self.strips = None;
             return;

@@ -470,9 +470,9 @@ impl AppState {
         // today's snow and ice, and the last minutes' lightning, on the realistic map while its sky is today's
         let today = weather::weather_live(self.basemap(), self.persisted.settings.sky);
         wants.scene |= self.snow.poll(local_ms, today);
-        let from_afar = self.controller.view().zoom < rustradar_map::layers::lightning::GONE_ZOOM;
-        wants.scene |= self.lightning.poll(local_ms, today && from_afar);
+        wants.scene |= self.lightning.poll(local_ms, today);
         // the northern lights, where some may be in sight
+        let from_afar = self.controller.view().zoom < 10.0;
         let far_north = self.controller.view().latitude.abs() > 45.0;
         wants.scene |= self.aurora.poll(local_ms, today && (from_afar || far_north));
         // the phone's sheet lowers as a detail opens and rises again as the details close (U19)

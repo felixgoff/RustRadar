@@ -33,6 +33,8 @@ struct Sky {
     middle: vec4<f32>,
     // towards the sun: east, north and up at the view's centre
     sun: vec4<f32>,
+    // the lightning: from the camera to it, metres east, north and up, and how bright, 0 for none
+    flash: vec4<f32>,
 }
 
 // `layers::sky::CITY_GLOW*`: the towns' light in the haze over the horizon (sRGB: a pale blue grey,
@@ -131,6 +133,60 @@ fn curtains(rgb_in: vec3<f32>, azimuth: f32, elevation: f32) -> vec3<f32> {
         rgb += (mix(AURORA_GREEN, AURORA_RED, smoothstep(130.0, 220.0, high)) - rgb) * light;
     }
     return rgb;
+}
+
+// The clouds' base over the height a flash lights the land from (`layers::lightning`'s `BASE_M` less
+// `LIT_FROM_M`), metres; how far through the cloud its light reaches, metres; its colour.
+const FLASH_BASE_M: f32 = 600.0;
+const FLASH_REACH_M: f32 = 2200.0;
+const FLASH_COLOUR: vec3<f32> = vec3<f32>(0.74, 0.8, 1.0);
+
+// smooth noise, a cell to the unit, the same again every `round` cells of x
+fn cloud_noise(p: vec2<f32>, round: i32) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let k = f * f * (3.0 - 2.0 * f);
+    let a = vec2<i32>(i);
+    let b = vec2<i32>((a.x + 1) % round, a.y + 1);
+    return mix(
+        mix(cell_random(a, 9u), cell_random(vec2<i32>(b.x, a.y), 9u), k.x),
+        mix(cell_random(vec2<i32>(a.x, b.y), 9u), cell_random(b, 9u), k.x),
+        k.y,
+    );
+}
+
+// the cells of the clouds' noise where nothing goes round
+const CLOUD_CELLS: i32 = 1 << 30;
+
+// The clouds a flash lights from inside, over `rgb` at the CSS pixel `css`: seen on their base, uneven,
+// fading with how far through them the light has come and how far off they are; and low over the
+// horizon the haze it lights.
+fn lit_clouds(rgb: vec3<f32>, css: vec2<f32>) -> vec3<f32> {
+    let base = sky.flash.z + FLASH_BASE_M;
+    let d = normalize(direction(css));
+    if (base <= 0.0 || d.z < -0.02) {
+        return rgb;
+    }
+    let far = base / max(d.z, 0.02);
+    let at = d.xy * far - sky.flash.xy;
+    let p = at / 700.0;
+    let warp = vec2<f32>(cloud_noise(p * 0.7 + 3.0, CLOUD_CELLS), cloud_noise(p * 0.7 + 17.0, CLOUD_CELLS));
+    let under = 0.5 * cloud_noise(p + 2.0 * warp, CLOUD_CELLS) + 0.3 * cloud_noise(p * 2.3 + 3.0 * warp, CLOUD_CELLS) + 0.2 * cloud_noise(p * 5.1, CLOUD_CELLS);
+    // far off it is what hangs from the base that is seen, not its flat side; at the horizon, rain and haze
+    let round = atan2(d.x, d.y) / 6.2832 + 0.5;
+    let bend = 0.6 * cloud_noise(vec2<f32>(round * 24.0, d.z * 9.0), 24);
+    let hang = 0.6 * cloud_noise(vec2<f32>(round * 40.0, d.z * 16.0 + bend), 40) + 0.4 * cloud_noise(vec2<f32>(round * 96.0, d.z * 40.0 + bend), 96);
+    let n = mix(hang, under, 0.45 + 0.55 * smoothstep(0.1, 0.35, d.z));
+    let texture = mix(0.35, smoothstep(0.15, 0.85, n), smoothstep(0.0, 0.09, d.z));
+    // how near the line of sight goes to where the cloud is lit, a little over its base
+    let lit = vec3<f32>(sky.flash.xy, base + 900.0);
+    let off = lit - d * max(dot(lit, d), 0.0);
+    let r2 = dot(off, off) / (FLASH_REACH_M * FLASH_REACH_M);
+    let through = 0.85 / (1.0 + r2) + 0.18 / (1.0 + 0.04 * r2);
+    let clear = exp(-length(sky.flash.xy) / 45000.0);
+    // (the brightest still shows the cloud's shape)
+    let light = (1.0 - exp(-1.3 * sky.flash.w * through * clear)) * (0.3 + 0.62 * texture);
+    return rgb + (max(FLASH_COLOUR, rgb) - rgb) * light;
 }
 
 // One triangle that covers the screen.
@@ -367,6 +423,9 @@ fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     // `rl_aerial`, so the two meet at the horizon)
     if (sky.top.a > 0.0) {
         rgb = afterglow(rgb, css);
+    }
+    if (sky.flash.w > 0.0) {
+        rgb = lit_clouds(rgb, css);
     }
     return vec4<f32>(rgb, 1.0);
 }

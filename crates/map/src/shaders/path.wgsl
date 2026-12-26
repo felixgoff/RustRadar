@@ -75,6 +75,8 @@ struct Varyings {
     @location(6) dash_array: vec2<f32>,
     @location(7) dash_offset: f32,
     @location(8) dash_path_length: f32,
+    // in the render frame, relative to the view centre
+    @location(9) rel: vec3<f32>,
 }
 
 // GLSL's `mod`
@@ -201,6 +203,7 @@ fn vs(@location(0) corner: vec2<f32>, segment: Segment) -> Varyings {
     out.dash_array = dash_array;
     out.dash_offset = dash_offset;
     out.dash_path_length = dash_path_length;
+    out.rel = curr_position;
     return out;
 }
 
@@ -272,7 +275,7 @@ fn fs(in: Varyings) -> @location(0) vec4<f32> {
         }
     }
     // `fs:#main-end`
-    if (discard_dash) {
+    if (discard_dash || past_horizon(in.rel)) {
         discard;
     }
     return vec4<f32>(in.color.rgb, in.color.a * dash_coverage);

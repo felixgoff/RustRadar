@@ -68,6 +68,7 @@ pub fn cell(name: &str) -> Option<IconDef> {
 pub fn icon_instances(view: &ViewFrame, icons: &[TrainIcon]) -> Vec<Instance> {
     icons
         .iter()
+        .filter(|icon| !view.viewport.past_horizon(icon.position))
         .filter_map(|icon| {
             let instance = Instance::at(view, icon.position, &cell(&icon.name)?, icon.size_px, icon.angle, icon.color);
             Some(if icon.highlighted { instance.with_highlight(ICON_HIGHLIGHT) } else { instance })

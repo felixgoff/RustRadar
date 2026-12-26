@@ -117,9 +117,8 @@ fn in_reach(view: &ViewFrame, at: [f64; 2]) -> bool {
         return km < (2.0 * camera_km).max(NEAR_KM);
     }
     // (before the globe's horizon, and on the screen or just off it)
-    let horizon = (6371.0 / (6371.0 + camera_km)).acos() * 6371.0;
     let [x, y, _] = view.viewport.project([at[0], at[1], 0.0]);
-    km < horizon + 200.0 && (-0.05 * w..1.05 * w).contains(&x) && (-0.05 * h..1.05 * h).contains(&y)
+    !view.viewport.past_horizon([at[0], at[1], 0.0]) && (-0.05 * w..1.05 * w).contains(&x) && (-0.05 * h..1.05 * h).contains(&y)
 }
 
 /// The flashes of a frame, worked out before its layers, whose light they share.

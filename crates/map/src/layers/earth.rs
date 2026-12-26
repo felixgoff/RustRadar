@@ -4,7 +4,7 @@
 //!   6.3e6 m (about 71 km below deck's 6 370 972 m surface, so every surface layer passes the depth
 //!   test against it), 36 × 72 segments, centred on the Earth's centre in CARTESIAN coordinates,
 //!   in the basemap's [`ground`] colour, with the `DEFAULT` state (back faces culled, depth
-//!   written: the occluder that hides the globe's far side). Drawn on the globe only: in the flat
+//!   written: with [`horizon_instance`]'s disc, the occluder that hides the globe's far side). Drawn on the globe only: in the flat
 //!   projection a sphere means nothing, as doc 01 §5.4 says. It is drawn with the instanced
 //!   [`MeshPipeline`] (deck's SimpleMeshLayer shaders), one instance whose matrix is the globe's
 //!   units per metre, whose offset is the Earth's centre: its vertices are luma's, in metres and
@@ -189,6 +189,33 @@ pub fn earth_instance(view: &ViewFrame, basemap: Basemap) -> Instance {
     }
 }
 
+/// A disc of radius 1 facing +z.
+fn disc_mesh() -> (Vec<mesh::Vertex>, Vec<u32>) {
+    const SIDES: u32 = 360;
+    let vertex = |[x, y]: [f32; 2]| mesh::Vertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], color: mesh::Vertex::WHITE };
+    let rim = (0..SIDES).map(|i| (std::f32::consts::TAU * i as f32 / SIDES as f32).sin_cos()).map(|(sin, cos)| vertex([cos, sin]));
+    (std::iter::once(vertex([0.0; 2])).chain(rim).collect(), (0..SIDES).flat_map(|i| [0, 1 + i, 1 + (i + 1) % SIDES]).collect())
+}
+
+/// The circle where the horizon touches the globe, filled: drawn with no colour, it writes
+/// the depth that hides what lies past the horizon. The sphere, 1.1 % smaller than the ground,
+/// leaves a ring of the far side showing just inside the globe's edge.
+fn horizon_instance(view: &ViewFrame) -> Instance {
+    let camera = view.viewport.camera_position;
+    let towards = camera.normalize();
+    let sin = GLOBE_RADIUS / camera.length();
+    // (a hair small: the near side's 5° facets reach a little past the horizon)
+    let radius = GLOBE_RADIUS * (1.0 - sin * sin).max(0.0).sqrt() * 0.999;
+    let (x, y) = towards.any_orthonormal_pair();
+    Instance {
+        columns: [x * radius, y * radius, towards].map(|c| c.as_vec3().into()),
+        offset: (towards * GLOBE_RADIUS * sin - view.common_centre).as_vec3().into(),
+        color: [0; 4],
+        highlight: Instance::NO_HIGHLIGHT,
+        flood: [0; 4],
+    }
+}
+
 /// How light the pole on `latitude`'s side is under `sun` ([`sun_direction`]): 1 by day, as dark as
 /// the land beside it at night.
 fn pole_light(sun: [f64; 3], latitude: f64) -> f64 {
@@ -221,6 +248,8 @@ pub struct Earth {
     style: Style,
     shape: Shape,
     instances: Instances,
+    disc: Shape,
+    disc_instances: Instances,
     /// Whether this frame draws it.
     visible: bool,
 }
@@ -234,7 +263,10 @@ impl Earth {
         let (vertices, indices) = earth_vertices();
         let shape = Shape::new(device, "earth", &vertices, Some(&indices));
         let instances = Instances::new(device, "earth");
-        Earth { pipeline, style, shape, instances, visible: false }
+        let (vertices, indices) = disc_mesh();
+        let disc = Shape::new(device, "horizon", &vertices, Some(&indices));
+        let disc_instances = Instances::new(device, "horizon");
+        Earth { pipeline, style, shape, instances, disc, disc_instances, visible: false }
     }
 }
 
@@ -272,6 +304,7 @@ impl Layer for Earth {
             }
         }
         self.instances.write(&cx.gpu.device, &cx.gpu.queue, &[earth]);
+        self.disc_instances.write(&cx.gpu.device, &cx.gpu.queue, &[horizon_instance(cx.view)]);
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -279,6 +312,7 @@ impl Layer for Earth {
             return;
         }
         self.pipeline.draw(pass, &self.style, &self.shape, &self.instances);
+        self.pipeline.draw(pass, &self.style, &self.disc, &self.disc_instances);
     }
 }
 
@@ -850,6 +884,35 @@ mod tests {
             } else {
                 assert_eq!(p, [200, 100, 50, 255]);
             }
+        }
+    }
+
+    /// Just past the horizon, where the ground reaches out over the earth sphere's own edge, the
+    /// far side stays hidden too, looking down and tilted; just before it the ground shows.
+    #[test]
+    fn the_far_side_does_not_show_inside_the_globes_edge() {
+        let Some(gpu) = gpu() else { return };
+        for view in [V1, ViewState { zoom: 3.0, pitch: 55.0, bearing: 180.0, ..V1 }] {
+            let viewport = rustradar_scene::camera::viewport_for(&view, [900.0, 700.0]);
+            // south from the view's middle
+            let at = |deg: f64| [view.longitude, view.latitude - deg];
+            let horizon = (1..180).map(f64::from).find(|&d| viewport.past_horizon([at(d)[0], at(d)[1], 0.0])).expect("a horizon");
+            let shown = |deg: f64| {
+                // about 1.4° across
+                let scale = 2.0;
+                let anchor = DVec2::from_array(lng_lat_to_world(at(deg))) + DVec2::new(-scale / 2.0, scale / 2.0);
+                let mut scene = SceneInput::new(view, [900.0, 700.0], 1.0, Basemap::Satellite);
+                scene.earth = Input::SHOWN;
+                let mut renderer = MapRenderer::new(&gpu, FORMAT);
+                let mut squares = crate::pipelines::fill::tests::Squares::new(&renderer.init(&gpu), DrawState::SURFACE_NO_CULL);
+                squares.add(&renderer.init(&gpu), anchor, scale, [255, 0, 0, 255], fill::OPAQUE, false);
+                renderer.add_layer(Box::new(squares));
+                let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+                // (near the edge it is a sliver, a part of each pixel)
+                image.rgba.chunks_exact(4).filter(|p| p[0] > p[1].max(p[2]).saturating_add(40)).count()
+            };
+            assert!(shown(horizon - 8.0) > 0, "before the horizon at {horizon}°");
+            assert_eq!(shown(horizon + 3.0), 0, "past the horizon at {horizon}°");
         }
     }
 

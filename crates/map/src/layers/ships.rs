@@ -11,9 +11,8 @@
 //!   `shipAtlas()` is drawn as synchronously);
 //! - full-colour cells (`mask: false`): the atlas's type colours, faded by the instance's alpha
 //!   (235, 105 for an old position);
-//! - billboards facing the screen ([`STYLE`], deck's defaults: `billboard: true`,
-//!   `sizeUnits: "pixels"`), the cell's height in pixels, turned anticlockwise by the angle the
-//!   scene worked out on the screen;
+//! - lying on the ground like the trains ([`STYLE`], `billboard: false`, `sizeUnits: "pixels"`;
+//!   deck's faced the screen), the cell's height in pixels, turned to the heading;
 //! - the [`DrawState::SHIP`] state (`SHIP_PARAMETERS`: no cull, no depth write, depth test on, so
 //!   the globe hides the ships on its far side);
 //! - the ship hovered in the sidebar's list highlighted [`ICON_HIGHLIGHT`] as deck's picking module
@@ -62,8 +61,8 @@ pub struct Input {
     pub ring: Option<ShipRing>,
 }
 
-/// `ship-icons`' props: deck's IconLayer defaults (`billboard: true`, `sizeUnits: "pixels"`).
-pub const STYLE: IconStyle = IconStyle::DEFAULT;
+/// `ship-icons`' props: level with the ground (`billboard: false`, `sizeUnits: "pixels"`).
+pub const STYLE: IconStyle = IconStyle::GROUND;
 
 /// `ship-icons`' draw state (`SHIP_PARAMETERS`).
 pub const STATE: DrawState = DrawState::SHIP;
@@ -92,6 +91,7 @@ pub fn cell(name: &str) -> Option<IconDef> {
 pub fn icon_instances(view: &ViewFrame, icons: &[ShipIcon]) -> Vec<Instance> {
     icons
         .iter()
+        .filter(|icon| !view.viewport.past_horizon(icon.position))
         .filter_map(|icon| {
             let instance = Instance::at(view, icon.position, &cell(&icon.name)?, icon.size_px, icon.angle, icon.color);
             Some(if icon.highlighted { instance.with_highlight(ICON_HIGHLIGHT) } else { instance })
@@ -165,6 +165,7 @@ impl Selection {
         let (device, queue) = (&cx.gpu.device, &cx.gpu.queue);
         // (on the 3D terrain, raised by the ground under it: Z3)
         let at = |r: &ShipRing| circle::Instance::at(cx.view, r.at, cx.scene.stands_on.at(r.at)).radius(r.radius_px);
+        let ring = ring.filter(|r| !cx.view.viewport.past_horizon([r.at[0], r.at[1], 0.0]));
         let halo: Vec<circle::Instance> = ring.iter().map(|r| at(r).fill(HALO_COLOR)).collect();
         self.halo.write(device, queue, &halo);
         let ring: Vec<circle::Instance> = ring.iter().map(|r| at(r).line(RING_COLOR, RING_WIDTH)).collect();
@@ -263,7 +264,7 @@ mod tests {
     }
 
     fn ships_scene(view: &ViewState, ships: &[Ship], hovered: Option<u64>) -> ShipsScene {
-        ShipBuilder::new().build(ships, true, view, SIZE, hovered, NOW)
+        ShipBuilder::new().build(ships, true, view, hovered, NOW)
     }
 
     fn shoot(gpu: &Gpu, view: ViewState, ships: ShipsScene) -> Image {
@@ -438,23 +439,22 @@ mod tests {
         }
     }
 
-    /// Billboards: tilted and turned, a hull keeps its size on the screen and points along its
-    /// heading as the camera sees it (east with the map turned 90° is up the screen).
+    /// Tilted and turned, a hull lies on the ground: foreshortened up the screen, pointing along
+    /// its heading (east with the map turned 90° is up the screen).
     #[test]
-    fn icons_face_the_screen_when_tilted() {
+    fn icons_lie_on_the_ground_when_tilted() {
         let Some(gpu) = gpu() else { return };
         let tilted = ViewState { bearing: 90.0, pitch: 60.0, ..VIEW };
         let ships = vec![ship(1, 4, 2, Some(90.0), [200.0, 100.0], &tilted)];
         let scene = ships_scene(&tilted, &ships, None);
-        assert!(scene.icons[0].angle.abs() < 0.5, "{}", scene.icons[0].angle);
         let image = shoot(&gpu, tilted, scene);
         save(&image, "h2-ship-icon-tilted.png");
         let ground = image.pixel(4, 4);
         let b = drawn_box(&image, [400.0, 200.0], 60.0, ground);
         let (w, h) = (f64::from(b[2] - b[0] + 1), f64::from(b[3] - b[1] + 1));
-        // upright and not foreshortened: as tall and wide as at no tilt
+        // at 60° half as tall as at no tilt, and as wide
         let px = 22.0 * SCALE / 64.0;
-        assert!((h - 60.0 * px).abs() <= 2.0 && (w - 35.0 * px).abs() <= 2.0, "{w} x {h}");
+        assert!((h - 30.0 * px).abs() <= 3.0 && (w - 35.0 * px).abs() <= 2.0, "{w} x {h}");
         let green = over([116, 188, 112], 235, ground);
         let wide_at = |y: u32| (b[0]..=b[2]).filter(|&x| close(image.pixel(x, y), green, 6)).count();
         assert!(wide_at(b[1] + 4) < wide_at(b[3] - 4), "bow up the screen");

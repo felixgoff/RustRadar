@@ -336,7 +336,8 @@ impl Layer for Labels {
 
         // `textLayer(withoutMarked(labelsInView(cLon, cLat, zoom), marked), labelScale)`
         let scene_view = cx.scene.view;
-        let data = labels_map::without_marked(self.in_view.labels(&self.features, scene_view.longitude, scene_view.latitude, scene_view.zoom), &self.features, &input.marked);
+        let mut data = labels_map::without_marked(self.in_view.labels(&self.features, scene_view.longitude, scene_view.latitude, scene_view.zoom), &self.features, &input.marked);
+        data.retain(|&i| !cx.view.viewport.past_horizon([self.features[i].lon, self.features[i].lat, 0.0]));
         self.lay_out(&data);
         self.texture.sync(cx.gpu, &mut self.atlas);
         let label_scale = input.label_scale;

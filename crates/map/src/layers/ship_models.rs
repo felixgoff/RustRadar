@@ -189,7 +189,7 @@ mod tests {
     /// The ships as the scene builder hands them over at `NOW` in `view`, the one with id
     /// `hovered` hovered in the list.
     fn ships_scene(view: &ViewState, ships: &[Ship], hovered: Option<u64>) -> ShipsScene {
-        ShipBuilder::new().build(ships, true, view, SIZE, hovered, NOW)
+        ShipBuilder::new().build(ships, true, view, hovered, NOW)
     }
 
     /// `ships` drawn by the ships layer over the plain map of `view` (the scene builder's wiring:

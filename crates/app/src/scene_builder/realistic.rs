@@ -47,7 +47,7 @@ impl Realistic {
         // the ground's tiles and textures (R2; drawn on the realistic basemap only)
         // with today's snow and sea ice while the sky is today's too
         let snow = state.snow.picture().filter(|_| settings.sky == Sky::Live).map(|m| ground::Snow(m.0.clone()));
-        scene.ground = ground::Input { snow, ..ground::Input::SHOWN };
+        scene.ground = ground::Input { snow, conditions: settings.sky == Sky::Live, ..ground::Input::SHOWN };
         scene.lightning = lightning::Input(state.lightning.picture().filter(|_| settings.sky == Sky::Live).cloned());
         scene.aurora = sky::Aurora(state.aurora.picture().filter(|_| settings.sky == Sky::Live).cloned());
         // the latest cloud picture (R10; `cloudPicture`'s, the bytes shared): the map draws it on

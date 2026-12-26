@@ -52,7 +52,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Land cover: NMD2023 Naturvårdsverket · ESA WorldCover 2021 | Naturvårdsverket NMD, ESA WorldCover (CC BY 4.0) |
 | Canopy height: Meta & WRI (CC BY 4.0), via TGE Labs | Meta/WRI canopy height map v2 |
 | Street trees: Malmö stad, Umeå kommun (CC0) | see above |
-| Road widths: Trafikverket NVDB | Trafikverket NVDB |
+| Roads: Trafikverket | Trafikverket NVDB (road widths, speed limits), traffic counts and road conditions (CC0) |
 | Crop fields: Jordbruksverket | Jordbruksverket's `Jordbruksskiften` (the fields farmers report each year), published as open data |
 | Earth: NASA Blue Marble, Black Marble | see above |
 | Clouds: © EUMETSAT | EUMETView world cloud map, EUMETSAT data policy |

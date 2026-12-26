@@ -11,7 +11,8 @@
 //! town's streets.
 //!
 //! And what drives there, for the traffic: `Trafik`, vehicles a day on the
-//! state's roads, and `Hastighetsgräns`, every road's speed limit.
+//! state's roads, and `Hastighetsgräns`, every road's speed limit. And how
+//! the main roads are now, `RoadCondition`: dry, wet, snow or ice.
 //!
 //! Asked for by square of the map (`CELL_M`), kept a day.
 
@@ -27,13 +28,15 @@ use crate::trafikverket::{includes, post, results, rows};
 const CELL_M: f64 = 2000.0;
 /// How long a square's roads are kept.
 const TTL: Duration = Duration::from_secs(24 * 3600);
+/// How long a square's roads' conditions are (the map asks again every ten minutes).
+const CONDITIONS_TTL: Duration = Duration::from_secs(5 * 60);
 /// Squares kept at most.
 const MAX_CELLS: usize = 96;
 const EARTH_RADIUS: f64 = 6_371_008.8;
 
 // A stretch of road: its line (longitude, latitude), how wide it is, metres, and whether paved:
 // `rustradar_core::model`.
-pub use rustradar_core::model::RoadPiece;
+pub use rustradar_core::model::{RoadPiece, road_state};
 
 /// A road measured in one direction: county, main and sub number, direction's code.
 type RoadKey = (i64, i64, i64, i64);
@@ -214,29 +217,65 @@ fn pieces(
     out
 }
 
-/// The stretches (`rows` of `kind`) near `centre`, each as `said` says from its row.
-fn stretches(rows: &[Value], centre: [f64; 2], radius: f64, said: impl Fn(&Value) -> Option<RoadPiece>) -> Vec<RoadPiece> {
+/// The stretches (`rows`, their lines their `geometry`'s) near `centre`, each as `said` says from its row.
+fn stretches(rows: &[Value], geometry: &str, centre: [f64; 2], radius: f64, said: impl Fn(&Value) -> Option<RoadPiece>) -> Vec<RoadPiece> {
     rows.iter()
-        .filter_map(|row| Some((said(row)?, linestring(row["Geometry"]["WKT-WGS84-3D"].as_str()?)?)))
+        .filter_map(|row| Some((said(row)?, linestring(row["Geometry"][geometry].as_str()?)?)))
         .flat_map(|(piece, line)| near_runs(&line, centre, radius).into_iter().map(move |line| RoadPiece { line, ..piece.clone() }))
         .collect()
+}
+
+/// What is asked for `field` of the `kind` of rows in `centre`'s square.
+fn square_query(kind: &str, namespace: &str, geometry: &str, field: &str, [lon, lat]: [f64; 2]) -> String {
+    // (its square, which they answer several times as fast as a circle)
+    let up = (0.5 * CELL_M / EARTH_RADIUS).to_degrees();
+    let across = up / lat.to_radians().cos();
+    let square = format!("{:.6} {:.6}, {:.6} {:.6}", lon - across, lat - up, lon + across, lat + up);
+    format!(
+        "<QUERY objecttype=\"{kind}\" namespace=\"{namespace}\" schemaversion=\"1.2\">\
+         <FILTER><INTERSECTS name=\"Geometry.{geometry}\" shape=\"box\" value=\"{square}\"/></FILTER>{}</QUERY>",
+        includes(&[field, &format!("Geometry.{geometry}")])
+    )
+}
+
+/// How the main roads are now near `centre`.
+async fn load_conditions(http: &reqwest::Client, key: &str, centre: [f64; 2]) -> Result<Vec<RoadPiece>, String> {
+    let query = square_query("RoadCondition", "Road.TrafficInfo", "WGS84", "ConditionInfo", centre);
+    parse_conditions(&post(http, key, &query).await?, centre, CELL_M * 0.75)
+}
+
+fn parse_conditions(body: &str, centre: [f64; 2], radius: f64) -> Result<Vec<RoadPiece>, String> {
+    let results = results(body)?;
+    let rows = results.first().map(|r| rows(r, "RoadCondition")).unwrap_or_default();
+    Ok(stretches(rows, "WGS84", centre, radius, |row| {
+        // (of several, the worst)
+        let said = row["ConditionInfo"].as_array()?.iter().filter_map(|s| state_of(s.as_str()?));
+        let state = said.max_by_key(|s| ((s - 1) % road_state::PATCHY, *s <= road_state::PATCHY))?;
+        Some(RoadPiece { state, ..Default::default() })
+    }))
+}
+
+/// "Våt", "Packad snö", "fläckvis Is med bart i hjulspår" as a [`road_state`].
+fn state_of(info: &str) -> Option<u8> {
+    let info = info.to_lowercase();
+    let state = if info.split_whitespace().any(|w| w == "is") {
+        road_state::ICE
+    } else if info.contains("snö") || info.contains("modd") {
+        road_state::SNOW
+    } else if info.contains("våt") || info.contains("fukt") {
+        road_state::WET
+    } else if info.contains("torr") {
+        road_state::DRY
+    } else {
+        return None;
+    };
+    Some(if info.contains("fläckvis") { state + road_state::PATCHY } else { state })
 }
 
 /// The speed limits and the vehicles a day near `centre`.
 async fn load_traffic(http: &reqwest::Client, key: &str, centre: [f64; 2]) -> Result<Vec<RoadPiece>, String> {
     let radius = CELL_M * 0.75;
-    // (its square, which they answer several times as fast as a circle)
-    let up = (0.5 * CELL_M / EARTH_RADIUS).to_degrees();
-    let [lon, lat] = centre;
-    let across = up / lat.to_radians().cos();
-    let square = format!("{:.6} {:.6}, {:.6} {:.6}", lon - across, lat - up, lon + across, lat + up);
-    let query = |kind: &str, namespace: &str, field: &str| {
-        format!(
-            "<QUERY objecttype=\"{kind}\" namespace=\"{namespace}\" schemaversion=\"1.2\">\
-             <FILTER><INTERSECTS name=\"Geometry.WKT-WGS84-3D\" shape=\"box\" value=\"{square}\"/></FILTER>{}</QUERY>",
-            includes(&[field, "Geometry.WKT-WGS84-3D"])
-        )
-    };
+    let query = |kind, namespace, field| square_query(kind, namespace, "WKT-WGS84-3D", field, centre);
     let limits = query("Hastighetsgräns", "vägdata.nvdb_dk_o", "Högsta_tillåtna_hastighet");
     let counts = query("Trafik", "Vägdata.TRAFIK_DK_O", "ÅDT_fordon");
     parse_traffic(&post(http, key, &(limits + &counts)).await?, centre, radius)
@@ -245,11 +284,11 @@ async fn load_traffic(http: &reqwest::Client, key: &str, centre: [f64; 2]) -> Re
 fn parse_traffic(body: &str, centre: [f64; 2], radius: f64) -> Result<Vec<RoadPiece>, String> {
     let mut out = Vec::new();
     for result in results(body)? {
-        out.extend(stretches(rows(&result, "Hastighetsgräns"), centre, radius, |row| {
+        out.extend(stretches(rows(&result, "Hastighetsgräns"), "WKT-WGS84-3D", centre, radius, |row| {
             let kmh = row["Högsta_tillåtna_hastighet"].as_str()?.parse().ok().filter(|v| *v > 0)?;
             Some(RoadPiece { kmh, ..Default::default() })
         }));
-        out.extend(stretches(rows(&result, "Trafik"), centre, radius, |row| {
+        out.extend(stretches(rows(&result, "Trafik"), "WKT-WGS84-3D", centre, radius, |row| {
             let per_day = u32::try_from(row["ÅDT_fordon"].as_u64()?).ok().filter(|n| *n > 0)?;
             Some(RoadPiece { per_day, ..Default::default() })
         }));
@@ -274,6 +313,8 @@ pub enum About {
     Widths,
     /// Vehicles a day and speed limits.
     Traffic,
+    /// How the main roads are now.
+    Conditions,
 }
 
 type Cells = HashMap<(About, (i64, i64)), (Instant, Arc<Vec<RoadPiece>>)>;
@@ -322,7 +363,7 @@ pub async fn near(about: About, lon: f64, lat: f64) -> crate::CmdResult<Arc<Vec<
             *cache = (key.clone(), HashMap::new());
         }
         if let Some((at, pieces)) = cache.1.get(&(about, cell))
-            && at.elapsed() < TTL
+            && at.elapsed() < if about == About::Conditions { CONDITIONS_TTL } else { TTL }
         {
             return Ok(pieces.clone());
         }
@@ -331,6 +372,7 @@ pub async fn near(about: About, lon: f64, lat: f64) -> crate::CmdResult<Arc<Vec<
     let found = Arc::new(match about {
         About::Widths => load(http, &key, centre).await?,
         About::Traffic => load_traffic(http, &key, centre).await?,
+        About::Conditions => load_conditions(http, &key, centre).await?,
     });
     let mut cache = cells().lock().unwrap();
     if cache.1.len() >= MAX_CELLS {
@@ -387,6 +429,19 @@ mod tests {
         let q = data_query(&[(12, 108, 0, 1), (12, 108, 0, 2)]);
         assert_eq!(q.matches("<AND>").count(), 2);
         assert!(q.contains("Direction.Code\" value=\"2\""));
+    }
+
+    #[test]
+    fn conditions_are_the_worst_of_what_is_reported() {
+        for (info, state) in [("Våt", 2), ("fläckvis Is med bart i hjulspår", 8), ("Packad snö", 3), ("Moddig vägbana", 3), ("fläckvis Torrt", 5)] {
+            assert_eq!(state_of(info), Some(state), "{info}");
+        }
+        assert_eq!(state_of("Okänt"), None);
+        let body = r#"{"RESPONSE":{"RESULT":[{"RoadCondition":[
+            {"ConditionInfo":["Våt","fläckvis Is"],"Geometry":{"WGS84":"LINESTRING (13.2 55.7, 13.201 55.7)"}},
+            {"Geometry":{"WGS84":"LINESTRING (13.2 55.7, 13.201 55.7)"}}]}]}}"#;
+        let out = parse_conditions(body, [13.2, 55.7], 1500.0).unwrap();
+        assert_eq!(out.iter().map(|p| p.state).collect::<Vec<_>>(), [8]);
     }
 
     #[test]

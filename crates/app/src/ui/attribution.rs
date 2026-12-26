@@ -86,7 +86,7 @@ pub const SHIPS: &str = "Ships © VesselFinder";
 /// Row 9.
 pub const TEXTURES: &str = "Textures: Streets GL (MIT)";
 /// Row 14 (Globe's `ROAD_WIDTHS_ZOOM`; the app asks with the Trafikverket key).
-pub const ROAD_WIDTHS: &str = "Road widths: Trafikverket NVDB";
+pub const ROAD_WIDTHS: &str = "Roads: Trafikverket";
 /// Row 15 with the day and night on.
 pub const EARTH_DAY_NIGHT: &str = "Earth: NASA Blue Marble, Black Marble";
 /// Row 15 with the night off.

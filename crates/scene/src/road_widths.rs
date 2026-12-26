@@ -24,7 +24,9 @@ const CELL_M: f64 = 2000.0;
 const EARTH_RADIUS: f64 = 6_371_008.8;
 /// A road takes a stretch's width this near to it, metres, running within this many degrees of
 /// its way.
-const MATCH_M: f64 = 10.0;
+pub(crate) const MATCH_M: f64 = 10.0;
+/// Its condition this near: one line stands for both of a motorway's carriageways.
+const CONDITION_M: f64 = 20.0;
 const MATCH_DEG: f64 = 30.0;
 /// The index's cells, degrees.
 const INDEX_DEG: f64 = 0.002;
@@ -197,6 +199,11 @@ impl RoadWidths {
         true
     }
 
+    /// Every square is to be asked for again as the view comes to it.
+    pub fn ask_again(&mut self) {
+        self.asked.clear();
+    }
+
     /// A square the backend could not answer for: asked again when the view comes back.
     pub fn failed(&mut self, key: (i64, i64)) {
         self.asked.remove(&key);
@@ -204,20 +211,21 @@ impl RoadWidths {
 
     /// The stretch a road at `p` running `heading` (degrees, either way) is on, or none.
     pub fn stretch_at(&self, p: [f64; 2], heading: f64) -> Option<&RoadPiece> {
-        self.stretch_where(p, heading, |_| true)
+        self.stretch_where(p, heading, MATCH_M, |_| true)
     }
 
-    /// [`stretch_at`](Self::stretch_at) among the stretches `is` holds for.
-    pub fn stretch_where(&self, p: [f64; 2], heading: f64, is: impl Fn(&RoadPiece) -> bool) -> Option<&RoadPiece> {
+    /// [`stretch_at`](Self::stretch_at) among the stretches within `reach` metres `is` holds for.
+    pub fn stretch_where(&self, p: [f64; 2], heading: f64, reach: f64, is: impl Fn(&RoadPiece) -> bool) -> Option<&RoadPiece> {
         let cos = ((p[1] * PI) / 180.0).cos();
         let mut best: Option<(f64, usize)> = None;
         let (ci, cj) = ((p[0] / INDEX_DEG).floor(), (p[1] / INDEX_DEG).floor());
         for dj in -1..=1 {
             for di in -1..=1 {
                 let key = ((ci + f64::from(di)) as i64, (cj + f64::from(dj)) as i64);
-                for s in self.index.get(&key).map_or(&[][..], Vec::as_slice) {
+                // (the last come first: a condition reported anew lies on the old)
+                for s in self.index.get(&key).map_or(&[][..], Vec::as_slice).iter().rev() {
                     let d = distance(p, s.a, s.b, cos);
-                    if d > MATCH_M || best.is_some_and(|(best, _)| d >= best) {
+                    if d > reach || best.is_some_and(|(best, _)| d >= best) {
                         continue;
                     }
                     let turn = ((((bearing(s.a, s.b, cos) - heading) % 180.0) + 180.0).abs()) % 180.0;
@@ -254,12 +262,43 @@ impl RoadWidths {
         {
             return Some(Arc::clone(out));
         }
+        let count = lines.positions.len().checked_div(lines.size).unwrap_or(0);
+        let mut width = vec![0f32; count];
+        let mut gravel = vec![0f32; count];
+        self.on_roads(lines, (x, y, z), is_road, MATCH_M, |range, piece| {
+            width[range.clone()].fill(piece.width);
+            gravel[range].fill(if piece.paved { 0.0 } else { 1.0 });
+        });
+        let out = Arc::new(RoadColumns { nvdb_width: width, nvdb_gravel: gravel });
+        *surveyed = Some((self.version, Arc::clone(&out)));
+        Some(out)
+    }
+
+    /// How a tile's roads are now (`core::model::road_state`, a value a vertex, 0 where nothing is
+    /// reported), as [`with_road_widths`](Self::with_road_widths) finds their widths; none while
+    /// nothing has come.
+    pub fn road_states<P: Default>(&self, lines: &Lines<'_, P>, tile: (u32, u32, u32), is_road: impl Fn(&P) -> bool) -> Option<Vec<f64>> {
+        if self.version == 0 {
+            return None;
+        }
+        let mut states = vec![0.0; lines.positions.len().checked_div(lines.size).unwrap_or(0)];
+        self.on_roads(lines, tile, is_road, CONDITION_M, |range, piece| states[range].fill(f64::from(piece.state)));
+        Some(states)
+    }
+
+    /// `took` with each road's vertices and the stretch within `reach` metres it is on.
+    fn on_roads<P: Default>(
+        &self,
+        lines: &Lines<'_, P>,
+        (x, y, z): (u32, u32, u32),
+        is_road: impl Fn(&P) -> bool,
+        reach: f64,
+        mut took: impl FnMut(std::ops::Range<usize>, &RoadPiece),
+    ) {
         let n = 2f64.powi(z as i32);
         let size = lines.size;
         let pos = |i: usize| lines.positions.get(i).copied().unwrap_or(f64::NAN);
         let count = lines.positions.len().checked_div(size).unwrap_or(0);
-        let mut width = vec![0f32; count];
-        let mut gravel = vec![0f32; count];
         let at = |i: usize| lon_lat((x, y), n, pos(i * size), pos(i * size + 1));
         let none = P::default();
         let paths = lines.path_indices;
@@ -274,17 +313,12 @@ impl RoadWidths {
             let mid = start + (end - start - 1) / 2;
             let (a, b) = (at(mid), at(mid + 1));
             let cos = ((a[1] * PI) / 180.0).cos();
-            let Some(piece) = self.stretch_at([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], bearing(a, b, cos)) else {
+            let Some(piece) = self.stretch_where([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], bearing(a, b, cos), reach, |_| true) else {
                 continue;
             };
             // `Float32Array.fill(value, start, end)`: the range cut to the column
-            let range = start.min(count)..end.min(count);
-            width[range.clone()].fill(piece.width);
-            gravel[range].fill(if piece.paved { 0.0 } else { 1.0 });
+            took(start.min(count)..end.min(count), piece);
         }
-        let out = Arc::new(RoadColumns { nvdb_width: width, nvdb_gravel: gravel });
-        *surveyed = Some((self.version, Arc::clone(&out)));
-        Some(out)
     }
 
     /// For tests: the stretches known, as if they had come (`addRoadPiecesForTest`).

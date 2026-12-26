@@ -101,11 +101,13 @@ pub struct Input {
     pub shown: bool,
     /// The day's snow and sea ice, on the ground whatever the weather.
     pub snow: Option<Snow>,
+    /// Whether Sweden's main roads are as they are reported to be now (wet, snow, ice).
+    pub conditions: bool,
 }
 
 impl Input {
     /// The ground drawn, no snow lying.
-    pub const SHOWN: Input = Input { shown: true, snow: None };
+    pub const SHOWN: Input = Input { shown: true, snow: None, conditions: false };
 }
 
 // ------------------------------------------------------------------ the surface table

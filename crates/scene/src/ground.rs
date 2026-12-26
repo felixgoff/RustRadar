@@ -595,7 +595,7 @@ pub fn line_with(p: &Properties, own_rails: bool) -> Line {
             if own_rails && (cls == "rail" || cls == "transit") {
                 return NO_LINE;
             }
-            as_surveyed(road_line(cls).unwrap_or(NO_LINE), p, false)
+            as_reported(as_surveyed(road_line(cls).unwrap_or(NO_LINE), p, false), p)
         }
         Some("waterway") => {
             if is(p, "brunnel", "tunnel") {
@@ -627,7 +627,7 @@ pub fn line_with(p: &Properties, own_rails: bool) -> Line {
                 edge: if sidewalk { js_max(own.edge, 2.0) } else { own.edge },
                 edge_paint: if sidewalk { PAVEMENT } else { own.edge_paint },
             };
-            as_surveyed(line, p, mapped_width || matches!(p.get("surface"), Some(Value::String(_))))
+            as_reported(as_surveyed(line, p, mapped_width || matches!(p.get("surface"), Some(Value::String(_)))), p)
         }
         Some("water") => {
             if !is(p, "type", "waterway") {
@@ -667,6 +667,22 @@ fn as_surveyed(line: Line, p: &Properties, mapped: bool) -> Line {
     }
     let paint = if js_number(p.get("nvdbGravel")) > 0.0 { paint(34, WHITE) } else { line.paint };
     Line { width, paint, ..line }
+}
+
+/// An asphalt road as it is reported to be now (`road_widths`' `roadState`): in its paint's green,
+/// 255 less the state, for the shader (a tint too weak to see).
+fn as_reported(mut line: Line, p: &Properties) -> Line {
+    let state = js_number(p.get("roadState"));
+    if state > 0.0 && matches!(255 - line.paint[3], 32 | 33) {
+        line.paint[1] = 255 - state as u8;
+    }
+    line
+}
+
+/// Whether a tile's line is a road whose condition is reported: a main road.
+pub fn is_main_road(p: &Properties) -> bool {
+    let is_main = |kind: &str| ["motorway", "trunk", "primary", "secondary"].contains(&kind);
+    is_car_road(p) && (is_main(&text(p, "class")) || is_main(&text(p, "pathType")))
 }
 
 /// Whether a tile's line is a road the survey may have (not a railway, path, runway or pier):
@@ -736,6 +752,15 @@ mod tests {
         assert_eq!(surface_of(line_of(json!({ "layerName": "transportation", "class": "pier" })).paint), 40);
         assert_eq!(surface_of(line_of(json!({ "layerName": "transportation", "class": "path", "subclass": "cycleway" })).paint), 41);
         assert_eq!(surface_of(area_paint(&f(json!({ "layerName": "landuse", "class": "pitch" })))), 15);
+    }
+
+    #[test]
+    fn a_main_road_carries_its_condition_to_the_shader() {
+        let road = |class: &str, state: u8| f(json!({ "layerName": "transportation", "class": class, "roadState": state }));
+        assert_eq!(line_of(&road("trunk", 4)).paint, [255, 251, 255, 223]);
+        assert_eq!(line_of(&road("trunk", 0)).paint, [255, 255, 255, 223]);
+        assert!(is_main_road(&road("trunk", 4)) && !is_main_road(&road("minor", 4)));
+        assert!(is_main_road(&f(json!({ "layerName": "highways", "pathType": "primary" }))));
     }
 
     #[test]

@@ -177,10 +177,11 @@ impl TileFetcher for BackendTiles {
                     return rustradar_backend::landcover::tile(&tiles, tile.z, tile.x, tile.y).await;
                 }
                 // the survey's road widths (R9): a square's stretches from Trafikverket's NVDB with
-                // the user's key (`backend::roads`), as JSON, or its traffic; none without a key
+                // the user's key (`backend::roads`), as JSON, or its traffic or its conditions; none without a key
                 let about = match &*source {
                     rustradar_map::layers::ground::roads::ROAD_WIDTHS => Some(rustradar_backend::roads::About::Widths),
                     rustradar_map::layers::ground::roads::ROAD_TRAFFIC => Some(rustradar_backend::roads::About::Traffic),
+                    rustradar_map::layers::ground::roads::ROAD_CONDITIONS => Some(rustradar_backend::roads::About::Conditions),
                     _ => None,
                 };
                 if let Some(about) = about {

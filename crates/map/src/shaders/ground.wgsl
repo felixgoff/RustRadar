@@ -612,8 +612,17 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
             let since = abs(fract(rlight.tone.y - 0.04 + select(0.0, 0.5, g.e.y > 0.5) + 0.5) - 0.5);
             snow = max(snow, 1.0 - smoothstep(0.23, 0.27, since));
         }
+        var wet = rlight.wet * mix(0.35, 1.0, more.x) * (1.0 - far);
+        if (line && (id == 32u || id == 33u) && g.paint.y < 255u) {
+            // a main road as it is reported to be (`scene::ground::as_reported`): dry, wet, snow or
+            // ice, all over or in patches; nothing else lies on it but what falls
+            let state = 254u - g.paint.y;
+            let there = select(1.0, smoothstep(0.42, 0.62, rl_noise(g.t, 211.0)), state >= 4u) * (1.0 - far);
+            let kind = state % 4u;
+            snow = max(rlight.tone.z * row.w * (1.0 - far), there * select(select(0.0, 1.0, kind == 2u), 0.45, kind == 3u));
+            wet = max(wet, select(0.0, there, kind == 1u || kind == 3u));
+        }
         albedo = mix(albedo, vec3<f32>(0.82, 0.84, 0.88) * mix(0.75, 1.0, row.w), snow);
-        let wet = rlight.wet * mix(0.35, 1.0, more.x) * (1.0 - far);
         albedo *= 1.0 - 0.45 * wet;
         rough = mix(rough, 0.12, wet * more.x * (1.0 - rlight.tone.z));
         n = normalize(mix(n, UP, wet * 0.6));

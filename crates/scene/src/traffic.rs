@@ -48,7 +48,7 @@ use std::collections::HashMap;
 use bytemuck::{Pod, Zeroable};
 
 use crate::bridges::{self, TileIndex};
-use crate::road_widths::{self, RoadWidths};
+use crate::road_widths::{self, MATCH_M, RoadWidths};
 use crate::street_lights::{self, Airside, Density, Lanes, RoadClass, TileRoads, mix};
 
 /// Metres between a lane's texels.
@@ -908,8 +908,8 @@ fn driven(tile: TileIndex, size_m: f64, points: &[[f64; 3]], known: &RoadWidths)
     let p = road_widths::lon_lat((tile.x, tile.y), n, (a[0] + b[0]) / 2.0 / size_m, (a[1] + b[1]) / 2.0 / size_m);
     let heading = (b[0] - a[0]).atan2(a[1] - b[1]).to_degrees();
     (
-        known.stretch_where(p, heading, |s| s.per_day > 0).map(|s| s.per_day),
-        known.stretch_where(p, heading, |s| s.kmh > 0).map(|s| f64::from(s.kmh) / 3.6),
+        known.stretch_where(p, heading, MATCH_M, |s| s.per_day > 0).map(|s| s.per_day),
+        known.stretch_where(p, heading, MATCH_M, |s| s.kmh > 0).map(|s| f64::from(s.kmh) / 3.6),
     )
 }
 

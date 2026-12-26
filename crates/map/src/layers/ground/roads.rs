@@ -37,7 +37,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use rustradar_core::model::RoadPiece;
 use rustradar_scene::bridges::{Lines, Properties};
-use rustradar_scene::ground::is_car_road;
+use rustradar_scene::ground::{is_car_road, is_main_road};
 use rustradar_scene::road_widths::{self, Cell, RoadWidths};
 
 use crate::io::{Fetch, FetchResult};
@@ -49,6 +49,11 @@ pub const ROAD_WIDTHS: &str = "road-widths";
 /// The source the vehicles a day and the speed limits are asked for by, for the cars
 /// ([`crate::layers::traffic`]), square by square as the widths are.
 pub const ROAD_TRAFFIC: &str = "road-traffic";
+
+/// The source the main roads' conditions are asked for by, the same way, and again every
+/// [`CONDITIONS_MS`].
+pub const ROAD_CONDITIONS: &str = "road-conditions";
+const CONDITIONS_MS: f64 = 10.0 * 60_000.0;
 
 /// From this zoom on the flat map, the stretches round the view's centre are asked for
 /// (`ROAD_WIDTHS_ZOOM`, G:1005).
@@ -72,6 +77,16 @@ pub fn pieces_of(answer: &[u8]) -> Result<Vec<RoadPiece>, String> {
     serde_json::from_slice(answer).map_err(|e| format!("road widths: {e}"))
 }
 
+fn view_of(lines: &Lines) -> road_widths::Lines<'_, Properties> {
+    road_widths::Lines {
+        positions: &lines.positions,
+        size: lines.size,
+        path_indices: &lines.path_indices,
+        feature_ids: &lines.feature_ids,
+        properties: &lines.properties,
+    }
+}
+
 /// The stretches known, shared with the worker pool's decodes.
 #[derive(Clone, Default)]
 pub struct Survey(Arc<RwLock<RoadWidths>>);
@@ -81,17 +96,16 @@ impl Survey {
     /// given the columns `nvdbWidth` and `nvdbGravel` where a car road lies on a stretch; nothing
     /// while no stretches have come.
     pub fn apply(&self, tile: TileIndex, lines: &mut Lines) {
-        let widths = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        let view = road_widths::Lines::<Properties> {
-            positions: &lines.positions,
-            size: lines.size,
-            path_indices: &lines.path_indices,
-            feature_ids: &lines.feature_ids,
-            properties: &lines.properties,
-        };
-        let Some(columns) = widths.with_road_widths(&view, (tile.x, tile.y, tile.z), is_car_road, &mut None) else { return };
+        let Some(columns) = self.read().with_road_widths(&view_of(lines), (tile.x, tile.y, tile.z), is_car_road, &mut None) else { return };
         lines.numeric_props.insert("nvdbWidth".into(), columns.nvdb_width.iter().map(|&w| f64::from(w)).collect());
         lines.numeric_props.insert("nvdbGravel".into(), columns.nvdb_gravel.iter().map(|&g| f64::from(g)).collect());
+    }
+
+    /// The column `roadState` where a main road's condition is reported; nothing while none is.
+    pub fn apply_states(&self, tile: TileIndex, lines: &mut Lines) {
+        if let Some(states) = self.read().road_states(&view_of(lines), (tile.x, tile.y, tile.z), is_main_road) {
+            lines.numeric_props.insert("roadState".into(), states);
+        }
     }
 
     /// The stretches, to look roads up in.
@@ -121,12 +135,15 @@ pub struct Roads {
     survey: Survey,
     /// Squares on their way.
     asking: Vec<(Cell, Fetch)>,
+    /// When the conditions were last asked for, local clock, and each square's last answer.
+    asked_ms: f64,
+    last: std::collections::HashMap<(i64, i64), Vec<u8>>,
 }
 
 impl Roads {
-    /// Of [`ROAD_WIDTHS`] or [`ROAD_TRAFFIC`].
+    /// Of [`ROAD_WIDTHS`], [`ROAD_TRAFFIC`] or [`ROAD_CONDITIONS`].
     pub fn new(source: &'static str) -> Self {
-        Self { source, survey: Survey::default(), asking: Vec::new() }
+        Self { source, survey: Survey::default(), asking: Vec::new(), asked_ms: 0.0, last: Default::default() }
     }
 
     /// The stretches, for the city ground's decode step.
@@ -139,11 +156,26 @@ impl Roads {
         !self.asking.is_empty()
     }
 
+    /// Forgets all that came; whether there was any (the tiles to be drawn without).
+    pub fn forget(&mut self) -> bool {
+        let any = self.survey.version() > 0;
+        if any || self.pending() {
+            *self.survey.write() = RoadWidths::new();
+            self.asking.clear();
+            self.last.clear();
+        }
+        any
+    }
+
     /// This frame (the city ground drawing): asks for the squares round the view's centre from
     /// zoom [`ROAD_WIDTHS_ZOOM`] on, takes the answers come. Whether new stretches came (the
     /// ground's tiles to take them).
     pub fn prepare(&mut self, cx: &PrepareCx<'_>) -> bool {
         let view = &cx.view.view;
+        if self.source == ROAD_CONDITIONS && (cx.local_now_ms - self.asked_ms).abs() > CONDITIONS_MS {
+            self.asked_ms = cx.local_now_ms;
+            self.survey.write().ask_again();
+        }
         if !cx.view.is_globe() && view.zoom >= ROAD_WIDTHS_ZOOM {
             let cells = self.survey.write().want(view.longitude, view.latitude);
             if !cells.is_empty() {
@@ -174,6 +206,12 @@ impl Roads {
 
     /// One square's answer.
     fn take(&mut self, cell: &Cell, answer: FetchResult) -> bool {
+        if self.source == ROAD_CONDITIONS
+            && let Ok(Some(bytes)) = &answer
+            && self.last.insert(cell.key, bytes.to_vec()).is_some_and(|last| last == bytes[..])
+        {
+            return false;
+        }
         let pieces = match answer {
             Ok(Some(bytes)) => pieces_of(&bytes),
             Ok(None) => Ok(Vec::new()),

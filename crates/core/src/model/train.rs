@@ -228,7 +228,7 @@ pub struct TrainBlocks {
 /// A stretch of a numbered Swedish road, from Trafikverket's road database: its line
 /// (`[lon, lat]`), width (metres) and whether it is paved (`api.ts:737`); or, of any road, what
 /// drives there: vehicles a day (its two ways together, but for a road of two carriageways: this
-/// one's) and the speed limit, km/h. 0: not said.
+/// one's), the speed limit, km/h, and how the road is now ([`road_state`]). 0: not said.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoadPiece {
     pub line: Vec<[f64; 2]>,
@@ -240,6 +240,18 @@ pub struct RoadPiece {
     pub per_day: u32,
     #[serde(default, skip_serializing_if = "is_none")]
     pub kmh: u16,
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub state: u8,
+}
+
+/// How a road is now ([`RoadPiece::state`]): one of the first four, and [`PATCHY`](road_state::PATCHY)
+/// more where it is so in patches.
+pub mod road_state {
+    pub const DRY: u8 = 1;
+    pub const WET: u8 = 2;
+    pub const SNOW: u8 = 3;
+    pub const ICE: u8 = 4;
+    pub const PATCHY: u8 = 4;
 }
 
 fn is_none<T: Default + PartialEq>(value: &T) -> bool {

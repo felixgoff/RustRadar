@@ -122,12 +122,17 @@ pub fn layers(tile: TileIndex) -> &'static [&'static str] {
 /// The decode step, on the worker pool: the flat map's tessellation of the tile's source layers
 /// (`None` for a tile with nothing to draw).
 pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel) -> Result<Option<Decoded>, String> {
-    decode_surveyed(tile, bytes, &Survey::default(), cancel)
+    decode_surveyed(tile, bytes, &Survey::default(), &Survey::default(), cancel)
 }
 
-/// [`decode`] with the survey's road widths (`withSurvey`, item R9: [`super::roads`]).
-pub fn decode_surveyed(tile: TileIndex, bytes: &[u8], survey: &Survey, cancel: &Cancel) -> Result<Option<Decoded>, String> {
-    match tess::tessellate_surveyed(tile, bytes, layers(tile), true, &|tile, lines| survey.apply(tile, lines), &|| cancel.is_cancelled()) {
+/// [`decode`] with the survey's road widths (`withSurvey`, item R9: [`super::roads`]) and the main
+/// roads' conditions.
+pub fn decode_surveyed(tile: TileIndex, bytes: &[u8], survey: &Survey, conditions: &Survey, cancel: &Cancel) -> Result<Option<Decoded>, String> {
+    let survey = |tile, lines: &mut _| {
+        survey.apply(tile, lines);
+        conditions.apply_states(tile, lines);
+    };
+    match tess::tessellate_surveyed(tile, bytes, layers(tile), true, &survey, &|| cancel.is_cancelled()) {
         Ok(decoded) if decoded.is_empty() => Ok(None),
         Ok(decoded) => Ok(Some(Decoded(decoded))),
         Err(tess::Cancelled) => Err("cancelled".into()),
@@ -260,6 +265,8 @@ pub struct GroundCity {
     clip: Clip,
     /// The survey's road widths the tiles are decoded with (item R9).
     roads: Roads,
+    /// The main roads' conditions, while the sky is today's.
+    conditions: Roads,
     shown: bool,
     /// The squares of ski slopes its tiles were asked for with ([`crate::tiles::TileRuntime::slopes`]).
     slopes: usize,
@@ -274,11 +281,13 @@ impl GroundCity {
     pub fn new(init: &Init<'_>, shader: &GroundShader) -> Self {
         let roads = Roads::new(super::roads::ROAD_WIDTHS);
         let survey = roads.survey();
+        let conditions = Roads::new(super::roads::ROAD_CONDITIONS);
+        let states = conditions.survey();
         let tiles = init.tile_set(
             sources(),
             LodSelect::new(ground_lod(), TILE_SIZE),
             TileSetOptions { max_requests: MAX_REQUESTS, ..Default::default() },
-            move |tile, bytes, cancel| decode_surveyed(tile, &bytes, &survey, cancel),
+            move |tile, bytes, cancel| decode_surveyed(tile, &bytes, &survey, &states, cancel),
         );
         GroundCity {
             tiles,
@@ -289,6 +298,7 @@ impl GroundCity {
             structures: BridgeStructures::new(init, "city ground bridges", shader),
             clip: Clip::new(init),
             roads,
+            conditions,
             shown: false,
             slopes: 0,
             rising: false,
@@ -332,7 +342,8 @@ impl GroundCity {
         }
         // the survey's roads close in (G:2658); as more come, the tiles take them (`roadsVersion`)
         let slopes = std::mem::replace(&mut self.slopes, cx.tiles.slopes());
-        if self.roads.prepare(cx) || slopes != self.slopes {
+        let states = if cx.scene.ground.conditions { self.conditions.prepare(cx) } else { self.conditions.forget() };
+        if self.roads.prepare(cx) || states || slopes != self.slopes {
             self.tiles.reload_all();
         }
         cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| upload(&gpu.device, tile, &decoded.0));
@@ -421,7 +432,7 @@ impl GroundCity {
 
     /// Whether tiles in view (or the survey's roads) are still to come.
     pub fn pending(&self) -> bool {
-        self.shown && (self.tiles.loading() || self.roads.pending() || self.rising)
+        self.shown && (self.tiles.loading() || self.roads.pending() || self.conditions.pending() || self.rising)
     }
 }
 

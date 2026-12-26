@@ -218,7 +218,7 @@ impl DirTiles {
         }
         // the survey's road widths (R9): Trafikverket's answer needs the user's own key, which a
         // fixture folder never holds, so it has none (as today's app without a key), not a miss
-        if source == crate::layers::ground::roads::ROAD_WIDTHS {
+        if [crate::layers::ground::roads::ROAD_WIDTHS, crate::layers::ground::roads::ROAD_TRAFFIC].contains(&source) {
             return Ok(None);
         }
         // the landmarks: none where the fixture folder has none, not a miss

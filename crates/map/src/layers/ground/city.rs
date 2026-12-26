@@ -272,7 +272,7 @@ pub struct GroundCity {
 impl GroundCity {
     /// The layer, its ground pipelines made with `shader`.
     pub fn new(init: &Init<'_>, shader: &GroundShader) -> Self {
-        let roads = Roads::new();
+        let roads = Roads::new(super::roads::ROAD_WIDTHS);
         let survey = roads.survey();
         let tiles = init.tile_set(
             sources(),

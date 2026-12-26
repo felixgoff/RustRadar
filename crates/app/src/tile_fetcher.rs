@@ -177,10 +177,15 @@ impl TileFetcher for BackendTiles {
                     return rustradar_backend::landcover::tile(&tiles, tile.z, tile.x, tile.y).await;
                 }
                 // the survey's road widths (R9): a square's stretches from Trafikverket's NVDB with
-                // the user's key (`backend::roads`), as JSON; none without a key
-                if &*source == rustradar_map::layers::ground::roads::ROAD_WIDTHS {
+                // the user's key (`backend::roads`), as JSON, or its traffic; none without a key
+                let about = match &*source {
+                    rustradar_map::layers::ground::roads::ROAD_WIDTHS => Some(rustradar_backend::roads::About::Widths),
+                    rustradar_map::layers::ground::roads::ROAD_TRAFFIC => Some(rustradar_backend::roads::About::Traffic),
+                    _ => None,
+                };
+                if let Some(about) = about {
                     let [lon, lat] = rustradar_map::layers::ground::roads::centre_of(tile);
-                    let pieces = rustradar_backend::roads::widths(lon, lat).await?;
+                    let pieces = rustradar_backend::roads::near(about, lon, lat).await?;
                     return serde_json::to_vec(&*pieces).map(Some).map_err(|e| e.to_string());
                 }
                 // an aircraft's paint, and the airline's logo for its fin: single files, numbered

@@ -42,9 +42,11 @@ use rustradar_core::geo::Basemap;
 use rustradar_core::model::Runway;
 use rustradar_scene::camera::CAMERA_HEIGHTS;
 use rustradar_scene::lod::{Lod, LodViewport, TILE_SIZE, tile_distance_m};
+use rustradar_scene::road_widths::RoadWidths;
 use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::traffic::{self, Car, MeshVertex, RunwayEnds, TileTraffic, VehicleKind};
 
+use super::ground::roads::{ROAD_TRAFFIC, Roads};
 use super::terrain::ground::Footing;
 use super::{ByteSize, DrawCx, Drape, Init, Layer, LodSelect, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::FrameSlot;
@@ -146,10 +148,10 @@ pub fn sources() -> Vec<Source> {
     vec![Source::at(io::OPENFREEMAP, vec![traffic::MIN_TILE_ZOOM]), Source::at(io::STREETS_GL, vec![SGL_ZOOM])]
 }
 
-/// The decode step, on the worker pool: a tile's traffic with the `runways` known (none: nothing
-/// drives there).
-pub fn decode(tile: TileIndex, bytes: &[u8], runways: &[RunwayEnds]) -> Option<TileTraffic> {
-    let t = traffic::decode(tile, bytes, tile.z >= SGL_ZOOM, runways);
+/// The decode step, on the worker pool: a tile's traffic with the `runways` and the real traffic
+/// `known` (none: nothing drives there).
+pub fn decode(tile: TileIndex, bytes: &[u8], runways: &[RunwayEnds], known: &RoadWidths) -> Option<TileTraffic> {
+    let t = traffic::decode(tile, bytes, tile.z >= SGL_ZOOM, runways, known);
     (!t.is_empty()).then(|| TileTraffic { water: rustradar_scene::tess::ground::has_water(bytes), ..t })
 }
 
@@ -384,6 +386,8 @@ pub struct Traffic {
     /// The runways known (oldest first), shared with the decoding, and the scene's last list.
     runways: Vec<RunwayEnds>,
     shared: SharedRunways,
+    /// The vehicles a day and speed limits known (Sweden).
+    roads: Roads,
     seen: Option<Arc<Vec<Runway>>>,
     /// What is drawn this frame: anything, the bodies, the lamps.
     on: bool,
@@ -507,13 +511,15 @@ impl Traffic {
         });
         let shared: SharedRunways = Arc::default();
         let for_decode = Arc::clone(&shared);
+        let roads = Roads::new(ROAD_TRAFFIC);
+        let known = roads.survey();
         let tiles = init.tile_set(
             sources(),
             LodSelect::new(traffic_lod(), TILE_SIZE).reaching(TALLEST_M),
             TileSetOptions { max_requests: MAX_REQUESTS, refinement: Refinement::KeepCoarserUntilIn, ..Default::default() },
             move |tile, bytes, _cancel| {
                 let runways = Arc::clone(&for_decode.lock().unwrap_or_else(PoisonError::into_inner));
-                Ok(decode(tile, &bytes, &runways))
+                Ok(decode(tile, &bytes, &runways, &known.read()))
             },
         );
         Traffic {
@@ -530,6 +536,7 @@ impl Traffic {
             uniform,
             runways: Vec::new(),
             shared,
+            roads,
             seen: None,
             on: false,
             bodies_on: false,
@@ -687,6 +694,10 @@ impl Layer for Traffic {
             return;
         }
         self.take_runways(&scene.airport_paint.runways);
+        // (roads nothing new is known of get the same cars again)
+        if self.roads.prepare(cx) {
+            self.tiles.reload_where(|_| true);
+        }
         let ground = scene.stands_on.clone();
         let mut scratch = std::mem::take(&mut self.scratch);
         // (the tile set is borrowed by its update: the upload builds from what it needs of self)
@@ -743,7 +754,7 @@ impl Layer for Traffic {
     }
 
     fn pending(&self) -> bool {
-        self.on && (self.tiles.loading() || self.behind)
+        self.on && (self.tiles.loading() || self.behind || self.roads.pending())
     }
 
     fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {

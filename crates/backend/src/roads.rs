@@ -8,7 +8,12 @@
 //!   metres along that direction's line (0 to its `Length`).
 //!
 //! Only numbered roads are there (state roads and a few towns' own), not a
-//! town's streets. Asked for by square of the map (`CELL_M`), kept a day.
+//! town's streets.
+//!
+//! And what drives there, for the traffic: `Trafik`, vehicles a day on the
+//! state's roads, and `Hastighetsgräns`, every road's speed limit.
+//!
+//! Asked for by square of the map (`CELL_M`), kept a day.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -23,7 +28,7 @@ const CELL_M: f64 = 2000.0;
 /// How long a square's roads are kept.
 const TTL: Duration = Duration::from_secs(24 * 3600);
 /// Squares kept at most.
-const MAX_CELLS: usize = 48;
+const MAX_CELLS: usize = 96;
 const EARTH_RADIUS: f64 = 6_371_008.8;
 
 // A stretch of road: its line (longitude, latitude), how wide it is, metres, and whether paved:
@@ -156,6 +161,29 @@ fn slice(line: &[[f64; 2]], along: &[f64], from: f64, to: f64) -> Vec<[f64; 2]> 
     out
 }
 
+/// The parts of a line within `radius` metres of `centre`: its runs of points near enough, each with
+/// one more at each end.
+fn near_runs(line: &[[f64; 2]], centre: [f64; 2], radius: f64) -> Vec<Vec<[f64; 2]>> {
+    let near: Vec<bool> = line.iter().map(|p| metres(*p, centre) <= radius).collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < line.len() {
+        if !near[i] {
+            i += 1;
+            continue;
+        }
+        let start = i.saturating_sub(1);
+        while i < line.len() && near[i] {
+            i += 1;
+        }
+        let end = (i + 1).min(line.len());
+        if end - start >= 2 {
+            out.push(line[start..end].to_vec());
+        }
+    }
+    out
+}
+
 /// The stretches as lines, the parts of them within `radius` metres of `centre`.
 fn pieces(
     roads: &[Road],
@@ -179,29 +207,63 @@ fn pieces(
         along.iter_mut().for_each(|a| *a *= scale);
         for &(from, to, width, paved) in stretches {
             let part = slice(line, &along, from, to);
-            // in runs of points near enough to the square, each with one more at each end
-            let near: Vec<bool> = part.iter().map(|p| metres(*p, centre) <= radius).collect();
-            let mut i = 0;
-            while i < part.len() {
-                if !near[i] {
-                    i += 1;
-                    continue;
-                }
-                let start = i.saturating_sub(1);
-                while i < part.len() && near[i] {
-                    i += 1;
-                }
-                let end = (i + 1).min(part.len());
-                if end - start >= 2 {
-                    out.push(RoadPiece { line: part[start..end].to_vec(), width, paved });
-                }
-            }
+            let runs = near_runs(&part, centre, radius).into_iter();
+            out.extend(runs.map(|line| RoadPiece { line, width, paved, ..Default::default() }));
         }
     }
     out
 }
 
-type Cells = HashMap<(i64, i64), (Instant, Arc<Vec<RoadPiece>>)>;
+/// The stretches (`rows` of `kind`) near `centre`, each as `said` says from its row.
+fn stretches(rows: &[Value], centre: [f64; 2], radius: f64, said: impl Fn(&Value) -> Option<RoadPiece>) -> Vec<RoadPiece> {
+    rows.iter()
+        .filter_map(|row| Some((said(row)?, linestring(row["Geometry"]["WKT-WGS84-3D"].as_str()?)?)))
+        .flat_map(|(piece, line)| near_runs(&line, centre, radius).into_iter().map(move |line| RoadPiece { line, ..piece.clone() }))
+        .collect()
+}
+
+/// The speed limits and the vehicles a day near `centre`.
+async fn load_traffic(http: &reqwest::Client, key: &str, centre: [f64; 2]) -> Result<Vec<RoadPiece>, String> {
+    let radius = CELL_M * 0.75;
+    let query = |kind: &str, namespace: &str, field: &str| {
+        format!(
+            "<QUERY objecttype=\"{kind}\" namespace=\"{namespace}\" schemaversion=\"1.2\">\
+             <FILTER><INTERSECTS name=\"Geometry.WKT-WGS84-3D\" shape=\"center\" value=\"{:.6} {:.6}\" radius=\"{radius:.0}m\"/></FILTER>{}</QUERY>",
+            centre[0],
+            centre[1],
+            includes(&[field, "Geometry.WKT-WGS84-3D"])
+        )
+    };
+    let limits = query("Hastighetsgräns", "vägdata.nvdb_dk_o", "Högsta_tillåtna_hastighet");
+    let counts = query("Trafik", "Vägdata.TRAFIK_DK_O", "ÅDT_fordon");
+    parse_traffic(&post(http, key, &(limits + &counts)).await?, centre, radius)
+}
+
+fn parse_traffic(body: &str, centre: [f64; 2], radius: f64) -> Result<Vec<RoadPiece>, String> {
+    let mut out = Vec::new();
+    for result in results(body)? {
+        out.extend(stretches(rows(&result, "Hastighetsgräns"), centre, radius, |row| {
+            let kmh = row["Högsta_tillåtna_hastighet"].as_str()?.parse().ok().filter(|v| *v > 0)?;
+            Some(RoadPiece { kmh, ..Default::default() })
+        }));
+        out.extend(stretches(rows(&result, "Trafik"), centre, radius, |row| {
+            let per_day = u32::try_from(row["ÅDT_fordon"].as_u64()?).ok().filter(|n| *n > 0)?;
+            Some(RoadPiece { per_day, ..Default::default() })
+        }));
+    }
+    Ok(out)
+}
+
+/// What is asked about a square's roads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum About {
+    /// The numbered roads' widths and surfaces.
+    Widths,
+    /// Vehicles a day and speed limits.
+    Traffic,
+}
+
+type Cells = HashMap<(About, (i64, i64)), (Instant, Arc<Vec<RoadPiece>>)>;
 
 fn cells() -> &'static Mutex<(String, Cells)> {
     static C: OnceLock<Mutex<(String, Cells)>> = OnceLock::new();
@@ -232,9 +294,9 @@ async fn load(http: &reqwest::Client, key: &str, centre: [f64; 2]) -> Result<Vec
     Ok(pieces(&roads, &data, centre, radius))
 }
 
-/// The numbered roads' stretches around a point (its square of the map's),
+/// What is known `about` the roads around a point (its square of the map's),
 /// for the realistic map; none without a Trafikverket key or outside Sweden.
-pub async fn widths(lon: f64, lat: f64) -> crate::CmdResult<Arc<Vec<RoadPiece>>> {
+pub async fn near(about: About, lon: f64, lat: f64) -> crate::CmdResult<Arc<Vec<RoadPiece>>> {
     let key = crate::keys::current().trafikverket;
     // (Sweden and a little round it)
     if key.is_empty() || !(10.0..=25.0).contains(&lon) || !(55.0..=69.5).contains(&lat) {
@@ -246,14 +308,17 @@ pub async fn widths(lon: f64, lat: f64) -> crate::CmdResult<Arc<Vec<RoadPiece>>>
         if cache.0 != key {
             *cache = (key.clone(), HashMap::new());
         }
-        if let Some((at, pieces)) = cache.1.get(&cell)
+        if let Some((at, pieces)) = cache.1.get(&(about, cell))
             && at.elapsed() < TTL
         {
             return Ok(pieces.clone());
         }
     }
     let http = crate::trains::client()?;
-    let found = Arc::new(load(http, &key, centre).await?);
+    let found = Arc::new(match about {
+        About::Widths => load(http, &key, centre).await?,
+        About::Traffic => load_traffic(http, &key, centre).await?,
+    });
     let mut cache = cells().lock().unwrap();
     if cache.1.len() >= MAX_CELLS {
         let oldest = cache.1.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| *k);
@@ -261,7 +326,7 @@ pub async fn widths(lon: f64, lat: f64) -> crate::CmdResult<Arc<Vec<RoadPiece>>>
             cache.1.remove(&k);
         }
     }
-    cache.1.insert(cell, (Instant::now(), found.clone()));
+    cache.1.insert((about, cell), (Instant::now(), found.clone()));
     Ok(found)
 }
 
@@ -309,6 +374,21 @@ mod tests {
         let q = data_query(&[(12, 108, 0, 1), (12, 108, 0, 2)]);
         assert_eq!(q.matches("<AND>").count(), 2);
         assert!(q.contains("Direction.Code\" value=\"2\""));
+    }
+
+    #[test]
+    fn counts_and_limits_are_read_near_the_square() {
+        let body = r#"{"RESPONSE":{"RESULT":[
+            {"Hastighetsgräns":[
+                {"Högsta_tillåtna_hastighet":"110","Geometry":{"WKT-WGS84-3D":"LINESTRING Z (13.2 55.7 1, 13.201 55.7 2)"}},
+                {"Högsta_tillåtna_hastighet":"50","Geometry":{"WKT-WGS84-3D":"LINESTRING Z (13.5 55.7 1, 13.501 55.7 2)"}}]},
+            {"Trafik":[
+                {"ÅDT_fordon":20551,"Geometry":{"WKT-WGS84-3D":"LINESTRING Z (13.2 55.7 1, 13.201 55.7 2)"}},
+                {"Geometry":{"WKT-WGS84-3D":"LINESTRING Z (13.2 55.7 1, 13.201 55.7 2)"}}]}]}}"#;
+        let out = parse_traffic(body, [13.2, 55.7], 1500.0).unwrap();
+        // (the far one and the one without a count are left out)
+        assert_eq!(out.iter().map(|p| (p.kmh, p.per_day)).collect::<Vec<_>>(), [(110, 0), (0, 20551)]);
+        assert_eq!(out[1].line, [[13.2, 55.7], [13.201, 55.7]]);
     }
 
     /// Trafikverket itself (`TRAFIKVERKET_KEY`): the roads round Dalby, east of Lund.

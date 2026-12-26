@@ -112,7 +112,7 @@ fn bearing(a: [f64; 2], b: [f64; 2], cos: f64) -> f64 {
 }
 
 /// A point of a tile (`x, y` its own coordinates) as longitude and latitude.
-fn lon_lat(tile: (u32, u32), n: f64, x: f64, y: f64) -> [f64; 2] {
+pub(crate) fn lon_lat(tile: (u32, u32), n: f64, x: f64, y: f64) -> [f64; 2] {
     [
         ((f64::from(tile.0) + x) / n) * 360.0 - 180.0,
         ((PI * (1.0 - (2.0 * (f64::from(tile.1) + y)) / n)).sinh().atan() * 180.0) / PI,
@@ -204,6 +204,11 @@ impl RoadWidths {
 
     /// The stretch a road at `p` running `heading` (degrees, either way) is on, or none.
     pub fn stretch_at(&self, p: [f64; 2], heading: f64) -> Option<&RoadPiece> {
+        self.stretch_where(p, heading, |_| true)
+    }
+
+    /// [`stretch_at`](Self::stretch_at) among the stretches `is` holds for.
+    pub fn stretch_where(&self, p: [f64; 2], heading: f64, is: impl Fn(&RoadPiece) -> bool) -> Option<&RoadPiece> {
         let cos = ((p[1] * PI) / 180.0).cos();
         let mut best: Option<(f64, usize)> = None;
         let (ci, cj) = ((p[0] / INDEX_DEG).floor(), (p[1] / INDEX_DEG).floor());
@@ -219,7 +224,9 @@ impl RoadWidths {
                     if js_min(turn, 180.0 - turn) > MATCH_DEG {
                         continue;
                     }
-                    best = Some((d, s.piece));
+                    if is(&self.pieces[s.piece]) {
+                        best = Some((d, s.piece));
+                    }
                 }
             }
         }
@@ -301,8 +308,8 @@ mod tests {
     fn lund() -> RoadWidths {
         let mut widths = RoadWidths::new();
         widths.add_road_pieces_for_test(vec![
-            RoadPiece { line: vec![[13.18, 55.7], [13.2, 55.7]], width: 9.0, paved: true },
-            RoadPiece { line: vec![[13.19, 55.69], [13.19, 55.71]], width: 4.5, paved: false },
+            RoadPiece { line: vec![[13.18, 55.7], [13.2, 55.7]], width: 9.0, paved: true, ..Default::default() },
+            RoadPiece { line: vec![[13.19, 55.69], [13.19, 55.71]], width: 4.5, paved: false, ..Default::default() },
         ]);
         widths
     }
@@ -385,7 +392,7 @@ mod tests {
         assert_eq!(widths.want(13.19, 55.705), [first[0]]);
         assert!(!widths.arrived(Vec::new()));
         assert_eq!(widths.version(), 0);
-        assert!(widths.arrived(vec![RoadPiece { line: vec![[13.18, 55.7], [13.2, 55.7]], width: 7.0, paved: false }]));
+        assert!(widths.arrived(vec![RoadPiece { line: vec![[13.18, 55.7], [13.2, 55.7]], width: 7.0, paved: false, ..Default::default() }]));
         assert_eq!(widths.version(), 1);
         assert_eq!(widths.pieces().len(), 1);
     }
@@ -399,13 +406,13 @@ mod tests {
         let mut surveyed = None;
         let tile = (35_196, 20_509, 16);
         assert_eq!(widths.with_road_widths(&lines, tile, |_| true, &mut surveyed), None);
-        widths.arrived(vec![RoadPiece { line: vec![[0.0, 0.0], [0.001, 0.0]], width: 7.0, paved: false }]);
+        widths.arrived(vec![RoadPiece { line: vec![[0.0, 0.0], [0.001, 0.0]], width: 7.0, paved: false, ..Default::default() }]);
         let none = Lines { path_indices: &[], ..lines };
         assert_eq!(widths.with_road_widths(&none, tile, |_| true, &mut surveyed), None);
         // a feature without properties is asked about the default (here JSON's null)
         let first = widths.with_road_widths(&lines, tile, |p| p.is_null(), &mut surveyed).unwrap();
         assert_eq!(*first, RoadColumns { nvdb_width: vec![0.0, 0.0], nvdb_gravel: vec![0.0, 0.0] });
-        widths.arrived(vec![RoadPiece { line: vec![[1.0, 0.0], [1.001, 0.0]], width: 7.0, paved: false }]);
+        widths.arrived(vec![RoadPiece { line: vec![[1.0, 0.0], [1.001, 0.0]], width: 7.0, paved: false, ..Default::default() }]);
         let second = widths.with_road_widths(&lines, tile, |p| p.is_null(), &mut surveyed).unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(surveyed.as_ref().map(|(v, _)| *v), Some(2));
@@ -414,7 +421,7 @@ mod tests {
     #[test]
     fn a_gravel_road_and_the_nearer_of_two_stretches() {
         let mut widths = lund();
-        widths.add_road_pieces_for_test(vec![RoadPiece { line: vec![[13.18, 55.70005], [13.2, 55.70005]], width: 12.0, paved: true }]);
+        widths.add_road_pieces_for_test(vec![RoadPiece { line: vec![[13.18, 55.70005], [13.2, 55.70005]], width: 12.0, paved: true, ..Default::default() }]);
         // 3.3 m from the first, 2.2 m from the third
         assert_eq!(widths.stretch_at([13.185, 55.70003], 90.0).map(|p| p.width), Some(12.0));
         assert_eq!(widths.stretch_at([13.185, 55.700015], 90.0).map(|p| p.width), Some(9.0));

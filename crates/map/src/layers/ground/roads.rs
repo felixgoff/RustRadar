@@ -46,6 +46,10 @@ use crate::layers::{PrepareCx, TileIndex};
 /// The source the stretches are asked for by (`backend::roads::widths` in the app's fetcher).
 pub const ROAD_WIDTHS: &str = "road-widths";
 
+/// The source the vehicles a day and the speed limits are asked for by, for the cars
+/// ([`crate::layers::traffic`]), square by square as the widths are.
+pub const ROAD_TRAFFIC: &str = "road-traffic";
+
 /// From this zoom on the flat map, the stretches round the view's centre are asked for
 /// (`ROAD_WIDTHS_ZOOM`, G:1005).
 pub const ROAD_WIDTHS_ZOOM: f64 = 14.0;
@@ -90,6 +94,11 @@ impl Survey {
         lines.numeric_props.insert("nvdbGravel".into(), columns.nvdb_gravel.iter().map(|&g| f64::from(g)).collect());
     }
 
+    /// The stretches, to look roads up in.
+    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, RoadWidths> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The stretches' version (0 while none have come).
     pub fn version(&self) -> u64 {
         self.0.read().unwrap_or_else(PoisonError::into_inner).version()
@@ -105,18 +114,19 @@ impl Survey {
     }
 }
 
-/// The squares asked for and the stretches come: the city ground's (one per layer, as today's
-/// module state is one per page).
-#[derive(Default)]
+/// The squares asked for and the stretches come: a layer's (one per layer, as today's module state
+/// is one per page).
 pub struct Roads {
+    source: &'static str,
     survey: Survey,
     /// Squares on their way.
     asking: Vec<(Cell, Fetch)>,
 }
 
 impl Roads {
-    pub fn new() -> Self {
-        Self::default()
+    /// Of [`ROAD_WIDTHS`] or [`ROAD_TRAFFIC`].
+    pub fn new(source: &'static str) -> Self {
+        Self { source, survey: Survey::default(), asking: Vec::new() }
     }
 
     /// The stretches, for the city ground's decode step.
@@ -139,7 +149,7 @@ impl Roads {
             if !cells.is_empty() {
                 let fetcher = cx.tiles.fetcher();
                 for cell in cells {
-                    let fetch = Fetch::start(&*fetcher, ROAD_WIDTHS.into(), request(&cell));
+                    let fetch = Fetch::start(&*fetcher, self.source.into(), request(&cell));
                     self.asking.push((cell, fetch));
                 }
             }
@@ -267,7 +277,7 @@ mod tests {
         }
         let (_, path) = best.expect("a car road near V5's centre");
         let mid = (path.len() - 1) / 2;
-        let piece = RoadPiece { line: vec![lon_lat(V5_TILE, path[mid]), lon_lat(V5_TILE, path[mid + 1])], width: WIDTH, paved: false };
+        let piece = RoadPiece { line: vec![lon_lat(V5_TILE, path[mid]), lon_lat(V5_TILE, path[mid + 1])], width: WIDTH, paved: false, ..Default::default() };
         (path, piece)
     }
 
@@ -288,7 +298,7 @@ mod tests {
         }
         assert_eq!(pieces_of(b"[]"), Ok(Vec::new()));
         let json = br#"[{"line":[[18.0,59.3],[18.01,59.31]],"width":7.5,"paved":false}]"#;
-        assert_eq!(pieces_of(json), Ok(vec![RoadPiece { line: vec![[18.0, 59.3], [18.01, 59.31]], width: 7.5, paved: false }]));
+        assert_eq!(pieces_of(json), Ok(vec![RoadPiece { line: vec![[18.0, 59.3], [18.01, 59.31]], width: 7.5, paved: false, ..Default::default() }]));
         assert!(pieces_of(b"<html>").is_err());
         assert_eq!(ROAD_WIDTHS_ZOOM, 14.0);
     }

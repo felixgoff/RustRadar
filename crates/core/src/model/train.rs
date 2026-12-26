@@ -226,12 +226,24 @@ pub struct TrainBlocks {
 }
 
 /// A stretch of a numbered Swedish road, from Trafikverket's road database: its line
-/// (`[lon, lat]`), width (metres) and whether it is paved (`api.ts:737`).
+/// (`[lon, lat]`), width (metres) and whether it is paved (`api.ts:737`); or, of any road, what
+/// drives there: vehicles a day (its two ways together, but for a road of two carriageways: this
+/// one's) and the speed limit, km/h. 0: not said.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoadPiece {
     pub line: Vec<[f64; 2]>,
+    #[serde(default)]
     pub width: f32,
+    #[serde(default)]
     pub paved: bool,
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub per_day: u32,
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub kmh: u16,
+}
+
+fn is_none<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 /// Whether the saved Trafikverket key works (`api.ts:754`): none saved, refused, or fine.

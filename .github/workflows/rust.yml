@@ -117,6 +117,8 @@ jobs:
     env:
       # line tables only: stack traces with lines, and a target folder that fits the runner's disk
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # s: some runners draw at half the speed of others, and a shot not settled by then is drawn half loaded
+      RUSTRADAR_SHOT_WAIT: 240
     steps:
       - uses: actions/checkout@v4
 

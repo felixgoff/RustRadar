@@ -848,7 +848,7 @@ pub fn car_matrix(viewport: &Viewport, car: &DrawnCar, width: f64, height: f64) 
 /// its angle; of the cell, the glyph's ink ([`CAR_ICON_HALF`], [`BOX_ICON_HALF`]). `None` for an
 /// icon the atlas has no cell for (deck draws nothing for it).
 pub fn icon_box(viewport: &Viewport, icon: &TrainIcon) -> Option<OrientedBox> {
-    let cell = crate::atlas::trains::cell(&icon.name)?;
+    let cell = crate::atlas::trains::cell(&icon.name).filter(|_| !viewport.past_horizon(icon.position))?;
     let half = if icon.name.starts_with("car-") { CAR_ICON_HALF } else { BOX_ICON_HALF };
     // common units per texel: the size over the cell's height (deck's `sizeBasis`), over `scale`
     let k = js_max(icon.size_px, 0.0) / f64::from(cell.height) / viewport.scale;

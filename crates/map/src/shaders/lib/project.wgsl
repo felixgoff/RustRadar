@@ -195,6 +195,19 @@ fn project_local(local: vec3<f32>) -> MapPosition {
     return MapPosition(globals.centre_cam * vec4<f32>(rel, 1.0), rel);
 }
 
+// `Viewport::past_horizon` of a point in the render frame, relative to the view centre.
+fn past_horizon(rel: vec3<f32>) -> bool {
+    if (globals.mode == MODE_FLAT) {
+        return false;
+    }
+    let middle = globals.centre_offset - vec3<f32>(0.0, GLOBE_RADIUS, 0.0);
+    let camera = globals.camera_render + middle;
+    let sight = normalize(rel - globals.camera_render);
+    let sin = GLOBE_RADIUS / length(camera);
+    return dot(rel + middle, normalize(camera)) < GLOBE_RADIUS * sin
+        || dot(sight, -normalize(camera)) < sqrt(max(1.0 - sin * sin, 0.0));
+}
+
 // A common offset (common space minus the view centre, worked out on the CPU in f64) to clip space.
 fn project_common(offset: vec3<f32>) -> vec4<f32> {
     return globals.view_proj * vec4<f32>(offset, 1.0);

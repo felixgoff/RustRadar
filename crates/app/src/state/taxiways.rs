@@ -247,6 +247,8 @@ impl Taxiways {
             let (code, _) = self.pending.remove(i);
             match result {
                 Ok(lines) if !lines.is_empty() => {
+                    // (let go of later, they may be asked for again at once)
+                    self.tried_at.remove(&code);
                     cx.motion.set_taxiways(&code, Some(&lines));
                     self.lines.insert(code.clone(), lines);
                     self.set_loaded(code, now);
@@ -487,10 +489,8 @@ mod tests {
         // Copenhagen was wanted longest ago; Arlanda keeps its place in the load order
         assert_eq!(taxiways.loaded().collect::<Vec<_>>(), ["ESSA", "ENGM", "EFHK", "EGLL", "EDDF", "LFPG"]);
         assert!(world.motion.has_taxiways("ESSA") && !world.motion.has_taxiways("EKCH"));
-        // let go of, Copenhagen waits out its retry from when it was asked: 5 min after T0 + 1000
+        // let go of, Copenhagen is asked for again at once (the backend still has it)
         taxiways.want(&nth(1), T0 + 7000.0);
-        assert_eq!(canned.asked().len(), 7);
-        taxiways.want(&nth(1), T0 + 1000.0 + RETRY_MS);
         assert_eq!(canned.asked().len(), 8);
         assert_eq!(canned.asked()[7], "EKCH");
     }

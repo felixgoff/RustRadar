@@ -12,9 +12,8 @@
 //! | `selection-ring` | billboard ring at the aircraft's drawn position, radius `screenPx(sizeOf(icon)) · 0.6 + 4` px, not filled, 1.5 px line [`RING_COLOR`] | [`circle::MARKER`] |
 //!
 //! Drawn in that order, each dot layer before its text layer; the ring after the aircraft (its own
-//! [`SelectionRing`] layer). The dots and the ring draw through everything, the globe included
-//! (`depthCompare: "always"`), and nothing culls them on the far side of the globe: today's
-//! behaviour (the scene builder leaves the ring out on the far hemisphere, as `buildLayers` does).
+//! [`SelectionRing`] layer). The dots and the ring draw over everything (`depthCompare:
+//! "always"`), so those past the globe's horizon are left out (`Viewport::past_horizon`).
 //! deck's TextLayer defaults: centred on the anchor (`getTextAnchor: "middle"`,
 //! `getAlignmentBaseline: "center"`), billboards, sizes in pixels.
 //!
@@ -111,13 +110,14 @@ fn group(
 ) -> (Vec<circle::Instance>, Vec<Glyph>) {
     let (radius, fill) = dot;
     let (face, size, color, offset) = text;
+    let marks: Vec<_> = marks.iter().filter(|m| !cx.view.viewport.past_horizon([m.0, m.1, 0.0])).collect();
     // (on the 3D terrain, raised by the ground under them: Z3)
-    let dots = marks.iter().map(|&(lon, lat, _)| circle::Instance::at(cx.view, [lon, lat], cx.scene.stands_on.at([lon, lat])).radius(radius).fill(fill).line(MARKER_LINE, DOT_LINE_WIDTH)).collect();
+    let dots = marks.iter().map(|&&(lon, lat, _)| circle::Instance::at(cx.view, [lon, lat], cx.scene.stands_on.at([lon, lat])).radius(radius).fill(fill).line(MARKER_LINE, DOT_LINE_WIDTH)).collect();
     let laid: Vec<LaidText> = lay_out(atlas, face, marks.iter().map(|m| m.2));
     let glyphs = marks
         .iter()
         .zip(&laid)
-        .flat_map(|(&(lon, lat, _), text)| {
+        .flat_map(|(&&(lon, lat, _), text)| {
             let label = Label::at(cx.view, [lon, lat, cx.scene.stands_on.at([lon, lat])], size, color).with_pixel_offset(offset);
             label.glyphs(text).collect::<Vec<_>>()
         })
@@ -248,6 +248,7 @@ impl Layer for SelectionRing {
             .markers
             .ring
             .iter()
+            .filter(|r| !cx.view.viewport.past_horizon(r.position))
             .map(|r| {
                 let [lon, lat, h] = r.position;
                 circle::Instance::at(cx.view, [lon, lat], h).radius(r.radius_px).line(RING_COLOR, RING_WIDTH)
@@ -372,18 +373,22 @@ mod tests {
         }
     }
 
-    /// The ring and the dots draw through the globe: a marker on the far side still shows.
+    /// Nothing shows through the globe: a marker past the horizon is left out.
     #[test]
-    fn markers_draw_through_the_globe() {
+    fn the_globe_hides_the_markers_on_its_far_side() {
         let Some(gpu) = gpu() else { return };
         let view = ViewState { longitude: 10.0, latitude: 0.0, zoom: 1.5, pitch: 0.0, bearing: 0.0, position: None };
-        // just past the limb, behind the sphere
-        let input = Input { route_airports: vec![AirportMark { lon: 102.0, lat: 0.0, code: "FAR".into() }], ..Default::default() };
+        // just past the horizon, inside the globe's edge
+        let input = Input {
+            route_airports: vec![AirportMark { lon: 102.0, lat: 0.0, code: "FAR".into() }],
+            ring: Some(Ring { position: [102.0, 0.0, 0.0], radius_px: 12.0 }),
+            ..Default::default()
+        };
         let image = render(&gpu, view, input);
         save(&image, "a8-markers-far-side.png");
         let vp = viewport_for(&view, SIZE);
         let p = vp.project([102.0, 0.0, 0.0]);
         let blue = |px: [u8; 4]| u16::from(px[2]) > u16::from(px[0]) + 100;
-        assert!(count_near(&image, [p[0], p[1]], 7.0, blue) > 20, "drawn through the earth at {p:?}");
+        assert_eq!(count_near(&image, [p[0], p[1]], 20.0, blue), 0, "drawn through the earth at {p:?}");
     }
 }

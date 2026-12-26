@@ -1,6 +1,6 @@
 //! An airport's taxiway signs and painted lines from X-Plane's Scenery Gateway
-//! (<https://gateway.x-plane.com>): its recommended scenery's `apt.dat`, read into the airport's
-//! bundle ([`crate::airport_osm::airport`]) as [`Kind::Sign`]s and [`Kind::PaintLine`]s.
+//! (<https://gateway.x-plane.com>): its recommended scenery's `apt.dat`, read as the
+//! same features as its buildings ([`crate::airport_osm`]): [`Kind::Sign`]s and [`Kind::PaintLine`]s.
 //!
 //! The Gateway answers without a login: the airport names its recommended scenery, the scenery is
 //! JSON holding a zip (base64) with `{ICAO}.dat` in it (apt.dat 12.00's text) and, for an airport
@@ -20,7 +20,6 @@ use crate::airport_osm::{Cached, Feature, Kind};
 use crate::taxiways::now_s;
 
 const API: &str = "https://gateway.x-plane.com/apiv1";
-/// (it is waited for with OpenStreetMap's part: not for long)
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_AGE_S: i64 = 30 * 86_400;
 /// The cache folder's subfolder: `xplane/{ICAO}.json`.

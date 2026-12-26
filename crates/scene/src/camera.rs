@@ -957,6 +957,18 @@ impl Viewport {
         }
     }
 
+    /// Whether `[lon, lat, metres]` is not seen against the globe's near side: it is round the
+    /// back, or so high that it stands out over the globe's edge. Never on the flat map.
+    pub fn past_horizon(&self, at: [f64; 3]) -> bool {
+        self.globe().is_some_and(|v| {
+            let (at, camera) = (v.project_position(at), v.camera_position);
+            let r2 = GLOBE_RADIUS * GLOBE_RADIUS;
+            // past the plane where the sight lines touch the globe, or outside their cone
+            let (down, sight) = (-camera.normalize(), at - camera);
+            at.dot(camera) < r2 || sight.dot(down) < sight.length() * (1.0 - r2 / camera.length_squared()).max(0.0).sqrt()
+        })
+    }
+
     /// `[lon, lat, metres]` to common space (deck's `projectPosition`).
     pub fn project_position(&self, xyz: [f64; 3]) -> DVec3 {
         match self {
@@ -1866,5 +1878,24 @@ mod tests {
         let globe = viewport_for(&view(18.0, 59.0, 4.0, 0.0, 40.0), DESK);
         let angle = crate::screen::screen_angle(globe.globe().unwrap(), [18.0, 59.0, 0.0], 0.0, 1000.0).unwrap();
         assert!((angle - 40.0).abs() < 1e-3, "{angle}");
+    }
+
+    /// The horizon: the near side is seen, the far side is not, nor what flies out over the edge;
+    /// the flat map has none.
+    #[test]
+    fn the_globe_hides_what_is_past_its_horizon() {
+        let view = |zoom, pitch| ViewState { longitude: 0.0, latitude: 0.0, zoom, pitch, bearing: 0.0, position: None };
+        let globe = viewport_for(&view(2.0, 0.0), [900.0, 700.0]);
+        assert!(!globe.past_horizon([0.0, 0.0, 0.0]) && !globe.past_horizon([0.0, 0.0, 30_000.0]));
+        for lon in [89.0, 120.0, 180.0, -120.0] {
+            assert!(globe.past_horizon([lon, 0.0, 0.0]) && globe.past_horizon([lon, 0.0, 30_000.0]), "{lon}");
+        }
+        // up from just before the edge it stands out over it
+        let edge = (1..90).map(f64::from).find(|&d| globe.past_horizon([d, 0.0, 0.0])).expect("an edge") - 1.0;
+        assert!(globe.past_horizon([edge, 0.0, 100_000.0]));
+        // tilted north, more of the north is seen and less of the south
+        let tilted = viewport_for(&view(2.0, 50.0), [900.0, 700.0]);
+        assert!(!tilted.past_horizon([0.0, 30.0, 0.0]) && tilted.past_horizon([0.0, 89.0, 0.0]));
+        assert!(!viewport_for(&view(13.0, 60.0), [900.0, 700.0]).past_horizon([120.0, 0.0, 0.0]));
     }
 }

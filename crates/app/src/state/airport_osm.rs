@@ -1,6 +1,6 @@
 //! The airports' OpenStreetMap bundles for the realistic map (its apron floodlights, and the
 //! terminals, jet bridges and masts drawn from them): which airports' bundles are loaded, at most
-//! [`MAX_LOADED`], the least recently wanted let go of, and an airport that gave none asked again
+//! [`MAX_LOADED`], the least recently wanted let go of, and an airport that failed asked again
 //! after [`RETRY_MS`].
 //!
 //! Who asks: the realistic map's airfields ([`crate::scene_builder::airfields`]), for the airports
@@ -9,19 +9,19 @@
 //! Where the bundles come from, chosen at the first poll: the `--fixture` folder's
 //! [`FIXTURE_DIR`]`/{ICAO}.json` (the parsed features, the backend's cache file `{fetchedAt,
 //! features}`, or a raw Overpass answer; read at each request, a missing file answers as a failed
-//! call), else the backend ([`rustradar_backend::airport_osm::airport`] with its cache folder),
-//! else none: nothing is ever asked. [`AirportOsm::with_source`] sets the source instead (tests,
+//! call), else the backend ([`rustradar_backend::airport_osm::airport`] with its cache folder, the
+//! airport's signs and painted lines from [`rustradar_backend::xplane::airport`]), else none: nothing is ever asked. [`AirportOsm::with_source`] sets the source instead (tests,
 //! and shots without a fixture folder, which must not reach the network).
 //!
-//! Each [`AirportOsm::poll`] takes the answers that arrived: a non-empty bundle is loaded at now
-//! and the least recently wanted beyond [`MAX_LOADED`] let go of; an empty or failed one leaves
-//! only when it was asked. A bundle loaded or let go of asks for a scene refresh.
+//! Each [`AirportOsm::poll`] takes the answers that arrived: a bundle is loaded at now, its signs
+//! added when they come (the buildings don't wait for them), and the least recently wanted beyond
+//! [`MAX_LOADED`] let go of; a failed one leaves only when it was asked. A bundle loaded or let go of asks for a scene refresh.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rustradar_backend::airport_osm;
+use rustradar_backend::{airport_osm, xplane};
 use rustradar_core::model::{Airport, AirportFeature};
 
 use super::Cx;
@@ -31,7 +31,7 @@ use crate::requests::Requests;
 /// Bundles kept at once.
 pub const MAX_LOADED: usize = 4;
 
-/// An airport whose bundle failed to load, or has none, is asked again after this long, ms,
+/// An airport whose bundle failed to load is asked again after this long, ms,
 /// counted from when it was asked.
 pub const RETRY_MS: f64 = 5.0 * 60_000.0;
 
@@ -47,6 +47,11 @@ pub trait AirportOsmSource: Send {
     /// The bundle of `icao` (trimmed, upper case, four characters) whose reference point is
     /// `lat`, `lon`.
     fn airport_osm(&mut self, icao: &str, lat: f64, lon: f64) -> Answer<FeaturesAnswer>;
+
+    /// The signs and painted lines of `icao`.
+    fn airport_signs(&mut self, _icao: &str) -> Answer<FeaturesAnswer> {
+        Answer::ready(Ok(Arc::default()))
+    }
 }
 
 /// The backend's (Overpass, cached in memory and under the cache folder), on its runtime.
@@ -59,6 +64,11 @@ impl AirportOsmSource for BackendSource {
     fn airport_osm(&mut self, icao: &str, lat: f64, lon: f64) -> Answer<FeaturesAnswer> {
         let (icao, cache) = (icao.to_owned(), self.cache.clone());
         self.requests.request(async move { airport_osm::airport(&icao, lat, lon, &cache).await }).into()
+    }
+
+    fn airport_signs(&mut self, icao: &str) -> Answer<FeaturesAnswer> {
+        let (icao, cache) = (icao.to_owned(), self.cache.clone());
+        self.requests.request(async move { xplane::airport(&icao, &cache).await.map(Arc::new) }).into()
     }
 }
 
@@ -111,6 +121,8 @@ pub struct AirportOsm {
     /// In the order they loaded.
     loaded: Vec<Loaded>,
     pending: Vec<(String, Answer<FeaturesAnswer>)>,
+    /// The signs asked for, taken once their airport's bundle has answered.
+    signs: Vec<(String, Answer<FeaturesAnswer>)>,
     tried_at: HashMap<String, f64>,
 }
 
@@ -131,7 +143,7 @@ impl std::fmt::Debug for AirportOsm {
 
 impl AirportOsm {
     fn with(source: Source) -> Self {
-        AirportOsm { source, loaded: Vec::new(), pending: Vec::new(), tried_at: HashMap::new() }
+        AirportOsm { source, loaded: Vec::new(), pending: Vec::new(), signs: Vec::new(), tried_at: HashMap::new() }
     }
 
     /// The bundles from `source` instead of the fixture folder or the backend; `None`: from
@@ -156,6 +168,9 @@ impl AirportOsm {
         }
         self.tried_at.insert(code.clone(), now_ms);
         let answer = source.airport_osm(&code, airport.lat, airport.lon);
+        if !self.signs.iter().any(|(c, _)| *c == code) {
+            self.signs.push((code.clone(), source.airport_signs(&code)));
+        }
         self.pending.push((code, answer));
     }
 
@@ -187,13 +202,34 @@ impl AirportOsm {
             };
             let (code, _) = self.pending.remove(i);
             match result {
-                Ok(features) if !features.is_empty() => {
+                Ok(features) => {
+                    // (let go of later, it may be asked for again at once)
+                    self.tried_at.remove(&code);
                     self.loaded.retain(|(c, ..)| *c != code);
                     self.loaded.push((code, now, features));
                     changed = true;
                 }
-                Ok(_) => log::debug!("no airport buildings for {code}"),
                 Err(e) => log::debug!("airport buildings for {code}: {e}"),
+            }
+        }
+        let mut i = 0;
+        while i < self.signs.len() {
+            let out = self.is_pending(&self.signs[i].0);
+            let Some(result) = (if out { None } else { self.signs[i].1.poll() }) else {
+                i += 1;
+                continue;
+            };
+            let (code, _) = self.signs.remove(i);
+            match result {
+                Ok(signs) => {
+                    if let Some((.., features)) = self.loaded.iter_mut().find(|(c, ..)| *c == code && !signs.is_empty()) {
+                        *features = Arc::new([features.as_slice(), signs.as_slice()].concat());
+                        changed = true;
+                    }
+                }
+                // shortcut: without X-Plane's answer the airport goes without signs until it is
+                // loaded again; ask again after RETRY_MS if that shows
+                Err(e) => log::debug!("airport signs for {code}: {e}"),
             }
         }
         while self.loaded.len() > MAX_LOADED {
@@ -234,6 +270,7 @@ mod tests {
     struct Script {
         asked: Arc<std::sync::Mutex<Vec<String>>>,
         answers: HashMap<String, mpsc::Receiver<FeaturesAnswer>>,
+        signs: Option<mpsc::Receiver<FeaturesAnswer>>,
     }
 
     impl AirportOsmSource for Script {
@@ -243,6 +280,10 @@ mod tests {
                 Some(rx) => rx.into(),
                 None => Answer::ready(Err("none".into())),
             }
+        }
+
+        fn airport_signs(&mut self, _icao: &str) -> Answer<FeaturesAnswer> {
+            self.signs.take().map_or_else(|| Answer::ready(Ok(Arc::default())), Into::into)
         }
     }
 
@@ -264,7 +305,7 @@ mod tests {
             answers.insert(code.to_owned(), rx);
             senders.push(tx);
         }
-        let mut osm = AirportOsm::with_source(Some(Box::new(Script { asked: asked.clone(), answers })));
+        let mut osm = AirportOsm::with_source(Some(Box::new(Script { asked: asked.clone(), answers, signs: None })));
         osm.want(&airport(" aaaa "), 0.0);
         osm.want(&airport("AAAA"), 1.0);
         assert_eq!(*asked.lock().unwrap(), ["AAAA"], "asked once while out");
@@ -282,12 +323,28 @@ mod tests {
         assert!(osm.take_answers(20.0));
         // AAAA was wanted at 10, the others loaded at 20: all five over the four kept, AAAA goes
         assert_eq!(osm.loaded().collect::<Vec<_>>(), ["BBBB", "CCCC", "DDDD", "EEEE"]);
+        osm.want(&airport("AAAA"), 21.0);
+        assert_eq!(asked.lock().unwrap().last().unwrap(), "AAAA", "one let go of is asked for again at once");
+    }
+
+    #[test]
+    fn the_buildings_do_not_wait_for_the_signs() {
+        let ((tx, rx), (signs_tx, signs_rx)) = (mpsc::channel(), mpsc::channel());
+        let mut osm = AirportOsm::with_source(Some(Box::new(Script { asked: Arc::default(), answers: HashMap::from([("AAAA".to_owned(), rx)]), signs: Some(signs_rx) })));
+        osm.want(&airport("AAAA"), 0.0);
+        tx.send(Ok(mast())).unwrap();
+        assert!(osm.take_answers(1.0));
+        assert_eq!(osm.features("AAAA").map(|f| f.len()), Some(1), "shown without its signs");
+        signs_tx.send(Ok(mast())).unwrap();
+        assert!(osm.take_answers(2.0));
+        assert_eq!(osm.features("AAAA").map(|f| f.len()), Some(2), "its signs added");
+        assert!(!osm.take_answers(3.0));
     }
 
     #[test]
     fn a_failed_airport_is_asked_again_after_a_while() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut osm = AirportOsm::with_source(Some(Box::new(Script { asked: asked.clone(), answers: HashMap::new() })));
+        let mut osm = AirportOsm::with_source(Some(Box::new(Script { asked: asked.clone(), answers: HashMap::new(), signs: None })));
         osm.want(&airport("ZZZZ"), 0.0);
         assert!(!osm.take_answers(1.0));
         osm.want(&airport("ZZZZ"), RETRY_MS - 1.0);

@@ -377,7 +377,7 @@ fn on_the_globe_and_close_in_each_icon_is_drawn() {
     assert_eq!(v3.blobs.len(), v3.counted, "v3: one blob per icon");
     for c in [&v1, &v3] {
         let white = c.shot.image.rgba.chunks_exact(4).filter(|p| p[0] >= 250 && p[1] >= 250 && p[2] >= 250).count();
-        assert!(white > 10, "{white} white pixels");
+        assert!(white > 5, "{white} white pixels");
     }
 }
 

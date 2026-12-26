@@ -29,6 +29,7 @@ pub mod lightning;
 pub mod liveries;
 pub mod mobile_update;
 pub mod mrms;
+pub mod obstacles;
 pub mod opensky;
 pub mod osm_platforms;
 pub mod overture;

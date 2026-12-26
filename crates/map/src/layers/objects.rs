@@ -20,7 +20,7 @@
 use rustradar_core::geo::Basemap;
 use rustradar_scene::crossings::Crossing;
 use rustradar_scene::lod::{Lod, TILE_SIZE};
-use rustradar_scene::objects::{self, LANDMARKS_ZOOM, MARKS_ZOOM, Objects, Strut};
+use rustradar_scene::objects::{self, LANDMARKS_ZOOM, Light, MARKS_ZOOM, Objects, Shows, Strut};
 use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::trains::DrawnCar;
 
@@ -59,6 +59,13 @@ const SETS: [Set; 3] = [
 /// The lights flash every so many seconds, a third of it on, each in one of three turns: so the map
 /// is drawn again once a second for all of them together.
 const FLASH_S: f64 = 3.0;
+/// The white obstacle lights by day, made to be seen in it.
+const BY_DAY: GlowStyle = GlowStyle { day: 1.0, night: 0.0 };
+
+/// Whether a light is lit by night, or by day.
+fn shows(l: &Light, day: bool) -> bool {
+    l.shows == Shows::Always || (l.shows == Shows::Day) == day
+}
 
 /// A turbine's rotor at least this wide on the screen, CSS pixels, is seen to turn; the map is drawn
 /// again for it once its tips have gone about a pixel, within these, ms.
@@ -156,7 +163,10 @@ struct TileObjects {
     mesh: Option<Mesh<rustradar_scene::airport_models::ModelVertex>>,
     ground: Option<wgpu::Buffer>,
     struts: Option<wgpu::Buffer>,
-    lights: Option<wgpu::Buffer>,
+    /// The lights by night, those by day, and how many of each; whether any of them flashes.
+    lights: [Option<wgpu::Buffer>; 2],
+    lit: [u32; 2],
+    flashes: [bool; 2],
     /// The crossings' moving parts and lamps, how closed each is, and whether they are drawn as they
     /// are now.
     arms: Option<wgpu::Buffer>,
@@ -198,6 +208,7 @@ impl TileObjects {
             let size = size_of::<rustradar_scene::airport_models::ModelVertex>();
             Some([buffer("turbines: heads", size * still.vertices.len())?, i, buffer("turbines: ground", 16 * still.vertices.len())?])
         });
+        let lit = [false, true].map(|day| of.lights.iter().filter(|l| shows(l, day)).count());
         let counts = [moving.len(), of.crossings.iter().flat_map(Crossing::lamps).count(), still.indices.len()];
         let mut t = TileObjects {
             arms: buffer("crossings: arms", size_of::<StrutInstance>() * counts[0]),
@@ -209,7 +220,9 @@ impl TileObjects {
             mesh,
             ground: buffer("objects: ground", 16 * of.vertices.len()),
             struts: buffer("objects: struts", size_of::<StrutInstance>() * of.struts.len()),
-            lights: buffer("objects: lights", size_of::<Instance>() * of.lights.len()),
+            lights: lit.map(|n| buffer("objects: lights", size_of::<Instance>() * n)),
+            lit: lit.map(|n| n as u32),
+            flashes: [false, true].map(|day| of.lights.iter().any(|l| shows(l, day) && !l.steady)),
             stood_on: footing.clone(),
             of: Objects::default(),
         };
@@ -241,13 +254,18 @@ impl TileObjects {
             let struts: Vec<StrutInstance> = self.of.struts.iter().map(|s| instance(s, ground)).collect();
             gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&struts));
         }
-        if let Some(b) = &self.lights {
+        for (day, b) in [false, true].into_iter().zip(&self.lights) {
+            let Some(b) = b else { continue };
             let lights: Vec<Instance> = self
                 .of
                 .lights
                 .iter()
+                .filter(|l| shows(l, day))
                 .map(|l| {
                     let i = Instance::new([l.at[0], l.at[1], l.height_m + ground(l.at)], l.colour, l.size_m.into(), 1.0).pixels(LIGHT_PIXELS[0], LIGHT_PIXELS[1]);
+                    if l.steady {
+                        return i;
+                    }
                     i.flashing(FLASH_S, f64::from((l.at[0] * 911.0 + l.at[1] * 577.0) as i32 % 3) / 3.0, 1.0 / 3.0)
                 })
                 .collect();
@@ -314,6 +332,7 @@ pub struct MapObjects {
     struts: wgpu::RenderPipeline,
     glow: Glow,
     lamps: Sprites,
+    by_day: Sprites,
     /// This frame's tiles: their set, their frame.
     drawn: Vec<(usize, FrameSlot, TileIndex)>,
     /// The ground they were last checked against, and whether some still stand on an older one.
@@ -366,6 +385,7 @@ impl MapObjects {
             light,
             struts,
             lamps: Sprites::new(device, &glow, "objects' lights"),
+            by_day: Sprites::new(device, &glow, "objects' lights by day"),
             glow,
             drawn: Vec::new(),
             checked: None,
@@ -456,8 +476,9 @@ impl Layer for MapObjects {
         }
         self.light.prepare(cx);
         self.solid.prepare(cx, 0.0);
-        // (only at night: a flash that hardly shows by day would keep the map drawing)
+        // (most only at night: a flash that hardly shows by day would keep the map drawing)
         self.lamps.set_params(&cx.gpu.queue, &Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT));
+        self.by_day.set_params(&cx.gpu.queue, &Params::new(&cx.look, cx.local_now_ms, &BY_DAY));
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -491,9 +512,17 @@ impl Layer for MapObjects {
         if self.lamps.gain() > 0.0 {
             self.lamps.bind(pass, &self.glow);
             for (slot, t) in self.tiles() {
-                for (lights, count) in [(&t.lights, t.of.lights.len() as u32), (&t.lamps, t.counts[1])] {
+                for (lights, count) in [(&t.lights[0], t.lit[0]), (&t.lamps, t.counts[1])] {
                     let Some(lights) = lights else { continue };
                     Sprites::draw_bound(pass, cx, slot, lights, count);
+                }
+            }
+        }
+        if self.by_day.gain() > 0.0 && self.tiles().any(|(_, t)| t.lit[1] > 0) {
+            self.by_day.bind(pass, &self.glow);
+            for (slot, t) in self.tiles() {
+                if let Some(lights) = &t.lights[1] {
+                    Sprites::draw_bound(pass, cx, slot, lights, t.lit[1]);
                 }
             }
         }
@@ -504,7 +533,7 @@ impl Layer for MapObjects {
     }
 
     fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
-        let lit = self.lamps.gain() > 0.0 && self.tiles().any(|(_, t)| !t.of.lights.is_empty());
+        let lit = [&self.lamps, &self.by_day].into_iter().enumerate().any(|(k, s)| s.gain() > 0.0 && self.tiles().any(|(_, t)| t.flashes[k]));
         let flash = lit.then(|| (0..3).filter_map(|k| glow::next_flash_ms([FLASH_S, f64::from(k) / 3.0, 1.0 / 3.0, 0.0], now_ms)).reduce(f64::min)).flatten();
         // the crossings: every frame while an arm moves, at each blink while one is closed
         let closings = || self.tiles().flat_map(|(_, t)| &t.closings);

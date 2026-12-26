@@ -97,6 +97,8 @@ pub const WEATHER: &str = "Weather: MET Norway";
 pub const AIRPORT_SIGNS: &str = "Airport signs and lines: X-Plane Scenery Gateway";
 /// The realistic map's Swedish crop fields (`backend::fields`).
 pub const FIELDS: &str = "Crop fields: Jordbruksverket";
+/// The realistic map's Swedish masts, turbines and chimneys (`backend::obstacles`).
+pub const OBSTACLES: &str = "Tall obstacles: LFV (CC BY 4.0), Länsstyrelsen";
 /// The last row: always.
 pub const MAP: &str = "Map, names and buildings: OpenFreeMap, © OpenMapTiles, © OpenStreetMap contributors";
 
@@ -233,7 +235,7 @@ impl Conditions {
 pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
     let realistic = c.basemap == Basemap::Realistic;
     let close_in = realistic && c.zoom >= f64::from(SGL_ZOOM) - 0.5;
-    let rows: [Option<Cow<'static, str>>; 23] = [
+    let rows: [Option<Cow<'static, str>>; 24] = [
         c.aircraft_on.then_some(Cow::Borrowed(if c.authenticated { FLIGHT_DATA_SIGNED_IN } else { FLIGHT_DATA })),
         c.weather.then_some(Cow::Borrowed(RADAR)),
         (c.basemap == Basemap::Satellite).then_some(Cow::Borrowed(IMAGERY)),
@@ -255,6 +257,7 @@ pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
         (c.weather_live() && c.live_weather || c.aircraft_on && c.pressure_used).then_some(Cow::Borrowed(WEATHER)),
         (realistic && c.zoom >= LANDMARKS_ZOOM).then_some(Cow::Borrowed(AIRPORT_SIGNS)),
         (realistic && c.zoom >= FIELDS_ZOOM && c.in_sweden).then_some(Cow::Borrowed(FIELDS)),
+        (realistic && c.zoom >= LANDMARKS_ZOOM && c.in_sweden).then_some(Cow::Borrowed(OBSTACLES)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::snow::ATTRIBUTION)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::lightning::ATTRIBUTION)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::aurora::ATTRIBUTION)),
@@ -525,7 +528,7 @@ mod tests {
     use super::*;
 
     /// Every row of doc 06 §2.6 with its condition, in the documented order.
-    const ROWS: [&str; 23] = [
+    const ROWS: [&str; 24] = [
         FLIGHT_DATA,
         RADAR,
         IMAGERY,
@@ -545,6 +548,7 @@ mod tests {
         WEATHER,
         AIRPORT_SIGNS,
         FIELDS,
+        OBSTACLES,
         rustradar_backend::snow::ATTRIBUTION,
         rustradar_backend::lightning::ATTRIBUTION,
         rustradar_backend::aurora::ATTRIBUTION,
@@ -569,7 +573,8 @@ mod tests {
             17 => Conditions { sky: Sky::Live, live_weather: true, daylight: true, ..realistic(11.0) },
             18 => Conditions { daylight: true, ..realistic(11.0) },
             19 => Conditions { daylight: true, in_sweden: true, ..realistic(12.0) },
-            20..=22 => Conditions { sky: Sky::Live, daylight: true, ..realistic(11.0) },
+            20 => Conditions { daylight: true, in_sweden: true, ..realistic(11.0) },
+            21..=23 => Conditions { sky: Sky::Live, daylight: true, ..realistic(11.0) },
             _ => c,
         }
     }
@@ -585,7 +590,7 @@ mod tests {
 
     #[test]
     fn each_of_the_19_conditions_brings_its_credit_in_the_documented_order() {
-        for n in 1..=23 {
+        for n in 1..=24 {
             let got = credits(&only(n));
             assert!(got.iter().any(|c| c == ROWS[n - 1]), "row {n}: {got:?}");
             in_order(&got);
@@ -621,11 +626,11 @@ mod tests {
         assert_eq!(got, want);
         // far out: the clouds, none of the close-in rows
         let got = credits(&Conditions { zoom: 5.0, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13, 17, 18].contains(i)).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13, 17, 18, 19].contains(i)).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
         // on satellite: the imagery, none of the realistic rows
         let got = credits(&Conditions { basemap: Basemap::Satellite, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 22).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 23).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
     }
 

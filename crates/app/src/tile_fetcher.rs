@@ -28,7 +28,7 @@ use rustradar_map::MapRenderer;
 use rustradar_map::io::{self, DirTiles, FetchError, FetchRequest, FetchResult, TileFetcher};
 use rustradar_map::jobs::Cancel;
 use rustradar_scene::tiles::TileIndex;
-use rustradar_scene::{bridges, crop_fields, pistes, sgl_bridges};
+use rustradar_scene::{bridges, crop_fields, landcover, obstacles, pistes, sgl_bridges};
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
@@ -161,10 +161,18 @@ impl TileFetcher for BackendTiles {
                 }
                 // the landmarks (`layers::objects`): Overture's `base` theme, and what only Overpass has
                 if &*source == rustradar_map::layers::objects::OVERTURE_BASE {
-                    return rustradar_backend::overture::base_tile(tile.z, tile.x, tile.y).await;
+                    let answer = rustradar_backend::overture::base_tile(tile.z, tile.x, tile.y).await?;
+                    return Ok(match obstacles_of(&tiles, tile).await {
+                        Some(list) => obstacles::with_obstacles(tile, answer, &list),
+                        None => answer,
+                    });
                 }
                 if &*source == rustradar_map::layers::objects::OSM_MARKS {
-                    return rustradar_backend::landmarks::tile(tiles.root(), tile.z, tile.x, tile.y).await;
+                    let answer = rustradar_backend::landmarks::tile(tiles.root(), tile.z, tile.x, tile.y).await?;
+                    return Ok(match (answer, obstacles_of(&tiles, tile).await) {
+                        (Some(answer), Some(list)) => Some(obstacles::with_chimneys(tile, answer, &list)),
+                        (answer, _) => answer,
+                    });
                 }
                 // the trees' canopy heights (R7): `backend::canopy` reads the canopy height map's
                 // files with range requests (`--fixture` folders: `DirTiles` reads their recording)
@@ -254,6 +262,14 @@ async fn with_fields(tiles: &Tiles, tile: TileIndex, answer: Result<Option<Vec<u
             answer
         }
     }
+}
+
+/// Sweden's tall obstacles for a tile there, if they are to be had.
+async fn obstacles_of(tiles: &Tiles, tile: TileIndex) -> Option<Vec<u8>> {
+    if !landcover::in_sweden(tile.x, tile.y, tile.z) {
+        return None;
+    }
+    rustradar_backend::obstacles::list(tiles.root()).await.inspect_err(|e| log::debug!("obstacles: {e}")).ok()
 }
 
 /// Resolves once `cancel` is set.

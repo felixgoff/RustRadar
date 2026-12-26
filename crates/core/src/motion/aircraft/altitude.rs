@@ -22,6 +22,25 @@ pub fn qnh_from(pressure_alt_ft: f64, true_alt_ft: f64) -> f64 {
     STD_HPA / ratio.powf(1.0 / ISA_EXP)
 }
 
+/// The QNH (hPa) of a field at `elev_ft` where a forecast has `sea_level_hpa` and `temp_c`. The two
+/// differ by up to 12 hPa at a high field: the forecast brings the pressure down through air as warm
+/// as it is (as ECMWF does, very warm and very cold air tempered), a QNH through the standard one.
+pub fn qnh_from_forecast(sea_level_hpa: f64, temp_c: f64, elev_ft: f64) -> f64 {
+    let h = elev_ft * 0.3048;
+    let mut top = temp_c + 273.15;
+    let mut sea = top + 0.0065 * h;
+    if sea > 290.5 {
+        top = if top > 290.5 { (290.5 + top) / 2.0 } else { top };
+        sea = js_max(290.5, top);
+    } else if top < 255.0 {
+        top = (255.0 + top) / 2.0;
+        sea = top + 0.0065 * h;
+    }
+    let station = sea_level_hpa * (-0.0341632 * h / ((top + sea) / 2.0)).exp();
+    let pressure_alt = ISA_H0_FT * (1.0 - (station / STD_HPA).powf(ISA_EXP));
+    qnh_from(pressure_alt, elev_ft)
+}
+
 /// A believable QNH: finite and within 940..1060 hPa (`undefined` in the TypeScript is NaN here).
 pub fn valid_qnh(q: f64) -> bool {
     q.is_finite() && (MIN_QNH_HPA..=MAX_QNH_HPA).contains(&q)

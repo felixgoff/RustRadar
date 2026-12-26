@@ -70,6 +70,8 @@ pub struct Conditions {
     pub wind: [f64; 2],
     /// How high the sea's waves are, metres.
     pub waves: f64,
+    /// Whether it thunders, 0 or 1.
+    pub thunder: f64,
 }
 
 /// The wind and waves where nothing says: a fresh breeze from the south-west (6 m/s).
@@ -111,7 +113,7 @@ impl Presets {
 }
 
 const fn conditions(sun: f64, cloud: f64, haze: f64, wet: f64, snow: f64, cloud_shadows: f64, rain: f64) -> Conditions {
-    Conditions { sun, cloud, haze, wet, snow, cloud_shadows, rain, wind: USUAL_WIND, waves: USUAL_WAVES }
+    Conditions { sun, cloud, haze, wet, snow, cloud_shadows, rain, wind: USUAL_WIND, waves: USUAL_WAVES, thunder: 0.0 }
 }
 
 pub const PRESETS: Presets = Presets {
@@ -136,6 +138,7 @@ pub fn mix_conditions(a: Conditions, b: Conditions, t: f64) -> Conditions {
         rain: m(a.rain, b.rain),
         wind: [m(a.wind[0], b.wind[0]), m(a.wind[1], b.wind[1])],
         waves: m(a.waves, b.waves),
+        thunder: m(a.thunder, b.thunder),
     }
 }
 
@@ -168,6 +171,7 @@ pub fn conditions_of(w: &Weather) -> Conditions {
         rain: if raining { 0.35 + 0.65 * rain } else { 0.0 },
         wind: w.wind.unwrap_or(USUAL_WIND),
         waves: w.waves.or(w.wind.map(|[e, n]| waves_of(e.hypot(n)))).unwrap_or(USUAL_WAVES),
+        thunder: f64::from(u8::from(symbol.contains("thunder"))),
     }
 }
 
@@ -233,6 +237,7 @@ mod tests {
         ];
         for (weather, want) in cases {
             assert_eq!(fields(conditions_of(&weather)), want, "{weather:?}");
+            assert_eq!(conditions_of(&weather).thunder > 0.0, weather.symbol.contains("thunder"));
         }
     }
 

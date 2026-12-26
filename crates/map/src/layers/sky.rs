@@ -112,6 +112,8 @@ pub struct SkyUniform {
     pub middle: [f32; 4],
     /// Towards the sun: east, north and up at the view's centre.
     pub sun: [f32; 4],
+    /// The lightning (`Look::flash`).
+    pub flash: [f32; 4],
 }
 
 /// `sky.wgsl`'s `CITY_GLOW`, `CITY_GLOW_MIX` and `CITY_GLOW_DEG`: the towns' light in the haze over
@@ -182,7 +184,7 @@ impl From<&SkyGradient> for SkyUniform {
             Some(glow) => ([glow.at[0] as f32, glow.at[1] as f32, glow.stops[0].alpha as f32, glow.stops[2].alpha as f32], c(glow.stops[2].rgb, 1.0)),
             None => ([0.0; 4], [0.0; 4]),
         };
-        SkyUniform { top: c(g.top, 0.0), horizon: c(g.horizon, g.horizon_percent / 100.0), glow_at, glow, camera: [0.0; 4], night: [0.0; 4], middle: [0.0; 4], sun: [0.0; 4] }
+        SkyUniform { top: c(g.top, 0.0), horizon: c(g.horizon, g.horizon_percent / 100.0), glow_at, glow, camera: [0.0; 4], night: [0.0; 4], middle: [0.0; 4], sun: [0.0; 4], flash: [0.0; 4] }
     }
 }
 
@@ -457,7 +459,8 @@ impl Layer for Sky {
         let look = &cx.look;
         let sky = gradient(look, &cx.view.view, cx.view.size);
         let night = night(look, &cx.view.view, cx.view.size);
-        let uniform = SkyUniform::new(&sky, &night, &cx.view.view, cx.view.size[1], look.sun_dir);
+        let flash = look.flash.map(|v| v as f32);
+        let uniform = SkyUniform { flash, ..SkyUniform::new(&sky, &night, &cx.view.view, cx.view.size[1], look.sun_dir) };
         self.visible = cx.scene.sky.shown && cx.scene.basemap == Basemap::Realistic && (self.name == "sky" || uniform.middle[2] > 0.0);
         if !self.visible {
             return;
@@ -589,10 +592,10 @@ mod tests {
 
     #[test]
     fn the_uniform_is_the_shaders() {
-        let names = ["top", "horizon", "glow_at", "glow", "camera", "night", "middle", "sun"];
+        let names = ["top", "horizon", "glow_at", "glow", "camera", "night", "middle", "sun", "flash"];
         let wgsl: Vec<(String, u32)> = names.iter().enumerate().map(|(i, n)| (n.to_string(), 16 * i as u32)).collect();
-        assert_eq!(wgsl_members(SHADER, "Sky"), (128, wgsl));
-        assert_eq!(size_of::<SkyUniform>(), 128);
+        assert_eq!(wgsl_members(SHADER, "Sky"), (144, wgsl));
+        assert_eq!(size_of::<SkyUniform>(), 144);
     }
 
     /// The sky alone (the scene has no earth or ground on it), on the realistic basemap only.
@@ -605,6 +608,29 @@ mod tests {
         let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
         let look = look::frame_look(&input, &view, SIZE, now_ms);
         Some((image, gradient(&look, &view, SIZE), night(&look, &view, SIZE)))
+    }
+
+    /// A flash of lightning lights the sky over it, less of it further round, and leaves it as it was.
+    #[test]
+    fn lightning_lights_the_clouds_round_it() {
+        let Some(gpu) = gpu() else { return };
+        const NIGHT: f64 = 1_797_800_400_000.0;
+        let view = ViewState { latitude: 55.6, longitude: 13.0, zoom: 14.0, pitch: 80.0, bearing: 0.0, position: None };
+        let storm = rustradar_scene::lightning::Storm { lon_lat: [f64::from(13.0_f32), f64::from(55.66_f32)], reach_deg: 0.035, period_s: 120.0 };
+        let start = storm.next_ms(NIGHT);
+        let shot = |now_ms: f64| {
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            let mut scene = SceneInput::new(view, SIZE, 1.0, Basemap::Realistic);
+            scene.local_now_ms = now_ms;
+            scene.sky = Input { shown: true, daylight: true, ..Default::default() };
+            scene.lightning = super::super::lightning::Input(Some([[13.0_f32, 55.66]].as_slice().into()));
+            render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered")
+        };
+        // (the top rows: sky all along)
+        let bright = |image: &Image| (0..SIZE[0] as u32).step_by(7).map(|x| (0..6).map(|y| u32::from(image.pixel(x, y)[2])).sum::<u32>()).sum::<u32>();
+        let [before, lit, after] = [start - 50.0, start + 60.0, start + 3000.0].map(|t| bright(&shot(t)));
+        assert!(lit > before * 5 / 4, "{before} {lit}");
+        assert!(after.abs_diff(before) < before / 20, "{before} {after}");
     }
 
     /// [`twin`] under the night sky [`night_twin`], 0–255.

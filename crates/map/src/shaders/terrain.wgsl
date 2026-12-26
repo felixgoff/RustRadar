@@ -189,6 +189,11 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
         let waves = water_waves(water_normal, repeat_sampler, in.t, dtdx, dtdy, picture.a);
         lit += water * (water_light(rl, vec3<f32>(0.0), waves, v, WATER_ROUGH) + water_night(rl, waves.normal, v));
     }
+    // (the cover's colour is lit already: over the sky's light on it, about its own)
+    if (rlight.flash.w > 0.0) {
+        let own = clamp(rl_linear(shown) / max(rlight.exposure * dot(rl_irradiance(rl, vec3<f32>(0.0, 0.0, 1.0)), vec3<f32>(0.3333)), 1e-4), vec3<f32>(0.0), vec3<f32>(0.6));
+        lit += rl_flash(rl, own * (1.0 - water), vec3<f32>(0.0, 0.0, 1.0), v, 0.9);
+    }
     let far = far_lamps(rl);
     // (none worked out close by, where they are not lit)
     let towns = city_glow(rl, night, in.place, dpdx_place, dpdy_place, water)

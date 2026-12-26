@@ -278,6 +278,8 @@ pub struct World {
     pub grid: HashMap<i64, Vec<Arc<Airport>>>,
     /// Each field's QNH as learned from the traffic (hPa) and when, in the order first learned.
     pub qnhs: IndexMap<AirportKey, QnhReading>,
+    /// Fields' QNHs from the weather forecast (hPa) and when, for those the traffic hasn't told yet.
+    pub forecasts: HashMap<AirportKey, QnhReading>,
     /// Fields' QNHs interpolated from those around, until anything is learned (`qnh_version`) or
     /// a minute passes.
     pub qnh_around: HashMap<AirportKey, QnhAround>,
@@ -299,6 +301,7 @@ impl Default for World {
             by_iata: HashMap::new(),
             grid: HashMap::new(),
             qnhs: IndexMap::new(),
+            forecasts: HashMap::new(),
             qnh_around: HashMap::new(),
             qnh_version: 0,
             taxiways: IndexMap::new(),

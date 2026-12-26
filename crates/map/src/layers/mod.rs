@@ -273,6 +273,8 @@ pub struct PrepareCx<'a> {
     /// This frame's realistic light (`look::frame_look` for the frame's camera and the local
     /// clock), worked out once a frame for every layer that reads it.
     pub look: crate::look::Look,
+    /// The lightning there is this frame.
+    pub flashes: &'a lightning::Flashes,
     /// Whether the ground marks water in the stencil this frame (`state::WATER_STENCIL`: set by
     /// the realistic ground's prepare, before the lights' layers; [`DrawCx::water`]).
     pub water: bool,
@@ -461,6 +463,8 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
     // and their lights to their glows)
     let replaced = buildings_realistic::Replaced::default();
     let models_shown = airport_models::ModelsShown::default();
+    // (the clouds hand their picture to the lightning that lights them)
+    let cloud_picture = lightning::CloudPicture::default();
     vec![
         Box::new(sky::Sky::new(init)),
         Box::new(earth::Earth::new(init)),
@@ -474,8 +478,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(earth::Land::new(init)),
         Box::new(hillshade::Hillshade::new(init)),
         Box::new(apron_lights::ApronLightMaps::new(init, &glow, floodlit.clone())),
-        Box::new(clouds::Clouds::new(init)),
-        Box::new(lightning::Lightning::new(init, glow.clone())),
+        Box::new(clouds::Clouds::with_picture(init, cloud_picture.clone())),
         Box::new(vector_map::VectorMap::new(init)),
         Box::new(rail::Rail::new(init)),
         Box::new(radar::Radar::new(init)),
@@ -487,6 +490,7 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(trees::Trees::new(init)),
         Box::new(objects::MapObjects::new(init, glow.clone())),
         Box::new(traffic::Traffic::with_glow(init, &glow)),
+        Box::new(lightning::Lightning::new(init, glow.clone(), cloud_picture)),
         Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
         Box::new(apron_lights::ApronLights::with_glow(init, glow.clone(), floodlit.clone())),
         Box::new(street_lights::StreetLights::with_glow(init, glow.clone())),

@@ -216,6 +216,8 @@ pub const MAX_QNH_HPA: f64 = 1_060.0;
 pub const QNH_TTL_MS: f64 = 3.0 * 3_600_000.0;
 /// ...and stands in for fields without one this far around, km.
 pub const QNH_NEIGHBOUR_KM: f64 = 300.0;
+/// A field's forecast is wanted by aircraft below this height above it, ft.
+pub const FORECAST_AGL_FT: f64 = 10_000.0;
 /// Weight of a new runway reading in a field's QNH; a reading this far (hPa) off it counts less.
 pub const QNH_SMOOTHING: f64 = 0.3;
 pub const QNH_OUTLIER_HPA: f64 = 5.0;
@@ -252,7 +254,7 @@ pub const ALT_BLEND_FT_S: f64 = 30.0;
 pub const CLIMB_BLEND_FT_S: f64 = 10.0;
 /// Height left above the flare's floor at a predicted touchdown is eased out over this long
 /// before it, ms.
-pub const TOUCHDOWN_FIT_MS: f64 = 2_000.0;
+pub const TOUCHDOWN_FIT_MS: f64 = 6_000.0;
 
 // --- Airports ----------------------------------------------------------------------
 

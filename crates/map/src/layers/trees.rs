@@ -1592,6 +1592,7 @@ mod tests {
                 budget: &mut *cx.budget,
                 textures: &mut *cx.textures,
                 look: cx.look,
+                flashes: cx.flashes,
                 water: cx.water,
                 street_lamps: cx.street_lamps,
             };

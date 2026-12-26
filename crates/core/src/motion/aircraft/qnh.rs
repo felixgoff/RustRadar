@@ -5,11 +5,12 @@
 //! corrected to true height with the field's QNH, which the model learns from the traffic itself:
 //! every aircraft rolling on a runway reads the runway's pressure altitude, which at the field's
 //! known elevation gives its QNH. A field nobody has read yet takes the inverse-square-distance
-//! mean of the fields around within 300 km.
+//! mean of the fields around within 300 km, unless the weather forecast has told it (within about
+//! 2 hPa, 55 ft).
 
 use std::sync::Arc;
 
-use super::altitude::{corrected, valid_qnh};
+use super::altitude::{corrected, qnh_from_forecast, valid_qnh};
 use super::consts::*;
 use super::track::Track;
 use super::{AirportKey, Motion, QnhAround, QnhReading, World, distance_km, meas_fresh, same_airport};
@@ -17,15 +18,18 @@ use crate::model::Airport;
 use crate::num::js_max;
 
 impl World {
-    /// The QNH (hPa) learned for a field from the traffic at `now_ms`: its own, else interpolated
-    /// from fields around (cached until anything is learned or a minute passes); NaN if none is
-    /// known.
+    /// The QNH (hPa) learned for a field from the traffic at `now_ms`: its own, else the
+    /// forecast's, else interpolated from fields around (cached until anything is learned or a
+    /// minute passes); NaN if none is known.
     pub fn field_qnh(&mut self, ap: &Arc<Airport>, now_ms: f64) -> f64 {
         let key = AirportKey(Arc::clone(ap));
         if let Some(own) = self.qnhs.get(&key)
             && now_ms - own.ms <= QNH_TTL_MS
         {
             return own.hpa;
+        }
+        if let Some(q) = self.forecast(ap, now_ms) {
+            return q;
         }
         if self.qnhs.is_empty() {
             return f64::NAN;
@@ -53,6 +57,19 @@ impl World {
         let hpa = if weights > 0.0 { sum / weights } else { f64::NAN };
         self.qnh_around.insert(key, QnhAround { hpa, ms: now_ms, version: self.qnh_version });
         hpa
+    }
+
+    /// The forecast's QNH (hPa) for a field, while it counts.
+    pub fn forecast(&self, ap: &Arc<Airport>, now_ms: f64) -> Option<f64> {
+        self.forecasts.get(&AirportKey(Arc::clone(ap))).filter(|q| now_ms - q.ms <= QNH_TTL_MS).map(|q| q.hpa)
+    }
+
+    /// How far (ft) from the field's elevation an altitude may read and still be the runway's:
+    /// little once the traffic has told the QNH. A forecast may be off, and must not keep the
+    /// runway from being read.
+    pub fn runway_tol(&self, tr: &Track, t: f64) -> f64 {
+        let forecast = tr.field.as_ref().and_then(|ap| self.forecast(ap, t));
+        if valid_qnh(tr.qnh) && forecast != Some(tr.qnh) { RUNWAY_TOL_KNOWN_FT } else { RUNWAY_TOL_UNKNOWN_FT }
     }
 
     /// A reading of a field's QNH (hPa) at `ms`: a new or expired one replaces what was known,
@@ -110,6 +127,24 @@ impl Motion {
     /// as the TypeScript's `Map<Airport, …>` did.
     pub fn field_qnh(&mut self, ap: &Arc<Airport>, now_ms: f64) -> f64 {
         self.world.field_qnh(ap, now_ms)
+    }
+
+    /// The field an aircraft is low near or on the ground at, while neither the traffic nor a
+    /// forecast has told its QNH.
+    pub fn unread_field(&self, id: u32, now_ms: f64) -> Option<&Arc<Airport>> {
+        let tr = self.tracks.get(&id)?;
+        let field = tr.field.as_ref()?;
+        let learned = self.world.qnhs.get(&AirportKey(Arc::clone(field))).is_some_and(|q| now_ms - q.ms <= QNH_TTL_MS);
+        let known = learned || self.world.forecast(field, now_ms).is_some();
+        (!known && tr.alt - tr.field_elev < FORECAST_AGL_FT).then_some(field)
+    }
+
+    /// The forecast at a field: its sea-level pressure (hPa) and temperature (°C) at `ms`.
+    pub fn set_forecast(&mut self, ap: &Arc<Airport>, sea_level_hpa: f64, temp_c: f64, ms: f64) {
+        let hpa = qnh_from_forecast(sea_level_hpa, temp_c, ap.alt.unwrap_or(0) as f64);
+        if valid_qnh(hpa) {
+            self.world.forecasts.insert(AirportKey(Arc::clone(ap)), QnhReading { hpa, ms });
+        }
     }
 }
 
@@ -226,6 +261,29 @@ mod tests {
         w.learn_qnh(&a, 1_010.0, 5_000.0 + QNH_TTL_MS + 1.0);
         assert_eq!(w.field_qnh(&a, 5_000.0 + QNH_TTL_MS + 1.0), 1_010.0);
         assert_eq!(w.qnh_version, 4);
+    }
+
+    #[test]
+    fn a_forecast_stands_in_until_the_traffic_tells() {
+        // against the airports' own reports of 26 December 2026: Addis Ababa, Mexico City, Schiphol
+        assert!((qnh_from_forecast(1_015.5, 23.4, 7_608.0) - 1_028.0).abs() < 1.0);
+        assert!((qnh_from_forecast(1_022.4, 11.2, 7_297.0) - 1_029.5).abs() < 2.0);
+        assert!((qnh_from_forecast(1_024.6, 10.9, -11.0) - 1_025.0).abs() < 0.5);
+
+        let mut m = Motion::new();
+        let (a, b) = (airport("AAA", 45.0, 10.0, 0), airport("BBB", 45.0, 11.0, 0));
+        m.world.learn_qnh(&b, 1_000.0, 0.0);
+        m.set_forecast(&a, 1_020.0, 15.0, 0.0);
+        assert_close!(m.field_qnh(&a, 0.0), 1_020.0, 6);
+        let mut tr = Track::new(1);
+        tr.field = Some(a.clone());
+        tr.qnh = m.field_qnh(&a, 0.0);
+        assert_eq!(m.world.runway_tol(&tr, 0.0), RUNWAY_TOL_UNKNOWN_FT);
+        // a runway's reading replaces it outright
+        m.world.learn_qnh(&a, 1_010.0, 0.0);
+        assert_eq!(m.field_qnh(&a, 0.0), 1_010.0);
+        tr.qnh = 1_010.0;
+        assert_eq!(m.world.runway_tol(&tr, 0.0), RUNWAY_TOL_KNOWN_FT);
     }
 
     #[test]

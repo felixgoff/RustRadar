@@ -324,6 +324,8 @@ pub struct MapObjects {
     gone: f64,
     turned_ms: f64,
     turn_ms: Option<f64>,
+    /// Ski slopes came this frame: the ground, prepared before, takes them in the next.
+    slopes_came: bool,
 }
 
 impl MapObjects {
@@ -371,6 +373,7 @@ impl MapObjects {
             gone: 0.0,
             turned_ms: 0.0,
             turn_ms: None,
+            slopes_came: false,
         }
     }
 
@@ -394,9 +397,17 @@ impl Layer for MapObjects {
         }
         let ground = scene.stands_on.clone();
         let mut changed = false;
+        let tiles = cx.tiles;
+        let slopes = tiles.slopes();
         for set in &mut self.sets {
-            changed |= cx.update_tiles(set, |gpu, tile, made| TileObjects::new(gpu, tile, made, ground.footing(tile)));
+            changed |= cx.update_tiles(set, |gpu, tile, made| {
+                if made.pistes {
+                    tiles.slopes_came(tile);
+                }
+                TileObjects::new(gpu, tile, made, ground.footing(tile))
+            });
         }
+        self.slopes_came = tiles.slopes() != slopes;
         let check = changed || self.behind || self.checked != Some(ground.version());
         self.checked = Some(ground.version());
         self.behind = false;
@@ -507,7 +518,7 @@ impl Layer for MapObjects {
     }
 
     fn pending(&self) -> bool {
-        self.behind || (!self.drawn.is_empty() && self.solid.textures_loading) || self.sets.iter().any(TileSet::loading)
+        self.behind || self.slopes_came || (!self.drawn.is_empty() && self.solid.textures_loading) || self.sets.iter().any(TileSet::loading)
     }
 }
 

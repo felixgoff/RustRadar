@@ -631,8 +631,8 @@ pub fn night_plan() -> BTreeMap<&'static str, BTreeSet<Zxy>> {
             land_cover(&mut plan, tree_tiles(view, size[1]));
         }
     }
-    // the crossing's own square of OpenStreetMap's marks (Overpass is no server for all the views')
-    add(&mut plan, OSM_MARKS, [TileIndex::new(549, 319, landmarks::ZOOM)]);
+    // the crossing's and Åre's own squares of OpenStreetMap's marks (Overpass is no server for all the views')
+    add(&mut plan, OSM_MARKS, [TileIndex::new(549, 319, landmarks::ZOOM), TileIndex::new(549, 276, landmarks::ZOOM)]);
     // the wind farm's landmarks
     add(&mut plan, OVERTURE_BASE, (4385..=4390).flat_map(|x| (2568..=2572).map(move |y| TileIndex::new(x, y, rustradar_backend::overture::BASE_ZOOM))));
     plan

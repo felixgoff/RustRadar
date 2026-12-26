@@ -37,6 +37,7 @@ pub mod night_windows;
 pub mod objects;
 pub mod overture;
 pub mod pick;
+pub mod pistes;
 pub mod radar;
 pub mod rail;
 pub mod rail_overview;

@@ -261,6 +261,8 @@ pub struct GroundCity {
     /// The survey's road widths the tiles are decoded with (item R9).
     roads: Roads,
     shown: bool,
+    /// The squares of ski slopes its tiles were asked for with ([`crate::tiles::TileRuntime::slopes`]).
+    slopes: usize,
     /// Bridges are still being raised onto the 3D terrain.
     rising: bool,
     /// This frame's tiles in draw order, each with its frame.
@@ -288,6 +290,7 @@ impl GroundCity {
             clip: Clip::new(init),
             roads,
             shown: false,
+            slopes: 0,
             rising: false,
             drawn: Vec::new(),
         }
@@ -328,7 +331,8 @@ impl GroundCity {
             return;
         }
         // the survey's roads close in (G:2658); as more come, the tiles take them (`roadsVersion`)
-        if self.roads.prepare(cx) {
+        let slopes = std::mem::replace(&mut self.slopes, cx.tiles.slopes());
+        if self.roads.prepare(cx) || slopes != self.slopes {
             self.tiles.reload_all();
         }
         cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| upload(&gpu.device, tile, &decoded.0));

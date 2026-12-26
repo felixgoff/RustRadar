@@ -89,12 +89,14 @@ pub struct TileRuntime {
     /// Whether the tiles round the camera, out of its view, are kept ready ([`Select::round`]): where
     /// it may turn, not for a picture.
     round: Arc<AtomicBool>,
+    /// The squares whose ski slopes have come ([`TileRuntime::slopes`]).
+    slopes: Arc<RwLock<std::collections::HashSet<TileIndex>>>,
     pub pool: Arc<Pool>,
 }
 
 impl TileRuntime {
     pub fn new(fetcher: Arc<dyn TileFetcher>, pool: Arc<Pool>) -> Self {
-        TileRuntime { fetcher: Arc::new(RwLock::new(fetcher)), generation: Arc::new(AtomicU64::new(0)), round: Arc::default(), pool }
+        TileRuntime { fetcher: Arc::new(RwLock::new(fetcher)), generation: Arc::new(AtomicU64::new(0)), round: Arc::default(), slopes: Arc::default(), pool }
     }
 
     /// A runtime whose sources have nothing anywhere (every tile settles empty), with a pool of
@@ -124,6 +126,16 @@ impl TileRuntime {
     /// Whether they are kept.
     pub fn keeps_round(&self) -> bool {
         self.round.load(Ordering::Acquire)
+    }
+
+    /// The ski slopes of `square` are there to be had (`layers::objects`).
+    pub fn slopes_came(&self, square: TileIndex) {
+        self.slopes.write().unwrap_or_else(PoisonError::into_inner).insert(square);
+    }
+
+    /// How many squares' have: as more come, the ground and the trees ask for their tiles again.
+    pub fn slopes(&self) -> usize {
+        self.slopes.read().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     /// How many times the fetcher was set.

@@ -18,7 +18,7 @@ use std::f64::consts::PI;
 use rustradar_core::num::js_round;
 use serde_json::Value;
 
-use crate::crop_fields;
+use crate::{crop_fields, pistes};
 use crate::geom::{js_hypot2, js_max};
 use crate::landcover::{LandClass, lc};
 use crate::rail::{SpeedKind, speed_kind};
@@ -97,7 +97,7 @@ const fn paved(texture: &'static str, metres: f64, rough: f64, snow: f64, flat: 
 
 /// The surfaces, by the id a feature's paint carries in its alpha (255 less the id); each
 /// texture's metres as Streets GL lays it.
-const SURFACES: [(usize, Surface); 32] = [
+const SURFACES: [(usize, Surface); 33] = [
     // where nothing is mapped: Streets GL's terrain (its detail repeats every 76 m)
     (0, ground("terrain", 76.0, 0.9, 1.0)),
     (1, ground("park", 20.0, 0.9, 1.0)),
@@ -127,6 +127,8 @@ const SURFACES: [(usize, Surface); 32] = [
     (20, Surface { flat: Some([0.15, 0.145, 0.135]), ..ground("pavement", 0.0, 0.85, 1.0) }),
     // a field of Jordbruksverket's (`crate::crop_fields`): the same, coloured by its crop
     (21, ground("farmland0", 50.0, 0.95, 1.0)),
+    // a ski slope (`crate::pistes`): grass, white in the winter half of the year
+    (22, ground("grass", 25.0, 0.95, 1.0)),
     // lines: laid along them
     // (roads and paths in plain colours with their texture's shades, the railways' tracks and the piers' boards in their textures)
     (32, paved("asphalt", 20.0, 0.8, 0.5, Some(ROAD))),
@@ -149,6 +151,7 @@ pub const SURFACE_COUNT: usize = 42;
 pub const FARMLAND: u8 = 3;
 pub const FIELD: u8 = 17;
 pub const CROP: u8 = 21;
+pub const PISTE: u8 = 22;
 pub const WATER_ID: u8 = 11;
 pub const ICE: u8 = 14;
 
@@ -384,6 +387,7 @@ pub fn area_paint(p: &Properties) -> Rgba {
             }
         }
         Some(crop_fields::LAYER) => crop_fields::paint_of(p),
+        Some(pistes::LAYER) => paint(PISTE, WHITE),
         // Streets GL's tiles (streets_gl), by `type`, as Streets GL draws them
         Some("common" | "natural") => {
             if is(p, "type", "farmland") {
@@ -554,8 +558,8 @@ pub const PLATFORM_MAX_DISTANCE_M: f64 = 4000.0;
 /// A platform's height above the rails, metres (Sweden's are 0.55 to 0.73 m).
 pub const PLATFORM_M: f64 = 0.6;
 /// The OpenMapTiles layers the ground is drawn from, and Streets GL's.
-pub const GROUND_LAYERS: [&str; 7] = ["landuse", "landcover", crop_fields::LAYER, "aeroway", "water", "waterway", "transportation"];
-pub const SGL_GROUND_LAYERS: [&str; 5] = ["common", "natural", crop_fields::LAYER, "water", "highways"];
+pub const GROUND_LAYERS: [&str; 8] = ["landuse", "landcover", crop_fields::LAYER, pistes::LAYER, "aeroway", "water", "waterway", "transportation"];
+pub const SGL_GROUND_LAYERS: [&str; 6] = ["common", "natural", crop_fields::LAYER, pistes::LAYER, "water", "highways"];
 /// Far out, the main roads and rivers stay a hairline this wide, pixels (but Streets GL's, close
 /// in, as wide as they are).
 pub const LINE_MIN_PIXELS: f64 = 0.6;
@@ -771,13 +775,13 @@ mod tests {
     fn the_surface_tables_are_the_shaders() {
         assert_eq!(SURFACE_COUNT, SURFACES.iter().map(|(i, _)| i + 1).max().unwrap_or(0));
         // doc 04 §6.2's GS_LAYER, the 3D track's ballast, steel and concrete (18 to 20) and the crop
-        // fields (21): unused ids (22 to 31) take id 0's row
-        let mut layers = vec![22.0, 1.0, 2.0, 3.0, 0.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, -1.0, 14.0, 16.0, 7.0, 18.0, 20.0, 3.0, 14.0, 14.0, 10.0, 3.0];
-        layers.extend([22.0; 10]);
+        // fields (21) and the ski slopes (22): unused ids (23 to 31) take id 0's row
+        let mut layers = vec![22.0, 1.0, 2.0, 3.0, 0.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, -1.0, 14.0, 16.0, 7.0, 18.0, 20.0, 3.0, 14.0, 14.0, 10.0, 3.0, 0.0];
+        layers.extend([22.0; 9]);
         layers.extend([11.0, 11.0, 14.0, 15.0, 10.0, 11.0, 14.0, 11.0, 20.0, 19.0]);
         assert_eq!(surface_table(Surface::layer).to_vec(), layers);
         let metres = surface_table(|s| s.metres);
-        assert_eq!((metres[0], metres[11], metres[18], metres[22], metres[32], metres[36], metres[41]), (76.0, 0.0, 2.5, 76.0, 20.0, 10.0, 8.0));
+        assert_eq!((metres[0], metres[11], metres[18], metres[23], metres[32], metres[36], metres[41]), (76.0, 0.0, 2.5, 76.0, 20.0, 10.0, 8.0));
         let paved = surface_table(|s| f64::from(u8::from(s.paved)));
         // pavement, asphalt, cobbles, the roads, footways, shoulders, tram rails, cycleways
         let paved_ids: Vec<usize> = (0..SURFACE_COUNT).filter(|&i| paved[i] == 1.0).collect();

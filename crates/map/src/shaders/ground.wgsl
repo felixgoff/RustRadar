@@ -37,6 +37,7 @@ const NOWHERE: vec4<f32> = vec4<f32>(2.0, 2.0, 2.0, 1.0);
 const FARMLAND: u32 = 3u;
 const FIELD: u32 = 17u;
 const CROP: u32 = 21u;
+const PISTE: u32 = 22u;
 const ICE: u32 = 14u;
 const GRASS: u32 = 4u;
 // `scene::ground::LAND`, and how far the grass and the unmapped land are drawn to one another
@@ -605,7 +606,12 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         // less of it over dark land, forest, whose trees shed it); rain darkens what is paved and makes it shine
         // (the weather where the camera is: not the whole world's, zoomed out)
         let shed = mix(1.0, mix(0.35, 1.0, smoothstep(0.015, 0.14, dot(earth.rgb, LUM))), far);
-        let snow = select(max(rlight.tone.z * (1.0 - far), lying.r * shed) * row.w, 1.0, id == ICE);
+        var snow = select(max(rlight.tone.z * (1.0 - far), lying.r * shed) * row.w, 1.0, id == ICE);
+        if (id == PISTE) {
+            // white in its hemisphere's winter half of the year
+            let since = abs(fract(rlight.tone.y - 0.04 + select(0.0, 0.5, g.e.y > 0.5) + 0.5) - 0.5);
+            snow = max(snow, 1.0 - smoothstep(0.23, 0.27, since));
+        }
         albedo = mix(albedo, vec3<f32>(0.82, 0.84, 0.88) * mix(0.75, 1.0, row.w), snow);
         let wet = rlight.wet * mix(0.35, 1.0, more.x) * (1.0 - far);
         albedo *= 1.0 - 0.45 * wet;

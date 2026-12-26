@@ -1046,8 +1046,10 @@ impl Layer for Trees {
         self.waiting = false;
         let fetcher = cx.tiles.fetcher();
         // a new fetcher: what the old one answered may have been nothing
-        if cx.tiles.generation() != self.generation {
-            self.generation = cx.tiles.generation();
+        // (and ski slopes that have come since have no trees on them)
+        let fetched = cx.tiles.generation() + cx.tiles.slopes() as u64;
+        if fetched != self.generation {
+            self.generation = fetched;
             self.tiles.clear();
             self.buffers.clear();
         }

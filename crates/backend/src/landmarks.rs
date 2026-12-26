@@ -1,8 +1,8 @@
 //! What stands out on the map that Overture's tiles leave out: chimneys, lighthouses, sea marks
-//! and level crossings (with the roads and tracks through them), from OpenStreetMap through the Overpass API, a map square of [`ZOOM`] at a time
+//! level crossings (with the roads and tracks through them), ski lifts and ski slopes, from OpenStreetMap through the Overpass API, a map square of [`ZOOM`] at a time
 //! (`map::layers::objects::OSM_MARKS` asks, `scene::objects::marks` reads the answer).
 //!
-//! Kept on disk for a month (`{tiles}/osm-marks-2/{x}-{y}.json`), one Overpass request of the app's
+//! Kept on disk for a month (`{tiles}/osm-marks-3/{x}-{y}.json`), one Overpass request of the app's
 //! at a time ([`crate::taxiways::overpass_slot`]), none for ten minutes after one failed. The data
 //! is © OpenStreetMap contributors (ODbL).
 
@@ -17,8 +17,8 @@ use crate::taxiways::{URLS, form_encode, overpass_slot};
 
 /// The zoom of the squares asked for (`scene::objects::MARKS_ZOOM`).
 pub const ZOOM: u32 = 10;
-/// (2: with the level crossings)
-const FOLDER: &str = "osm-marks-2";
+/// (2: with the level crossings; 3: with the ski lifts and slopes)
+const FOLDER: &str = "osm-marks-3";
 const MAX_AGE: Duration = Duration::from_secs(30 * 86_400);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -33,9 +33,12 @@ pub fn query(x: u32, y: u32) -> String {
          nwr[\"man_made\"=\"chimney\"][!\"building\"];\
          nwr[\"man_made\"=\"lighthouse\"];\
          node[\"seamark:type\"~\"^((buoy|beacon)_.*|light_major|light_minor)$\"];\
+         node[\"aerialway\"=\"pylon\"];\
          );out tags bb qt;\
          node[\"railway\"=\"level_crossing\"]->.c;.c out tags bb qt;\
-         (way(bn.c)[\"highway\"];way(bn.c)[\"railway\"~\"^(rail|light_rail|narrow_gauge|preserved)$\"];);out tags geom qt;",
+         (way(bn.c)[\"highway\"];way(bn.c)[\"railway\"~\"^(rail|light_rail|narrow_gauge|preserved)$\"];);out tags geom qt;\
+         (way[\"piste:type\"=\"downhill\"];\
+         way[\"aerialway\"~\"^(cable_car|gondola|mixed_lift|chair_lift|drag_lift|t-bar|j-bar|platter|rope_tow)$\"];);out tags geom qt;",
         lat(y + 1),
         lon(x),
         lat(y),
@@ -46,6 +49,11 @@ pub fn query(x: u32, y: u32) -> String {
 /// [`query`]'s answer as one URL (for `cargo xtask fixtures`).
 pub fn url(x: u32, y: u32) -> String {
     format!("{}?data={}", URLS[0], form_encode(&query(x, y)))
+}
+
+/// Square `x`/`y`'s answer if it is on disk, however old (for the ground, which does not wait for it).
+pub fn kept(tiles: &Path, x: u32, y: u32) -> Option<Vec<u8>> {
+    std::fs::read(tiles.join(FOLDER).join(format!("{x}-{y}.json"))).ok()
 }
 
 /// The Overpass answer for square `z/x/y` (none for another zoom), kept under `tiles`.

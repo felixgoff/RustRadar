@@ -237,7 +237,7 @@ pub fn block_of(p: &Properties, geometry_type: &str) -> Block {
         v => js_string_of(v).into_owned(),
     };
     let polygon = geometry_type.ends_with("Polygon");
-    if layer("building") || layer("buildings") || layer("water") {
+    if layer("building") || layer("buildings") || layer("water") || layer(crate::pistes::LAYER) {
         return if polygon { Block::Fill } else { NOTHING };
     }
     // Streets GL's tiles: car parks, pitches and the like; roads and railways their own width and a little
@@ -950,8 +950,8 @@ pub fn plant_tile(features: &[Feature], tile: TileIndex, date_ms: f64, around: &
 // --------------------------------------------------------------- tiles
 
 /// The layers read of OpenFreeMap's tiles, and of Streets GL's.
-pub const TREE_LAYERS: [&str; 5] = ["landcover", "landuse", "water", "building", "transportation"];
-pub const SGL_TREE_LAYERS: [&str; 6] = ["natural", "common", "water", "buildings", "highways", "point"];
+pub const TREE_LAYERS: [&str; 6] = ["landcover", "landuse", "water", "building", "transportation", crate::pistes::LAYER];
+pub const SGL_TREE_LAYERS: [&str; 7] = ["natural", "common", "water", "buildings", "highways", "point", crate::pistes::LAYER];
 /// Planted tiles kept; the least recently used go once there are more than this.
 pub const MAX_CACHED: usize = 256;
 /// At most this many tiles loading at once.

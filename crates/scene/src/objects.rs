@@ -70,6 +70,8 @@ pub struct Objects {
     pub crossings: Vec<Crossing>,
     /// The wind turbines, whose heads and blades [`turned`] makes; their towers are in the rest.
     pub turbines: Vec<Turbine>,
+    /// Whether ski slopes came with them, for the ground (`crate::pistes`).
+    pub pistes: bool,
 }
 
 /// A wind turbine: where (metres round the tile's corner), its hub's height and its rotor's diameter.
@@ -97,7 +99,7 @@ pub fn tip_mps(speed: f64) -> f64 {
 
 impl Objects {
     pub fn is_empty(&self) -> bool {
-        self.indices.is_empty() && self.struts.is_empty() && self.lights.is_empty()
+        self.indices.is_empty() && self.struts.is_empty() && self.lights.is_empty() && !self.pistes
     }
 }
 
@@ -416,6 +418,70 @@ impl Builder {
         }
     }
 
+    /// A ski lift of `kind` up `line`: its towers (`pylons`: the mapped ones; where it has none, at the
+    /// usual distance), its two ropes, and what hangs on them, still.
+    fn lift(&mut self, kind: &str, line: &[DVec2], pylons: &[DVec2]) {
+        let length = line.windows(2).map(|w| w[0].distance(w[1])).sum::<f64>();
+        // how high the ropes run and how far out; how far apart what hangs on them is, how far down, its
+        // width and height (metres)
+        let (h, out, every, down, [wide, high]) = match kind {
+            "cable_car" => (24.0, 4.0, 700.0, 3.5, [3.0, 3.0]),
+            "gondola" | "mixed_lift" => (13.0, 2.8, 60.0, 1.8, [1.9, 2.1]),
+            "chair_lift" => (10.0, 2.6, 25.0, 2.6, [2.2, 0.0]),
+            _ => (7.0, 1.1, 20.0, 3.4, [1.3, 0.0]),
+        };
+        let drag = h < 8.0;
+        let mut at: Vec<f64> = pylons.iter().filter_map(|&p| along(line, p)).filter(|a| a.1 < ON_LINE_M).map(|a| a.0).collect();
+        if at.is_empty() {
+            let n = (length / 120.0).round().max(1.0);
+            at = (1..n as usize).map(|k| length * k as f64 / n).collect();
+        }
+        at.retain(|s| (10.0..length - 10.0).contains(s));
+        at.sort_by(f64::total_cmp);
+        // each tower: how far up the line, where, how high its ropes are and which way they reach
+        // (at both ends they come down to a wheel)
+        let tower = |s: f64, h: f64| (s, place(line, s), h, -(place(line, s + 5.0) - place(line, s - 5.0)).normalize_or(DVec2::X).perp());
+        let towers: Vec<(f64, DVec2, f64, DVec2)> = [tower(0.0, 4.5)].into_iter().chain(at.into_iter().map(|s| tower(s, h))).chain([tower(length, 4.5)]).collect();
+        for &(_, p, h, across) in &towers {
+            if self.mine(p) {
+                self.strut(p.extend(0.0), p.extend(h), if drag { 0.35 } else { 0.8 }, GALVANISED, p);
+                self.strut((p - across * out).extend(h), (p + across * out).extend(h), 0.3, GALVANISED, p);
+            }
+        }
+        for w in towers.windows(2) {
+            let [(s0, a, ha, ca), (s1, b, hb, cb)] = [w[0], w[1]];
+            let sag = 0.02 * (s1 - s0);
+            for side in [-out, out] {
+                let rope = |t: f64| (a + ca * side).lerp(b + cb * side, t).extend(ha + (hb - ha) * t - 4.0 * sag * t * (1.0 - t));
+                for k in 0..4 {
+                    let t = [f64::from(k) / 4.0, f64::from(k + 1) / 4.0];
+                    if self.mine(rope(t[0]).truncate()) && !self.full() {
+                        self.hang(rope(t[0]), rope(t[1]), WIRE_M, [44, 47, 50], [a, b], t);
+                    }
+                }
+                // (a drag lift's come down rolled up)
+                if drag && side < 0.0 {
+                    continue;
+                }
+                for k in (s0 / every).ceil() as usize..(s1 / every).ceil() as usize {
+                    let t = (k as f64 * every - s0) / (s1 - s0);
+                    let (top, down) = (rope(t), DVec3::Z * down);
+                    if !self.mine(top.truncate()) || self.full() {
+                        continue;
+                    }
+                    let mut part = |from: DVec3, to: DVec3, width: f64, colour| self.hang(from, to, width, colour, [a, b], [t; 2]);
+                    part(top, top - down, 0.12, GALVANISED);
+                    if high > 0.0 {
+                        part(top - down, top - down - DVec3::Z * high, wide, RED);
+                    } else {
+                        let half = (ca * (0.5 * wide)).extend(0.0);
+                        part(top - down - half, top - down + half, if drag { 0.12 } else { 0.45 }, BLACK);
+                    }
+                }
+            }
+        }
+    }
+
     /// The pylons `at` (their mapped heights) and the lines between them.
     fn power(&mut self, at: &[(DVec2, Option<f64>, bool)], lines: &[(Vec<DVec2>, usize, f64)]) {
         let mut ways: Vec<Option<Pylon>> = vec![None; at.len()];
@@ -648,8 +714,8 @@ fn colour_of(name: &str) -> Option<[u8; 3]> {
 
 /// The chimneys, lighthouses, sea marks and level crossings of an Overpass answer
 /// (`backend::landmarks::query`), those in `tile`. None for what is not one.
-pub fn marks(tile: TileIndex, json: &[u8]) -> Option<Objects> {
-    let json: Value = serde_json::from_slice(json).ok()?;
+pub fn marks(tile: TileIndex, json_bytes: &[u8]) -> Option<Objects> {
+    let json: Value = serde_json::from_slice(json_bytes).ok()?;
     let mut b = Builder::new(tile);
     let n = f64::from(1u32 << tile.z.min(30));
     let place = |lon_lat: [f64; 2]| {
@@ -698,6 +764,16 @@ pub fn marks(tile: TileIndex, json: &[u8]) -> Option<Objects> {
         }
     }
     let size = b.size_m;
+    let lifts: Vec<&Value> = elements.iter().filter(|e| e["tags"]["aerialway"].is_string()).collect();
+    let point = |p: &Value| Some(place([p["lon"].as_f64()?, p["lat"].as_f64()?]) * size);
+    let pylons: Vec<DVec2> = lifts.iter().filter_map(|e| point(e)).collect();
+    for e in &lifts {
+        let line: Vec<DVec2> = e["geometry"].as_array().into_iter().flatten().filter_map(point).collect();
+        if line.len() > 1 {
+            b.lift(e["tags"]["aerialway"].as_str().unwrap_or_default(), &line, &pylons);
+        }
+    }
+    b.out.pistes = crate::pistes::any(json_bytes);
     b.out.crossings = crossings::build(&mut b, elements, |p| place(p) * size);
     Some(b.finish())
 }
@@ -914,5 +990,21 @@ mod tests {
         assert!(a.iter().zip(&b).all(|(p, q)| (q.y + p.z).abs() < 1.5 && (q.z - p.y).abs() < 1.5), "{a:?} {b:?}");
         assert_eq!([0.0, 2.9, 26.0].map(tip_mps), [0.0; 3]);
         assert!(tip_mps(5.0) < tip_mps(10.0) && tip_mps(20.0) == 80.0);
+    }
+
+    #[test]
+    fn a_ski_lift_has_its_towers_its_ropes_and_its_chairs() {
+        let tile = TileIndex::new(549, 276, MARKS_ZOOM);
+        let node = |lat: f64| serde_json::json!({"type": "node", "lat": lat, "lon": 13.08, "tags": {"aerialway": "pylon"}});
+        let lift = |kind: &str| {
+            let way = serde_json::json!({"type": "way", "tags": {"aerialway": kind}, "geometry": [{"lat": 63.400, "lon": 13.08}, {"lat": 63.409, "lon": 13.08}]});
+            marks(tile, serde_json::json!({"elements": [way, node(63.403), node(63.406)]}).to_string().as_bytes()).unwrap()
+        };
+        let chairs = lift("chair_lift");
+        sane(&chairs);
+        // just under 1000 m: two towers and an end each way (a mast and an arm), two ropes in four pieces over
+        // three spans, a chair every 25 m on both (a hanger and a seat)
+        assert_eq!(chairs.struts.len(), 4 * 2 + 3 * 2 * 4 + 40 * 2 * 2);
+        assert_eq!(lift("t-bar").struts.len(), 4 * 2 + 3 * 2 * 4 + 50 * 2);
     }
 }

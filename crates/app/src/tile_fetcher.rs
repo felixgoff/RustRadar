@@ -28,7 +28,7 @@ use rustradar_map::MapRenderer;
 use rustradar_map::io::{self, DirTiles, FetchError, FetchRequest, FetchResult, TileFetcher};
 use rustradar_map::jobs::Cancel;
 use rustradar_scene::tiles::TileIndex;
-use rustradar_scene::{bridges, crop_fields, sgl_bridges};
+use rustradar_scene::{bridges, crop_fields, pistes, sgl_bridges};
 use tokio::runtime::Handle;
 use tokio::sync::OnceCell;
 
@@ -231,8 +231,15 @@ impl TileFetcher for BackendTiles {
     }
 }
 
-/// A ground tile with Sweden's crop fields in it (as it is where there are none, or none to be had).
+/// A ground tile with Sweden's crop fields in it (as it is where there are none, or none to be had),
+/// and the ski slopes there, if they have come (`layers::objects` asks for them, and has the ground's
+/// tiles asked for again).
 async fn with_fields(tiles: &Tiles, tile: TileIndex, answer: Result<Option<Vec<u8>>, String>) -> Result<Option<Vec<u8>>, String> {
+    let marks = pistes::square(tile).and_then(|s| rustradar_backend::landmarks::kept(tiles.root(), s.x, s.y));
+    let answer = match (answer, marks) {
+        (Ok(Some(bytes)), Some(marks)) => Ok(Some(pistes::with_pistes(tile, bytes, &marks))),
+        (answer, _) => answer,
+    };
     let (Ok(Some(bytes)), Some(square)) = (&answer, crop_fields::square(tile)) else { return answer };
     match rustradar_backend::fields::square(tiles.root(), square.x, square.y).await {
         Ok(fields) => Ok(Some(crop_fields::with_fields(tile, bytes.clone(), &fields))),

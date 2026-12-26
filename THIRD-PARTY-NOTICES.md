@@ -42,7 +42,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Ships © VesselFinder | VesselFinder |
 | Radar: NOAA MRMS, RainViewer | NOAA MRMS (`noaa-mrms-pds`, open data), RainViewer |
 | Imagery: Esri, Maxar, Earthstar Geographics | Esri World Imagery |
-| Map, names and buildings: OpenFreeMap, © OpenMapTiles, © OpenStreetMap contributors | OpenFreeMap vector tiles (OpenStreetMap data, ODbL); chimneys, lighthouses, sea marks and airports through the Overpass API |
+| Map, names and buildings: OpenFreeMap, © OpenMapTiles, © OpenStreetMap contributors | OpenFreeMap vector tiles (OpenStreetMap data, ODbL); chimneys, lighthouses, sea marks, level crossings, ski lifts and slopes and airports through the Overpass API |
 | Rail overlay: © OpenStreetMap contributors, style CC-BY-SA 2.0 OpenRailwayMap | OpenRailwayMap |
 | Terrain: © Mapterhorn (Lantmäteriet, Kartverket, Copernicus GLO-30 and others); Mapzen Terrain Tiles (AWS Open Data): USGS 3DEP, SRTM, GMTED2010; NOAA ETOPO1; Copernicus EU-DEM; and others | Mapterhorn, Mapzen Terrain Tiles |
 | Textures: Streets GL (MIT) | see above |

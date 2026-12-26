@@ -28,7 +28,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use rustradar_scene::tiles::TileIndex;
-use rustradar_scene::{bridges, crop_fields, sgl_bridges};
+use rustradar_scene::{bridges, crop_fields, pistes, sgl_bridges};
 
 use crate::jobs::Cancel;
 
@@ -239,6 +239,11 @@ impl DirTiles {
         let with_fields = |bytes: Vec<u8>| match crop_fields::square(tile).filter(|_| source == OPENFREEMAP || source == STREETS_GL).map(|s| self.held(crop_fields::LAYER, s)) {
             Some(Held::Tile(fields)) => crop_fields::with_fields(tile, bytes, &fs::read(fields).unwrap_or_default()),
             _ => bytes,
+        };
+        // and the ski slopes
+        let with_fields = |bytes: Vec<u8>| match pistes::square(tile).filter(|_| source == OPENFREEMAP || source == STREETS_GL).map(|s| self.held(crate::layers::objects::OSM_MARKS, s)) {
+            Some(Held::Tile(marks)) => with_fields(pistes::with_pistes(tile, bytes, &fs::read(marks).unwrap_or_default())),
+            _ => with_fields(bytes),
         };
         match self.held(source, tile) {
             // Streets GL's roads with the bridges under them, as the app's fetcher hands them

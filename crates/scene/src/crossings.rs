@@ -154,7 +154,7 @@ pub(crate) fn build(b: &mut Builder, elements: &[Value], place: impl Fn([f64; 2]
             }
             if e["tags"]["highway"].is_string() {
                 roads[i].get_or_insert(Through { way, tags: &e["tags"] });
-            } else {
+            } else if e["tags"]["railway"].is_string() {
                 rails[i].get_or_insert(way);
             }
         }

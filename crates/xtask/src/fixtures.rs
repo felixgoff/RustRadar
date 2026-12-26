@@ -164,6 +164,8 @@ pub const STREETS_GL: &str = "streets-gl";
 pub const OPENRAILWAYMAP: &str = "openrailwaymap";
 /// OpenStreetMap's marks and level crossings (`map::layers::objects::OSM_MARKS`).
 const OSM_MARKS: &str = "osm-marks";
+/// Overture's landmarks (`map::layers::objects::OVERTURE_BASE`): wind turbines, pylons, masts.
+const OVERTURE_BASE: &str = "overture-base";
 /// Naturvårdsverket's NMD land cover pictures.
 pub const NMD: &str = "nmd";
 /// ESA WorldCover's land cover pictures.
@@ -307,7 +309,7 @@ pub const CLOSE_UP_VIEWS: [View; 2] = [
 /// Arlanda's apron and terminal 5 close in, San Francisco's terminals and its field close in,
 /// San Francisco tilted to the realistic map's limit, its sky over the bay, and Stockholm's city
 /// (V5's place, whose committed tiles are for its reference size, not the shot's).
-pub const NIGHT_VIEWS: [View; 19] = [
+pub const NIGHT_VIEWS: [View; 22] = [
     View::at("Arlanda apron", 59.6505, 17.9290, 16.0, 65.0, 330.0),
     View::at("SFO terminals", 37.6150, -122.3870, 16.0, 65.0, 60.0),
     View::at("SFO field", 37.6213, -122.3790, 16.0, 65.0, 300.0),
@@ -336,6 +338,11 @@ pub const NIGHT_VIEWS: [View; 19] = [
     View::at("Lund fields", 55.6400, 13.3000, 13.6, 55.0, 20.0),
     // a level crossing with barriers in Eslöv, close in
     View::at("Eslöv crossing", 55.8041, 13.2861, 18.0, 60.0, 30.0),
+    // the wind farm at sea in Öresund (the wind and the waves)
+    View::at("Lillgrund", 55.5120, 12.7740, 15.0, 68.0, 60.0),
+    // Åre's slopes and lifts from over the lake, and a northern town under its sky
+    View::at("Åre", 63.4060, 13.0800, 14.0, 60.0, 0.0),
+    View::at("Kiruna", 67.8500, 20.2300, 13.0, 75.0, 0.0),
 ];
 
 /// The Alps from above (R12's hillshade on the three basemaps): the Pennine Alps round the
@@ -626,6 +633,8 @@ pub fn night_plan() -> BTreeMap<&'static str, BTreeSet<Zxy>> {
     }
     // the crossing's own square of OpenStreetMap's marks (Overpass is no server for all the views')
     add(&mut plan, OSM_MARKS, [TileIndex::new(549, 319, landmarks::ZOOM)]);
+    // the wind farm's landmarks
+    add(&mut plan, OVERTURE_BASE, (4385..=4390).flat_map(|x| (2568..=2572).map(move |y| TileIndex::new(x, y, rustradar_backend::overture::BASE_ZOOM))));
     plan
 }
 
@@ -810,7 +819,7 @@ pub fn fallbacks(nothing: &BTreeSet<Zxy>) -> BTreeSet<Zxy> {
 /// A tile's file name extension by source.
 pub fn extension(source: &str) -> &'static str {
     match source {
-        OPENFREEMAP | STREETS_GL | OPENRAILWAYMAP => "pbf",
+        OPENFREEMAP | STREETS_GL | OPENRAILWAYMAP | OVERTURE_BASE => "pbf",
         ESRI => "jpg",
         MAPTERHORN => "webp",
         crop_fields::LAYER | OSM_MARKS => "json",
@@ -1017,7 +1026,7 @@ fn source_url(found: &Found, source: &str, tile: Zxy) -> Result<Option<String>, 
             let id = found.worldcover_id.as_deref().ok_or("WorldCover's mosaic is not registered")?;
             world_cover_url(id, x, y, z).ok_or_else(|| format!("WorldCover has no tile {z}/{x}/{y}"))?
         }
-        OPENRAILWAYMAP => return Ok(None),
+        OPENRAILWAYMAP | OVERTURE_BASE => return Ok(None),
         _ => return Err(format!("no URL for the source {source}")),
     }))
 }
@@ -1055,7 +1064,7 @@ fn fetch_all(jobs: &[Job], staging: &Path) -> Result<usize, String> {
                 while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let fetched = match &job.url {
                         Some(url) => fetch_tile(url, &job.path),
-                        None => fetch_rail(job.tile, &job.path),
+                        None => fetch_backend(job.tile, &job.path),
                     };
                     match fetched {
                         Ok(true) => {}
@@ -1087,10 +1096,15 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     RT.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("a tokio runtime"))
 }
 
-/// One OpenRailwayMap tile through the backend (`backend::rail::tile`, the app's `railtiles:`):
+/// One tile of OpenRailwayMap's (`backend::rail::tile`, the app's `railtiles:`) or Overture's, by the
+/// folder it goes to, through the backend:
 /// true when it was there, false when the server had nothing (an empty `.none` is left).
-fn fetch_rail((z, x, y): Zxy, path: &Path) -> Result<bool, String> {
-    match runtime().block_on(rustradar_backend::rail::tile(z, x, y)) {
+fn fetch_backend((z, x, y): Zxy, path: &Path) -> Result<bool, String> {
+    let overture = path.components().any(|c| c.as_os_str() == OVERTURE_BASE);
+    let tile = runtime().block_on(async {
+        if overture { rustradar_backend::overture::base_tile(z, x, y).await } else { rustradar_backend::rail::tile(z, x, y).await.map(|t| t.map(|b| b.to_vec())) }
+    });
+    match tile {
         Ok(Some(bytes)) => {
             write(path, &bytes)?;
             Ok(true)
@@ -1099,7 +1113,7 @@ fn fetch_rail((z, x, y): Zxy, path: &Path) -> Result<bool, String> {
             write(&path.with_extension(NOTHING_EXT), b"")?;
             Ok(false)
         }
-        Err(e) => Err(format!("OpenRailwayMap {z}/{x}/{y}: {e}")),
+        Err(e) => Err(format!("{} {z}/{x}/{y}: {e}", if overture { "Overture" } else { "OpenRailwayMap" })),
     }
 }
 

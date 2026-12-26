@@ -221,8 +221,10 @@ impl DirTiles {
         if source == crate::layers::ground::roads::ROAD_WIDTHS {
             return Ok(None);
         }
-        // the landmarks: none in a fixture folder that has no such source, not a miss
-        if [crate::layers::objects::OVERTURE_BASE, crate::layers::objects::OSM_MARKS].contains(&source) && !self.root.join(source).is_dir() {
+        // the landmarks: none where the fixture folder has none, not a miss
+        if [crate::layers::objects::OVERTURE_BASE, crate::layers::objects::OSM_MARKS].contains(&source)
+            && !["pbf", "json"].iter().any(|ext| self.root.join(format!("{source}/{}/{}/{}.{ext}", tile.z, tile.x, tile.y)).is_file())
+        {
             return Ok(None);
         }
         // the trees' canopy heights (R7): the fixture folder's recorded ranges of the canopy

@@ -68,6 +68,31 @@ pub struct Objects {
     pub lights: Vec<Light>,
     /// The level crossings with lights or barriers; what of them stands still is in the rest.
     pub crossings: Vec<Crossing>,
+    /// The wind turbines, whose heads and blades [`turned`] makes; their towers are in the rest.
+    pub turbines: Vec<Turbine>,
+}
+
+/// A wind turbine: where (metres round the tile's corner), its hub's height and its rotor's diameter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Turbine {
+    at: DVec2,
+    hub: f64,
+    pub rotor: f64,
+}
+
+/// The heads and blades of a tile's turbines in a wind blowing to `wind` (m/s east and north), their
+/// blades' tips `gone` metres round: always as many vertices.
+pub fn turned(tile: TileIndex, turbines: &[Turbine], [east, north]: [f64; 2], gone: f64) -> Objects {
+    let mut b = Builder::new(tile);
+    let ahead = (-north).atan2(-east);
+    turbines.iter().for_each(|t| b.turbine_head(t, ahead, gone));
+    b.finish()
+}
+
+/// How fast the tips of a turbine's blades go in a wind of `speed` m/s, m/s: some seven times as fast,
+/// up to what they are kept to; still in a calm and, braked, in a storm.
+pub fn tip_mps(speed: f64) -> f64 {
+    if (3.0..=25.0).contains(&speed) { (7.0 * speed).min(80.0) } else { 0.0 }
 }
 
 impl Objects {
@@ -210,24 +235,32 @@ impl Builder {
         }
     }
 
-    /// A wind turbine, its rotor to the south-west (the usual wind); `sea`: on a yellow foundation.
-    /// shortcut: its blades stand still, so the map need not be drawn again and again; turn them in
-    /// the shader if they should move.
+    /// A wind turbine's tower (its head and blades turn: [`turned`]); `sea`: on a yellow foundation.
     fn turbine(&mut self, at: DVec2, hub: f64, rotor: f64, sea: bool) {
-        let white = paint(WHITE);
         let foot = (0.022 * hub).clamp(0.4, 4.0);
         if sea {
             self.mesh.prism(at, 1.5 * foot, 1.5 * foot, 0.0, 12.0, 16, true, [0.0; 2], paint(YELLOW));
         }
-        self.mesh.prism(at, foot, 0.55 * foot, 0.0, hub, 16, true, [0.0; 2], white);
-        let ahead = DVec2::from_angle((225.0 + 16.0 * (seed(at) - 0.5)).to_radians());
+        self.mesh.prism(at, foot, 0.55 * foot, 0.0, hub, 16, true, [0.0; 2], paint(WHITE));
+        self.stand(Some(at));
+        if hub + 0.5 * rotor >= LIT_FROM_M {
+            self.light(at, hub + 0.025 * rotor, RED_LIGHT, 6.0);
+        }
+        self.out.turbines.push(Turbine { at, hub, rotor });
+    }
+
+    /// Its head and blades, facing `ahead` (radians from east to north), its blades' tips `gone`
+    /// metres round.
+    fn turbine_head(&mut self, &Turbine { at, hub, rotor }: &Turbine, ahead: f64, gone: f64) {
+        let white = paint(WHITE);
+        let ahead = DVec2::from_angle(ahead + (16.0 * (seed(at) - 0.5)).to_radians());
         let long = (0.05 * rotor).max(1.0);
         self.mesh.cuboid(at, ahead, [long, 0.32 * long], hub - 0.3 * long, hub + 0.35 * long, true, white);
-        // the blades: each a flat, tapering box ahead of the tower
+        // the blades: each a flat, tapering box ahead of the tower, clockwise seen from the front
         let hub_at = (at + ahead * (1.2 * long)).extend(hub);
         let (side, up, out) = (ahead.perp().extend(0.0), DVec3::Z, ahead.extend(0.0));
         for k in 0..3 {
-            let (s, c) = (TAU * (seed(at) + f64::from(k)) / 3.0).sin_cos();
+            let (s, c) = (TAU * (seed(at) + f64::from(k)) / 3.0 + gone / (0.5 * rotor)).sin_cos();
             let (along, wide) = (side * s + up * c, side * c - up * s);
             let tip = hub_at + along * (0.5 * rotor);
             let (w, t) = (0.022 * rotor, 0.004 * rotor);
@@ -238,9 +271,6 @@ impl Builder {
             }
         }
         self.stand(Some(at));
-        if hub + 0.5 * rotor >= LIT_FROM_M {
-            self.light(at, hub + 0.5 * long, RED_LIGHT, 6.0);
-        }
     }
 
     /// A storage tank, silo or gas holder.
@@ -850,6 +880,7 @@ mod tests {
             b.barrier(kind, p, p + DVec2::new(9.0, 0.0), None);
         }
         b.turbine(p, 80.0, 90.0, true);
+        b.turbine_head(&Turbine { at: p, hub: 80.0, rotor: 90.0 }, 1.0, 5.0);
         b.tank(p, 10.0, 12.0);
         b.water_tower(p, 35.0);
         b.mast(p, 100.0);
@@ -860,5 +891,28 @@ mod tests {
         assert!(o.vertices.iter().all(|v| (-1.0..130.0).contains(&v.position[2])));
         // (the turbine's, the mast's and the lighthouse's)
         assert_eq!(o.lights.len(), 3);
+    }
+
+    #[test]
+    fn a_turbine_faces_the_wind_and_turns_clockwise() {
+        let t = Turbine { at: DVec2::new(100.0, -100.0), hub: 80.0, rotor: 90.0 };
+        let size = metres_per_unit(TILE);
+        // the middle of the blades' roots and tips (after the head's own vertices), from the tower
+        let blades = |wind, gone| {
+            let o = turned(TILE, &[t], wind, gone);
+            sane(&o);
+            let all: Vec<DVec3> = o.vertices.iter().map(|v| DVec3::new(f64::from(v.position[0]) * size - 100.0, 100.0 - f64::from(v.position[1]) * size, f64::from(v.position[2]) - 80.0)).collect();
+            all[all.len() - 24..].to_vec()
+        };
+        let middle = |b: &[DVec3]| b.iter().sum::<DVec3>() / b.len() as f64;
+        // from the west: the rotor west of the tower; from the north: north of it
+        assert!(middle(&blades([10.0, 0.0], 0.0)).x < -3.0);
+        assert!(middle(&blades([0.0, -10.0], 0.0)).y > 3.0);
+        // a quarter round, seen from the west (north to the left): what was up points right, to the south
+        let quarter = TAU / 4.0 * 45.0;
+        let (a, b) = (blades([10.0, 0.0], 0.0), blades([10.0, 0.0], quarter));
+        assert!(a.iter().zip(&b).all(|(p, q)| (q.y + p.z).abs() < 1.5 && (q.z - p.y).abs() < 1.5), "{a:?} {b:?}");
+        assert_eq!([0.0, 2.9, 26.0].map(tip_mps), [0.0; 3]);
+        assert!(tip_mps(5.0) < tip_mps(10.0) && tip_mps(20.0) == 80.0);
     }
 }

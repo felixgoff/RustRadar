@@ -97,7 +97,8 @@ struct RLight {
     // the share of rooms lit at the place's hour by kind of building: homes, offices, shops, halls
     // (`scene::night_windows::rooms_lit`; `building.wgsl`'s windows at night)
     rooms: vec4<f32>,
-    // x: how much of the street lamps shows, 0 to 1 (`layers::PrepareCx::street_lamps`)
+    // x: how much of the street lamps shows, 0 to 1 (`layers::PrepareCx::street_lamps`);
+    // y, z: how steep the water's ripples and the sea's waves are, 1 the usual (`look::sea_of`)
     lamps: vec4<f32>,
 }
 

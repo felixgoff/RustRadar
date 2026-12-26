@@ -66,6 +66,19 @@ pub struct Conditions {
     pub cloud_shadows: f64,
     /// Rain falling, 0 to 1: a mist in the distance, and drops in front of the camera.
     pub rain: f64,
+    /// Where the wind blows to, m/s east and north.
+    pub wind: [f64; 2],
+    /// How high the sea's waves are, metres.
+    pub waves: f64,
+}
+
+/// The wind and waves where nothing says: a fresh breeze from the south-west (6 m/s).
+pub const USUAL_WIND: [f64; 2] = [4.242_640_687_119_285, 4.242_640_687_119_285];
+pub const USUAL_WAVES: f64 = 1.0;
+
+/// How high a wind of `speed` m/s makes the open sea's waves, metres (a sea it has blown over for long).
+pub fn waves_of(speed: f64) -> f64 {
+    (0.0246 * speed * speed).min(9.0)
 }
 
 /// The chosen weathers (`weather.ts:44` `PRESETS`, a record keyed by every [`Sky`] but live).
@@ -98,7 +111,7 @@ impl Presets {
 }
 
 const fn conditions(sun: f64, cloud: f64, haze: f64, wet: f64, snow: f64, cloud_shadows: f64, rain: f64) -> Conditions {
-    Conditions { sun, cloud, haze, wet, snow, cloud_shadows, rain }
+    Conditions { sun, cloud, haze, wet, snow, cloud_shadows, rain, wind: USUAL_WIND, waves: USUAL_WAVES }
 }
 
 pub const PRESETS: Presets = Presets {
@@ -121,6 +134,8 @@ pub fn mix_conditions(a: Conditions, b: Conditions, t: f64) -> Conditions {
         snow: m(a.snow, b.snow),
         cloud_shadows: m(a.cloud_shadows, b.cloud_shadows),
         rain: m(a.rain, b.rain),
+        wind: [m(a.wind[0], b.wind[0]), m(a.wind[1], b.wind[1])],
+        waves: m(a.waves, b.waves),
     }
 }
 
@@ -151,6 +166,8 @@ pub fn conditions_of(w: &Weather) -> Conditions {
         cloud_shadows: clamp01(4.0 * sun * (1.0 - sun)) * clamp01(w.cloud * 2.0),
         // a drizzle shows, a downpour more
         rain: if raining { 0.35 + 0.65 * rain } else { 0.0 },
+        wind: w.wind.unwrap_or(USUAL_WIND),
+        waves: w.waves.or(w.wind.map(|[e, n]| waves_of(e.hypot(n)))).unwrap_or(USUAL_WAVES),
     }
 }
 
@@ -160,7 +177,7 @@ mod tests {
     use crate::assert_close;
 
     fn w(symbol: &str, cloud: f64, cloud_low: f64, fog: f64, precipitation: f64, temperature: f64) -> Weather {
-        Weather { cloud, cloud_low, fog, precipitation, symbol: symbol.to_owned(), temperature }
+        Weather { cloud, cloud_low, fog, precipitation, symbol: symbol.to_owned(), temperature, ..Default::default() }
     }
 
     fn fields(c: Conditions) -> [f64; 7] {
@@ -217,6 +234,16 @@ mod tests {
         for (weather, want) in cases {
             assert_eq!(fields(conditions_of(&weather)), want, "{weather:?}");
         }
+    }
+
+    #[test]
+    fn the_sea_is_as_high_as_measured_else_as_the_wind_makes_it() {
+        let of = |wind, waves| conditions_of(&Weather { wind, waves, ..w("cloudy", 0.5, 0.2, 0.0, 0.0, 5.0) });
+        assert_eq!((of(None, None).wind, of(None, None).waves), (USUAL_WIND, USUAL_WAVES));
+        assert_eq!(of(Some([12.0, 0.0]), Some(0.4)).waves, 0.4);
+        assert!(of(Some([0.0, 2.0]), None).waves < 0.2 && of(Some([0.0, -15.0]), None).waves > 4.0);
+        let half = mix_conditions(of(Some([10.0, 0.0]), Some(3.0)), of(Some([0.0, 0.0]), Some(1.0)), 0.5);
+        assert_eq!((half.wind, half.waves), ([5.0, 0.0], 2.0));
     }
 
     #[test]

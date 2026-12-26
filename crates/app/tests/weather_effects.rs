@@ -97,7 +97,7 @@ fn v4_under_a_live_forecast_of_rain_rains_by_its_amount() {
     });
     std::fs::remove_dir_all(&dir).ok();
     save(&image, "r11-live-rain-v4.png");
-    let forecast = Forecast { cloud: 1.0, cloud_low: 0.875, fog: 0.0, precipitation: 1.4, symbol: "rain".into(), temperature: 12.2 };
+    let forecast = Forecast { cloud: 1.0, cloud_low: 0.875, fog: 0.0, precipitation: 1.4, symbol: "rain".into(), temperature: 12.2, ..Default::default() };
     let input = sky::Input { shown: true, weather: Some(conditions_of(&forecast)), daylight: true };
     let size = [f64::from(SIZE[0]), f64::from(SIZE[1])];
     let shown = rain_shown(Basemap::Realistic, &input, &view, size, NOW_MS);

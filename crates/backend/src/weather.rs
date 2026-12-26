@@ -2,7 +2,8 @@
 //! cloudy and foggy it is, and whether it rains or snows. From MET Norway's
 //! Locationforecast (api.met.no, CC BY 4.0), which asks to be told who is
 //! calling (the client's User-Agent) and to be asked no more often than its
-//! answers go stale: each place is kept for ten minutes.
+//! answers go stale: each place is kept for ten minutes. With it the wind, and in northern Europe how
+//! high the sea is, from its Oceanforecast.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -13,6 +14,10 @@ use serde_json::Value;
 use crate::CmdResult;
 
 const FORECAST: &str = "https://api.met.no/weatherapi/locationforecast/2.0/complete";
+const OCEAN: &str = "https://api.met.no/weatherapi/oceanforecast/2.0/complete";
+/// Where Oceanforecast may have an answer (the seas round northern Europe, the Arctic): south, west,
+/// north, east.
+const OCEAN_BOX: [f64; 4] = [49.0, -32.0, 84.0, 60.0];
 /// A place's weather is kept this long (MET's own answers are good for about half an hour).
 const FRESH: Duration = Duration::from_secs(600);
 /// Places this close share their weather: about 10 km.
@@ -35,7 +40,38 @@ pub fn parse(body: &Value) -> Option<Weather> {
         precipitation: next["details"]["precipitation_amount"].as_f64().unwrap_or(0.0).max(0.0),
         symbol: next["summary"]["symbol_code"].as_str().unwrap_or("").to_owned(),
         temperature: now["air_temperature"].as_f64().unwrap_or(10.0),
+        wind: now["wind_speed"].as_f64().zip(now["wind_from_direction"].as_f64()).map(|(speed, from)| {
+            let (east, north) = from.to_radians().sin_cos();
+            [-speed * east, -speed * north]
+        }),
+        waves: None,
     })
+}
+
+/// How high the sea is now in an Oceanforecast answer, metres.
+fn parse_waves(body: &Value) -> Option<f64> {
+    body["properties"]["timeseries"][0]["data"]["instant"]["details"]["sea_surface_wave_height"].as_f64()
+}
+
+/// One of MET's answers.
+async fn ask(client: &reqwest::Client, url: &str) -> Result<Value, String> {
+    let call = crate::devlog::start("MET Norway", "GET", url, None);
+    let answer = async {
+        let response = client.get(url).send().await.map_err(|e| format!("can't reach MET Norway: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("MET Norway answered {status}"));
+        }
+        response.bytes().await.map_err(|e| e.to_string())
+    }
+    .await;
+    if let Some(c) = call {
+        match &answer {
+            Ok(body) => c.finish(200, body),
+            Err(e) => c.fail(e),
+        }
+    }
+    serde_json::from_slice(&answer?).map_err(|e| e.to_string())
 }
 
 /// The grid cell a place's weather is kept under.
@@ -62,26 +98,19 @@ pub async fn at(lat: f64, lon: f64) -> CmdResult<Weather> {
     }
     // the cell's middle, to two decimals as MET asks (no more than four)
     let (clat, clon) = (key.0 as f64 * GRID_DEG, key.1 as f64 * GRID_DEG);
-    let url = format!("{FORECAST}?lat={clat:.2}&lon={clon:.2}");
+    let place = format!("?lat={clat:.2}&lon={clon:.2}");
     let client = crate::rail::http().ok_or("no HTTP client")?;
-    let call = crate::devlog::start("MET Norway", "GET", &url, None);
-    let answer = async {
-        let response = client.get(&url).send().await.map_err(|e| format!("can't reach MET Norway: {e}"))?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("MET Norway answered {status}"));
+    let [south, west, north, east] = OCEAN_BOX;
+    let ocean = async {
+        if !(south..=north).contains(&clat) || !(west..=east).contains(&clon) {
+            return None;
         }
-        response.bytes().await.map_err(|e| e.to_string())
-    }
-    .await;
-    if let Some(c) = call {
-        match &answer {
-            Ok(body) => c.finish(200, body),
-            Err(e) => c.fail(e),
-        }
-    }
-    let body: Value = serde_json::from_slice(&answer?).map_err(|e| e.to_string())?;
-    let weather = parse(&body).ok_or("MET Norway's answer had no weather in it")?;
+        // (on land and past its seas it has none: the wind tells then)
+        parse_waves(&ask(client, &format!("{OCEAN}{place}")).await.ok()?)
+    };
+    let forecast_url = format!("{FORECAST}{place}");
+    let (body, waves) = futures_util::future::join(ask(client, &forecast_url), ocean).await;
+    let weather = Weather { waves, ..parse(&body?).ok_or("MET Norway's answer had no weather in it")? };
     let mut cache = cache().lock().map_err(|e| e.to_string())?;
     if cache.len() >= MAX_CACHED {
         cache.retain(|_, (at, _)| at.elapsed() < FRESH);
@@ -111,6 +140,17 @@ mod tests {
         assert_eq!(w.symbol, "cloudy");
         assert!((w.precipitation - 0.2).abs() < 1e-9);
         assert!((w.temperature - 15.7).abs() < 1e-9);
+        assert_eq!(w.wind, None);
+    }
+
+    #[test]
+    fn the_wind_blows_to_the_other_side_of_where_it_is_from() {
+        let body = json!({"properties": {"timeseries": [{"data": {"instant": {"details": {
+            "cloud_area_fraction": 0.0, "wind_speed": 8.0, "wind_from_direction": 270.0, "sea_surface_wave_height": 1.3}}}}]}});
+        let [east, north] = parse(&body).unwrap().wind.unwrap();
+        assert!((east - 8.0).abs() < 1e-9 && north.abs() < 1e-9);
+        assert_eq!(parse_waves(&body), Some(1.3));
+        assert_eq!(parse_waves(&json!({})), None);
     }
 
     #[test]

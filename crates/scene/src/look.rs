@@ -17,7 +17,7 @@ use std::f64::consts::PI;
 
 use rustradar_core::geo::middle;
 use rustradar_core::num::{clamp01, fixed_number, js_round};
-use rustradar_core::weather::Conditions;
+use rustradar_core::weather::{Conditions, USUAL_WAVES, USUAL_WIND};
 
 use crate::geom::{js_max, js_min};
 
@@ -98,6 +98,9 @@ pub struct Look {
     pub season: f64,
     /// How much of the land in the middle of the view is under snow, whatever the weather, 0 to 1.
     pub lying: f64,
+    /// Where the wind blows to, m/s east and north, and how high the sea's waves are, metres.
+    pub wind: [f64; 2],
+    pub waves: f64,
 }
 
 /// The sun's light above the air, as the shading's units go.
@@ -280,6 +283,8 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
         rooms_lit: crate::night_windows::rooms_lit(crate::night_windows::EVENING_HOUR),
         season: 0.5,
         lying: 0.0,
+        wind: c.wind,
+        waves: c.waves,
     }
 }
 
@@ -295,7 +300,7 @@ impl Look {
 /// to the east, south of it, 47° up.
 impl Default for Look {
     fn default() -> Self {
-        let fine = Conditions { sun: 1.0, cloud: 0.05, haze: 2e-5, wet: 0.0, snow: 0.0, cloud_shadows: 0.0, rain: 0.0 };
+        let fine = Conditions { sun: 1.0, cloud: 0.05, haze: 2e-5, wet: 0.0, snow: 0.0, cloud_shadows: 0.0, rain: 0.0, wind: USUAL_WIND, waves: USUAL_WAVES };
         look_for(&fine, [0.4, -0.55, 0.73], DEFAULT_CAMERA_M)
     }
 }
@@ -701,6 +706,7 @@ mod tests {
             precipitation: 0.0,
             symbol: "clearsky_day".to_owned(),
             temperature: 12.0,
+            ..Default::default()
         };
         over(&mut w);
         conditions_of(&w)

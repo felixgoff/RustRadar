@@ -40,7 +40,7 @@ use glam::{DMat3, DVec2, DVec3};
 use rustradar_core::geo::meters_per_pixel;
 use rustradar_core::num::clamp01;
 use rustradar_core::sun::{local_sun, sun_direction};
-use rustradar_core::weather::{Conditions, PRESETS, mix_conditions};
+use rustradar_core::weather::{Conditions, PRESETS, USUAL_WAVES, USUAL_WIND, mix_conditions};
 use rustradar_scene::camera::{ViewState, Viewport, lng_lat_to_world};
 pub use rustradar_scene::look::{Look, display_rgb, from_local, look_for, scene_sun};
 use rustradar_scene::night_windows::{rooms_lit, solar_hour};
@@ -173,8 +173,15 @@ pub struct RLight {
     /// The share of rooms lit by kind of building (`Look::rooms_lit`: homes, offices, shops,
     /// halls), for `building.wgsl`'s windows at night (the port's own, after doc 04's block).
     pub rooms: [f32; 4],
-    /// How much of the street lamps shows ([`LightUniform::prepare`]), and three spare.
+    /// How much of the street lamps shows ([`LightUniform::prepare`]); how high the ripples and the sea's
+    /// waves are, of the usual ([`sea_of`]); one spare.
     pub lamps: [f32; 4],
+}
+
+/// How steep the ripples (by the wind) and the sea's waves (by their height) are, of the usual wind's.
+fn sea_of(look: &Look) -> [f32; 2] {
+    let wind = look.wind[0].hypot(look.wind[1]) / USUAL_WIND[0].hypot(USUAL_WIND[1]);
+    [wind.clamp(0.15, 1.7) as f32, (look.waves / USUAL_WAVES).sqrt().clamp(0.1, 2.2) as f32]
 }
 
 fn f3(v: [f64; 3]) -> [f32; 3] {
@@ -231,7 +238,7 @@ impl RLight {
             tone: [look.shoulder as f32, look.season as f32, look.snow as f32],
             afterglow: rustradar_scene::look::afterglow(look) as f32,
             rooms: look.rooms_lit.map(|r| r as f32),
-            lamps: [0.0; 4],
+            lamps: [0.0, sea_of(look)[0], sea_of(look)[1], 0.0],
         }
     }
 }

@@ -18,6 +18,12 @@ pub struct Weather {
     pub symbol: String,
     /// The air's temperature, °C.
     pub temperature: f64,
+    /// Where the wind blows to, m/s east and north.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind: Option<[f64; 2]>,
+    /// How high the sea's waves are (significant wave height), metres, where MET has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waves: Option<f64>,
 }
 
 #[cfg(test)]

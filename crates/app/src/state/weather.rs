@@ -338,11 +338,11 @@ mod tests {
     }
 
     fn rain() -> Forecast {
-        Forecast { cloud: 1.0, cloud_low: 0.9, fog: 0.0, precipitation: 1.4, symbol: "rain".into(), temperature: 8.0 }
+        Forecast { cloud: 1.0, cloud_low: 0.9, fog: 0.0, precipitation: 1.4, symbol: "rain".into(), temperature: 8.0, ..Default::default() }
     }
 
     fn clear() -> Forecast {
-        Forecast { cloud: 0.1, cloud_low: 0.0, fog: 0.0, precipitation: 0.0, symbol: "clearsky_day".into(), temperature: 21.0 }
+        Forecast { cloud: 0.1, cloud_low: 0.0, fog: 0.0, precipitation: 0.0, symbol: "clearsky_day".into(), temperature: 21.0, ..Default::default() }
     }
 
     fn view(latitude: f64, longitude: f64) -> ViewState {
@@ -526,7 +526,7 @@ mod tests {
         }}]}});
         std::fs::write(dir.0.as_path().join(FIXTURE_FORECAST), body.to_string()).unwrap();
         let weather = feed.weather_at(59.33, 18.07).poll().unwrap().unwrap();
-        assert_eq!(weather, Forecast { cloud: 1.0, cloud_low: 0.875, fog: 0.0, precipitation: 1.4, symbol: "rain".into(), temperature: 4.2 });
+        assert_eq!(weather, Forecast { cloud: 1.0, cloud_low: 0.875, fog: 0.0, precipitation: 1.4, symbol: "rain".into(), temperature: 4.2, ..Default::default() });
         // through the app with --fixture: the sky rains
         let startup = Startup { basemap: Some(Basemap::Realistic), fixture: Some(dir.0.as_path().to_path_buf()), ..Default::default() };
         let mut s = AppState::new(startup, None, None, None, view(59.33, 18.07), SIZE);

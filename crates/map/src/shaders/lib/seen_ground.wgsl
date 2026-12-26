@@ -63,15 +63,15 @@ fn wave_slope(water_normal: texture_2d<f32>, repeat_sampler: sampler, t: vec2<f3
 
 // The water's waves at `t` (its derivatives `dtdx`, `dtdy`), `open` (0 to 1) how open the sea is
 // there (`night_picture`'s alpha): ripples everywhere, and over them waves of some 20 m and a
-// swell of some 60 m that grow with it, two of each drifting across each other.
+// swell of some 60 m that grow with it, as steep as the wind and the sea's height today make them, two of each drifting across each other.
 fn water_waves(water_normal: texture_2d<f32>, repeat_sampler: sampler, t: vec2<f32>, dtdx: vec2<f32>, dtdy: vec2<f32>, open: f32) -> Waves {
     let k = max(1.0, floor(rlight.period_metres / 18.0 + 0.5));
-    var slope = 0.6 * (wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(k, 0.0), 0.05)
+    var slope = 0.6 * rlight.lamps.y * (wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(k, 0.0), 0.05)
         + wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(round(k * 1.3), round(k * 0.9)), 0.06));
     // (the root: a sound or a bay has its own waves long before it has a swell)
-    slope += sqrt(open) * (wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(7.0, 2.0), 0.05)
+    slope += rlight.lamps.z * sqrt(open) * (wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(7.0, 2.0), 0.05)
         + wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(9.0, -4.0), 0.055));
-    slope += open * open * (wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(2.0, 1.0), 0.03)
+    slope += rlight.lamps.z * open * open * (wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(2.0, 1.0), 0.03)
         + wave_slope(water_normal, repeat_sampler, t, dtdx, dtdy, vec2<f32>(3.0, 0.0), 0.035));
     // (`rl_cells`)
     let cells = abs(dtdx) + abs(dtdy);

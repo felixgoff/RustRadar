@@ -3,7 +3,8 @@
 //! fences, hedges and benches, and the level crossings, whose barriers close for the trains drawn
 //! ([`Closing`]). Solid parts are drawn in the airport models' shader
 //! ([`super::airport_models::ModelShader`]), thin ones as struts (`shaders/strut.wgsl`), their lights
-//! as glows.
+//! as glows. The wind turbines face the wind and turn with it (`scene::objects::turned`), made anew
+//! each frame they are large enough to see turning ([`TURNS_PX`]).
 //!
 //! **Tiles**: three sets ([`SETS`]), each of one zoom, asked for within its own distance of the
 //! camera: Overture's `base` theme ([`OVERTURE_BASE`]), the squares of what only OpenStreetMap has
@@ -25,6 +26,7 @@ use rustradar_scene::trains::DrawnCar;
 
 use super::airport_models::{LIGHT_PIXELS, ModelShader};
 use super::terrain::ground::Footing;
+use super::traffic::tile_pixels_a_metre;
 use super::{DrawCx, Drape, Init, Layer, LodSelect, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::FrameSlot;
 use crate::gpu::Gpu;
@@ -57,6 +59,11 @@ const SETS: [Set; 3] = [
 /// The lights flash every so many seconds, a third of it on, each in one of three turns: so the map
 /// is drawn again once a second for all of them together.
 const FLASH_S: f64 = 3.0;
+
+/// A turbine's rotor at least this wide on the screen, CSS pixels, is seen to turn; the map is drawn
+/// again for it once its tips have gone about a pixel, within these, ms.
+const TURNS_PX: f64 = 12.0;
+const TURN_MS: [f64; 2] = [1000.0 / 30.0, 100.0];
 
 /// A crossing's arms take so long to come down or go up, and its two lights each stay on so long, ms.
 const ARMS_MS: f64 = 6000.0;
@@ -139,6 +146,10 @@ fn instance(s: &Strut, ground: impl Fn([f32; 2]) -> f32) -> StrutInstance {
     StrutInstance { a: up(s.a, s.mix[0]), b: up(s.b, s.mix[1]), width_m: s.width_m, colour: [r, g, b, 255] }
 }
 
+fn scene_tile(t: TileIndex) -> objects::TileIndex {
+    objects::TileIndex { x: t.x, y: t.y, z: t.z }
+}
+
 /// A tile's models on the GPU, on the ground of their footing.
 struct TileObjects {
     of: Objects,
@@ -151,7 +162,11 @@ struct TileObjects {
     arms: Option<wgpu::Buffer>,
     lamps: Option<wgpu::Buffer>,
     closings: Vec<Closing>,
-    counts: [u32; 2],
+    /// The turbines' heads and blades: their vertices, indices and ground, and how they stand (the wind,
+    /// how far round).
+    heads: Option<[wgpu::Buffer; 3]>,
+    posed: Option<([f64; 2], f64)>,
+    counts: [u32; 3],
     stood_on: Footing,
 }
 
@@ -166,7 +181,7 @@ impl TileObjects {
                 gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some(label),
                     size: size as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 })
             })
@@ -174,11 +189,22 @@ impl TileObjects {
         let mesh = (!of.indices.is_empty()).then(|| Mesh::new(&gpu.device, "objects", &of.vertices, &of.indices));
         let mut moving = Vec::new();
         of.crossings.iter().for_each(|c| c.struts(0.0, None, &mut moving));
-        let counts = [moving.len(), of.crossings.iter().flat_map(Crossing::lamps).count()];
+        let still = objects::turned(scene_tile(tile), &of.turbines, [0.0; 2], 0.0);
+        let index = buffer("turbines: indices", 4 * still.indices.len());
+        if let Some(b) = &index {
+            gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&still.indices));
+        }
+        let heads = index.and_then(|i| {
+            let size = size_of::<rustradar_scene::airport_models::ModelVertex>();
+            Some([buffer("turbines: heads", size * still.vertices.len())?, i, buffer("turbines: ground", 16 * still.vertices.len())?])
+        });
+        let counts = [moving.len(), of.crossings.iter().flat_map(Crossing::lamps).count(), still.indices.len()];
         let mut t = TileObjects {
             arms: buffer("crossings: arms", size_of::<StrutInstance>() * counts[0]),
             lamps: buffer("crossings: lamps", size_of::<Instance>() * counts[1]),
             closings: vec![Closing::default(); of.crossings.len()],
+            heads,
+            posed: None,
             counts: counts.map(|n| n as u32),
             mesh,
             ground: buffer("objects: ground", 16 * of.vertices.len()),
@@ -228,6 +254,7 @@ impl TileObjects {
             gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&lights));
         }
         self.stood_on = footing;
+        self.posed = None;
         self.stand_arms(gpu, tile, None);
     }
 
@@ -243,6 +270,22 @@ impl TileObjects {
         if busy {
             self.stand_arms(gpu, tile, Some(now_ms));
         }
+    }
+
+    /// The turbines' heads in `wind`, their blades' tips `gone` metres round.
+    fn turn(&mut self, gpu: &Gpu, tile: TileIndex, wind: [f64; 2], gone: f64) {
+        let Some([vertices, _, under]) = &self.heads else { return };
+        if self.posed == Some((wind, gone)) {
+            return;
+        }
+        let heads = objects::turned(scene_tile(tile), &self.of.turbines, wind, gone);
+        gpu.queue.write_buffer(vertices, 0, bytemuck::cast_slice(&heads.vertices));
+        if self.posed.is_none() {
+            let ground = |at: [f32; 2]| if self.stood_on.is_empty() { 0.0 } else { self.stood_on.at(tile, f64::from(at[0]), f64::from(at[1])) as f32 };
+            let feet: Vec<[f32; 4]> = heads.feet.iter().map(|f| [ground(*f), 0.0, 0.0, 0.0]).collect();
+            gpu.queue.write_buffer(under, 0, bytemuck::cast_slice(&feet));
+        }
+        self.posed = Some((wind, gone));
     }
 
     fn stand_arms(&self, gpu: &Gpu, tile: TileIndex, now_ms: Option<f64>) {
@@ -276,6 +319,11 @@ pub struct MapObjects {
     /// The ground they were last checked against, and whether some still stand on an older one.
     checked: Option<u64>,
     behind: bool,
+    /// How far round the turbines' tips have gone, metres, and the clock then; how long until they are
+    /// to be drawn again, ms (none: none is seen to turn).
+    gone: f64,
+    turned_ms: f64,
+    turn_ms: Option<f64>,
 }
 
 impl MapObjects {
@@ -304,7 +352,7 @@ impl MapObjects {
                     LodSelect::new(Lod { max_distance, ..Lod::new([zoom]) }, TILE_SIZE).reaching(reach),
                     TileSetOptions { refinement: Refinement::KeepCoarserUntilIn, ..Default::default() },
                     move |tile, bytes, _| {
-                        let made = decode(objects::TileIndex { x: tile.x, y: tile.y, z: tile.z }, &bytes).ok_or("not the answer asked for")?;
+                        let made = decode(scene_tile(tile), &bytes).ok_or("not the answer asked for")?;
                         Ok((!made.is_empty()).then_some(made))
                     },
                 )
@@ -320,6 +368,9 @@ impl MapObjects {
             drawn: Vec::new(),
             checked: None,
             behind: false,
+            gone: 0.0,
+            turned_ms: 0.0,
+            turn_ms: None,
         }
     }
 
@@ -335,6 +386,7 @@ impl Layer for MapObjects {
 
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
         self.drawn.clear();
+        self.turn_ms = None;
         let scene = cx.scene;
         if !(scene.buildings.shown && scene.basemap == Basemap::Realistic) || cx.view.is_globe() {
             self.sets.iter_mut().filter(|s| !s.is_empty()).for_each(TileSet::clear);
@@ -348,6 +400,11 @@ impl Layer for MapObjects {
         let check = changed || self.behind || self.checked != Some(ground.version());
         self.checked = Some(ground.version());
         self.behind = false;
+        let wind = cx.look.wind;
+        let tip_mps = objects::tip_mps(wind[0].hypot(wind[1]));
+        // (a second at most: none while they were not drawn)
+        self.gone += tip_mps * ((cx.local_now_ms - self.turned_ms) / 1000.0).clamp(0.0, 1.0);
+        self.turned_ms = cx.local_now_ms;
         for (k, set) in self.sets.iter_mut().enumerate() {
             let visible: Vec<TileIndex> = set.visible().map(|(t, _)| t).collect();
             for tile in visible {
@@ -367,6 +424,18 @@ impl Layer for MapObjects {
                     && !t.closings.is_empty()
                 {
                     t.step(cx.gpu, tile, &scene.trains.scene.car_layers.cars, cx.local_now_ms);
+                }
+                if let Some(t) = set.get_mut(tile)
+                    && let Some(rotor) = t.of.turbines.iter().map(|t| t.rotor).reduce(f64::max)
+                {
+                    let px = tile_pixels_a_metre(&cx.view.viewport, tile, cx.ground_under(tile));
+                    let seen = tip_mps > 0.0 && rotor * px >= TURNS_PX;
+                    if seen {
+                        let ms = (1000.0 / (tip_mps * px)).clamp(TURN_MS[0], TURN_MS[1]);
+                        self.turn_ms = Some(self.turn_ms.map_or(ms, |m| m.min(ms)));
+                    }
+                    let gone = if seen { self.gone } else { t.posed.map_or(self.gone, |p| p.1) };
+                    t.turn(cx.gpu, tile, wind, gone);
                 }
                 self.drawn.push((k, cx.tile_frame(tile, 0.0), tile));
             }
@@ -390,6 +459,12 @@ impl Layer for MapObjects {
                 cx.bind_frame(pass, slot);
                 pass.set_vertex_buffer(1, ground.slice(..));
                 mesh.draw(pass);
+                if let Some([vertices, indices, ground]) = &t.heads {
+                    pass.set_vertex_buffer(0, vertices.slice(..));
+                    pass.set_vertex_buffer(1, ground.slice(..));
+                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..t.counts[2], 0, 0..1);
+                }
             }
         }
         pass.set_pipeline(&self.struts);
@@ -427,7 +502,8 @@ impl Layer for MapObjects {
         } else {
             closings().any(|c| c.closed).then(|| ((now_ms / BLINK_MS).floor() + 1.0) * BLINK_MS)
         };
-        [flash, crossing].into_iter().flatten().reduce(f64::min)
+        let turbines = self.turn_ms.filter(|_| !self.drawn.is_empty()).map(|ms| now_ms + ms);
+        [flash, crossing, turbines].into_iter().flatten().reduce(f64::min)
     }
 
     fn pending(&self) -> bool {

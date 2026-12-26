@@ -101,6 +101,9 @@ struct Ground {
 // where snow lies (red) and the sea is frozen (green), from the North Pole to the equator (no more south
 // of it: the last row is bare)
 @group(3) @binding(8) var snow_map: texture_2d<f32>;
+// how much greener the land is than in July, the Earth's picture's month (red, 128 as green), and how dry
+// (green), the world over (`layers::ground::Plants`)
+@group(3) @binding(9) var plant_map: texture_2d<f32>;
 
 struct GroundOut {
     @builtin(position) clip: vec4<f32>,
@@ -413,6 +416,28 @@ fn natural(c: vec3<f32>) -> vec3<f32> {
     return muted * mix(vec3<f32>(1.0), mix(vec3<f32>(1.15, 0.97, 0.8), vec3<f32>(0.92, 1.0, 0.95), day), green);
 }
 
+// Dry grass, and what is greener than it was.
+const STRAW: vec3<f32> = vec3<f32>(0.33, 0.25, 0.12);
+const LUSH: vec3<f32> = vec3<f32>(0.10, 0.17, 0.045);
+
+// `c` as far towards `other` as `share` says, `light` times as light as it was.
+fn towards(c: vec3<f32>, other: vec3<f32>, light: f32, share: f32) -> vec3<f32> {
+    return mix(c, other * (light * dot(c, LUM) / dot(other, LUM)), share);
+}
+
+// How far the surface `id` of `tint` turns to straw in a drought: a lawn or park, often watered, less
+// than a meadow or a heath, a wood not at all but scrub (`scene::ground::area`).
+fn dries_of(id: u32, tint: vec3<u32>) -> f32 {
+    let plain = tint.b == 255u;
+    if (id == FARMLAND || id == FIELD) {
+        return 0.75;
+    }
+    if (id == GRASS || id == 1u) {
+        return select(0.75, 0.38, plain || id == 1u);
+    }
+    return select(0.0, 0.6, id == 2u && !plain);
+}
+
 // `fs:DECKGL_FILTER_COLOR`: the colour of the ground of `g`, an area's or a line's (`line`, GLSL's
 // `RL_LINE`).
 fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
@@ -427,6 +452,7 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     let dedx = dpdx(g.e);
     let dedy = dpdy(g.e);
     let lying = textureSample(snow_map, globe_sampler, vec2<f32>(g.e.x, 2.0 * g.e.y)).rg;
+    let plants = textureSample(plant_map, globe_sampler, g.e).rg;
     let night = textureSampleBias(earth_night, globe_sampler, g.e, -1.0);
 
     let id = g.paint.w;
@@ -590,17 +616,22 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         // Zoomed out the map's data hardly says what the land is: there its colour is the Earth's
         // own, from the picture of it, taking over as a pixel grows past 100 m or so. Closer in,
         // land nothing is mapped on keeps the Earth's colour where that is dry (sand, rock), in the
-        // terrain's detail; where it is green, Streets GL's biome green.
+        // terrain's detail; where it is green, Streets GL's biome green, or straw in a drought.
         let far = earth.a * smoothstep(120.0, 1200.0, cells_t * rlight.period_metres);
+        // (the Earth's picture is July's: browner or greener by what the plants have changed since)
+        let change = 1.6 * (plants.r * 255.0 - 128.0) / 127.0;
+        let now = towards(towards(earth.rgb, STRAW, 1.2, clamp(-change, 0.0, 0.7)), LUSH, 0.85, clamp(change, 0.0, 0.7));
+        var dries = select(dries_of(id, g.paint.xyz), 0.0, line);
         if (id == 0u) {
             // (the detail's own unevenness, around its tinted mean, on the Earth's colour)
             let mean = mean_colour(layer) * tint;
-            let dry = earth.a * smoothstep(0.03, 0.15, (earth.r - earth.g) / (earth.r + earth.g + 1e-4));
-            albedo = mix(albedo, earth.rgb * dot(albedo, LUM) / max(dot(mean, LUM), 1e-4), dry);
+            let dry = earth.a * smoothstep(0.03, 0.15, (now.r - now.g) / (now.r + now.g + 1e-4));
+            albedo = mix(albedo, now * dot(albedo, LUM) / max(dot(mean, LUM), 1e-4), dry);
+            dries = 0.75 * (1.0 - dry);
         }
-        albedo = natural(albedo);
+        albedo = towards(natural(albedo), STRAW, 1.35, plants.g * dries);
         if (id != ICE) {
-            albedo = mix(albedo, earth.rgb, far);
+            albedo = mix(albedo, now, far);
         }
         // snow lies on the land, slush on the roads: what falls, and what lies there today (from far out
         // less of it over dark land, forest, whose trees shed it); rain darkens what is paved and makes it shine

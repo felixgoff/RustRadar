@@ -716,6 +716,7 @@ impl MapRenderer {
         let snow = self.scene.ground.snow.as_ref();
         frame_look.lying = snow.map_or(0.0, |s| s.at(self.view.view.longitude, self.view.view.latitude));
         self.textures.set_snow(&gpu.device, &gpu.queue, snow);
+        self.textures.set_plants(&gpu.device, &gpu.queue, self.scene.ground.plants.as_ref());
         self.flashes.update(&self.scene, &self.view, local_now_ms);
         frame_look.flash = self.flashes.light(&self.view, &self.scene.stands_on, local_now_ms);
         self.look = frame_look;

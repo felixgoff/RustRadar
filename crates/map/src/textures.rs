@@ -30,7 +30,7 @@ use basisu_c_sys::extra::basisu_transcoder_init;
 use basisu_c_sys::transcoder as bt;
 use wgpu::util::DeviceExt as _;
 
-use crate::layers::ground::Snow;
+use crate::layers::ground::{Plants, Snow};
 use crate::jobs::{Cancel, Job, JobPoll, Pool};
 
 /// A file's bytes: embedded (`include_bytes!`) or read at run time.
@@ -447,6 +447,8 @@ pub enum StandIn {
     Night,
     /// No snow, no ice.
     Snow,
+    /// As green as in July, nothing dry.
+    Plants,
 }
 
 impl StandIn {
@@ -458,6 +460,7 @@ impl StandIn {
             StandIn::Mask => [235, 0, 255, 255],
             StandIn::Glow => [0, 0, 0, 255],
             StandIn::TreeMask | StandIn::Earth | StandIn::Snow => [0, 0, 0, 0],
+            StandIn::Plants => [128, 0, 0, 0],
             StandIn::Night => [0, 0, 0, 255],
         }
     }
@@ -466,6 +469,50 @@ impl StandIn {
     pub const fn srgb(self) -> bool {
         matches!(self, StandIn::Color)
     }
+}
+
+/// A map of two bytes a texel with its levels; none if it is not of `size` (`[w, h]`).
+fn world_map(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, [mut w, mut h]: [u32; 2], texels: &[u8]) -> Option<Texture> {
+    if texels.len() != (2 * w * h) as usize {
+        return None;
+    }
+    // its levels, each the mean of the one above; the first ones left out if the device can't hold them
+    let (mut level, mut data) = (texels.to_vec(), Vec::new());
+    let mut size = None;
+    loop {
+        if w <= device.limits().max_texture_dimension_2d {
+            size.get_or_insert([w, h]);
+            data.extend_from_slice(&level);
+        }
+        if h == 1 {
+            break;
+        }
+        let row = 2 * w as usize;
+        level = (0..level.len() / 4).map(|i| {
+            // (a texel is two bytes, so a level's byte `i` is of the four texels from here)
+            let (y, x) = (i / (row / 2), i % (row / 2));
+            let at = 2 * y * row + (x / 2) * 4 + x % 2;
+            ([at, at + 2, at + row, at + row + 2].iter().map(|&j| u32::from(level[j])).sum::<u32>() / 4) as u8
+        }).collect();
+        (w, h) = (w / 2, h / 2);
+    }
+    let [width, height] = size.unwrap_or([w, h]);
+    let texture = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: height.ilog2() + 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &data,
+    );
+    Some(Texture::new(texture, false))
 }
 
 /// A stand-in texture of `kind`: a 2D array (`array`) or a plain 2D texture. An array has two
@@ -730,6 +777,9 @@ pub struct RealisticTextures {
     /// map it is made from ([`Self::set_snow`]).
     pub snow: Texture,
     pub snow_shown: Option<Snow>,
+    /// How green the land is ([`Plants`]), and what it is made from ([`Self::set_plants`]).
+    pub plants: Texture,
+    pub plants_shown: Option<Plants>,
     /// The real textures are in.
     pub ready: bool,
     loading: Vec<Ktx2Texture>,
@@ -761,6 +811,8 @@ impl RealisticTextures {
             night: plain(StandIn::Night),
             snow: plain(StandIn::Snow),
             snow_shown: None,
+            plants: plain(StandIn::Plants),
+            plants_shown: None,
             ready: false,
             loading: Vec::new(),
             started: false,
@@ -773,48 +825,16 @@ impl RealisticTextures {
             return;
         }
         self.snow_shown = snow.cloned();
-        let [mut w, mut h] = Snow::SIZE;
-        let Some(map) = snow.filter(|s| s.0.len() == (2 * w * h) as usize) else {
-            self.snow = stand_in(device, queue, StandIn::Snow, false);
+        self.snow = snow.and_then(|s| world_map(device, queue, "snow and sea ice", Snow::SIZE, &s.0)).unwrap_or_else(|| stand_in(device, queue, StandIn::Snow, false));
+    }
+
+    /// How green the land is as the scene has it, when it changed.
+    pub fn set_plants(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, plants: Option<&Plants>) {
+        if self.plants_shown.as_ref() == plants {
             return;
-        };
-        // its levels, each the mean of the one above; the first ones left out if the device can't hold them
-        let (mut level, mut data) = (map.0.to_vec(), Vec::new());
-        let mut size = None;
-        loop {
-            if w <= device.limits().max_texture_dimension_2d {
-                size.get_or_insert([w, h]);
-                data.extend_from_slice(&level);
-            }
-            if h == 1 {
-                break;
-            }
-            let row = 2 * w as usize;
-            level = (0..level.len() / 4).map(|i| {
-                // (a texel is two bytes, so a level's byte `i` is of the four texels from here)
-                let (y, x) = (i / (row / 2), i % (row / 2));
-                let at = 2 * y * row + (x / 2) * 4 + x % 2;
-                ([at, at + 2, at + row, at + row + 2].iter().map(|&j| u32::from(level[j])).sum::<u32>() / 4) as u8
-            }).collect();
-            (w, h) = (w / 2, h / 2);
         }
-        let [width, height] = size.unwrap_or([w, h]);
-        let texture = device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("snow and sea ice"),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: height.ilog2() + 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &data,
-        );
-        self.snow = Texture::new(texture, false);
+        self.plants_shown = plants.cloned();
+        self.plants = plants.and_then(|p| world_map(device, queue, "plants", Plants::SIZE, &p.0)).unwrap_or_else(|| stand_in(device, queue, StandIn::Plants, false));
     }
 
     /// Starts loading every file of [`REALISTIC_FILES`] on `pool` (the first time only), its bytes

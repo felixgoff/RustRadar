@@ -40,6 +40,7 @@ pub fn parse(body: &Value) -> Option<Weather> {
         precipitation: next["details"]["precipitation_amount"].as_f64().unwrap_or(0.0).max(0.0),
         symbol: next["summary"]["symbol_code"].as_str().unwrap_or("").to_owned(),
         temperature: now["air_temperature"].as_f64().unwrap_or(10.0),
+        sea_level_hpa: now["air_pressure_at_sea_level"].as_f64(),
         wind: now["wind_speed"].as_f64().zip(now["wind_from_direction"].as_f64()).map(|(speed, from)| {
             let (east, north) = from.to_radians().sin_cos();
             [-speed * east, -speed * north]
@@ -128,7 +129,7 @@ mod tests {
     fn the_weather_now_is_read_from_the_first_time_step() {
         let body = json!({"properties": {"timeseries": [
             {"time": "2026-10-16T17:00:00Z", "data": {
-                "instant": {"details": {"cloud_area_fraction": 99.5, "cloud_area_fraction_low": 95.6, "fog_area_fraction": 0.0, "air_temperature": 15.7}},
+                "instant": {"details": {"cloud_area_fraction": 99.5, "cloud_area_fraction_low": 95.6, "fog_area_fraction": 0.0, "air_temperature": 15.7, "air_pressure_at_sea_level": 1016.4}},
                 "next_1_hours": {"summary": {"symbol_code": "cloudy"}, "details": {"precipitation_amount": 0.2}}
             }},
             {"time": "2026-10-16T18:00:00Z", "data": {"instant": {"details": {"cloud_area_fraction": 0.0}}}}
@@ -140,6 +141,7 @@ mod tests {
         assert_eq!(w.symbol, "cloudy");
         assert!((w.precipitation - 0.2).abs() < 1e-9);
         assert!((w.temperature - 15.7).abs() < 1e-9);
+        assert_eq!(w.sea_level_hpa, Some(1016.4));
         assert_eq!(w.wind, None);
     }
 

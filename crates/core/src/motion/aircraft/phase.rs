@@ -352,7 +352,7 @@ impl World {
             return est_ground;
         }
         let agl = corrected(tr, raw, tr.raw_w) - tr.field_elev;
-        if !(agl.abs() < if valid_qnh(tr.qnh) { RUNWAY_TOL_KNOWN_FT } else { RUNWAY_TOL_UNKNOWN_FT }) {
+        if !(agl.abs() < self.runway_tol(tr, tr.report_ms)) {
             return false;
         }
         let speed = tr.speed_kt;
@@ -392,7 +392,7 @@ impl World {
             return;
         }
         let agl = corrected(tr, prev_raw, tr.raw_w) - tr.field_elev;
-        if agl.abs() < if valid_qnh(tr.qnh) { RUNWAY_TOL_KNOWN_FT } else { RUNWAY_TOL_UNKNOWN_FT } {
+        if agl.abs() < self.runway_tol(tr, tr.report_ms) {
             self.learn_qnh(field, qnh_from(prev_raw, tr.field_elev), tr.report_ms);
         }
     }

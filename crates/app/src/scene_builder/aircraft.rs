@@ -78,7 +78,7 @@ impl Aircraft {
         let inputs = Self::inputs(state, scene);
         let label_scale = state.persisted.settings.label_size;
         let (feed_now, local_now) = (scene.feed_now_ms, scene.local_now_ms);
-        let AppState { aircraft, motion, liveries, taxiways, flight, .. } = state;
+        let AppState { aircraft, motion, liveries, taxiways, flight, weather, .. } = state;
         let reference = aircraft.reference().map(|r| &**r);
         let shown = aircraft.shown(flight.selected());
         self.latest = self.builder.build(
@@ -91,6 +91,8 @@ impl Aircraft {
         self.track_motion(inputs.view.zoom, feed_now);
         // the taxiway networks of the airports aircraft are on the ground at, close in (A11)
         taxiways.taxiways_for(&self.latest.taxi_wanted, motion, local_now);
+        // and the air pressure at the airports they are low near, so they land at the right height
+        weather.pressures_for(&self.latest.taxi_wanted, motion, feed_now, local_now);
         // what the aircraft layers draw until the next refresh
         scene.aircraft.scene = self.latest.clone();
         // their labels (A7), laid out again only when the feed, the height line or the aircraft

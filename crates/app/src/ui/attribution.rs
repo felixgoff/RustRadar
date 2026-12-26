@@ -165,6 +165,8 @@ pub struct Conditions {
     pub sky: Sky,
     /// The live weather has arrived (`liveWeather`).
     pub live_weather: bool,
+    /// An airport's air pressure from MET Norway places the aircraft.
+    pub pressure_used: bool,
 }
 
 impl Default for Conditions {
@@ -185,6 +187,7 @@ impl Default for Conditions {
             daylight: false,
             sky: Sky::Sunny,
             live_weather: false,
+            pressure_used: false,
         }
     }
 }
@@ -214,6 +217,7 @@ impl Conditions {
             sky: settings.sky,
             // (R11: `liveWeather`, once MET Norway has answered)
             live_weather: state.weather.loaded(),
+            pressure_used: state.weather.pressure_used(),
         }
     }
 
@@ -248,7 +252,7 @@ pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
         (realistic && c.zoom >= ROAD_WIDTHS_ZOOM).then_some(Cow::Borrowed(ROAD_WIDTHS)),
         realistic.then_some(Cow::Borrowed(if c.daylight { EARTH_DAY_NIGHT } else { EARTH_DAY })),
         (realistic && c.zoom < CLOUDS_ZOOM).then_some(Cow::Borrowed(CLOUDS_ATTRIBUTION)),
-        (c.weather_live() && c.live_weather).then_some(Cow::Borrowed(WEATHER)),
+        (c.weather_live() && c.live_weather || c.aircraft_on && c.pressure_used).then_some(Cow::Borrowed(WEATHER)),
         (realistic && c.zoom >= LANDMARKS_ZOOM).then_some(Cow::Borrowed(AIRPORT_SIGNS)),
         (realistic && c.zoom >= FIELDS_ZOOM && c.in_sweden).then_some(Cow::Borrowed(FIELDS)),
         c.weather_live().then_some(Cow::Borrowed(rustradar_backend::snow::ATTRIBUTION)),
@@ -609,6 +613,7 @@ mod tests {
             daylight: true,
             sky: Sky::Live,
             live_weather: true,
+            pressure_used: false,
         };
         // close in: all but the satellite's imagery and the clouds
         let got = credits(&all);
@@ -640,6 +645,7 @@ mod tests {
         assert!(!has(Conditions { sky: Sky::Live, ..realistic(3.0) }, WEATHER));
         assert!(!has(Conditions { sky: Sky::Live, live_weather: true, ..Conditions::default() }, WEATHER));
         assert!(!has(Conditions { sky: Sky::Sunny, live_weather: true, ..realistic(3.0) }, WEATHER));
+        assert!(has(Conditions { aircraft_on: true, pressure_used: true, ..Conditions::default() }, WEATHER));
         // the realistic rows only there
         for basemap in [Basemap::Dark, Basemap::Satellite] {
             let got = credits(&Conditions { basemap, zoom: 16.0, daylight: true, ..Default::default() });

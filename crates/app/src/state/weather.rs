@@ -23,6 +23,10 @@
 //! - [`Weather::loaded`]: one has come (`liveWeather`), for the attribution's "Weather: MET
 //!   Norway" while the sky is live.
 //!
+//! **Air pressure**: the same forecast tells the motion model the pressure at airports aircraft are
+//! low near, until the traffic tells it ([`Weather::pressures_for`]); one ask at a time, whatever the
+//! basemap and the sky. Only from the network: a fixture's forecast is one place's.
+//!
 //! **Sources** (chosen at the first poll): the `--fixture` folder ([`FIXTURE_FORECAST`]: MET
 //! Norway's Locationforecast answer as it sends it, read through `backend::weather::parse`; a
 //! folder without one answers each ask with a failure, so a shot stays on a fine day), else MET
@@ -34,11 +38,14 @@
 //! straight from MET Norway without the backend) is not needed: the app always has the backend's
 //! code.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use rustradar_core::geo::Basemap;
 use rustradar_core::geo::sphere::distance_km;
-use rustradar_core::model::Weather as Forecast;
+use rustradar_core::model::{Airport, Weather as Forecast};
+use rustradar_core::motion::aircraft::{Motion, Phase};
 use rustradar_core::weather::{Conditions, Sky, conditions_of};
 use rustradar_scene::camera::ViewState;
 
@@ -132,6 +139,14 @@ pub struct Weather {
     seen: Option<ViewState>,
     /// The live timer's next tick (local ms), while live.
     next_tick: Option<f64>,
+    /// Whether airports' air pressures are asked for (from the network only).
+    pressures: bool,
+    /// The airport whose pressure is asked for, and the answer on the way.
+    pressure_out: Option<(Arc<Airport>, Answer<Result<Forecast, String>>)>,
+    /// When an airport's pressure (by its place's bits) was last asked for, local ms.
+    pressure_tried: HashMap<[u64; 2], f64>,
+    /// An airport's pressure has come: MET Norway is credited.
+    pressure_used: bool,
 }
 
 impl Default for Weather {
@@ -160,7 +175,18 @@ pub fn weather_live(basemap: Basemap, sky: Sky) -> bool {
 
 impl Weather {
     fn with_source(source: Source) -> Self {
-        Weather { source, live: None, asked: None, out: None, seen: None, next_tick: None }
+        Weather {
+            source,
+            live: None,
+            asked: None,
+            out: None,
+            seen: None,
+            next_tick: None,
+            pressures: false,
+            pressure_out: None,
+            pressure_tried: HashMap::new(),
+            pressure_used: false,
+        }
     }
 
     /// The weather on `feed` instead of the fixture folder or the network; `None`: none at all.
@@ -198,6 +224,41 @@ impl Weather {
         self.out.is_some()
     }
 
+    /// Whether an airport's air pressure from the forecast has been used.
+    pub fn pressure_used(&self) -> bool {
+        self.pressure_used
+    }
+
+    /// Asks for the air pressure at the airport of the first flight drawn close in that is low near
+    /// one whose pressure isn't known, and gives the motion model the answer that has come.
+    pub fn pressures_for(&mut self, drawn: &[(u32, Phase)], motion: &mut Motion, feed_ms: f64, now: f64) {
+        if let Some(answer) = self.pressure_out.as_ref().and_then(|(_, answer)| answer.poll()) {
+            let (airport, _) = self.pressure_out.take().expect("an ask is out");
+            match answer {
+                Ok(Forecast { sea_level_hpa: Some(hpa), temperature, .. }) => {
+                    motion.set_forecast(&airport, hpa, temperature, feed_ms);
+                    self.pressure_used = true;
+                }
+                Ok(_) => log::debug!("no air pressure for {}", airport.icao),
+                Err(e) => log::debug!("air pressure for {}: {e}", airport.icao),
+            }
+        }
+        let Source::On(feed) = &mut self.source else { return };
+        if !self.pressures || self.pressure_out.is_some() {
+            return;
+        }
+        let place = |a: &Airport| [a.lat.to_bits(), a.lon.to_bits()];
+        let tried = &self.pressure_tried;
+        let wanted = drawn
+            .iter()
+            .filter_map(|&(id, _)| motion.unread_field(id, feed_ms))
+            .find(|a| tried.get(&place(a)).is_none_or(|t| now - t >= WEATHER_RETRY_MS));
+        if let Some(airport) = wanted {
+            self.pressure_out = Some((Arc::clone(airport), feed.weather_at(airport.lat, airport.lon)));
+            self.pressure_tried.insert(place(airport), now);
+        }
+    }
+
     // ---------------------------------------------------------------- the frame's step
 
     /// The source, once: the fixture folder, else the network, else none.
@@ -208,6 +269,7 @@ impl Weather {
         self.source = if let Some(dir) = &startup.fixture {
             Source::On(Box::new(FixtureFeed::new(dir.clone())))
         } else if let Some(requests) = requests {
+            self.pressures = true;
             Source::On(Box::new(Network(requests.clone())))
         } else {
             Source::Off
@@ -389,6 +451,37 @@ mod tests {
         s.poll(T0 + 2_000.0);
         canned.answer(Ok(rain()));
         assert!(!s.poll(T0 + 2_500.0).scene);
+    }
+
+    #[test]
+    fn a_landing_planes_airport_is_asked_for_its_pressure_once_and_again_after_a_failure() {
+        use rustradar_core::model::LiveFlight;
+        let canned = Canned::default();
+        let mut w = Weather::with_feed(Some(Box::new(canned.clone())));
+        let field = Arc::new(Airport { iata: "FLD".into(), icao: "FLDX".into(), lat: 45.0, lon: 10.0, alt: Some(0), ..Default::default() });
+        let mut motion = Motion::new();
+        motion.set_airports(&[field.clone()]);
+        let flight = |id, alt| LiveFlight { id, lat: 45.05, lon: 10.0, alt, speed: 150, timestamp_ms: T0 as _, ..Default::default() };
+        let drawn = [flight(1, 35_000), flight(2, 2_000)].map(|f| (f.id, motion.pose(&f, T0).phase));
+        w.pressures_for(&drawn, &mut motion, T0, T0);
+        assert!(canned.asks().is_empty(), "a fixture's or a test's forecast is one place's");
+        w.pressures = true;
+        w.pressures_for(&drawn[..1], &mut motion, T0, T0);
+        assert!(canned.asks().is_empty(), "passing high over");
+        w.pressures_for(&drawn, &mut motion, T0, T0);
+        w.pressures_for(&drawn, &mut motion, T0, T0 + 16.0);
+        assert_eq!(canned.asks(), [(45.0, 10.0)]);
+        canned.answer(Err("offline".into()));
+        w.pressures_for(&drawn, &mut motion, T0, T0 + 1_000.0);
+        assert_eq!(canned.asks().len(), 1);
+        w.pressures_for(&drawn, &mut motion, T0, T0 + WEATHER_RETRY_MS);
+        assert_eq!(canned.asks().len(), 2);
+        assert!(!w.pressure_used());
+        canned.answer(Ok(Forecast { sea_level_hpa: Some(1_001.0), ..rain() }));
+        w.pressures_for(&drawn, &mut motion, T0, T0 + 2.0 * WEATHER_RETRY_MS);
+        assert!((motion.field_qnh(&field, T0) - 1_001.0).abs() < 1e-6);
+        assert!(w.pressure_used());
+        assert_eq!(canned.asks().len(), 2, "known now");
     }
 
     #[test]

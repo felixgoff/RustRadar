@@ -3,10 +3,12 @@
 //! itself by it (`map::layers::ground`).
 //!
 //! The Earth's own picture there is of a July (NASA's Blue Marble, 2004), so what counts from far off is
-//! how much greener or barer a place is than in July: [`JULY`], the same picture of 12 July 2026.
+//! how much greener or barer a place is than in July: [`PLANTS_JULY`], [`URL`] with `&TIME=2026-07-12`, as it came.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use rustradar_core::assets::PLANTS_JULY;
 
 use crate::CmdResult;
 use crate::clouds::Spec;
@@ -20,9 +22,6 @@ pub const SIZE: [u32; 2] = [2048, 1024];
 /// The newest there is (no time asked for).
 const URL: &str = "https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetMap&SRS=EPSG:4326&BBOX=-180,-90,180,90&WIDTH=2048&HEIGHT=1024&FORMAT=image/png&TRANSPARENT=true&STYLES=&LAYERS=VIIRS_NOAA20_L3_NDVI_16Day";
 
-/// [`URL`] with `&TIME=2026-07-12`, as it came.
-const JULY: &[u8] = include_bytes!("../../../assets/realistic/plants.july.png");
-
 pub const FEED: Spec<Map> = Spec { urls: |_| vec![URL.to_owned()], fixture: "plants/ndvi.png", refresh_ms: 24.0 * 3_600_000.0, read };
 
 /// Two bytes at each place of [`SIZE`]: how much greener than in July (128 as green, 255 all of the
@@ -30,7 +29,7 @@ pub const FEED: Spec<Map> = Spec { urls: |_| vec![URL.to_owned()], fixture: "pla
 pub type Map = Arc<[u8]>;
 
 fn read(png: Vec<u8>) -> CmdResult<Map> {
-    let (now, july) = (index(&png)?, index(JULY)?);
+    let (now, july) = (index(&png)?, index(&PLANTS_JULY)?);
     if now.iter().all(Option::is_none) {
         return Err("the plant picture is empty".into());
     }
@@ -97,7 +96,7 @@ mod tests {
 
     #[test]
     fn july_is_as_green_as_july_and_a_bare_world_is_browner() {
-        let map = read(JULY.to_vec()).unwrap();
+        let map = read(PLANTS_JULY.to_vec()).unwrap();
         assert_eq!(map.len(), (2 * SIZE[0] * SIZE[1]) as usize);
         assert!(map.iter().step_by(2).all(|&c| c == 128));
         // the Sahara, Uppland's woods and the Atlantic

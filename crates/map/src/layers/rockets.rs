@@ -58,6 +58,10 @@ fn showing(scene: &SceneInput, now_ms: f64) -> impl Iterator<Item = (&Launch, Sh
 
 /// Whether `[lon, lat, height]` is in `view` or just off it, before the globe's edge.
 fn in_view(view: &ViewFrame, [lon, lat, h]: [f64; 3]) -> bool {
+    // (what is high up may stand out over the globe's edge)
+    if h < 10_000.0 && view.viewport.past_horizon([lon, lat, 0.0]) {
+        return false;
+    }
     let [w, high] = view.size;
     let edge = |up_km: f64| (EARTH_KM / (EARTH_KM + up_km.max(0.0))).acos() * EARTH_KM;
     let camera_km = look::camera_metres(&view.view, high) / 1000.0;

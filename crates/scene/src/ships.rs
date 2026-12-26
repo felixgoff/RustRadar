@@ -6,8 +6,9 @@
 //! (the ship state's `on_map`, item H1) is taken in once: each ship at its reported position, in
 //! its type colour at [`SHIP_ALPHA`] ([`SHIP_OLD_ALPHA`] for an old position), with its icon
 //! ([`ship_icon`]: a pointed hull, or a dot without a heading), eased from where the list before
-//! drew a ship of the same id ([`ease_from`], shared with the trains: glide over 2 s, never back,
-//! no easing over a jump). A ship with a heading also gets a [`ShipModel`] entry in its class's
+//! drew a ship of the same id ([`ease_ship`]: under way it sails a little slower or faster until it
+//! is where its frames have it; else [`ease_from`], shared with the trains: glide over 2 s, no
+//! easing over a jump). A ship with a heading also gets a [`ShipModel`] entry in its class's
 //! group ([`ship_placement`]): its mesh scale, its hull's centre from the reported position as east
 //! and north, and [`ShipModel::min_zoom`], the zoom at which its hull is [`SHIP_MESH_MIN_PX`] long.
 //! A moored ship reports no heading and never gets a model: no telling which way to draw it.
@@ -84,7 +85,7 @@ use crate::geom::js_max;
 use crate::pick::{DepthTest, OrientedBox, PickList, Shape};
 use crate::screen::screen_angle;
 use crate::ship_models::{SHIP_CLASSES, ShipClass, offset_east_north, ship_meshes, ship_placement};
-use crate::trains::{Ease, Way, ease_from, eased};
+use crate::trains::{EASE_MS, Ease, Way, apart, ease_from, eased, same_way, wrap_lon};
 
 /// From this zoom ships under way (heading known) are drawn as 3D models; it is above
 /// `FLAT_ABOVE_ZOOM`, so always in the flat projection (G:1596).
@@ -108,6 +109,28 @@ pub const MESH_HIGHLIGHT: [u8; 4] = [55, 142, 240, 110];
 /// its frames.
 pub fn way(ship: &Ship) -> Way<'_> {
     Way { lat: ship.lat, lon: ship.lon, heading: ship.heading.map(f32_as_js), frames: &ship.frames }
+}
+
+/// A ship drawn behind its new frames is on them within this long, ms (the next answer's).
+const CATCH_UP_MS: f64 = 60_000.0;
+
+/// The easing of a ship drawn at `was` (`[lon, lat]`) onto its frames `to`: under way, slow enough
+/// that its speed changes by half at most. So one drawn ahead of its new report sails on slower
+/// rather than stopping until the report has caught up, and one behind doesn't shoot forward
+/// (unless so far behind that it takes longer than [`CATCH_UP_MS`]).
+fn ease_ship(was: [f64; 2], to: Way<'_>, now_ms: i64) -> Option<Ease> {
+    let ease = ease_from(Some(was), to, now_ms)?;
+    let [lon, lat] = was;
+    let at = to.position_at(now_ms);
+    // metres in a second
+    let speed = apart(at, to.position_at(now_ms + 1000));
+    if speed < 0.1 {
+        return Some(ease);
+    }
+    // (a smoothstep is at its fastest 1.5 times its mean)
+    let ms = 3000.0 * apart(at, LatLon { lat, lon }) / speed;
+    let ms = if ease.hold.is_some() { ms } else { ms.min(CATCH_UP_MS) };
+    Some(Ease { d_lat: lat - at.lat, d_lon: wrap_lon(lon - at.lon), from: now_ms, ms: ms.max(EASE_MS), hold: None })
 }
 
 /// One ship that can be drawn as a model: where, how big and which way, worked out once per list
@@ -267,6 +290,8 @@ struct Angles {
 #[derive(Debug, Clone, Default)]
 pub struct ShipBuilder {
     drawn: Drawn,
+    /// When they were drawn there, Unix ms.
+    at_ms: i64,
     /// Counts the lists taken in (the list object's identity in `shipAngles.list !== list`).
     list: u64,
     angles: Angles,
@@ -287,8 +312,10 @@ impl ShipBuilder {
             let [r, g, b] = ship_color(ship.kind);
             let color = [r, g, b, if ship.old { SHIP_OLD_ALPHA } else { SHIP_ALPHA }];
             // a new report moves the ship on from where it is drawn, not with a jump
-            let was = old.index_of(ship.id).map(|w| [old.positions[w][0], old.positions[w][1]]);
-            let blend = ease_from(was, way(ship), now_ms);
+            let blend = old.index_of(ship.id).and_then(|w| {
+                let (was, had) = ([old.positions[w][0], old.positions[w][1]], old.blends[w]);
+                if same_way(was, had, way(ship), self.at_ms) { had } else { ease_ship(was, way(ship), now_ms) }
+            });
             data.by_id.insert(ship.id, i);
             if ship.frames.len() > 1 || blend.is_some() {
                 data.moving.push(i);
@@ -320,12 +347,14 @@ impl ShipBuilder {
             }
         }
         self.drawn = data;
+        self.at_ms = now_ms;
         self.list += 1;
     }
 
     /// Steps the moving ships on to `now_ms` (`moveShips`); the rest stay at their reported
     /// positions. `list` is the list last given to [`Self::set_list`].
     pub fn step(&mut self, list: &[Ship], now_ms: i64) {
+        self.at_ms = now_ms;
         let data = &mut self.drawn;
         for &i in &data.moving {
             let Some(ship) = list.get(i) else { continue };
@@ -728,6 +757,32 @@ mod tests {
         b.set_list(&[], NOW + 8000);
         b.set_list(&first, NOW + 9000);
         assert!((0..3).all(|i| b.drawn().blend(i).is_none()));
+    }
+
+    #[test]
+    fn a_ship_under_way_neither_stops_nor_shoots_forward_at_a_new_report() {
+        for off in [-100.0, 100.0] {
+            let first = [under_way(1, ahead(HARBOUR, 90.0, off), 90.0, 5.0, NOW)];
+            let next = [under_way(1, HARBOUR, 90.0, 5.0, NOW)];
+            let mut b = ShipBuilder::new();
+            b.set_list(&first, NOW);
+            b.step(&first, NOW);
+            b.set_list(&next, NOW);
+            b.step(&next, NOW);
+            let mut last = b.drawn().positions[0];
+            for s in 1..=70 {
+                // the same ships again (the map moved): nothing shows
+                if s == 20 {
+                    b.set_list(&next, NOW + s * 1000 - 950);
+                }
+                b.step(&next, NOW + s * 1000);
+                let at = b.drawn().positions[0];
+                let v = metres(last, at);
+                assert!(at[0] > last[0] && (2.4..7.6).contains(&v), "{v} m/s at {s} s, {off} m off");
+                last = at;
+            }
+            assert!(b.drawn().blend(0).is_none(), "on its frames");
+        }
     }
 
     #[test]

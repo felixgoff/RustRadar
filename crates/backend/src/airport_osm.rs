@@ -4,10 +4,10 @@
 //!
 //! Asked for the airports nearest a realistic view close in, one airport per call, as the taxi
 //! lines are ([`crate::taxiways`]): kept in memory and on disk for a month (airports' layouts
-//! change slowly), a failure gives an empty bundle and is not asked again for ten minutes, and
+//! change slowly), one that failed is not asked again for ten minutes, and
 //! only one Overpass request of the app's is out at a time ([`crate::taxiways::overpass_slot`]).
-//! The data is © OpenStreetMap contributors (ODbL). The airport's signs and painted lines come with
-//! it from X-Plane's Scenery Gateway ([`crate::xplane`]).
+//! The data is © OpenStreetMap contributors (ODbL). The airport's signs and painted lines come
+//! from X-Plane's Scenery Gateway ([`crate::xplane`]).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -150,30 +150,27 @@ async fn load(lat: f64, lon: f64, cache_file: &Path) -> Result<Vec<Feature>, Str
 
 /// The airport's bundle (its ICAO code and reference point) within [`RADIUS_M`], from
 /// OpenStreetMap. Cached in memory and on disk for a month (under `cache_dir`,
-/// [`crate::Dirs::cache`]); empty when it can't be had (offline, Overpass busy).
+/// [`crate::Dirs::cache`]); an error when it can't be had (offline, Overpass busy).
 pub async fn airport(code: &str, lat: f64, lon: f64, cache_dir: &Path) -> CmdResult<Arc<Vec<Feature>>> {
     let code = icao(code).ok_or("not an ICAO airport code")?;
     if !(lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0) {
         return Err("not a position".into());
     }
-    // one airport at a time: a second ask for the same one waits for the first answer
-    let mut cache = state().lock().await;
-    if let Some(features) = cache.features.get(&code) {
-        return Ok(features.clone());
-    }
-    if cache.failed.get(&code).is_some_and(|until| Instant::now() < *until) {
-        return Ok(Default::default());
+    // (not locked while it loads: a saved airport must not wait for another's download)
+    {
+        let cache = state().lock().await;
+        if let Some(features) = cache.features.get(&code) {
+            return Ok(features.clone());
+        }
+        if cache.failed.get(&code).is_some_and(|until| Instant::now() < *until) {
+            return Err("Overpass failed a moment ago".into());
+        }
     }
     let file = cache_dir.join(CACHE_DIR).join(format!("{code}.json"));
-    // shortcut: without X-Plane's answer the airport goes without signs until the app starts again;
-    // ask again after RETRY_AFTER if that shows
-    let (osm, xplane) = tokio::join!(load(lat, lon, &file), crate::xplane::airport(&code, cache_dir));
+    let osm = load(lat, lon, &file).await;
+    let mut cache = state().lock().await;
     match osm {
-        Ok(mut features) => {
-            match xplane {
-                Ok(more) => features.extend(more),
-                Err(e) => eprintln!("airport signs for {code}: {e}"),
-            }
+        Ok(features) => {
             let features = Arc::new(features);
             cache.failed.remove(&code);
             cache.features.insert(code, features.clone());
@@ -182,7 +179,7 @@ pub async fn airport(code: &str, lat: f64, lon: f64, cache_dir: &Path) -> CmdRes
         Err(e) => {
             eprintln!("airport buildings for {code}: {e}");
             cache.failed.insert(code, Instant::now() + RETRY_AFTER);
-            Ok(Default::default())
+            Err(e)
         }
     }
 }
@@ -211,8 +208,9 @@ mod tests {
         let sign = Feature { kind: Kind::Sign, ..cached.features[0].clone() };
         crate::xplane::keep(&dir, "ZQAO", vec![sign]);
         let features = airport("zqao", 37.6, -122.4, &dir).await.unwrap();
-        assert_eq!(features.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::LightMast, Kind::Sign]);
-        assert_eq!(features[0].kind, Kind::LightMast);
+        assert_eq!(features.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::LightMast]);
+        let signs = crate::xplane::airport("ZQAO", &dir).await.unwrap();
+        assert_eq!(signs.iter().map(|f| f.kind).collect::<Vec<_>>(), [Kind::Sign]);
         assert!(airport("XY", 0.0, 0.0, &dir).await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

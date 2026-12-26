@@ -18,6 +18,10 @@
 //! than 5 cm *ahead* of where its new frames have it, going their way, never moves backwards: it
 //! holds where it is drawn until its frames come past ([`Hold`]).
 //!
+//! **Fading** ([`Drawn::color`]): a train whose new report puts it more than [`FAR_M`] off is not
+//! seen racing there: it fades out, and in again where it belongs. One not heard of for
+//! [`TRAIN_OLD_S`] grows fainter, to [`OLD_TRAIN_ALPHA`] when its position is stale.
+//!
 //! **Icons** ([`TrainBuilder::build`], `trainLayers` and `train-icons`). Close in
 //! ([`cars_close_in`]: on the flat map once a 26 m car is at least 3 px long) the trains are their
 //! cars (item T3) and no icon is drawn; further out each train is one [`TrainIcon`] lying flat on
@@ -73,7 +77,7 @@ use glam::{DMat4, DVec3};
 use rustradar_core::geo::meters_per_pixel;
 use rustradar_core::model::{Train, TrainShape, f32_as_js};
 use rustradar_core::train_cars::{CAR_M, DEFAULT_CARS, GAP_M, car_lines_with};
-use rustradar_core::trains::{Frame, LatLon, heading_along, position_along, train_color_of, train_icon, train_icon_size};
+use rustradar_core::trains::{Frame, LatLon, TRAIN_STALE_S, heading_along, position_along, train_color_of, train_icon, train_icon_size};
 
 use crate::aircraft::{instance_matrix, local_frame};
 use crate::blocks::view_bounds;
@@ -97,6 +101,14 @@ pub fn drawn_height(car: &DrawnCar, height: f64) -> f64 {
 pub const TRAIN_ALPHA: u8 = 240;
 /// A train in a tunnel is seen through the ground (and what stands on it), faint (G:1884).
 pub const TUNNEL_TRAIN_ALPHA: u8 = 90;
+/// Not heard of for this long (seconds) a train grows fainter, down to [`OLD_TRAIN_ALPHA`] once its
+/// position is stale ([`TRAIN_STALE_S`]): where it is by now is a guess.
+pub const TRAIN_OLD_S: i64 = 2 * 60;
+pub const OLD_TRAIN_ALPHA: u8 = 105;
+/// Easing onto a place further off than this, metres, a train is not seen on the way...
+pub const FAR_M: f64 = 200.0;
+/// ...it fades out, and in again there, each over this long, ms.
+pub const FADE_MS: f64 = 400.0;
 /// The icon of the train hovered in the sidebar's list (`highlightColor`, G:2049).
 pub const ICON_HIGHLIGHT: [u8; 4] = [55, 142, 240, 200];
 /// Close in, a train is its cars once a car is at least this long on the screen, px (G:1956).
@@ -154,12 +166,13 @@ pub struct Hold {
 }
 
 /// An offset to ease away from `from` (Unix ms) on; or, with a [`Hold`], the place a vehicle holds
-/// at until its frames pass it (`Ease`).
+/// at until its frames pass it (`Ease`). `ms` is how long the easing takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ease {
     pub d_lat: f64,
     pub d_lon: f64,
     pub from: i64,
+    pub ms: f64,
     pub hold: Option<Hold>,
 }
 
@@ -169,7 +182,7 @@ fn truthy(x: f64) -> bool {
 }
 
 /// `((d + 540) % 360) − 180`: a longitude difference the short way round.
-fn wrap_lon(d: f64) -> f64 {
+pub(crate) fn wrap_lon(d: f64) -> f64 {
     ((d + 540.0) % 360.0) - 180.0
 }
 
@@ -180,6 +193,11 @@ pub fn ahead_of(p: LatLon, from: LatLon, heading: f64) -> f64 {
     let north = (p.lat - from.lat) * M_PER_DEG;
     let h = heading * std::f64::consts::PI / 180.0;
     east * h.sin() + north * h.cos()
+}
+
+/// How far apart `a` and `b` are, metres.
+pub(crate) fn apart(a: LatLon, b: LatLon) -> f64 {
+    ahead_of(b, a, 0.0).hypot(ahead_of(b, a, 90.0))
 }
 
 /// The offset from where a vehicle is now expected to be (`to` at `now_ms`) to where it was drawn
@@ -206,20 +224,25 @@ pub fn ease_from(was: Option<[f64; 2]>, to: Way<'_>, now_ms: i64) -> Option<Ease
         && (HOLD_AHEAD_M..HOLD_AHEAD_MAX_M).contains(&ahead)
         && 1.5 * ahead > ahead_of(on, target, heading)
     {
-        return Some(Ease { d_lat: 0.0, d_lon: 0.0, from: now_ms, hold: Some(Hold { lat, lon, heading }) });
+        return Some(Ease { d_lat: 0.0, d_lon: 0.0, from: now_ms, ms: EASE_MS, hold: Some(Hold { lat, lon, heading }) });
     }
-    Some(Ease { d_lat, d_lon, from: now_ms, hold: None })
+    Some(Ease { d_lat, d_lon, from: now_ms, ms: EASE_MS, hold: None })
 }
 
 /// The easing of a vehicle drawn at `was` at `then` (with `had` left of its easing) onto the frames
 /// of a new list: what it had where they are the same frames, so a list that changes nothing
 /// doesn't show, else a new one from there.
 pub fn carry_on(was: [f64; 2], had: Option<Ease>, to: Way<'_>, then: i64) -> Option<Ease> {
-    let at = eased(to, &mut had.clone(), then);
-    let same = (at.lat - was[1]).abs() < 1e-7 && wrap_lon(at.lon - was[0]).abs() < 1e-7;
     // (a hold is always where it was drawn: whether it still should be is worked out anew)
     let held = had.is_some_and(|e| e.hold.is_some());
-    if same && !held { had } else { ease_from(Some(was), to, then) }
+    if !held && same_way(was, had, to, then) { had } else { ease_from(Some(was), to, then) }
+}
+
+/// Whether the frames of a new list, with what was left of its easing, have a vehicle where it was
+/// drawn at `then`.
+pub(crate) fn same_way(was: [f64; 2], mut had: Option<Ease>, to: Way<'_>, then: i64) -> bool {
+    let at = eased(to, &mut had, then);
+    (at.lat - was[1]).abs() < 1e-7 && wrap_lon(at.lon - was[0]).abs() < 1e-7
 }
 
 /// Where a vehicle is drawn at `now_ms`: along its frames, plus what is left of its easing (a
@@ -235,8 +258,8 @@ pub fn eased(v: Way<'_>, blend: &mut Option<Ease>, now_ms: i64) -> LatLon {
             }
             *blend = None;
         }
-        Some(Ease { d_lat, d_lon, from, hold: None }) => {
-            let left = 1.0 - ((now_ms - from) as f64 / EASE_MS).min(1.0);
+        Some(Ease { d_lat, d_lon, from, ms, hold: None }) => {
+            let left = 1.0 - ((now_ms - from) as f64 / ms).min(1.0);
             let k = left * left * (3.0 - 2.0 * left);
             lat += d_lat * k;
             lon += d_lon * k;
@@ -258,7 +281,8 @@ pub struct Drawn {
     pub positions: Vec<[f64; 3]>,
     /// The direction of travel as drawn, degrees clockwise from north; none when unknown.
     pub headings: Vec<Option<f64>>,
-    /// The operator's or kind's colour at [`TRAIN_ALPHA`].
+    /// The operator's or kind's colour at [`TRAIN_ALPHA`], fainter when last heard of long ago
+    /// ([`TRAIN_OLD_S`]).
     pub colors: Vec<[u8; 4]>,
     /// On the ground, on a bridge or in a tunnel, where it is drawn.
     pub levels: Vec<Level>,
@@ -269,6 +293,11 @@ pub struct Drawn {
     by_id: HashMap<String, usize>,
     /// Trains easing from where they were drawn onto their new report.
     blends: Vec<Option<Ease>>,
+    /// How much of each train is seen: 1, less while it fades on its way to a place far off.
+    shown: Vec<f64>,
+    /// While it is on that way: how far from its frames it is drawn, `[lon, lat]` (its cars run
+    /// along the frames).
+    off: Vec<Option<[f64; 2]>>,
 }
 
 impl Drawn {
@@ -290,16 +319,28 @@ impl Drawn {
         self.blends.get(i).and_then(Option::as_ref)
     }
 
-    /// The colour the train at `i` is drawn in: [`TUNNEL_TRAIN_ALPHA`] in a tunnel.
+    /// The colour the train at `i` is drawn in: [`TUNNEL_TRAIN_ALPHA`] in a tunnel, fading.
     pub fn color(&self, i: usize) -> [u8; 4] {
-        let c = self.colors[i];
-        if self.levels[i].tunnel { [c[0], c[1], c[2], TUNNEL_TRAIN_ALPHA] } else { c }
+        let [r, g, b, a] = self.colors[i];
+        [r, g, b, self.faded(i, if self.levels[i].tunnel { TUNNEL_TRAIN_ALPHA } else { a })]
+    }
+
+    /// `alpha` as far as the train at `i` is seen.
+    fn faded(&self, i: usize, alpha: u8) -> u8 {
+        (f64::from(alpha) * self.shown[i]).round() as u8
     }
 }
 
 /// The level of `train` at `[lon, lat]` going `heading`: on the ground without structures.
 fn level_of(train: &Train, at: [f64; 2], heading: Option<f64>) -> Level {
     if train.structures.is_empty() { GROUND } else { level_at(at, heading, &train.structures) }
+}
+
+/// A train's alpha at `now_ms` by how long ago it was last heard of.
+fn alpha_of(train: &Train, now_ms: i64) -> u8 {
+    let age = now_ms as f64 / 1000.0 - train.position_unix as f64;
+    let old = ((age - TRAIN_OLD_S as f64) / (TRAIN_STALE_S - TRAIN_OLD_S) as f64).clamp(0.0, 1.0);
+    (f64::from(TRAIN_ALPHA) - old * f64::from(TRAIN_ALPHA - OLD_TRAIN_ALPHA)).round() as u8
 }
 
 /// Where the trains of the current list are drawn, kept between scene refreshes.
@@ -323,18 +364,26 @@ impl TrainMotion {
         let mut data = Drawn::default();
         for (i, &train) in list.iter().enumerate() {
             // a new report moves the train on from where it is drawn, not with a jump
-            let blend = old.index_of(&train.id).and_then(|w| {
+            let was = old.index_of(&train.id);
+            let blend = was.and_then(|w| {
                 let [lon, lat, _] = old.positions[w];
                 carry_on([lon, lat], old.blends[w], Way::of_train(train), self.at_ms)
             });
+            // (too far off to be eased at all, it only fades in there)
+            let jumped = |w: usize| {
+                let [lon, lat, _] = old.positions[w];
+                blend.is_none() && apart(LatLon { lat, lon }, Way::of_train(train).position_at(self.at_ms)) > FAR_M
+            };
+            data.shown.push(was.map_or(1.0, |w| if jumped(w) { 0.0 } else { old.shown[w] }));
+            data.off.push(was.and_then(|w| old.off[w]));
             let heading = train.heading.map(f32_as_js);
             data.positions.push([train.lon, train.lat, 0.0]);
             data.headings.push(heading);
             let [r, g, b] = train_color_of(train);
-            data.colors.push([r, g, b, TRAIN_ALPHA]);
+            data.colors.push([r, g, b, alpha_of(train, now_ms)]);
             data.levels.push(level_of(train, [train.lon, train.lat], heading));
             data.by_id.insert(train.id.clone(), i);
-            if train.frames.len() > 1 || blend.is_some() {
+            if train.frames.len() > 1 || blend.is_some() || data.shown[i] < 1.0 {
                 data.moving.push(i);
             }
             data.blends.push(blend);
@@ -346,6 +395,7 @@ impl TrainMotion {
     /// Steps the trains with frames on to `now_ms` (`moveTrains`); the rest stay at their reported
     /// positions. `list` is the list last given to [`Self::set_list`].
     pub fn step(&mut self, list: &[&Train], now_ms: i64) {
+        let fade = ((now_ms - self.at_ms) as f64 / FADE_MS).max(0.0);
         self.at_ms = now_ms;
         let data = &mut self.drawn;
         for &i in &data.moving {
@@ -353,6 +403,10 @@ impl TrainMotion {
             let way = Way::of_train(train);
             let LatLon { lat, lon } = eased(way, &mut data.blends[i], now_ms);
             let heading = way.heading_at(now_ms);
+            let on = way.position_at(now_ms);
+            let far = data.blends[i].is_some_and(|b| b.hold.is_none()) && apart(on, LatLon { lat, lon }) > FAR_M;
+            data.off[i] = far.then(|| [wrap_lon(lon - on.lon), lat - on.lat]);
+            data.shown[i] = (data.shown[i] + if far { -fade } else { fade }).clamp(0.0, 1.0);
             data.positions[i] = [lon, lat, 0.0];
             data.headings[i] = heading;
             if !train.structures.is_empty() {
@@ -501,6 +555,11 @@ pub fn drawn_cars(list: &[&Train], drawn: &Drawn, bounds: Option<[f64; 4]>, mode
         let length_of = |k: usize| if modelled { model(k).map_or(f64::NAN, |car| car.length) } else { CAR_M - GAP_M };
         let gap = if modelled { 0.0 } else { GAP_M };
         let mut places = car_places(&car_lines_with(&train.frames, &train.tail, count, now_ms, length_of, gap));
+        if let Some([d_lon, d_lat]) = drawn.off[i] {
+            for place in &mut places {
+                place.at = [place.at[0] + d_lon, place.at[1] + d_lat];
+            }
+        }
         if places.len() != count {
             // (`x * DEGREES`, G:3069: by π / 180 worked out once, as JavaScript does)
             let h = drawn.headings[i].unwrap_or(0.0) * (std::f64::consts::PI / 180.0);
@@ -520,8 +579,16 @@ pub fn drawn_cars(list: &[&Train], drawn: &Drawn, bounds: Option<[f64; 4]>, mode
                 }
                 _ => plain,
             };
-            let [r, g, b, a] = if modelled && !level.tunnel { MODEL_WHITE } else { drawn.colors[i] };
-            let color = [r, g, b, if level.tunnel { TUNNEL_TRAIN_ALPHA } else { a }];
+            let [r, g, b, a] = drawn.colors[i];
+            let color = match (level.tunnel, modelled) {
+                (true, _) => [r, g, b, drawn.faded(i, TUNNEL_TRAIN_ALPHA)],
+                // whole at a train's full alpha, else as faint as the train
+                (false, true) => {
+                    let [r, g, b, white] = MODEL_WHITE;
+                    [r, g, b, drawn.faded(i, if a == TRAIN_ALPHA { white } else { a })]
+                }
+                (false, false) => [r, g, b, drawn.faded(i, a)],
+            };
             cars.push(DrawnCar { at: place.at, heading: place.heading, length: place.length, train: i, mesh, modelled, level, pitch, color, highlighted: false });
         }
     }
@@ -945,7 +1012,7 @@ mod tests {
     fn an_offset_eases_away_by_a_smoothstep_over_two_seconds() {
         let t = train("a", STOCKHOLM, Some(90.0));
         let way = Way::of_train(&t);
-        let mut blend = Some(Ease { d_lat: 0.001, d_lon: -0.002, from: NOW, hold: None });
+        let mut blend = Some(Ease { d_lat: 0.001, d_lon: -0.002, from: NOW, ms: EASE_MS, hold: None });
         let at = |blend: &mut Option<Ease>, ms: i64| eased(way, blend, NOW + ms);
         let p = at(&mut blend, 0);
         assert_eq!((p.lat, p.lon), (STOCKHOLM.0 + 0.001, STOCKHOLM.1 - 0.002), "all of it at first");
@@ -961,7 +1028,7 @@ mod tests {
         assert_eq!((p.lat, p.lon), STOCKHOLM);
         assert_eq!(blend, None);
         // past the end at once
-        let mut blend = Some(Ease { d_lat: 0.001, d_lon: 0.0, from: NOW, hold: None });
+        let mut blend = Some(Ease { d_lat: 0.001, d_lon: 0.0, from: NOW, ms: EASE_MS, hold: None });
         assert_eq!(at(&mut blend, 5000), ll(STOCKHOLM));
         assert_eq!(blend, None);
     }
@@ -1007,6 +1074,44 @@ mod tests {
         }
         motion.step(&[&platform], NOW + 10_000);
         assert_eq!(motion.drawn().positions[0], [STOCKHOLM.1, STOCKHOLM.0, 0.0]);
+    }
+
+    #[test]
+    fn a_train_put_far_off_fades_out_and_in_again_there() {
+        let mut first = eastward();
+        first.frames.iter_mut().for_each(|f| (f.0, f.1) = STOCKHOLM);
+        let mut there = running("east", ahead(STOCKHOLM, 90.0, 1000.0), 90.0, 0.0, NOW);
+        there.tail = [0.0, 100.0, 200.0].map(|m| ahead(STOCKHOLM, 90.0, 1000.0 - m)).to_vec();
+        let mut motion = TrainMotion::new();
+        motion.set_list(&[&first], NOW);
+        motion.step(&[&first], NOW);
+        let list = [&there];
+        motion.set_list(&list, NOW);
+        let (mut last, mut hidden) = (STOCKHOLM.1, false);
+        for ms in (0..=2500).step_by(50) {
+            motion.step(&list, NOW + ms);
+            let d = motion.drawn();
+            let cars = drawn_cars(&list, d, AROUND, None, NOW + ms);
+            assert!(cars.iter().all(|c| c.color == d.color(0)));
+            // seen, it moves little; its cars are with it
+            if d.color(0)[3] > 0 {
+                assert!(apart([last, STOCKHOLM.0], [d.positions[0][0], STOCKHOLM.0]) < 80.0, "{ms} ms");
+                if d.off[0].is_some() {
+                    assert!(apart(ends(&cars[0]).0, [d.positions[0][0], d.positions[0][1]]) < 1.0, "{ms} ms");
+                }
+            }
+            hidden |= d.color(0)[3] == 0;
+            last = d.positions[0][0];
+        }
+        assert!(hidden);
+        assert_eq!(motion.drawn().color(0)[3], TRAIN_ALPHA);
+        assert_eq!(motion.drawn().positions[0], [there.lon, there.lat, 0.0]);
+    }
+
+    #[test]
+    fn a_train_not_heard_of_grows_faint() {
+        let t = train("a", STOCKHOLM, None);
+        assert_eq!([0, 120, 210, 300, 900].map(|s| alpha_of(&t, NOW + s * 1000)), [240, 240, 173, 105, 105]);
     }
 
     #[test]

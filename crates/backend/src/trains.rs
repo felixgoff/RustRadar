@@ -262,13 +262,12 @@ pub(crate) fn client() -> Result<&'static reqwest::Client, String> {
     if let Some(c) = CLIENT.get() {
         return Ok(c);
     }
-    let c = fr24::client_builder()
-        .user_agent(USER_AGENT)
-        .timeout(REQUEST_TIMEOUT)
-        .gzip(true)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let c = client_waiting(REQUEST_TIMEOUT)?;
     Ok(CLIENT.get_or_init(|| c))
+}
+
+pub(crate) fn client_waiting(timeout: Duration) -> Result<reqwest::Client, String> {
+    fr24::client_builder().user_agent(USER_AGENT).timeout(timeout).gzip(true).build().map_err(|e| e.to_string())
 }
 
 type Failure = (String, Option<Duration>);

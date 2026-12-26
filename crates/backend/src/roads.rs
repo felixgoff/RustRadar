@@ -225,12 +225,15 @@ fn stretches(rows: &[Value], centre: [f64; 2], radius: f64, said: impl Fn(&Value
 /// The speed limits and the vehicles a day near `centre`.
 async fn load_traffic(http: &reqwest::Client, key: &str, centre: [f64; 2]) -> Result<Vec<RoadPiece>, String> {
     let radius = CELL_M * 0.75;
+    // (its square, which they answer several times as fast as a circle)
+    let up = (0.5 * CELL_M / EARTH_RADIUS).to_degrees();
+    let [lon, lat] = centre;
+    let across = up / lat.to_radians().cos();
+    let square = format!("{:.6} {:.6}, {:.6} {:.6}", lon - across, lat - up, lon + across, lat + up);
     let query = |kind: &str, namespace: &str, field: &str| {
         format!(
             "<QUERY objecttype=\"{kind}\" namespace=\"{namespace}\" schemaversion=\"1.2\">\
-             <FILTER><INTERSECTS name=\"Geometry.WKT-WGS84-3D\" shape=\"center\" value=\"{:.6} {:.6}\" radius=\"{radius:.0}m\"/></FILTER>{}</QUERY>",
-            centre[0],
-            centre[1],
+             <FILTER><INTERSECTS name=\"Geometry.WKT-WGS84-3D\" shape=\"box\" value=\"{square}\"/></FILTER>{}</QUERY>",
             includes(&[field, "Geometry.WKT-WGS84-3D"])
         )
     };
@@ -252,6 +255,16 @@ fn parse_traffic(body: &str, centre: [f64; 2], radius: f64) -> Result<Vec<RoadPi
         }));
     }
     Ok(out)
+}
+
+/// As the trains' client, but patient: a city's roads are hundreds of kilobytes, and not urgent.
+fn client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let c = crate::trains::client_waiting(Duration::from_secs(60))?;
+    Ok(CLIENT.get_or_init(|| c))
 }
 
 /// What is asked about a square's roads.
@@ -314,7 +327,7 @@ pub async fn near(about: About, lon: f64, lat: f64) -> crate::CmdResult<Arc<Vec<
             return Ok(pieces.clone());
         }
     }
-    let http = crate::trains::client()?;
+    let http = client()?;
     let found = Arc::new(match about {
         About::Widths => load(http, &key, centre).await?,
         About::Traffic => load_traffic(http, &key, centre).await?,

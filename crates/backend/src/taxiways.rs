@@ -229,16 +229,20 @@ pub async fn airport(icao: &str, lat: f64, lon: f64, cache_dir: &Path) -> CmdRes
     if !(lat.is_finite() && lon.is_finite() && lat.abs() <= 90.0 && lon.abs() <= 180.0) {
         return Err("not a position".into());
     }
-    // one airport at a time: a second ask for the same one waits for the first answer
-    let mut cache = state().lock().await;
-    if let Some(lines) = cache.lines.get(&code) {
-        return Ok(lines.clone());
-    }
-    if cache.failed.get(&code).is_some_and(|until| Instant::now() < *until) {
-        return Ok(Default::default());
+    // (not locked while they load: a saved airport must not wait for another's download)
+    {
+        let cache = state().lock().await;
+        if let Some(lines) = cache.lines.get(&code) {
+            return Ok(lines.clone());
+        }
+        if cache.failed.get(&code).is_some_and(|until| Instant::now() < *until) {
+            return Ok(Default::default());
+        }
     }
     let file = cache_dir.join("taxiways").join(format!("{code}.json"));
-    match load(lat, lon, Some(&file)).await {
+    let loaded = load(lat, lon, Some(&file)).await;
+    let mut cache = state().lock().await;
+    match loaded {
         Ok(lines) => {
             let lines = std::sync::Arc::new(lines);
             cache.failed.remove(&code);

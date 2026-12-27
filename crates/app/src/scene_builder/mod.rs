@@ -142,8 +142,8 @@ impl SceneBuilder {
         // the signal blocks (T5) see this refresh's trains as drawn (G:2733-2735)
         let on_map: Vec<&rustradar_core::model::Train> = state.trains.on_map().iter().collect();
         state.blocks.build(&state.persisted.settings, &on_map, self.trains.builder().drawn(), &mut scene);
-        // dev builds: the reports each train is drawn from (T9; G:2741, `import.meta.env.DEV`)
-        if cfg!(debug_assertions) {
+        // dev mode: the reports each train is drawn from (T9; G:2741, `import.meta.env.DEV`)
+        if state.dev_mode() {
             let now_ms = scene.local_now_ms.floor() as i64;
             scene.trains.sightings = rustradar_map::layers::sightings::Input::of(&on_map, state.trains.selected(), self.trains.builder().drawn(), now_ms);
         }

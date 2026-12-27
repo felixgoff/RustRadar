@@ -37,6 +37,7 @@ pub mod airport_osm;
 pub mod basemap;
 pub mod blocks;
 pub mod camera;
+pub mod dev;
 pub mod flight;
 pub mod liveries;
 pub mod pick;
@@ -264,6 +265,8 @@ pub enum Action {
     Show(theme::Shown, bool),
     /// The settings' buttons for the user's own themes ([`AppState::theme_file`]).
     ThemeFile(theme::File),
+    /// The developers' panel's controls ([`AppState::dev_ask`]).
+    Dev(dev::Ask),
 }
 
 /// A setting the layers and settings menus choose and no key toggles (U16).
@@ -282,6 +285,8 @@ pub enum Setting {
     Adsb(bool),
     /// The theme at this place of [`theme::Themes::all`].
     Theme(usize),
+    /// The developers' panel, which opens and closes with it.
+    DevMode(bool),
 }
 
 /// The app's state: the camera, the clocks' sync, settings, and one part per feed.
@@ -343,6 +348,7 @@ pub struct AppState {
     /// The phone's bottom sheet: how far up it is (`sheetDetent`, U19).
     pub sheet: crate::ui::sheet::Sheet,
     pub themes: theme::Themes,
+    pub dev: dev::Dev,
     /// The viewer's clocks: a time without a zone reads in the viewer's own (the browser's in
     /// today's app). UTC from [`AppState::new`], as tests and shots keep it; the window sets the
     /// system's ([`crate::platform::time_zone`]; item F1).
@@ -363,6 +369,9 @@ impl AppState {
     ) -> Self {
         // the saved settings from the backend's config folder, `--basemap` over them (U5)
         let (settings, persisted) = settings::Store::open(backend.as_ref().map(Backend::dirs), &startup);
+        if persisted.settings.dev_mode {
+            rustradar_backend::devlog::set_dev_mode(true);
+        }
         let themes = theme::Themes::open(backend.as_ref().map(|b| b.dirs().config_file("")));
         let (fixture, network) = (startup.fixture.clone(), requests.as_ref().map(|r| (r.rt().clone(), r.wake())));
         let clouds = Feed::new(clouds::CLOUDS, fixture.as_deref(), network.clone());
@@ -412,6 +421,7 @@ impl AppState {
             hovered_ship: None,
             sheet: Default::default(),
             themes,
+            dev: Default::default(),
             viewer_clocks: Default::default(),
         }
     }
@@ -658,6 +668,7 @@ impl AppState {
                 self.ships.retry_card();
                 open
             }
+            Action::Set(Setting::DevMode(on)) => self.set_dev_mode(on, local_ms),
             Action::Set(setting) => self.set_setting(setting),
             Action::Session(session) => {
                 self.aircraft.set_session(session);
@@ -668,6 +679,7 @@ impl AppState {
             Action::Sheet(detent) => self.sheet.set(detent),
             Action::Show(what, on) => self.themes.show(what, on),
             Action::ThemeFile(what) => self.theme_file(what),
+            Action::Dev(ask) => self.dev_ask(ask, local_ms),
         }
     }
 
@@ -681,6 +693,7 @@ impl AppState {
             Setting::LabelSize(v) => std::mem::replace(&mut s.label_size, v) != v,
             Setting::Exaggeration(v) => std::mem::replace(&mut s.exaggeration, v) != v,
             Setting::Adsb(v) => std::mem::replace(&mut s.adsb, v) != v,
+            Setting::DevMode(v) => std::mem::replace(&mut s.dev_mode, v) != v,
             Setting::Theme(n) => {
                 let Some(theme) = self.themes.all().nth(n) else { return false };
                 let changed = theme.id != s.theme;

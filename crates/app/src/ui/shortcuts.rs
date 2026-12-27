@@ -127,13 +127,13 @@ pub const ROWS: [(&[&str], &str); 22] = [
     (&["?"], "This list"),
 ];
 
-/// The dev builds' row: what the APIs answered (`import.meta.env.DEV`).
-pub const DEV_ROW: (&[&str], &str) = (&["Ctrl", "Shift", "D"], "API calls and the selected train's data (dev builds, ⌘⇧D on a Mac)");
+/// Dev mode's row.
+pub const DEV_ROW: (&[&str], &str) = (&["Ctrl", "Shift", "D"], "Developers' panel (⌘⇧D on a Mac)");
 
-/// The rows this build shows: [`ROWS`], and [`DEV_ROW`] in debug builds.
-pub fn rows() -> Vec<(&'static [&'static str], &'static str)> {
+/// The rows to show: [`ROWS`], and [`DEV_ROW`] in dev mode.
+pub fn rows(dev_mode: bool) -> Vec<(&'static [&'static str], &'static str)> {
     let mut rows = ROWS.to_vec();
-    if cfg!(debug_assertions) {
+    if dev_mode {
         rows.push(DEV_ROW);
     }
     rows
@@ -275,7 +275,7 @@ pub fn ui(ctx: &Context, state: &AppState, actions: &mut Vec<Action>) -> Option<
     if !open {
         return None;
     }
-    let rows = rows();
+    let rows = rows(state.dev_mode());
     let mut close = false;
     let shown = dialog(ctx, dialog_id(), WIDTH, max_height(ctx.content_rect().height()), |ui| {
         padding().show(ui, |ui| {
@@ -385,16 +385,15 @@ mod tests {
 
     #[test]
     fn the_rows_are_todays_less_the_inspector() {
-        let rows = rows();
-        assert_eq!(rows.len(), if cfg!(debug_assertions) { 23 } else { 22 });
+        assert_eq!(super::rows(false).len(), 22);
+        let rows = rows(true);
+        assert_eq!(rows.len(), 23);
         assert_eq!(rows[0], (&["P"][..], "Aircraft mode"));
         assert_eq!(rows[10].0, ["+", "−"]);
         assert_eq!(rows[13], (&["1", "2", "3"][..], "Dark map, satellite imagery or realistic 3D"));
         assert_eq!(rows[21], (&["?"][..], "This list"));
         assert!(rows.iter().all(|(keys, what)| !keys.contains(&"Alt") && !what.starts_with("Developer tools")));
-        if cfg!(debug_assertions) {
-            assert_eq!(rows[22].0, ["Ctrl", "Shift", "D"]);
-        }
+        assert_eq!(rows[22].0, ["Ctrl", "Shift", "D"]);
     }
 
     #[test]

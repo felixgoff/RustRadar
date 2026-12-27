@@ -135,7 +135,8 @@ impl Themed {
 
         let document = std::mem::take(&mut self.document);
         let (look, layout) = (state.look(), state.layout());
-        let window = ctx.viewport_rect();
+        let mut window = ctx.viewport_rect();
+        window.max.x -= state.dev_inset()[0] as f32;
         let column = state.column().map(|c| c as f32);
         let phone = column.is_some() || window.width() < PHONE_WIDTH as f32;
         let room = vec2(column.unwrap_or(window.width()), window.height());
@@ -1968,7 +1969,7 @@ mod tests {
         let gpu = Gpu::headless().expect("a graphics driver");
         for theme in rustradar_core::theme::THEMES.iter() {
             for (window, size) in [("wide", [1200, 750]), ("small", [900, 600]), ("phone", [390, 844]), ("side", [844, 390])] {
-                for case in ["picked", "none", "details", "browse", "fold", "mapOnly", "filters", "settings", "ship", "train", "airport"] {
+                for case in ["picked", "none", "details", "browse", "fold", "mapOnly", "filters", "settings", "ship", "train", "airport", "dev"] {
                     let name = format!("{}-{window}-{case}", theme.id);
                     if !name.contains(&only) {
                         continue;
@@ -1976,7 +1977,7 @@ mod tests {
                     let options = Options { size: Some(size), scale: Some(2.0), ui: true, fixture: std::env::var_os("RUSTRADAR_POSE_FIXTURE").map(Into::into), ..Options::default() };
                     let shot = headless::render_on_with(&gpu, &options, |s| {
                         s.persisted.settings.theme = theme.id.as_str().into();
-                        if !matches!(case, "none" | "browse" | "filters" | "settings" | "ship" | "train" | "airport") {
+                        if !matches!(case, "none" | "browse" | "filters" | "settings" | "ship" | "train" | "airport" | "dev") {
                             let hint = LiveFlight { id: 7, callsign: "KLM794".into(), origin: "GRU".into(), destination: "AMS".into(), lat: 28.0, lon: -10.0, alt: 37_000, speed: 522, ..Default::default() };
                             s.select_flight(Some(7), SelectOptions { hint: Some(hint), ..Default::default() }, 0.0);
                             s.themes.follow(s.picked());
@@ -2001,6 +2002,7 @@ mod tests {
                                 s.themes.follow(s.picked());
                             }
                             "airport" => s.open_airport("ARN", 0.0),
+                            "dev" => _ = s.set_open(Open::Dev, true),
                             _ => {}
                         }
                     });

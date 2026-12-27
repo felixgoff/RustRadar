@@ -1,6 +1,7 @@
-//! DevPanel (doc 06 §25; `DevPanel.svelte`), debug builds only: what the app asked of each API and
-//! what came back (the backend's `devlog`), and the selected train as the backend made it. Opened
-//! and closed by Ctrl/Cmd+Shift+D (`state.shortcuts.dev_open()`, U6) and its own `×`.
+//! DevPanel (doc 06 §25; `DevPanel.svelte`), in dev mode (the setting) and in debug builds: controls
+//! that put things on the map to test them (`state::dev`), live data on the app itself, what the app
+//! asked of each API and what came back (the backend's `devlog`), and what is selected as the backend
+//! made it. Opened and closed by the settings, Ctrl/Cmd+Shift+D (`state.shortcuts.dev_open()`, U6) and its own `×`.
 //!
 //! **Layout** (`.dev.surface`, docked right: `top 0; right 0; bottom 0; width min(560px, 100%)`,
 //! z 50; Overpass Mono 12 px / 1.4 throughout, `--text-1`):
@@ -12,7 +13,7 @@
 //! - **API calls**: the tools row (the source select, as wide as its widest choice, with
 //!   Chromium's dark arrow; the field `Search URL or data` taking the rest, its placeholder in
 //!   Chromium's grey; `Pause`/`Resume`; `Clear`), then `No calls yet. They show up as the app makes
-//!   them (dev builds only).` (`--text-3`, `padding: 8px`) while nothing is listed, and the calls
+//!   them.` (`--text-3`, `padding: 8px`) while nothing is listed, and the calls
 //!   newest first, scrolling: each a full-width row (`padding: 4px 8px`, `--surface-raised` under
 //!   the pointer, a rule under each call) of the time (`--text-3`), the source (600), the status
 //!   or `failed` (`--warn` for a failure or a status from 400), `{size} · {ms} ms` (`--text-3`),
@@ -56,19 +57,25 @@ use egui::{Area, Color32, Context, CornerRadius, CursorIcon, Id, LayerId, Order,
 use rustradar_backend::devlog::{self, Entry};
 use rustradar_core::model::{Train, TrainRoute, TrainStop};
 use rustradar_core::num::{js_string, to_fixed};
+use rustradar_core::sun::{local_sun, shift_ms, sun_direction};
+use rustradar_core::weather::Sky;
 
 use super::fonts::Face;
 use super::text::{self, Style};
 use super::widgets::token_input::js_trim;
 use super::widgets::{text_field, tooltip};
 use super::{theme, toast};
+use crate::state::dev::{Ask, CAPE, Frame, ROCKETS, Sun};
 use crate::state::shortcuts::Open;
+use crate::state::theme::DEV_BESIDE;
 use crate::state::{Action, AppState};
 
 /// The header's title and tabs, and the close button (`×`, named `Close`).
 pub const TITLE: &str = "Dev";
 pub const TAB_CALLS: &str = "API calls";
-pub const TAB_TRAIN: &str = "Selected train";
+pub const TAB_TRAIN: &str = "Selected";
+pub const TAB_CONTROL: &str = "Control";
+pub const TAB_LIVE: &str = "Live";
 pub const CLOSE: &str = "×";
 pub const CLOSE_LABEL: &str = "Close";
 /// The API calls' tools.
@@ -78,14 +85,14 @@ pub const PAUSE: &str = "Pause";
 pub const RESUME: &str = "Resume";
 pub const CLEAR: &str = "Clear";
 /// With nothing listed.
-pub const EMPTY: &str = "No calls yet. They show up as the app makes them (dev builds only).";
+pub const EMPTY: &str = "No calls yet. They show up as the app makes them.";
 /// A call's status when it failed, and its opened parts.
 pub const FAILED: &str = "failed";
 pub const REQUEST: &str = "Request";
 pub const RESPONSE: &str = "Response";
 pub const COPY: &str = "Copy";
-/// The train tab's hint without a train.
-pub const NO_TRAIN: &str = "Click a train on the map";
+/// The selected tab's hint with nothing selected.
+pub const NONE_SELECTED: &str = "Click an aircraft, a train or a ship on the map";
 
 /// Calls kept (`KEEP`), and how often they are asked for (`POLL_MS`).
 pub const KEEP: usize = 400;
@@ -93,6 +100,8 @@ pub const POLL_MS: f64 = 1000.0;
 
 /// `width: min(560px, 100%)`, of the content box.
 pub const WIDTH: f32 = 560.0;
+/// Windows's title bar, over the panel (`BAR` in `Host.cpp`).
+const TITLE_BAR: f32 = 44.0;
 /// `font: 12px / 1.4 var(--font-data)`.
 pub const FONT_SIZE: f32 = 12.0;
 /// The close button's `font-size: 16px; line-height: 1`.
@@ -171,6 +180,8 @@ pub fn control_height() -> f32 {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Tab {
     #[default]
+    Control,
+    Live,
     Calls,
     Train,
 }
@@ -183,7 +194,7 @@ pub trait DevLog: Send {
     fn clear(&mut self);
 }
 
-/// The backend's record ([`devlog`]; empty in release builds).
+/// The backend's record ([`devlog`]).
 struct BackendLog;
 
 impl DevLog for BackendLog {
@@ -208,6 +219,8 @@ pub struct Panel {
     pub source: Option<String>,
     pub search: String,
     pub paused: bool,
+    /// The rocket chosen in the controls, of [`ROCKETS`].
+    pub rocket: usize,
     /// The opened call's id.
     pub expanded: Option<u64>,
     open: bool,
@@ -774,8 +787,10 @@ pub fn install_log(ctx: &Context, log: Box<dyn DevLog>) {
 // drawing
 
 /// What the window's state says about the panel this pass.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct Shown<'a> {
+    /// The app, for the controls and the live data; tests of the other tabs go without.
+    pub state: Option<&'a AppState>,
     pub open: bool,
     /// The keys dialog or the shortcuts' help is open: the panel goes under it.
     pub dialog_open: bool,
@@ -787,14 +802,14 @@ pub struct Shown<'a> {
     pub route: Option<&'a TrainRoute>,
 }
 
-/// The panel for the window's state (the window's UI pass, last, debug builds only, as the page
-/// mounts it only in Vite's dev builds).
+/// The panel for the window's state (the window's UI pass, last), in dev mode.
 pub fn ui(ctx: &Context, state: &AppState, now_ms: f64, actions: &mut Vec<Action>) {
-    if !cfg!(debug_assertions) {
+    if !state.dev_mode() {
         return;
     }
     let s = &state.shortcuts;
     let shown = Shown {
+        state: Some(state),
         open: s.dev_open(),
         dialog_open: s.keys_open() || s.help_open(),
         now_ms,
@@ -803,7 +818,9 @@ pub fn ui(ctx: &Context, state: &AppState, now_ms: f64, actions: &mut Vec<Action
         route: state.trains.route(),
     };
     state.viewer_clocks.own_zone().clone_into(&mut panel(ctx).lock().unwrap_or_else(PoisonError::into_inner).zone);
-    if show(ctx, shown).close {
+    let answer = show(ctx, shown);
+    actions.extend(answer.action);
+    if answer.close {
         actions.push(Action::Open(Open::Dev, false));
     }
 }
@@ -815,13 +832,17 @@ pub struct Answer {
     pub rect: Option<Rect>,
     /// `×` was clicked.
     pub close: bool,
+    /// What a control asks for.
+    pub action: Option<Action>,
 }
 
 /// Where the panel goes in a window `screen`: `min(560, width)` of content and the 1 px border,
-/// against the right edge, top to bottom.
+/// against the right edge, top to bottom, or the lower half where the interface has no room beside it
+/// ([`AppState::dev_inset`]).
 pub fn rect(screen: Rect) -> Rect {
     let width = WIDTH.min(screen.width()) + 2.0 * theme::BORDER;
-    Rect::from_min_max(Pos2::new(screen.right() - width, screen.top()), screen.max)
+    let top = if f64::from(screen.width()) < DEV_BESIDE { screen.center().y } else { screen.top() };
+    Rect::from_min_max(Pos2::new(screen.right() - width, top), screen.max)
 }
 
 /// Draws the panel as `shown` says and answers its controls.
@@ -838,12 +859,15 @@ pub fn show(ctx: &Context, shown: Shown<'_>) -> Answer {
     {
         ctx.request_repaint_after(Duration::from_secs_f64(((at - shown.now_ms) / 1000.0).max(0.0)));
     }
-    let screen = ctx.content_rect();
+    let mut screen = ctx.content_rect();
+    if shown.state.is_some_and(|s| s.themes.windows) {
+        screen.min.y += TITLE_BAR;
+    }
     let outer = rect(screen);
     let order = toast::order(shown.dialog_open);
     let id = panel_id().with("area");
     ctx.move_to_top(LayerId::new(order, id));
-    let mut close = false;
+    let (mut close, mut action) = (false, None);
     Area::new(id).order(order).fixed_pos(outer.min).fade_in(false).constrain(false).show(ctx, |ui: &mut Ui| {
         ui.painter().rect(outer, CornerRadius::same(theme::RADIUS), theme::SURFACE, Stroke::new(theme::BORDER, theme::LINE), StrokeKind::Inside);
         ui.allocate_rect(outer, Sense::hover());
@@ -852,10 +876,22 @@ pub fn show(ctx: &Context, shown: Shown<'_>) -> Answer {
         let body = Rect::from_min_max(Pos2::new(inner.left(), header_bottom), inner.max);
         match p.tab {
             Tab::Calls => calls(ui, &mut p, body, screen),
-            Tab::Train => train(ui, body, &shown),
+            Tab::Train => {
+                let (hint, text) = selected(&shown);
+                dump(ui, body, "train", &hint, &text);
+            }
+            Tab::Live | Tab::Control => {
+                // (the ages and the countdown tick)
+                ctx.request_repaint_after(Duration::from_millis(500));
+                match shown.state {
+                    Some(state) if p.tab == Tab::Live => dump(ui, body, "live", "Everything the app knows about itself", &live_text(state, shown.now_ms)),
+                    Some(state) => action = controls(ui, &mut p, body, state, shown.now_ms),
+                    None => {}
+                }
+            }
         }
     });
-    Answer { rect: Some(outer), close }
+    Answer { rect: Some(outer), close, action }
 }
 
 /// A control's box in `rect`: `--surface-raised` (or `fill`), the 1 px `--line` border, radius 4.
@@ -899,7 +935,7 @@ fn header(ui: &mut Ui, p: &mut Panel, inner: Rect, close: &mut bool) -> f32 {
     ui.painter().hline(inner.x_range(), bottom + theme::BORDER / 2.0, Stroke::new(theme::BORDER, theme::LINE));
     let mut x = inner.left() + BAR_PAD.x;
     x += paint_text(ui, x, centre, job(TITLE, &mono(700, theme::TEXT_1))).x + BAR_GAP + TABS_MARGIN;
-    for (tab, label) in [(Tab::Calls, TAB_CALLS), (Tab::Train, TAB_TRAIN)] {
+    for (tab, label) in [(Tab::Control, TAB_CONTROL), (Tab::Live, TAB_LIVE), (Tab::Calls, TAB_CALLS), (Tab::Train, TAB_TRAIN)] {
         let on = p.tab == tab;
         let (fill, color) = if on { (theme::TEXT_1, theme::SURFACE) } else { (theme::SURFACE_RAISED, theme::TEXT_1) };
         if button(ui, panel_id().with(label), x, centre, label, &mono(400, color), fill).clicked() {
@@ -1152,8 +1188,240 @@ fn block(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, left: f32, w
     rect
 }
 
-/// The selected train tab in `body`.
-fn train(ui: &mut Ui, body: Rect, shown: &Shown<'_>) {
+/// The live tab: everything the app knows about itself, in lines.
+pub fn live_text(state: &AppState, now_ms: f64) -> String {
+    let mut out = String::new();
+    let mut section = |title: &str, rows: &[(&str, String)]| {
+        out.push_str(&format!("{}{title}\n", if out.is_empty() { "" } else { "\n" }));
+        for (key, value) in rows {
+            out.push_str(&format!("  {key:<13}{value}\n"));
+        }
+    };
+    let count = |n: usize| rustradar_core::text::group_thousands(n as f64);
+    let on = |on: bool| if on { "on" } else { "off" }.to_owned();
+    let age = |at_ms: f64| if at_ms > 0.0 { format!("{} s ago", to_fixed(((now_ms - at_ms) / 1000.0).max(0.0), 0)) } else { "not asked yet".to_owned() };
+
+    let frames = &state.dev.frames;
+    let took = |of: fn(&Frame) -> f64| {
+        let most = frames.iter().map(of).fold(0.0, f64::max);
+        format!("{} ms, at most {}", to_fixed(frames.iter().map(of).sum::<f64>() / frames.len().max(1) as f64, 2), to_fixed(most, 2))
+    };
+    let d = &state.dev.drawing;
+    section("Frames, the last second", &[
+        ("drawn", format!("{} (only when something changes)", frames.len())),
+        ("whole frame", took(|f| f.state + f.scene + f.ui + f.draw)),
+        ("  data, camera", took(|f| f.state)),
+        ("  scene", took(|f| f.scene)),
+        ("  interface", took(|f| f.ui)),
+        ("  map drawing", took(|f| f.draw)),
+    ]);
+    section("Drawing", &[
+        ("graphics", d.gpu.clone()),
+        ("window", format!("{} × {} px at scale {}", d.surface[0], d.surface[1], js_string(d.scale))),
+        ("map", format!("{} × {} px, {}× antialiasing, {} layers", d.map[0], d.map[1], d.samples, d.layers)),
+        ("waiting for", if d.pending.is_empty() { "nothing".into() } else { d.pending.join(", ") }),
+    ]);
+
+    let view = state.controller.view();
+    let follows = state.flight.following() || state.trains.following() || state.ships.following();
+    section("Camera", &[
+        ("place", format!("{}, {}", to_fixed(view.latitude, 5), to_fixed(view.longitude, 5))),
+        ("zoom", to_fixed(view.zoom, 2)),
+        ("pitch", format!("{}°, bearing {}°", to_fixed(view.pitch, 0), to_fixed(view.bearing, 0))),
+        ("map", format!("{}, following {}", state.basemap().as_str(), on(follows))),
+    ]);
+
+    let fresh = |f: Option<rustradar_core::freshness::Freshness>| f.map_or_else(|| "no data yet".to_owned(), |f| format!("{}{}", f.label, if f.stale { " (old)" } else { "" }));
+    let failed = |failed: bool| if failed { ", the last ask failed" } else { "" };
+    let a = &state.aircraft;
+    section("Traffic", &[
+        ("aircraft", format!("{} loaded, {} after the filters", count(a.flights().len()), count(a.filtered_len()))),
+        ("", format!("{}, signed in {}{}", fresh(a.freshness(now_ms)), on(a.authenticated()), if a.rate_limited() { ", rate limited" } else { "" })),
+        ("", a.feed_error().map_or_else(|| "no error".to_owned(), |e| format!("{e} (next try in {} s)", a.retry_in(now_ms)))),
+        ("trains", format!("{} loaded, {} on the map", count(state.trains.trains().len()), count(state.trains.on_map().len()))),
+        ("", format!("{}, key {:?}{}", fresh(state.trains.freshness(now_ms)), state.trains.key_status(), failed(state.trains.failed()))),
+        ("ships", format!("{} loaded, {} after the filters", count(state.ships.ships().len()), count(state.ships.filtered_len()))),
+        ("", format!("{}{}", fresh(state.ships.freshness(now_ms)), failed(state.ships.failed()))),
+    ]);
+
+    let [east, north, up] = local_sun(sun_direction(now_ms), view.latitude, view.longitude);
+    let sky = state.dev.weather.unwrap_or(state.persisted.settings.sky);
+    let weather = crate::scene_builder::realistic::sky_conditions(sky, state.weather.conditions());
+    let mut rows = vec![
+        ("sun", format!("{}° up, towards {}°", to_fixed(up.asin().to_degrees(), 1), to_fixed(east.atan2(north).to_degrees().rem_euclid(360.0), 0))),
+        ("weather", format!("{}, asked {}", sky.as_str(), state.weather.asked().map_or_else(|| "never".to_owned(), |a| age(a.at)))),
+    ];
+    if let Some(w) = weather {
+        rows.push(("", format!("sun {}, cloud {}, rain {}, snow {}, thunder {}", js_string(w.sun), js_string(w.cloud), js_string(w.rain), js_string(w.snow), js_string(w.thunder))));
+        rows.push(("", format!("wind {} m/s, waves {} m", to_fixed(w.wind[0].hypot(w.wind[1]), 1), to_fixed(w.waves, 1))));
+    }
+    section("Sky", &rows);
+
+    fn feed<T: Send + 'static>(feed: &rustradar_backend::clouds::Feed<T>, age: impl Fn(f64) -> String) -> String {
+        let has = if feed.picture().is_some() { "here" } else { "none" };
+        format!("{has}, asked {}{}", feed.asked_at_ms().map_or_else(|| "never".to_owned(), age), if feed.loading() { ", loading" } else { "" })
+    }
+    section("Pictures and lists", &[
+        ("clouds", feed(&state.clouds, age)),
+        ("snow", feed(&state.snow, age)),
+        ("greenness", feed(&state.greenness, age)),
+        ("lightning", format!("{}, {} places", feed(&state.lightning, age), state.lightning.picture().map_or(0, |p| p.len()))),
+        ("aurora", format!("{}, strongest {}%", feed(&state.aurora, age), state.aurora.picture().and_then(|o| o.iter().max().copied()).unwrap_or(0))),
+        ("radar", state.radar.frame_time().map_or_else(|| "none".to_owned(), |t| format!("the picture of {}", age(t as f64 * 1000.0)))),
+    ]);
+    let coming: Vec<(&str, String)> = state
+        .launches
+        .list()
+        .into_iter()
+        .flat_map(|l| l.iter())
+        .filter(|l| l.net_ms > now_ms)
+        .take(5)
+        .map(|l| ("", format!("{} in {} h, {:?}", l.name, to_fixed((l.net_ms - now_ms) / 3_600_000.0, 1), l.status)))
+        .collect();
+    section("Next rocket launches", &if coming.is_empty() { vec![("", "none known (asked for on the realistic map)".to_owned())] } else { coming });
+    section("App", &[
+        ("version", format!("{}, {} build", env!("CARGO_PKG_VERSION"), if cfg!(debug_assertions) { "development" } else { "release" })),
+        ("system", format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+        ("theme", state.theme().name.clone()),
+        ("update", state.update_ready.clone().unwrap_or_else(|| "none".to_owned())),
+    ]);
+    out
+}
+
+/// What is selected, as the app has it: a train as [`train_dump`] has it, an aircraft or a ship.
+fn selected(shown: &Shown<'_>) -> (String, String) {
+    let text = |fields: Vec<(&str, json::Json)>| json::stringify(&json::Json::Object(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()));
+    let state = shown.state.filter(|_| shown.train.is_none());
+    if let Some(flight) = state.and_then(|s| s.flight.selected()) {
+        let details = state.and_then(|s| s.flight.raw_details());
+        return (flight.id.to_string(), text(vec![("flight", json::of(serde_json::to_string(flight))), ("details", json::of(serde_json::to_string(&details)))]));
+    }
+    if let Some(ship) = state.and_then(|s| s.ships.selected()) {
+        let card = state.and_then(|s| s.ships.card_details());
+        return (ship.id.to_string(), text(vec![("ship", json::of(serde_json::to_string(ship))), ("details", json::of(serde_json::to_string(&card)))]));
+    }
+    (shown.train.map_or(NONE_SELECTED, |t| t.id.as_str()).to_owned(), train_dump(shown.train, shown.stops, shown.route))
+}
+
+/// What a button of the controls does.
+#[derive(Clone, Copy)]
+enum Press {
+    Act(Action),
+    /// The rocket the next launch has.
+    Rocket(usize),
+}
+
+/// The controls: a title, what is so now, and the buttons (the ones that are on lit).
+type Group = (&'static str, String, Vec<(&'static str, bool, Press)>);
+
+/// Places to look at: the name, longitude, latitude and zoom.
+const PLACES: [(&str, f64, f64, f64); 8] = [
+    ("Arlanda", 17.93, 59.65, 13.0),
+    ("Stockholm", 18.07, 59.327, 15.0),
+    ("Lund", 13.187, 55.708, 15.0),
+    ("Kiruna", 20.23, 67.85, 11.0),
+    ("Cape Canaveral", CAPE[0], CAPE[1], 13.0),
+    ("San Francisco", -122.38, 37.62, 13.0),
+    ("Alps", 7.66, 45.98, 12.0),
+    ("Whole globe", 10.0, 35.0, 1.9),
+];
+
+fn groups(state: &AppState, rocket: usize, zone: &str, now_ms: f64) -> Vec<Group> {
+    let act = |ask| Press::Act(Action::Dev(ask));
+    let dev = &state.dev;
+    let launch = dev.launches.as_ref().map(|l| (now_ms - l[0].net_ms) / 1000.0);
+    let flying = match launch {
+        None => "Shows on the realistic map, which it turns on.".to_owned(),
+        Some(t) if t > rustradar_scene::rockets::OVER_S => "The rocket is in orbit.".to_owned(),
+        Some(t) => format!("T{}{} s", if t < 0.0 { "−" } else { "+" }, to_fixed(t.abs(), 0)),
+    };
+    let skip = |s| act(Ask::Skip(s));
+    let shift = shift_ms();
+    vec![
+        ("Rocket", String::new(), ROCKETS.iter().enumerate().map(|(n, r)| (r.0, n == rocket, Press::Rocket(n))).collect()),
+        ("Launch", flying, {
+            let mut row = vec![("Launch here", false, act(Ask::Launch { rocket, pad: None })), ("Launch at Cape Canaveral", false, act(Ask::Launch { rocket, pad: Some(CAPE) }))];
+            if launch.is_some() {
+                row.extend([("T−10 s", false, skip(-10.0)), ("Lift-off", false, skip(0.0)), ("+30 s", false, skip(30.0)), ("Stages part", false, skip(rustradar_scene::rockets::STAGE_S)), ("+5 min", false, skip(300.0)), ("Orbit", false, skip(rustradar_scene::rockets::ORBIT_S)), ("End", false, act(Ask::EndLaunch))]);
+            }
+            row
+        }),
+        ("Weather", "On the realistic map. The northern lights need a dark sky and a view from the north or from space.".into(), {
+            let mut row = vec![("As set", dev.weather.is_none(), act(Ask::Weather(None)))];
+            row.extend(super::menus::SKIES.iter().filter(|(v, _)| *v != Sky::Live).map(|(v, name)| (*name, dev.weather == Some(*v), act(Ask::Weather(Some(*v))))));
+            row.push(("Lightning here", dev.storm.is_some(), act(Ask::Storm(dev.storm.is_none()))));
+            row.push(("Northern lights", dev.aurora.is_some(), act(Ask::Aurora(dev.aurora.is_none()))));
+            row
+        }),
+        ("Time of day", format!("The sun is as at {}, {}", time((now_ms + shift) as i64, zone), if shift == 0.0 { "now." } else { "not now." }), vec![
+            ("Now", shift == 0.0, act(Ask::Sun(None))),
+            ("Sunrise", false, act(Ask::Sun(Some(Sun::Rise)))),
+            ("Noon", false, act(Ask::Sun(Some(Sun::Noon)))),
+            ("Sunset", false, act(Ask::Sun(Some(Sun::Set)))),
+            ("Midnight", false, act(Ask::Sun(Some(Sun::Midnight)))),
+            ("−1 h", false, act(Ask::SunBy(-1.0))),
+            ("+1 h", false, act(Ask::SunBy(1.0))),
+        ]),
+        ("App", "Restart on the update notice looks for a real update.".into(), vec![
+            ("Demo trains", dev.demo.is_some(), act(Ask::DemoTrains(dev.demo.is_none()))),
+            ("Update notice", state.dev_update(), act(Ask::UpdateNotice(!state.dev_update()))),
+            ("Map error", false, act(Ask::MapError)),
+            ("Draw every frame", dev.every_frame, act(Ask::EveryFrame(!dev.every_frame))),
+            ("Load aircraft again", false, Press::Act(Action::RetryFeed)),
+        ]),
+        ("Go to", String::new(), PLACES.iter().map(|&(name, longitude, latitude, zoom)| (name, false, Press::Act(Action::FlyTo { longitude, latitude, zoom: Some(zoom) }))).collect()),
+        ("Everything", String::new(), vec![("Reset all tests", false, act(Ask::Reset))]),
+    ]
+}
+
+/// The control tab in `body`; what was pressed.
+fn controls(ui: &mut Ui, p: &mut Panel, body: Rect, state: &AppState, now_ms: f64) -> Option<Action> {
+    let mut pressed = None;
+    let mut child = ui.new_child(UiBuilder::new().max_rect(body));
+    child.set_clip_rect(body.intersect(ui.clip_rect()));
+    child.spacing_mut().scroll.floating = true;
+    ScrollArea::vertical().id_salt(panel_id().with("controls")).auto_shrink([false, false]).max_height(body.height()).show(&mut child, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let (left, right) = (body.left() + NOTE_PAD, body.right() - NOTE_PAD);
+        let height = control_height();
+        for (title, note, buttons) in groups(state, p.rocket, &p.zone, now_ms) {
+            ui.add_space(NOTE_PAD);
+            for (text, style) in [(title, mono(700, theme::TEXT_1)), (note.as_str(), mono(400, theme::TEXT_2))] {
+                if !text.is_empty() {
+                    let galley = ui.painter().layout_job(wrapped(text, &style, right - left));
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), galley.size().y + 2.0), Sense::hover());
+                    ui.painter().galley(Pos2::new(left, r.top()), galley, Color32::PLACEHOLDER);
+                }
+            }
+            let mut x = right;
+            let mut row = Rect::NOTHING;
+            for (label, on, press) in buttons {
+                let width = button_width(ui, label);
+                if x + width > right {
+                    row = ui.allocate_exact_size(Vec2::new(ui.available_width(), height + BAR_GAP), Sense::hover()).0;
+                    x = left;
+                }
+                let (fill, color) = if on { (theme::TEXT_1, theme::SURFACE) } else { (theme::SURFACE_RAISED, theme::TEXT_1) };
+                let response = button(ui, panel_id().with((title, label)), x, row.top() + (height + BAR_GAP) / 2.0, label, &mono(400, color), fill);
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+                if response.clicked() {
+                    match press {
+                        Press::Act(action) => pressed = Some(action),
+                        Press::Rocket(n) => p.rocket = n,
+                    }
+                }
+                x += width + BAR_GAP;
+            }
+            ui.add_space(NOTE_PAD);
+            let (rule, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::BORDER), Sense::hover());
+            ui.painter().rect_filled(rule, CornerRadius::ZERO, theme::LINE);
+        }
+    });
+    pressed
+}
+
+/// A tab that is a text, `id`: Copy and a `hint` over it.
+fn dump(ui: &mut Ui, body: Rect, id: &str, hint: &str, dump: &str) {
     let base = mono(400, theme::TEXT_1);
     let note = mono(400, theme::TEXT_3);
     let top = body.top();
@@ -1161,24 +1429,23 @@ fn train(ui: &mut Ui, body: Rect, shown: &Shown<'_>) {
     let bottom = top + 2.0 * BAR_PAD.y + hint_h;
     ui.painter().hline(body.x_range(), bottom + theme::BORDER / 2.0, Stroke::new(theme::BORDER, theme::LINE));
     let centre = top + BAR_PAD.y + hint_h / 2.0;
-    let dump = train_dump(shown.train, shown.stops, shown.route);
-    let copy = button(ui, panel_id().with("copy-train"), body.left() + BAR_PAD.x, centre, COPY, &base, theme::SURFACE_RAISED);
+    let copy = button(ui, panel_id().with(("copy", id)), body.left() + BAR_PAD.x, centre, COPY, &base, theme::SURFACE_RAISED);
     if copy.clicked() {
-        ui.ctx().copy_text(dump.clone());
+        ui.ctx().copy_text(dump.to_owned());
     }
     let hint_x = body.left() + BAR_PAD.x + button_width(ui, COPY) + BAR_GAP + NOTE_PAD;
-    paint_text(ui, hint_x, centre, job(shown.train.map_or(NO_TRAIN, |t| t.id.as_str()), &note));
+    paint_text(ui, hint_x, centre, job(hint, &note));
     // the dump fills the rest, 8 in
     let area = Rect::from_min_max(Pos2::new(body.left() + DUMP_MARGIN, bottom + theme::BORDER + DUMP_MARGIN), body.max - Vec2::splat(DUMP_MARGIN));
     ui.painter().rect_filled(area, CornerRadius::same(theme::RADIUS), theme::DEV_PANEL_CODE_BG);
     let inner = area.shrink(PRE_PAD);
     let line = base.line_px();
-    let galley = pre_galley(ui, &dump, inner.width());
-    let content = css_height(&galley, &dump, line);
+    let galley = pre_galley(ui, dump, inner.width());
+    let content = css_height(&galley, dump, line);
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     child.set_clip_rect(inner.intersect(ui.clip_rect()));
     child.spacing_mut().scroll.floating = true;
-    ScrollArea::vertical().id_salt(panel_id().with("dump")).auto_shrink([false, false]).max_height(inner.height()).show(&mut child, |ui| {
+    ScrollArea::vertical().id_salt(panel_id().with(("dump", id))).auto_shrink([false, false]).max_height(inner.height()).show(&mut child, |ui| {
         let (r, _) = ui.allocate_exact_size(Vec2::new(galley.size().x, content), Sense::hover());
         ui.painter().galley(r.min, css_rows(&galley, r.min.y, line), Color32::PLACEHOLDER);
     });

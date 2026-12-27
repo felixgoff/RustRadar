@@ -47,7 +47,7 @@ system where the native one cannot start use the interface egui draws (`crates/a
 - `platform/windows/native/Host.cpp` is WinUI, one XAML island for each panel, the title bar, the hover card and the speed key. Each is a layered window (`Island::fill`), or Windows paints white where XAML draws nothing. `build.ps1` builds it into a
   `winui` folder with the Windows App SDK parts it needs; `cargo xtask package nsis` runs it.
 - Where egui draws the interface, `crates/app/src/ui/themed.rs` is its side. Under a native one egui
-  draws only the developers' panel, in debug builds.
+  draws only the developers' panel, in dev mode (a setting; always there in debug builds).
 - `RUSTRADAR_POSE=1` (debug builds) fills any of them with one made-up flight, to hold beside a drawing.
 - None of it can be built on Linux. `.github/workflows/native-ui.yml` builds all three on each push to
   `dev` that touches them and uploads pictures. `RUSTRADAR_SHOW` (debug builds) picks what they show.

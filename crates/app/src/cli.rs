@@ -4,7 +4,7 @@
 //!
 //! **Keys and values** are the settings file's (`settings.json`, doc 06 §23; today's
 //! `filters.ts` `Settings` under `rustradar.v1`), spelt as it spells them ([`KEYS`]):
-//! - `labels`, `buildings`, `aircraftLabels`, `daylight`, `weather` (the weather radar), `adsb`,
+//! - `labels`, `buildings`, `aircraftLabels`, `daylight`, `weather` (the weather radar), `adsb`, `devMode`,
 //!   `railMap`, `tiltShift`, `terrain`: `true` or `false`;
 //! - `mode`: `aircraft`, `trains` or `ships`; `alsoShow`: a comma-separated list of them, or
 //!   nothing (`alsoShow=`); `basemap`: `dark`, `satellite` or `realistic`; `railShows`: `speeds`
@@ -47,7 +47,7 @@ use crate::state::settings::Store;
 use crate::ui::menus;
 
 /// The keys `--set` takes: every setting, named as the settings file names it, in its order.
-pub const KEYS: [&str; 17] = [
+pub const KEYS: [&str; 18] = [
     "mode",
     "alsoShow",
     "basemap",
@@ -65,6 +65,7 @@ pub const KEYS: [&str; 17] = [
     "terrain",
     "exaggeration",
     "theme",
+    "devMode",
 ];
 
 /// The basemaps by their names in the settings.
@@ -84,6 +85,7 @@ pub enum Set {
     /// The weather radar.
     Weather(bool),
     Adsb(bool),
+    DevMode(bool),
     RailMap(bool),
     RailShows(RailShows),
     /// The realistic map's weather: live, or a preset.
@@ -132,6 +134,7 @@ impl Set {
             "daylight" => Set::Daylight(flag()?),
             "weather" => Set::Weather(flag()?),
             "adsb" => Set::Adsb(flag()?),
+            "devMode" => Set::DevMode(flag()?),
             "railMap" => Set::RailMap(flag()?),
             "railShows" => Set::RailShows(named(value, &RAIL_SHOWS, RailShows::as_str).ok_or_else(|| wants(&one_of(&RAIL_SHOWS.map(RailShows::as_str))))?),
             "sky" => Set::Sky(named(value, &SKIES, Sky::as_str).ok_or_else(|| wants(&one_of(&SKIES.map(Sky::as_str))))?),
@@ -163,6 +166,7 @@ impl Set {
             Set::Daylight(_) => "daylight",
             Set::Weather(_) => "weather",
             Set::Adsb(_) => "adsb",
+            Set::DevMode(_) => "devMode",
             Set::RailMap(_) => "railMap",
             Set::RailShows(_) => "railShows",
             Set::Sky(_) => "sky",
@@ -186,6 +190,7 @@ impl Set {
             Set::Daylight(v) => settings.daylight = *v,
             Set::Weather(v) => settings.weather = *v,
             Set::Adsb(v) => settings.adsb = *v,
+            Set::DevMode(v) => settings.dev_mode = *v,
             Set::RailMap(v) => settings.rail_map = *v,
             Set::RailShows(v) => settings.rail_shows = *v,
             Set::Sky(v) => settings.sky = *v,
@@ -208,6 +213,7 @@ pub fn seed(state: &mut AppState, set: &[Set]) {
     for s in set {
         s.apply(&mut state.persisted.settings);
     }
+    rustradar_backend::devlog::set_dev_mode(state.persisted.settings.dev_mode);
     state.settings = Store::default();
 }
 

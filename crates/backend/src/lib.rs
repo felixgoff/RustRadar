@@ -28,6 +28,7 @@ pub mod landmarks;
 pub mod launches;
 pub mod lines;
 pub mod lightning;
+mod copc;
 pub mod lm_heights;
 pub mod liveries;
 pub mod mobile_update;
@@ -952,7 +953,7 @@ impl Backend {
         keys::save(&self.inner.dirs, keys)
     }
 
-    /// Whether Lantmäteriet takes the login saved now, for both its height models
+    /// Whether Lantmäteriet takes the login saved now, for both its products
     /// (`lm_heights::check`).
     pub async fn check_lantmateriet(&self) -> CmdResult<()> {
         lm_heights::check().await

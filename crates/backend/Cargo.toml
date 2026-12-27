@@ -17,6 +17,7 @@ flate2 = { workspace = true }
 base64 = "0.23"
 image = { workspace = true }
 contour = { workspace = true }
+laz = "0.14"
 pmtiles = { workspace = true }
 indexmap = { workspace = true }
 jiff = { workspace = true }

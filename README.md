@@ -43,8 +43,8 @@ rail map, `K` aircraft labels, `W` weather radar, `D` day and night.
 Optional: a Flightradar24 account raises the flight limit and, depending on the plan, unlocks
 filed flight plans, squawk, vertical speed and airspace. Enter it on the API keys page (the key
 button in the map controls); the same page holds the Trafiklab and Trafikverket keys and exports
-or imports them as a file. A free Lantmäteriet login (Geotorget, with access to Ythöjdmodell and
-Markhöjdmodell) entered there gives Sweden's buildings their measured heights and roofs. For
+or imports them as a file. A free Lantmäteriet login (Geotorget, with access to Laserdata Nedladdning, skog
+and Markhöjdmodell Nedladdning, both free) entered there gives Sweden's buildings their measured heights and roofs. For
 Flightradar24 you can also set `fr24_username` / `fr24_password` (or `fr24_subscription_key` /
 `fr24_token`) in the environment (see `crates/fr24/README.md`).
 

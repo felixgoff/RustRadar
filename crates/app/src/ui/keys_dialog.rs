@@ -110,7 +110,7 @@ pub const LANTMATERIET: &str = "Lantmäteriet";
 pub const LANTMATERIET_NOTE: &str = "Measured heights and roofs for Sweden's buildings. Free account from ";
 pub const LANTMATERIET_LINK: &str = "geotorget.lantmateriet.se";
 pub const LANTMATERIET_URL: &str = "https://geotorget.lantmateriet.se/";
-pub const LANTMATERIET_NOTE_END: &str = ", with access to Ythöjdmodell and Markhöjdmodell.";
+pub const LANTMATERIET_NOTE_END: &str = ", with access to Laserdata Nedladdning, skog and Markhöjdmodell Nedladdning (both free).";
 pub const USER_NAME: &str = "User name";
 /// The actions.
 pub const SAVE: &str = "Save";

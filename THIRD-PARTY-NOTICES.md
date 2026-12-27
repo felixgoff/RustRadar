@@ -23,6 +23,7 @@ is beside them (`*.license.txt`). <https://github.com/microsoft/WindowsAppSDK>
 | FlightGear's A320 family (Josh Davidson and the A320-family authors, <https://github.com/legoboyvdlp/A320-family>), its airframe and CFM engines, packed by `scripts/aircraft/full.mjs` | `assets/aircraft/full.bin` | **GPL-2.0**, as above |
 | 3D train models by Lardman (3D Warehouse), used with his permission and credited in the app | `assets/trains/` | by permission |
 | NASA Blue Marble: Next Generation (Reto Stöckli) and Black Marble 2016 (NASA Earth Observatory) | `assets/realistic/earth.*.ktx2` | public domain |
+| NASA vegetation index of 12 July 2026 (VIIRS on NOAA-20, 16 days, `VIIRS_NOAA20_L3_NDVI_16Day`), as drawn by NASA GIBS | `assets/realistic/plants.july.png` | public domain |
 | Natural Earth 1:10m land, islands and lakes (the distance to the shore) | `assets/realistic/earth.night.ktx2` (alpha) | public domain |
 | Natural Earth 1:10m railroads | `assets/rail/railroads.bin` | public domain |
 | Street trees of Malmö stad and Umeå kommun | `assets/street-trees/` | CC0 |
@@ -48,18 +49,23 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Textures: Streets GL (MIT) | see above |
 | Map data close in: Streets GL (tiles.streets.gl), © OpenStreetMap contributors | Streets GL tiles |
 | Building heights and landmarks: © Overture Maps Foundation, © OpenStreetMap (ODbL) | Overture Maps, themes `buildings` and `base` |
+| Building heights: Ythöjdmodell and Markhöjdmodell © Lantmäteriet, processed (CC BY 4.0) | Lantmäteriet's surface and ground height models, licensed CC BY 4.0 (<https://creativecommons.org/licenses/by/4.0/>), read by the app with the user's own login and worked into building heights and roof shapes; none in this repository |
 | Airport signs and lines: X-Plane Scenery Gateway | X-Plane Scenery Gateway airports by its contributors (GNU GPL), downloaded by the app from <https://gateway.x-plane.com>, none in this repository |
 | Land cover: NMD2023 Naturvårdsverket · ESA WorldCover 2021 | Naturvårdsverket NMD, ESA WorldCover (CC BY 4.0) |
 | Canopy height: Meta & WRI (CC BY 4.0), via TGE Labs | Meta/WRI canopy height map v2 |
 | Street trees: Malmö stad, Umeå kommun (CC0) | see above |
 | Roads: Trafikverket | Trafikverket NVDB (road widths, speed limits), traffic counts and road conditions (CC0) |
 | Crop fields: Jordbruksverket | Jordbruksverket's `Jordbruksskiften` (the fields farmers report each year), published as open data |
+| Tall obstacles: LFV (CC BY 4.0) | LFV, AIP Sweden's obstacles of 100 m and more (CC BY 4.0): their place, height and light |
+| Tall obstacles: Länsstyrelsen | Länsstyrelserna, Vindbrukskollen (wind turbines' hub heights and rotors), free to use with the source named |
 | Earth: NASA Blue Marble, Black Marble | see above |
 | Clouds: © EUMETSAT | EUMETView world cloud map, EUMETSAT data policy |
 | Snow and sea ice: U.S. National Ice Center, NSIDC (IMS) | U.S. National Ice Center. 2008, updated daily. *IMS Daily Northern Hemisphere Snow and Ice Analysis at 1 km, 4 km, and 24 km Resolutions, Version 1*. Boulder, Colorado USA. National Snow and Ice Data Center. <https://doi.org/10.7265/N52R3PMC> |
+| Plant colour: NASA GIBS (VIIRS) | NASA Global Imagery Browse Services (GIBS), part of NASA's Earth Science Data and Information System (ESDIS): `VIIRS_NOAA20_L3_NDVI_16Day` (public domain) |
 | Lightning: © EUMETSAT | EUMETView, Meteosat Third Generation Lightning Imager (`mtg_fd:li_afa`), EUMETSAT data policy |
 | Lightning statistics: SMHI | SMHI open data, lightning archive (CC BY 4.0), worked up into the strokes, gaps and strengths in `crates/scene/src/lightning.rs`; no records are shipped |
 | Northern lights: NOAA SWPC | NOAA Space Weather Prediction Center, OVATION aurora forecast (public domain) |
+| Rocket launches: The Space Devs | Launch Library 2 ("free to use the data in any way, shape, or form"; no formal licence) |
 | Weather: MET Norway | MET Norway Locationforecast and Oceanforecast (CC BY 4.0) |
 
 Aircraft close up wear paint by FlightGear's painters, fetched while one is close from

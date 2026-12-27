@@ -21,6 +21,9 @@ pub struct Keys {
     pub trafiklab_oxyfi: String,
     /// Trafikverket's open API: every train in Sweden.
     pub trafikverket: String,
+    /// Lantmäteriet's login (Geotorget): measured heights of Sweden's buildings.
+    pub lantmateriet_user: String,
+    pub lantmateriet_password: String,
 }
 
 impl fmt::Debug for Keys {
@@ -33,6 +36,8 @@ impl fmt::Debug for Keys {
             .field("trafiklab_gtfs_static", &set(&self.trafiklab_gtfs_static))
             .field("trafiklab_oxyfi", &set(&self.trafiklab_oxyfi))
             .field("trafikverket", &set(&self.trafikverket))
+            .field("lantmateriet_user", &set(&self.lantmateriet_user))
+            .field("lantmateriet_password", &set(&self.lantmateriet_password))
             .finish()
     }
 }
@@ -46,7 +51,7 @@ mod tests {
     fn keys_use_the_names_of_keys_ts() {
         let wire = json!({
             "fr24Email": "a", "fr24Password": "b", "trafiklabGtfs": "c", "trafiklabGtfsStatic": "d",
-            "trafiklabOxyfi": "e", "trafikverket": "f",
+            "trafiklabOxyfi": "e", "trafikverket": "f", "lantmaterietUser": "g", "lantmaterietPassword": "h",
         });
         let keys: Keys = serde_json::from_value(wire.clone()).unwrap();
         assert_eq!(keys.trafiklab_gtfs_static, "d");
@@ -62,7 +67,7 @@ mod tests {
 
     #[test]
     fn debug_does_not_print_the_values() {
-        let keys = Keys { fr24_password: "placeholder-value".to_owned(), ..Default::default() };
+        let keys = Keys { fr24_password: "placeholder-value".to_owned(), lantmateriet_password: "placeholder-value".to_owned(), ..Default::default() };
         let shown = format!("{keys:?}");
         assert!(!shown.contains("placeholder-value"));
         assert!(shown.contains("fr24_password: \"set\""));

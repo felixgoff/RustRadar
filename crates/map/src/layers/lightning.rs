@@ -77,7 +77,7 @@ impl CloudPicture {
     }
 }
 
-fn km_apart([lon, lat]: [f64; 2], view: &ViewState) -> f64 {
+pub(super) fn km_apart([lon, lat]: [f64; 2], view: &ViewState) -> f64 {
     let (a, b) = (lat.to_radians(), view.latitude.to_radians());
     let half = |d: f64| (0.5 * d).sin().powi(2);
     let h = half(a - b) + a.cos() * b.cos() * half((lon - view.longitude).to_radians());
@@ -117,9 +117,8 @@ fn in_reach(view: &ViewFrame, at: [f64; 2]) -> bool {
         return km < (2.0 * camera_km).max(NEAR_KM);
     }
     // (before the globe's horizon, and on the screen or just off it)
-    let horizon = (6371.0 / (6371.0 + camera_km)).acos() * 6371.0;
     let [x, y, _] = view.viewport.project([at[0], at[1], 0.0]);
-    km < horizon + 200.0 && (-0.05 * w..1.05 * w).contains(&x) && (-0.05 * h..1.05 * h).contains(&y)
+    !view.viewport.past_horizon([at[0], at[1], 0.0]) && (-0.05 * w..1.05 * w).contains(&x) && (-0.05 * h..1.05 * h).contains(&y)
 }
 
 /// The flashes of a frame, worked out before its layers, whose light they share.
@@ -207,13 +206,13 @@ const PATCH_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout
 };
 
 /// Instances made anew each frame.
-struct Buffer {
-    label: &'static str,
-    buffer: Option<wgpu::Buffer>,
+pub(super) struct Buffer {
+    pub(super) label: &'static str,
+    pub(super) buffer: Option<wgpu::Buffer>,
 }
 
 impl Buffer {
-    fn write<T: Pod>(&mut self, cx: &PrepareCx<'_>, of: &[T]) {
+    pub(super) fn write<T: Pod>(&mut self, cx: &PrepareCx<'_>, of: &[T]) {
         let bytes: &[u8] = bytemuck::cast_slice(of);
         if self.buffer.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
             self.buffer = Some(cx.gpu.device.create_buffer(&wgpu::BufferDescriptor {

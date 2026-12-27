@@ -11,8 +11,9 @@
 //! ask (no answer, a status that is not ok, a body that is no picture) keeps the picture there
 //! was, as today's `.catch(() => {})` does.
 //!
-//! The daily snow map ([`crate::snow`]), the lightning ([`crate::lightning`]) and the northern lights
-//! ([`crate::aurora`]) are had the same way, each by its [`Spec`].
+//! The daily snow map ([`crate::snow`]), the lightning ([`crate::lightning`]), the northern lights
+//! ([`crate::aurora`]) and the rocket launches ([`crate::launches`]) are had the same way, each by its
+//! [`Spec`].
 //!
 //! Sources: the network ([`Source::Network`]: [`URL`] through the app's HTTP client on the
 //! runtime, waking the main thread when the answer is in), a `--fixture` folder ([`Source::Fixture`]:
@@ -178,6 +179,16 @@ impl<T: Send + 'static> Feed<T> {
             (None, None) => Source::None,
         };
         Feed { spec, source, asked_at_ms: None, loading: None, picture: None }
+    }
+
+    /// Goes on from `picture`, asked for at `asked_at_ms` (one kept from an earlier run).
+    pub fn resume(&mut self, picture: T, asked_at_ms: f64) {
+        (self.picture, self.asked_at_ms) = (Some(picture), Some(asked_at_ms));
+    }
+
+    /// The next picture is due this long after the last ask.
+    pub fn set_refresh_ms(&mut self, refresh_ms: f64) {
+        self.spec.refresh_ms = refresh_ms;
     }
 
     /// One frame of `cloudPicture`: while the clouds are `wanted` (they show), asks for the

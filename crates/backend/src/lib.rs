@@ -20,15 +20,19 @@ pub mod export;
 pub mod fields;
 pub mod flow;
 pub mod geocode;
+pub mod greenness;
 pub mod images;
 pub mod keys;
 pub mod landcover;
 pub mod landmarks;
+pub mod launches;
 pub mod lines;
 pub mod lightning;
+pub mod lm_heights;
 pub mod liveries;
 pub mod mobile_update;
 pub mod mrms;
+pub mod obstacles;
 pub mod opensky;
 pub mod osm_platforms;
 pub mod overture;
@@ -946,6 +950,12 @@ impl Backend {
     /// Saves the keys to `keys.json` and puts them in use. Blocking file I/O.
     pub fn save_keys(&self, keys: keys::Keys) -> CmdResult<keys::Keys> {
         keys::save(&self.inner.dirs, keys)
+    }
+
+    /// Whether Lantmäteriet takes the login saved now, for both its height models
+    /// (`lm_heights::check`).
+    pub async fn check_lantmateriet(&self) -> CmdResult<()> {
+        lm_heights::check().await
     }
 
     // ------------------------------------------------------------ radar

@@ -174,7 +174,7 @@ pub struct RLight {
     /// halls), for `building.wgsl`'s windows at night (the port's own, after doc 04's block).
     pub rooms: [f32; 4],
     /// How much of the street lamps shows ([`LightUniform::prepare`]); how high the ripples and the sea's
-    /// waves are, of the usual ([`sea_of`]); one spare.
+    /// waves are, of the usual ([`sea_of`]); whether `flash` is a rocket's flame.
     pub lamps: [f32; 4],
     /// The lightning (`Look::flash`).
     pub flash: [f32; 4],
@@ -240,7 +240,7 @@ impl RLight {
             tone: [look.shoulder as f32, look.season as f32, look.snow as f32],
             afterglow: rustradar_scene::look::afterglow(look) as f32,
             rooms: look.rooms_lit.map(|r| r as f32),
-            lamps: [0.0, sea_of(look)[0], sea_of(look)[1], 0.0],
+            lamps: [0.0, sea_of(look)[0], sea_of(look)[1], look.fire as f32],
             flash: look.flash.map(|v| v as f32),
         }
     }
@@ -487,11 +487,13 @@ pub mod twin {
         let fresnel = 0.04 + 0.96 * (1.0 - v.dot(h).max(0.0)).powf(5.0);
         let glint = fresnel * (sharp + 2.0) / 8.0 * n.dot(h).max(0.0).powf(sharp) * n.dot(l).max(0.0) * wide;
         let lit = diffuse * (near * n.dot(l).max(0.0) + wide * (0.5 + 0.5 * n.z)) + DVec3::splat(glint);
-        lit * DVec3::from_array(FLASH) * bright / look.exposure.max(1e-6)
+        lit * DVec3::from_array(FLASH).lerp(DVec3::from_array(FIRE), look.fire) * bright / look.exposure.max(1e-6)
     }
 
     /// `RL_FLASH`.
     pub const FLASH: [f64; 3] = [0.8, 0.88, 1.15];
+    /// `RL_FIRE`.
+    pub const FIRE: [f64; 3] = [1.5, 0.72, 0.26];
 
     /// `rl_clear` (never draped here: `cover` is 0).
     pub fn clear(look: &Look, rl: &Vary) -> f64 {
@@ -537,6 +539,7 @@ mod tests {
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SKY_LIGHT"), [twin::SKY_LIGHT]);
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_AERIAL_GREY"), [twin::AERIAL_GREY]);
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_FLASH"), twin::FLASH);
+        assert_eq!(wgsl_const(shaders::RLIGHT, "RL_FIRE"), twin::FIRE);
         assert_eq!(wgsl_const(shaders::RLIGHT, "RL_SHOULDER_FROM"), [rustradar_scene::look::SHOULDER_FROM]);
         // the afterglow the sky's (sky.wgsl's `AFTERGLOW*`)
         use crate::layers::sky::{AFTERGLOW, AFTERGLOW_DEG, AFTERGLOW_MIX, AFTERGLOW_POWER};

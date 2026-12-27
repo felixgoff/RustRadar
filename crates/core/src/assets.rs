@@ -155,6 +155,8 @@ files! {
         EARTH_COLOR = "realistic/earth.color.ktx2";
         TREE_VOLUME_NORMAL = "realistic/tree-volume.normal.ktx2";
         EARTH_NIGHT = "realistic/earth.night.ktx2";
+        /// How green the world was in July, for `backend::greenness` to compare with.
+        PLANTS_JULY = "realistic/plants.july.png";
         /// The published aircraft: models, lookups and atlas layout; meshes; the silhouettes'
         /// and borders' atlases (doc 03 §5).
         AIRCRAFT_INDEX = "aircraft/index.json";
@@ -273,7 +275,7 @@ mod tests {
     #[test]
     fn the_list_names_each_file_once_by_a_plain_relative_key() {
         assert_eq!(FILES.len(), ALL.len());
-        assert_eq!(FILES.len(), 36);
+        assert_eq!(FILES.len(), 37);
         let mut keys = HashSet::new();
         for (entry, file) in FILES.iter().zip(ALL) {
             assert_eq!((entry.root, entry.key), (file.root, file.key));
@@ -297,8 +299,9 @@ mod tests {
             total += on_disk.len();
         }
         // plan 1.6's 27 MB of what was static/, the fonts and the backend's data, plus the
-        // Bluebell aircraft (about 1.5 MB more) and the finer water and night textures (0.8 MB)
-        assert!((36_000_000..40_000_000).contains(&total), "{total}");
+        // Bluebell aircraft (about 1.5 MB more), the finer water and night textures (0.8 MB) and
+        // July's plants (0.7 MB)
+        assert!((36_000_000..41_000_000).contains(&total), "{total}");
         assert!(STH.text().starts_with('{') && FLOW.text().starts_with('{'));
         assert_eq!(&GROUND_COLOR[..4], &[0xab, 0x4b, 0x54, 0x58]);
         assert_eq!(&OVERPASS_LATIN[..4], &[0, 1, 0, 0]);

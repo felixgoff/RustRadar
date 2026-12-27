@@ -12,7 +12,7 @@
 //!   derives `shipsOnMap` from no clock, so unlike the trains' it is not new every second);
 //! - the local clock in whole milliseconds (`Date.now()`): the ships' frames are timed on this
 //!   machine's clock, not the flight feed's;
-//! - the camera's view and the canvas's size: icons or models, the icons' sizes and angles.
+//! - the camera's view: icons or models, the icons' sizes and angles.
 //!
 //! The ship hovered in the sidebar's list (`hoveredShipMmsi`) is drawn highlighted; the list comes
 //! with stage 7 (its hover sets [`Ships::hovered`]), so until then no ship is. Close in, the model
@@ -50,7 +50,7 @@ impl Ships {
         let key = state.ships.on_map_generation();
         let new_list = self.list_key != Some(key);
         self.list_key = Some(key);
-        self.latest = self.builder.build(state.ships.on_map(), new_list, &scene.view, scene.size, self.hovered, now_ms);
+        self.latest = self.builder.build(state.ships.on_map(), new_list, &scene.view, self.hovered, now_ms);
         // the model under the pointer (H4: deck's `autoHighlight`)
         if let Some(model) = state.pick.hovered_ship_model() {
             self.latest.highlight(model);

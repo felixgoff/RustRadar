@@ -20,15 +20,10 @@
 //!    (`shipSplit`, `step = ⌊4·zoom⌋ / 4`, redone only when the step changes): a ship with a model
 //!    entry is a model once `step ≥ min_zoom` ([`ShipsScene::models`], drawn by item H3), the
 //!    others stay icons;
-//! 3. the icons' angles on the screen (`shipAngles`), kept while neither the camera (zoom,
-//!    bearing, pitch, centre) nor the list changes, not while ships merely move along their
-//!    frames: 0 for a ship without a heading and for one beyond the visible radius
-//!    ([`visible_radius`] round the view centre, [`cos_angle`]); else its reported heading
-//!    projected on the screen from where it is drawn ([`screen_angle`], a step of
-//!    [`ICON_HEADING_STEP_PX`] at the view centre's scale), falling back to `bearing − heading`;
-//!    worked out in the projection drawn (the globe up to zoom 12, the flat map above);
+//! 3. the icons' angles: `−heading`, 0 for a ship without one;
 //! 4. the icons ([`ShipIcon`], `ship-icons`): every ship below zoom 12.5, else those not drawn as
-//!    models; billboards facing the screen, [`ship_icon_size`] px tall, turned by their angle, in
+//!    models; lying on the ground (deck's faced the screen, so they stood on their sides at the
+//!    globe's edge), [`ship_icon_size`] px tall, turned by their angle, in
 //!    their colour (the atlas holds the colours already, so only the alpha fades them), the ship
 //!    hovered in the sidebar's list highlighted [`ICON_HIGHLIGHT`] (`hoveredShipMmsi`; the pointer
 //!    does not highlight ship icons: the layer sets no `autoHighlight`). The icons' cells are in
@@ -53,8 +48,8 @@
 //! every model as the box its class's mesh fills under the instance the map draws
 //! ([`model_matrix`]), depth tested and written (`NO_CULL`); then every icon with a cell, depth
 //! tested and not written (`SHIP_PARAMETERS`): a hull as the rectangle its glyph's ink covers
-//! facing the screen, turned to its angle ([`HULL_ICON_HALF`], [`icon_shape`]), a dot as the disc
-//! of its ink ([`DOT_ICON_RADIUS`]). The halo and the ring are not pickable (`pickedShip` leaves
+//! on the ground, turned to its angle ([`HULL_ICON_HALF`], [`icon_shape`]), a dot as the square
+//! round its ink ([`DOT_ICON_RADIUS`]). The halo and the ring are not pickable (`pickedShip` leaves
 //! out `ship-selection-*`). The model the pointer's pick lands on is highlighted
 //! [`MESH_HIGHLIGHT`] ([`ShipsScene::highlight`], deck's `autoHighlight`), unless a ship is
 //! hovered in the sidebar's list (its `highlightedObjectIndex` then overrides the pointer's); the
@@ -67,23 +62,22 @@
 //! map draws the halo under the ships and the ring over them (`map::layers::ships`).
 //!
 //! Deviations in the pick records (as for the aircraft and the trains, [`crate::pick`]): a hull is
-//! picked over its glyph's rectangle, a dot over its ink's disc and a model over its mesh's
+//! picked over its glyph's rectangle, a dot over the square round its ink and a model over its mesh's
 //! bounding box, where deck picks the texels that pass the alpha cutoff and the mesh's triangles.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use glam::{DMat4, DVec3};
-use rustradar_core::geo::{cos_angle, meters_per_pixel, visible_radius};
+use rustradar_core::geo::{cos_angle, meters_per_pixel};
 use rustradar_core::model::{Ship, f32_as_js};
 use rustradar_core::ships::{ship_color, ship_icon, ship_icon_size};
 use rustradar_core::trains::LatLon;
 
-use crate::aircraft::{ICON_HEADING_STEP_PX, instance_matrix, local_frame};
-use crate::camera::{FLAT_ABOVE_ZOOM, ViewState, Viewport, viewport_for};
+use crate::aircraft::{instance_matrix, local_frame};
+use crate::camera::{FLAT_ABOVE_ZOOM, ViewState, Viewport};
 use crate::geom::js_max;
 use crate::pick::{DepthTest, OrientedBox, PickList, Shape};
-use crate::screen::screen_angle;
 use crate::ship_models::{SHIP_CLASSES, ShipClass, offset_east_north, ship_meshes, ship_placement};
 use crate::trains::{EASE_MS, Ease, Way, apart, ease_from, eased, same_way, wrap_lon};
 
@@ -246,9 +240,9 @@ pub struct ShipIcon {
     pub position: [f64; 3],
     /// Its cell in the atlas: `hull-<key>` with a heading, `dot-<key>` without.
     pub name: String,
-    /// The cell's height on the screen, px (a billboard).
+    /// The cell's height, px at the view centre's scale, lying on the ground.
     pub size_px: f64,
-    /// Degrees anticlockwise (deck's `getAngle`): the heading as seen on the screen.
+    /// Degrees anticlockwise from north (deck's `getAngle`): `−heading`.
     pub angle: f64,
     /// Its colour; the atlas holds the colours already, so only the alpha fades it.
     pub color: [u8; 4],
@@ -275,26 +269,13 @@ pub struct ShipsScene {
 impl ShipsScene {
 }
 
-/// The icons' angles on the screen, kept while neither the camera nor the list changes
-/// (`shipAngles`).
-#[derive(Debug, Clone, Default)]
-struct Angles {
-    /// `zoom, bearing, pitch, longitude, latitude` and the list they were worked out for.
-    key: Option<([f64; 5], u64)>,
-    /// One per ship (a `Float32Array`).
-    angles: Vec<f32>,
-}
-
-/// The ships' part of the scene refresh: the drawn positions, the split and the angles kept
-/// between refreshes.
+/// The ships' part of the scene refresh: the drawn positions and the split kept between
+/// refreshes.
 #[derive(Debug, Clone, Default)]
 pub struct ShipBuilder {
     drawn: Drawn,
     /// When they were drawn there, Unix ms.
     at_ms: i64,
-    /// Counts the lists taken in (the list object's identity in `shipAngles.list !== list`).
-    list: u64,
-    angles: Angles,
 }
 
 impl ShipBuilder {
@@ -348,7 +329,6 @@ impl ShipBuilder {
         }
         self.drawn = data;
         self.at_ms = now_ms;
-        self.list += 1;
     }
 
     /// Steps the moving ships on to `now_ms` (`moveShips`); the rest stay at their reported
@@ -387,35 +367,11 @@ impl ShipBuilder {
         data.split.as_ref().expect("the split")
     }
 
-    /// The icons' angles in `view` on a canvas of `size` CSS px, worked out again when the camera
-    /// or the list has changed (`shipAngles`).
-    fn angles(&mut self, list: &[Ship], view: &ViewState, size: [f64; 2]) -> &[f32] {
-        let ViewState { longitude, latitude, zoom, bearing, pitch, .. } = *view;
-        let key = ([zoom, bearing, pitch, longitude, latitude], self.list);
-        if self.angles.key != Some(key) {
-            // the flat projection's viewport above zoom 12, as deck draws it
-            let viewport = viewport_for(view, size);
-            let step = ICON_HEADING_STEP_PX * meters_per_pixel(zoom, latitude);
-            let mut angles = vec![0f32; list.len()];
-            let min_cos = (visible_radius(zoom, pitch, size[0], size[1]) * std::f64::consts::PI / 180.0).cos();
-            for (i, ship) in list.iter().enumerate() {
-                let Some(heading) = ship.heading.map(f32_as_js) else { continue };
-                if cos_angle(ship.lon, ship.lat, longitude, latitude) <= min_cos {
-                    continue;
-                }
-                let Some(&position) = self.drawn.positions.get(i) else { continue };
-                angles[i] = screen_angle(&viewport, position, heading, step).unwrap_or(bearing - heading) as f32;
-            }
-            self.angles = Angles { key: Some(key), angles };
-        }
-        &self.angles.angles
-    }
-
-    /// The ships of `list` at `now_ms` (local whole Unix ms) in `view` on a canvas of `size` CSS
-    /// px (`shipLayers`): `new_list` when the list is not the one of the last refresh (it is taken
+    /// The ships of `list` at `now_ms` (local whole Unix ms) in `view`
+    /// (`shipLayers`): `new_list` when the list is not the one of the last refresh (it is taken
     /// in with [`Self::set_list`]); then the moving ships stepped on, the models close in and the
     /// icons, the ship with id `hovered` (in the sidebar's list) highlighted.
-    pub fn build(&mut self, list: &[Ship], new_list: bool, view: &ViewState, size: [f64; 2], hovered: Option<u64>, now_ms: i64) -> ShipsScene {
+    pub fn build(&mut self, list: &[Ship], new_list: bool, view: &ViewState, hovered: Option<u64>, now_ms: i64) -> ShipsScene {
         if new_list {
             self.set_list(list, now_ms);
         }
@@ -443,7 +399,6 @@ impl ShipBuilder {
         } else {
             (Vec::new(), (0..self.drawn.len()).collect())
         };
-        let angles = self.angles(list, view, size).to_vec();
         let data = &self.drawn;
         let icons = icon_data
             .into_iter()
@@ -454,7 +409,7 @@ impl ShipBuilder {
                 position: data.positions[i],
                 name: data.icons[i].clone(),
                 size_px: ship_icon_size(&list[i], zoom),
-                angle: f64::from(angles.get(i).copied().unwrap_or(0.0)),
+                angle: 0.0 - list[i].heading.map_or(0.0, f32_as_js),
                 color: data.colors[i],
                 highlighted: hovered == Some(i),
             })
@@ -569,34 +524,21 @@ fn model_bounds(cls: ShipClass) -> Option<[DVec3; 2]> {
     bounds.get(cls as usize).copied().flatten()
 }
 
-/// What an icon covers on the screen as the icon pipeline draws it (`billboard: true`): its cell
-/// [`ShipIcon::size_px`] tall, facing the screen at its anchor, turned anticlockwise by its angle;
-/// of the cell, the glyph's ink. A hull ([`HULL_ICON_HALF`]) is that rectangle, standing in the
-/// plane through the anchor that faces the camera; a dot ([`DOT_ICON_RADIUS`]) is a disc round the
-/// anchor. Both are deck's billboard size: the pixels at the view centre's depth, nearer anchors
-/// larger and farther ones smaller under pitch (`project_pixel_size_to_clipspace`). `None` for an
-/// icon the atlas has no cell for (deck draws nothing for it).
+/// The rectangle an icon covers, lying on the ground in `viewport`'s common space as the icon
+/// pipeline lays it (`billboard: false`), as [`crate::trains::icon_box`]: of its cell, the glyph's
+/// ink ([`HULL_ICON_HALF`], [`DOT_ICON_RADIUS`]). `None` for an icon the atlas has no cell for
+/// (deck draws nothing for it).
 pub fn icon_shape(viewport: &Viewport, icon: &ShipIcon) -> Option<Shape> {
-    let cell = crate::atlas::ships::cell(&icon.name)?;
+    let cell = crate::atlas::ships::cell(&icon.name).filter(|_| !viewport.past_horizon(icon.position))?;
+    let half = if icon.name.starts_with("dot-") { [DOT_ICON_RADIUS; 2] } else { HULL_ICON_HALF };
     // common units per texel: the size over the cell's height, at the view centre's scale
     let k = js_max(icon.size_px, 0.0) / f64::from(cell.height) / viewport.scale;
     // the anchor as the map places it (the world copy nearest the view centre on the flat map)
     let center = instance_matrix(viewport, icon.position, [0.0; 3], [1.0; 3]).w_axis.truncate();
-    let [x, y, depth] = viewport.world_to_pixels(center);
-    let at = viewport.pixels_to_world_with_depth([x, y, depth]);
-    // the screen's right and down at the anchor, in common space
-    let right = (viewport.pixels_to_world_with_depth([x + 1.0, y, depth]) - at).normalize_or_zero();
-    let down = (viewport.pixels_to_world_with_depth([x, y + 1.0, depth]) - at).normalize_or_zero();
-    if icon.name.starts_with("dot-") {
-        let [ex, ey, _] = viewport.world_to_pixels(center + right * (DOT_ICON_RADIUS * k));
-        return Some(Shape::Point { at: [x, y, depth], radius: (ex - x).hypot(ey - y) });
-    }
-    // the cell's up (the bow) turned anticlockwise on the screen by the angle
+    let enu = local_frame(viewport, [icon.position[0], icon.position[1]]);
+    let (east, north, up) = (enu.x_axis.normalize(), enu.y_axis.normalize(), enu.z_axis.normalize());
     let (sin, cos) = icon.angle.to_radians().sin_cos();
-    let along = -(right * sin) - down * cos;
-    let across = right * cos - down * sin;
-    let facing = across.cross(along).normalize_or_zero();
-    Some(Shape::Box(OrientedBox { center, axes: [across, along, facing], half: [HULL_ICON_HALF[0] * k, HULL_ICON_HALF[1] * k, 0.0] }))
+    Some(Shape::Box(OrientedBox { center, axes: [east * cos + north * sin, north * cos - east * sin, up], half: [half[0] * k, half[1] * k, 0.0] }))
 }
 
 /// The selected ship's halo and ring (`shipSelectionLayers`).
@@ -628,6 +570,7 @@ mod tests {
     use rustradar_core::ships::ship_icon_scale;
 
     use super::*;
+    use crate::camera::viewport_for;
     use crate::camera::FLAT_ABOVE_ZOOM;
     use crate::ship_models::{ShipClass, ship_class_of};
 
@@ -790,13 +733,13 @@ mod tests {
         let s = under_way(1, HARBOUR, 45.0, 5.0, NOW);
         let list = [s.clone(), ship(2, HARBOUR, 0, None)];
         let mut b = ShipBuilder::new();
-        let scene = b.build(&list, true, &view(11.0), SIZE, None, NOW + 30_000);
+        let scene = b.build(&list, true, &view(11.0), None, NOW + 30_000);
         let start = [s.lon, s.lat, 0.0];
         assert!((metres(start, b.drawn().positions[0]) - 150.0).abs() < 0.05, "{}", metres(start, b.drawn().positions[0]));
         // its icon is where it is drawn
         assert_eq!(scene.icons[0].position, b.drawn().positions[0]);
         // never past its last frame
-        b.build(&list, false, &view(11.0), SIZE, None, NOW + 600_000);
+        b.build(&list, false, &view(11.0), None, NOW + 600_000);
         assert!((metres(start, b.drawn().positions[0]) - 600.0).abs() < 0.1);
     }
 
@@ -817,19 +760,19 @@ mod tests {
         let mut b = ShipBuilder::new();
         // below 12.5 (and on the globe, at 12) every ship is an icon and nothing is a model
         for zoom in [9.0, FLAT_ABOVE_ZOOM, 12.49] {
-            let scene = b.build(&list, true, &view(zoom), SIZE, None, NOW);
+            let scene = b.build(&list, true, &view(zoom), None, NOW);
             assert_eq!(scene.icons.iter().map(|i| i.index).collect::<Vec<_>>(), [0, 1, 2], "{zoom}");
             assert!(scene.models.is_empty());
         }
         // past the cargo ship's zoom but in the quarter step below it (12.75): still an icon
         for zoom in [12.5, cargo_from - 0.01, cargo_from + 0.01, 12.99] {
-            let scene = b.build(&list, false, &view(zoom), SIZE, None, NOW);
+            let scene = b.build(&list, false, &view(zoom), None, NOW);
             assert_eq!(scene.icons.len(), 3, "{zoom}");
             assert!(scene.models.is_empty());
         }
         // from the next quarter step it is a model, and not an icon
         for zoom in [13.0, 13.2] {
-            let scene = b.build(&list, false, &view(zoom), SIZE, None, NOW);
+            let scene = b.build(&list, false, &view(zoom), None, NOW);
             assert_eq!(scene.icons.iter().map(|i| i.index).collect::<Vec<_>>(), [1, 2], "{zoom}");
             assert_eq!(scene.models.len(), 1);
             assert_eq!(scene.models[0].cls, ShipClass::Cargo);
@@ -837,7 +780,7 @@ mod tests {
             assert_eq!(scene.models[0].models[0].position, [HARBOUR.1, HARBOUR.0, 0.0]);
         }
         // close in, the fishing boat too; the moored ship never
-        let scene = b.build(&list, false, &view(16.0), SIZE, None, NOW);
+        let scene = b.build(&list, false, &view(16.0), None, NOW);
         assert_eq!(scene.icons.iter().map(|i| i.index).collect::<Vec<_>>(), [2]);
         assert_eq!(scene.models.iter().map(|g| g.cls).collect::<Vec<_>>(), [ShipClass::Cargo, ShipClass::Fishing]);
         assert_eq!(scene.icons[0].name, "dot-6");
@@ -849,12 +792,12 @@ mod tests {
         s.dims = Some([150, 50, 10, 10]);
         let list = [s];
         let mut b = ShipBuilder::new();
-        let scene = b.build(&list, true, &view(15.0), SIZE, None, NOW + 20_000);
+        let scene = b.build(&list, true, &view(15.0), None, NOW + 20_000);
         assert!(scene.icons.is_empty());
         let m = scene.models[0].models[0];
         assert_eq!(m.position, b.drawn().positions[0]);
         assert!((metres([list[0].lon, list[0].lat, 0.0], m.position) - 100.0).abs() < 0.05);
-        let later = b.build(&list, false, &view(15.0), SIZE, None, NOW + 40_000);
+        let later = b.build(&list, false, &view(15.0), None, NOW + 40_000);
         assert!((metres(m.position, later.models[0].models[0].position) - 100.0).abs() < 0.05);
     }
 
@@ -868,66 +811,25 @@ mod tests {
         let list = [big, small, moored];
         let mut b = ShipBuilder::new();
         for zoom in [2.0, 4.0, 6.0, 9.0] {
-            let scene = b.build(&list, zoom == 2.0, &view(zoom), SIZE, None, NOW);
+            let scene = b.build(&list, zoom == 2.0, &view(zoom), None, NOW);
             let k = ship_icon_scale(zoom);
             assert_eq!(scene.icons.iter().map(|i| i.size_px).collect::<Vec<_>>(), [22.0 * k, 15.0 * k, 18.0 * k * 0.62], "{zoom}");
         }
-        // a flat, north-up view (12.4: all icons): the heading anticlockwise, all but exactly (the
-        // step ahead is in flat metres); none for the dot
-        let scene = b.build(&list, false, &view(12.4), SIZE, None, NOW);
-        let angles: Vec<f64> = scene.icons.iter().map(|i| i.angle).collect();
-        assert!((angles[0] + 30.0).abs() < 1e-3, "{angles:?}");
-        assert!((angles[1] + 300.0).abs() < 0.05 || (angles[1] - 60.0).abs() < 0.05, "{angles:?}");
-        assert_eq!(angles[2], 0.0);
+        // the heading anticlockwise from north however the map is turned and tilted; none for the dot
+        let scene = b.build(&list, false, &ViewState { bearing: 40.0, pitch: 30.0, ..view(11.0) }, None, NOW);
+        assert_eq!(scene.icons.iter().map(|i| i.angle).collect::<Vec<_>>(), [-30.0, -300.0, 0.0]);
         assert_eq!(scene.icons.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), ["hull-4", "hull-3", "dot-8"]);
-        // the map turned 40°: at the centre the angle is the bearing less the heading
-        let turned = ViewState { bearing: 40.0, ..view(11.0) };
-        let scene = b.build(&list, false, &turned, SIZE, None, NOW);
-        assert!((scene.icons[0].angle - (40.0 - 30.0)).abs() < 0.01, "{}", scene.icons[0].angle);
-        // and tilted 30°: the way ahead foreshortened up the screen, so the angle opens out
-        let tilted = ViewState { pitch: 30.0, ..turned };
-        let scene = b.build(&list, false, &tilted, SIZE, None, NOW);
-        let want = (10f64.to_radians().tan() / 30f64.to_radians().cos()).atan().to_degrees();
-        assert!((scene.icons[0].angle - want).abs() < 0.2, "{} vs {want}", scene.icons[0].angle);
-        // on the globe away from the centre the meridians lean: the angle follows them, not the
-        // bearing
-        let far = ViewState { longitude: HARBOUR.1 - 10.0, ..view(4.0) };
-        let scene = b.build(&list, false, &far, SIZE, None, NOW);
-        let lean = scene.icons[0].angle + 30.0;
-        assert!(lean.abs() > 2.0 && lean.abs() < 15.0, "{}", scene.icons[0].angle);
-        // f32, as the TypeScript's Float32Array keeps them
-        assert_eq!(scene.icons[0].angle, f64::from(scene.icons[0].angle as f32));
     }
 
+    /// At the globe's edge a hull lies flat on the sea, not on its side facing the screen.
     #[test]
-    fn a_ship_beyond_the_visible_radius_is_not_turned() {
-        // on the far side of the globe from the view centre
-        let list = [ship(1, (-HARBOUR.0, HARBOUR.1 + 180.0), 4, Some(90.0)), ship(2, HARBOUR, 4, Some(90.0))];
-        let mut b = ShipBuilder::new();
-        let scene = b.build(&list, true, &view(3.0), SIZE, None, NOW);
-        assert_eq!(scene.icons[0].angle, 0.0);
-        assert!((scene.icons[1].angle + 90.0).abs() < 1.0, "{}", scene.icons[1].angle);
-    }
-
-    #[test]
-    fn angles_are_kept_while_only_the_ships_move() {
-        let list = [under_way(1, HARBOUR, 0.0, 300.0, NOW)];
-        let mut b = ShipBuilder::new();
-        let far = ViewState { longitude: HARBOUR.1 - 20.0, ..view(3.0) };
-        let first = b.build(&list, true, &far, SIZE, None, NOW).icons[0].clone();
-        // two minutes on it has gone 36 km north: the angle stays as worked out, as today's
-        let moved = b.build(&list, false, &far, SIZE, None, NOW + 120_000).icons[0].clone();
-        assert_ne!(first.position, moved.position);
-        assert_eq!(first.angle, moved.angle);
-        // the camera moves a hair: worked out again where the ship is now
-        let nudged = ViewState { longitude: far.longitude + 1e-9, ..far };
-        let again = b.build(&list, false, &nudged, SIZE, None, NOW + 120_000).icons[0].clone();
-        assert_ne!(first.angle, again.angle);
-        // and so does a new list: the ship reported standing where it started (36 km is a jump:
-        // no easing)
-        let fresh = b.build(&[ship(1, HARBOUR, 4, Some(0.0))], true, &nudged, SIZE, None, NOW + 120_000).icons[0].clone();
-        assert_eq!(fresh.position, [HARBOUR.1, HARBOUR.0, 0.0]);
-        assert_ne!(again.angle, fresh.angle);
+    fn a_ship_at_the_globes_edge_is_level() {
+        let far = ViewState { longitude: HARBOUR.1 - 50.0, ..view(3.0) };
+        let scene = ShipBuilder::new().build(&[ship(1, HARBOUR, 4, Some(70.0))], true, &far, None, NOW);
+        let viewport = viewport_for(&far, SIZE);
+        let Some(Shape::Box(b)) = icon_shape(&viewport, &scene.icons[0]) else { panic!("a box") };
+        let up = local_frame(&viewport, [HARBOUR.1, HARBOUR.0]).z_axis.normalize();
+        assert!(b.axes[2].dot(up) > 1.0 - 1e-9 && b.axes[0].dot(up).abs() < 1e-9 && b.axes[1].dot(up).abs() < 1e-9);
     }
 
     #[test]
@@ -936,17 +838,17 @@ mod tests {
         big.dims = Some([200, 100, 20, 20]);
         let list = [ship(1, HARBOUR, 4, Some(0.0)), big, ship(3, HARBOUR, 4, None)];
         let mut b = ShipBuilder::new();
-        let scene = b.build(&list, true, &view(10.0), SIZE, Some(3), NOW);
+        let scene = b.build(&list, true, &view(10.0), Some(3), NOW);
         assert_eq!(scene.icons.iter().map(|i| i.highlighted).collect::<Vec<_>>(), [false, false, true]);
         assert_eq!(scene.hovered, Some(2));
         assert_eq!(scene.icons.iter().map(|i| i.id).collect::<Vec<_>>(), [1, 2, 3]);
         // close in the hovered big ship is a model: no icon is highlighted, H3 lights its model
-        let scene = b.build(&list, false, &view(14.0), SIZE, Some(2), NOW);
+        let scene = b.build(&list, false, &view(14.0), Some(2), NOW);
         assert_eq!(scene.hovered, Some(1));
         assert!(scene.icons.iter().all(|i| !i.highlighted));
         assert!(scene.models.iter().any(|g| g.models.iter().any(|m| m.index == 1)));
         // an id not on the map highlights nothing
-        let scene = b.build(&list, false, &view(10.0), SIZE, Some(99), NOW);
+        let scene = b.build(&list, false, &view(10.0), Some(99), NOW);
         assert_eq!(scene.hovered, None);
         assert!(scene.icons.iter().all(|i| !i.highlighted));
     }
@@ -954,7 +856,7 @@ mod tests {
     #[test]
     fn no_ships_no_icons() {
         let mut b = ShipBuilder::new();
-        assert_eq!(b.build(&[], true, &view(13.0), SIZE, None, NOW), ShipsScene::default());
+        assert_eq!(b.build(&[], true, &view(13.0), None, NOW), ShipsScene::default());
         assert!(b.drawn().is_empty());
     }
 
@@ -978,7 +880,7 @@ mod tests {
         };
         let list = [big(1, 4, false), big(2, 4, true), big(3, 6, false), ship(4, HARBOUR, 6, None)];
         let mut b = ShipBuilder::new();
-        let scene = b.build(&list, true, &view(15.0), SIZE, Some(2), NOW);
+        let scene = b.build(&list, true, &view(15.0), Some(2), NOW);
         let models: Vec<&ShipModel> = scene.models.iter().flat_map(|g| &g.models).collect();
         assert_eq!(models.iter().map(|m| m.index).collect::<Vec<_>>(), [0, 1, 2]);
         assert_eq!(models.iter().map(|m| m.color).collect::<Vec<_>>(), [SHIP_MESH_COLOR, SHIP_MESH_OLD_COLOR, SHIP_MESH_COLOR]);
@@ -987,7 +889,7 @@ mod tests {
         // the old one's icon would be faded too, but it is a model: only the moored ship is an icon
         assert_eq!(scene.icons.iter().map(|i| i.index).collect::<Vec<_>>(), [3]);
         // the hover moves on: the highlight follows it, the kept split is not marked
-        let scene = b.build(&list, false, &view(15.0), SIZE, None, NOW);
+        let scene = b.build(&list, false, &view(15.0), None, NOW);
         assert!(scene.models.iter().flat_map(|g| &g.models).all(|m| !m.highlighted));
     }
 
@@ -1057,14 +959,14 @@ mod tests {
     }
 
     #[test]
-    fn a_hull_is_picked_over_its_glyph_facing_the_screen_along_its_heading() {
+    fn a_hull_is_picked_over_its_glyph_on_the_ground_along_its_heading() {
         // a small tug (an icon until zoom 15.8) at the view centre, on the globe and the flat map,
         // turned and tilted
         for (zoom, bearing, pitch, heading) in [(11.0, 0.0, 0.0, 0.0), (11.0, 30.0, 0.0, 120.0), (13.0, 0.0, 0.0, 75.0), (13.0, -40.0, 50.0, 200.0), (9.0, 10.0, 30.0, 300.0)] {
             let view = view_at(zoom, bearing, pitch);
             let mut s = ship(7, HARBOUR, 2, Some(heading));
             s.size = 0;
-            let scene = ShipBuilder::new().build(std::slice::from_ref(&s), true, &view, SIZE, None, NOW);
+            let scene = ShipBuilder::new().build(std::slice::from_ref(&s), true, &view, None, NOW);
             assert_eq!(scene.icons.len(), 1);
             let about = format!("zoom {zoom}, bearing {bearing}, pitch {pitch}, heading {heading}");
             let viewport = viewport_for(&view, SIZE);
@@ -1075,20 +977,27 @@ mod tests {
             let [x, y, _] = viewport.project([HARBOUR.1, HARBOUR.0, 0.0]);
             let size = scene.icons[0].size_px;
             let (long, across) = (HULL_ICON_HALF[1] / 64.0 * size, HULL_ICON_HALF[0] / 64.0 * size);
-            // along the heading as the screen shows it, and square to it
-            let dir = screen_dir(&view, HARBOUR, f64::from(heading));
-            let side = [-dir[1], dir[0]];
+            // the screen point `px` along `bearing` on the ground, then `out` pixels further
+            let mpp = meters_per_pixel(zoom, HARBOUR.0);
+            let at = |bearing: f64, px: f64, out: f64| {
+                let (lat, lon) = ahead(HARBOUR, bearing, px * mpp);
+                let [x, y, _] = viewport.project([lon, lat, 0.0]);
+                step([x, y], screen_dir(&view, HARBOUR, bearing), out)
+            };
+            // (tilted, its sides run aslant to the way out)
+            let past = if pitch == 0.0 { 7.5 } else { 14.0 };
             let hit = Some((ShipPick { ship: 0, id: 7, model: None }, 0.0));
             assert_eq!(picked(&scene, &view, [x, y]), hit, "{about}: on the anchor");
-            for d in [-1.0, 1.0] {
-                assert_eq!(picked(&scene, &view, step([x, y], dir, d * (long - 1.5))), hit, "{about}: {d} along");
-                assert_eq!(picked(&scene, &view, step([x, y], side, d * (across - 1.5))), hit, "{about}: {d} across");
-                // the 6 px of reach round the glyph, and nothing past it
-                let near = picked(&scene, &view, step([x, y], dir, d * (long + 4.0))).expect("4 px past its end");
-                // (the nearest pixel inside, from the pointer's pixel: a pixel's diagonal either way)
-                assert!(near.1 > 2.5 && near.1 <= 5.5, "{about}: {near:?}");
-                assert_eq!(picked(&scene, &view, step([x, y], dir, d * (long + 7.5))), None, "{about}: past its end");
-                assert_eq!(picked(&scene, &view, step([x, y], side, d * (across + 7.5))), None, "{about}: past its side");
+            for (turn, half) in [(0.0, long), (90.0, across), (180.0, long), (270.0, across)] {
+                let way = f64::from(heading) + turn;
+                assert_eq!(picked(&scene, &view, at(way, half - 1.5, 0.0)), hit, "{about}: {turn}° off the bow");
+                assert_eq!(picked(&scene, &view, at(way, half, past)), None, "{about}: past it, {turn}° off the bow");
+                if pitch == 0.0 {
+                    // the 6 px of reach round the glyph
+                    let near = picked(&scene, &view, at(way, half, 4.0)).expect("4 px past its end");
+                    // (the nearest pixel inside, from the pointer's pixel: a pixel's diagonal either way)
+                    assert!(near.1 > 2.5 && near.1 <= 5.5, "{about}: {near:?}");
+                }
             }
         }
     }
@@ -1097,21 +1006,21 @@ mod tests {
     fn a_dot_is_picked_over_its_ink() {
         let view = view(11.0);
         let s = ship(8, HARBOUR, 8, None);
-        let scene = ShipBuilder::new().build(std::slice::from_ref(&s), true, &view, SIZE, None, NOW);
+        let scene = ShipBuilder::new().build(std::slice::from_ref(&s), true, &view, None, NOW);
         let [x, y, _] = viewport_for(&view, SIZE).project([HARBOUR.1, HARBOUR.0, 0.0]);
         let r = DOT_ICON_RADIUS / 64.0 * scene.icons[0].size_px;
         let hit = Some((ShipPick { ship: 0, id: 8, model: None }, 0.0));
         for angle in [0.0_f64, 1.0, 2.5, 4.0] {
             let (sin, cos) = angle.sin_cos();
             assert_eq!(picked(&scene, &view, [x + cos * (r - 1.5), y + sin * (r - 1.5)]), hit, "{angle}");
-            assert_eq!(picked(&scene, &view, [x + cos * (r + 7.5), y + sin * (r + 7.5)]), None);
+            assert_eq!(picked(&scene, &view, [x + cos * (r * 1.5 + 7.5), y + sin * (r * 1.5 + 7.5)]), None);
         }
     }
 
     #[test]
     fn an_icon_the_atlas_lacks_is_not_drawn_so_not_picked() {
         let view = view(11.0);
-        let mut scene = ShipBuilder::new().build(&[ship(1, HARBOUR, 4, Some(0.0))], true, &view, SIZE, None, NOW);
+        let mut scene = ShipBuilder::new().build(&[ship(1, HARBOUR, 4, Some(0.0))], true, &view, None, NOW);
         scene.icons[0].name = "hull-9".into();
         assert!(scene.picks(&viewport_for(&view, SIZE)).is_empty());
     }
@@ -1120,7 +1029,7 @@ mod tests {
     fn a_later_ship_wins_where_two_icons_overlap() {
         let view = view(11.0);
         let list = [ship(1, HARBOUR, 4, Some(0.0)), ship(2, ahead(HARBOUR, 0.0, 150.0), 6, Some(0.0))];
-        let scene = ShipBuilder::new().build(&list, true, &view, SIZE, None, NOW);
+        let scene = ShipBuilder::new().build(&list, true, &view, None, NOW);
         let viewport = viewport_for(&view, SIZE);
         let [x, y, _] = viewport.project([HARBOUR.1, HARBOUR.0, 0.0]);
         let [_, y2, _] = viewport.project([list[1].lon, list[1].lat, 0.0]);
@@ -1139,7 +1048,7 @@ mod tests {
         let mut cargo = ship(1, HARBOUR, 4, Some(90.0));
         cargo.dims = Some([100, 40, 10, 10]);
         let boat = ship(2, ahead(HARBOUR, 0.0, 120.0), 8, None);
-        let scene = ShipBuilder::new().build(&[cargo.clone(), boat], true, &view, SIZE, None, NOW);
+        let scene = ShipBuilder::new().build(&[cargo.clone(), boat], true, &view, None, NOW);
         assert_eq!(scene.models.len(), 1);
         let viewport = viewport_for(&view, SIZE);
         let picks = scene.picks(&viewport);
@@ -1179,19 +1088,19 @@ mod tests {
         };
         let list = [big(1, 4), big(2, 4), big(3, 6)];
         let mut b = ShipBuilder::new();
-        let mut scene = b.build(&list, true, &view, SIZE, None, NOW);
+        let mut scene = b.build(&list, true, &view, None, NOW);
         scene.highlight(&ModelPick { cls: ShipClass::Cargo, index: 1 });
         scene.highlight(&ModelPick { cls: ShipClass::Cargo, index: 5 });
         scene.highlight(&ModelPick { cls: ShipClass::Passenger, index: 0 });
         let lit: Vec<usize> = scene.models.iter().flat_map(|g| &g.models).filter(|m| m.highlighted).map(|m| m.index).collect();
         assert_eq!(lit, [1]);
         // a ship hovered in the list: only it is highlighted, the pointer's pick is not
-        let mut scene = b.build(&list, false, &view, SIZE, Some(3), NOW);
+        let mut scene = b.build(&list, false, &view, Some(3), NOW);
         scene.highlight(&ModelPick { cls: ShipClass::Cargo, index: 0 });
         let lit: Vec<usize> = scene.models.iter().flat_map(|g| &g.models).filter(|m| m.highlighted).map(|m| m.index).collect();
         assert_eq!(lit, [2]);
         // a hovered id not on the map leaves the pointer's highlight on
-        let mut scene = b.build(&list, false, &view, SIZE, Some(99), NOW);
+        let mut scene = b.build(&list, false, &view, Some(99), NOW);
         scene.highlight(&ModelPick { cls: ShipClass::Cargo, index: 0 });
         let lit: Vec<usize> = scene.models.iter().flat_map(|g| &g.models).filter(|m| m.highlighted).map(|m| m.index).collect();
         assert_eq!(lit, [0]);

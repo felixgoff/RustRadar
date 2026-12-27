@@ -28,7 +28,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 use rustradar_scene::tiles::TileIndex;
-use rustradar_scene::{bridges, crop_fields, pistes, sgl_bridges};
+use rustradar_scene::{bridges, crop_fields, obstacles, pistes, sgl_bridges};
 
 use crate::jobs::Cancel;
 
@@ -223,9 +223,18 @@ impl DirTiles {
             return Ok(None);
         }
         // the landmarks: none where the fixture folder has none, not a miss
-        if [crate::layers::objects::OVERTURE_BASE, crate::layers::objects::OSM_MARKS].contains(&source)
-            && !["pbf", "json"].iter().any(|ext| self.root.join(format!("{source}/{}/{}/{}.{ext}", tile.z, tile.x, tile.y)).is_file())
-        {
+        // (with Sweden's tall obstacles, where the folder has their list, as the app's fetcher adds them)
+        use crate::layers::objects::{OSM_MARKS, OVERTURE_BASE};
+        if [OVERTURE_BASE, OSM_MARKS].contains(&source) {
+            let kept = ["pbf", "json"].iter().find_map(|ext| fs::read(self.root.join(format!("{source}/{}/{}/{}.{ext}", tile.z, tile.x, tile.y))).ok());
+            return Ok(match fs::read(self.root.join("obstacles.json")) {
+                Ok(list) if source == OVERTURE_BASE => obstacles::with_obstacles(tile, kept, &list),
+                Ok(list) => kept.map(|answer| obstacles::with_chimneys(tile, answer, &list)),
+                Err(_) => kept,
+            });
+        }
+        // Sweden's measured heights: none where the fixture folder has none, not a miss
+        if source == rustradar_core::lm_heights::SOURCE && !self.root.join(format!("{source}/{}/{}/{}.bin", tile.z, tile.x, tile.y)).is_file() {
             return Ok(None);
         }
         // the trees' canopy heights (R7): the fixture folder's recorded ranges of the canopy
@@ -242,7 +251,7 @@ impl DirTiles {
             _ => bytes,
         };
         // and the ski slopes
-        let with_fields = |bytes: Vec<u8>| match pistes::square(tile).filter(|_| source == OPENFREEMAP || source == STREETS_GL).map(|s| self.held(crate::layers::objects::OSM_MARKS, s)) {
+        let with_fields = |bytes: Vec<u8>| match pistes::square(tile).filter(|_| source == OPENFREEMAP || source == STREETS_GL).map(|s| self.held(OSM_MARKS, s)) {
             Some(Held::Tile(marks)) => with_fields(pistes::with_pistes(tile, bytes, &fs::read(marks).unwrap_or_default())),
             _ => with_fields(bytes),
         };

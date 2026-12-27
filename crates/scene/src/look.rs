@@ -104,6 +104,8 @@ pub struct Look {
     /// The lightning lighting the sky and the land: from the camera to it, metres east, north and up, and
     /// how bright, 0 for none.
     pub flash: [f64; 4],
+    /// Whether that light is a rocket's flame, on the land alone: 1, else 0.
+    pub fire: f64,
 }
 
 /// The sun's light above the air, as the shading's units go.
@@ -289,6 +291,7 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
         wind: c.wind,
         waves: c.waves,
         flash: [0.0; 4],
+        fire: 0.0,
     }
 }
 

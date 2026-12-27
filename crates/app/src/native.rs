@@ -367,6 +367,8 @@ impl Model {
             "look": state.look(),
             "layout": state.layout(),
             "column": state.column(),
+            // how much of its right side is the developers' panel's
+            "dev": state.dev_inset()[0],
             "folded": state.themes.shows(Shown::Folded), "mapOnly": state.themes.shows(Shown::MapOnly), "browsing": state.themes.shows(Shown::Browsing), "details": state.details_open(),
             "quick": self.pages.quick(state),
             "mode": s.mode.as_str(),
@@ -485,6 +487,7 @@ impl Model {
                 "exaggeration" => Action::Set(Setting::Exaggeration(number?.round().clamp(EXAGGERATION_RANGE.0, EXAGGERATION_RANGE.1))),
                 "tiltShift" => Action::Set(Setting::TiltShift(on?)),
                 "adsb" => Action::Set(Setting::Adsb(on?)),
+                "devMode" => Action::Set(Setting::DevMode(on?)),
                 _ => {
                     let (what, now) = match id {
                         "labels" => (Toggle::Labels, s.labels),
@@ -688,8 +691,12 @@ fn settings_of(state: &AppState) -> Value {
             look.push(button("removeTheme", "Remove this theme", true));
         }
     }
+    let mut developer = vec![toggle("devMode", "Dev mode", "Live data, and controls to test rocket launches, storms and more", s.dev_mode)];
+    if s.dev_mode {
+        developer.push(button("openDev", "Open the panel", !state.shortcuts.dev_open()));
+    }
     let said = state.themes.said.as_ref().map(|(said, _)| said);
-    json!([{ "title": "Look", "items": look, "note": said }, { "title": "Map", "items": map }, { "title": "Aircraft", "items": aircraft }, { "title": "Sky", "items": sky }])
+    json!([{ "title": "Look", "items": look, "note": said }, { "title": "Map", "items": map }, { "title": "Aircraft", "items": aircraft }, { "title": "Sky", "items": sky }, { "title": "Developer", "items": developer }])
 }
 
 #[cfg(test)]

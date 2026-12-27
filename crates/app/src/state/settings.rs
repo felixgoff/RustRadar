@@ -322,7 +322,7 @@ mod tests {
                 "settings": {"mode": "ships", "alsoShow": ["aircraft", "trains"], "basemap": "realistic", "labels": false,
                     "labelSize": 1.25, "buildings": false, "aircraftLabels": true, "daylight": false, "weather": true,
                     "adsb": false, "railMap": true, "railShows": "blocks", "sky": "snow", "tiltShift": true,
-                    "terrain": true, "exaggeration": 3},
+                    "terrain": true, "exaggeration": 3, "devMode": true},
                 "filters": {"categories": [0, 3], "altitude": [1000, 20000], "airborne": false, "onGround": true,
                     "airlines": ["SAS"], "types": ["A3"], "airports": ["ARN"], "text": "sk"},
                 "trainFilters": {"hiddenKinds": ["highSpeed"], "hiddenOperators": ["SJ", ""], "delayedOnly": true, "sort": "distance"},
@@ -365,7 +365,7 @@ mod tests {
             s,
             &[
                 "mode", "alsoShow", "basemap", "labels", "labelSize", "buildings", "aircraftLabels", "daylight", "weather", "adsb",
-                "railMap", "railShows", "sky", "tiltShift", "terrain", "exaggeration", "theme",
+                "railMap", "railShows", "sky", "tiltShift", "terrain", "exaggeration", "theme", "devMode",
             ],
             "settings",
         );
@@ -375,7 +375,7 @@ mod tests {
             assert!(modes.contains(&kind.as_str()), "alsoShow: {kind}");
         }
         one_of(&s["basemap"], &["dark", "satellite", "realistic"], "basemap");
-        for key in ["labels", "buildings", "aircraftLabels", "daylight", "weather", "adsb", "railMap", "tiltShift", "terrain"] {
+        for key in ["labels", "buildings", "aircraftLabels", "daylight", "weather", "adsb", "railMap", "tiltShift", "terrain", "devMode"] {
             boolean(&s[key], key);
         }
         let size = s["labelSize"].as_f64().expect("labelSize is a number");
@@ -511,7 +511,7 @@ mod tests {
                             "mode": "aircraft", "alsoShow": [], "basemap": "dark", "labels": true, "labelSize": 1,
                             "buildings": true, "aircraftLabels": false, "daylight": true, "weather": false, "adsb": true,
                             "railMap": false, "railShows": "speeds", "sky": "live", "tiltShift": false, "terrain": false,
-                            "exaggeration": 10, "theme": "callout"
+                            "exaggeration": 10, "theme": "callout", "devMode": false
                         },
                         "filters": {
                             "categories": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "altitude": [0, 50000], "airborne": true,

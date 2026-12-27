@@ -56,7 +56,7 @@ pub const USAGE: &str = "usage: rustradar [--view LAT,LON,ZOOM[,PITCH[,BEARING]]
   --demo        the demo trains
   --set         a setting for this run only, named as the settings file names it; it may be given
                 again, the last value of a key wins. A run with --set saves no settings. The keys:
-                  labels, buildings, aircraftLabels, daylight, weather (the radar), adsb, railMap,
+                  labels, buildings, aircraftLabels, daylight, weather (the radar), adsb, devMode, railMap,
                   tiltShift, terrain                    true or false
                   sky (the realistic map's weather)     live, sunny, cloudy, rain, fog or snow
                   mode                                  aircraft, trains or ships (a shot's --mode wins)

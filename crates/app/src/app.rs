@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use rustradar_backend::{Backend, BackendEvent, Dirs, Wake};
 use rustradar_core::geo::{middle, set_middle};
 use rustradar_core::theme::Case;
-use rustradar_map::renderer::Retry;
+use rustradar_map::renderer::{MapError, Retry};
 use rustradar_map::{Gpu, MapRenderer};
 use rustradar_scene::camera::ViewState;
 use tokio::runtime::Handle;
@@ -37,6 +37,7 @@ use crate::input::{self, KeyGate, MapInput};
 use crate::native::Native;
 use crate::requests::{self, Requests, WakeLatch};
 use crate::scene_builder::{Pacer, SceneBuilder};
+use crate::state::dev::{Drawing, Frame};
 use crate::state::{Action, AppState, Clock};
 use crate::ui::themed::{self, Themed};
 use crate::ui::{dev_panel, hover_card, keys_dialog, map_error, shell, shortcuts, speed_legend, theme, toast, tooltip};
@@ -307,6 +308,7 @@ impl Engine {
         if self.native.as_mut().is_some_and(|n| n.take_commands(&mut self.state, local_ms)) {
             self.pacer.force();
         }
+        let started = Instant::now();
         // 2 poll
         let mut wants = self.state.poll(local_ms);
         // 3 camera: on a canvas of the surface's size in CSS pixels
@@ -331,6 +333,7 @@ impl Engine {
         let picked = self.state.pick_frame(self.map.scene(), pointer, self.input.dragging(), &clicks, local_ms);
         wants.merge(picked);
 
+        let polled = Instant::now();
         // 4 scene: on its interval, or now when something changed
         let view = self.state.controller.view();
         // every frame close in while the camera follows a vehicle or an aircraft drawn moves
@@ -358,7 +361,19 @@ impl Engine {
             self.built_for = Some(built_for);
         }
 
+        let built = Instant::now();
         // 5 ui
+        if self.state.shortcuts.dev_open() {
+            self.state.dev.drawing = Drawing {
+                gpu: gpu.describe(),
+                surface: surface_size,
+                map: self.map.target().size(),
+                scale: scale_factor,
+                samples: self.map.samples(),
+                layers: self.map.layer_names().len(),
+                pending: self.map.pending_layers(),
+            };
+        }
         let mut actions = Vec::new();
         let adapter = gpu.adapter.get_info();
         let map = &mut self.map;
@@ -428,9 +443,17 @@ impl Engine {
         let mut platform_output = output.platform_output;
         self.input.set_cursor(&self.egui, &mut platform_output, &self.state.controller, self.state.pick.hovering());
 
+        if std::mem::take(&mut self.state.dev.break_map) {
+            self.map.report_error(MapError::new("A test from the developers' panel", "Nothing is wrong: Retry starts the map again."));
+        }
+
         // 6 render
+        let drawn = Instant::now();
         let repaint_delay = output.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |v| v.repaint_delay);
         self.render(gpu, surface, surface_size, output.shapes, output.textures_delta, output.pixels_per_point, local_ms);
+
+        let ms = |from: Instant, to: Instant| (to - from).as_secs_f64() * 1000.0;
+        self.state.dev.frame(Frame { at_ms: local_ms, state: ms(started, polled), scene: ms(polled, built), ui: ms(built, drawn), draw: ms(drawn, Instant::now()) });
 
         // 7 schedule
         let view = self.state.controller.view();
@@ -458,7 +481,7 @@ impl Engine {
             at_ms = at_ms.min(local_ms + 50.0);
         }
         // while the rain over the realistic map falls, every frame (R11)
-        if self.map.animating() || gliding {
+        if self.map.animating() || gliding || (self.state.dev.every_frame && self.state.shortcuts.dev_open()) {
             at_ms = local_ms;
         }
         if self.behind {
@@ -546,7 +569,7 @@ fn ui_pass(ui: &mut egui::Ui, state: &AppState, themed: &mut Themed, local_ms: f
     // the modal dialogs over everything: the shortcuts' help and the keys (U17)
     shortcuts::ui(ui.ctx(), state, actions);
     keys_dialog::ui(ui.ctx(), state, actions);
-    // the API calls and the selected train, right, over the rest in debug builds (U20)
+    // the developers' panel, right, over the rest in dev mode (U20)
     dev_panel::ui(ui.ctx(), state, local_ms, actions);
 }
 

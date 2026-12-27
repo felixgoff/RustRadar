@@ -116,6 +116,8 @@ pub struct Settings {
     pub exaggeration: f64,
     /// The interface's theme by its id ([`crate::theme`]); one that is gone shows as the default.
     pub theme: Cow<'static, str>,
+    /// The developers' panel is on offer: live data and test controls.
+    pub dev_mode: bool,
 }
 
 /// The place-name sizes the menu offers (`Settings::label_size`); a stored size not among them
@@ -143,6 +145,7 @@ pub const DEFAULT_SETTINGS: Settings = Settings {
     terrain: false,
     exaggeration: 10.0,
     theme: Cow::Borrowed(crate::theme::DEFAULT),
+    dev_mode: false,
 };
 
 impl Default for Settings {
@@ -185,6 +188,7 @@ pub fn merge_settings(saved: Option<&Value>) -> Settings {
     flag("railMap", &mut merged.rail_map);
     flag("tiltShift", &mut merged.tilt_shift);
     flag("terrain", &mut merged.terrain);
+    flag("devMode", &mut merged.dev_mode);
     let number = |key: &str, field: &mut f64| {
         if let Some(x) = old.get(key).and_then(Value::as_f64) {
             *field = x;
@@ -486,7 +490,7 @@ mod tests {
                 "mode": "aircraft", "alsoShow": [], "basemap": "dark", "labels": true, "labelSize": 1,
                 "buildings": true, "aircraftLabels": false, "daylight": true, "weather": false, "adsb": true,
                 "railMap": false, "railShows": "speeds", "sky": "live", "tiltShift": false, "terrain": false,
-                "exaggeration": 10, "theme": "callout"
+                "exaggeration": 10, "theme": "callout", "devMode": false
             },
             "filters": {
                 "categories": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "altitude": [0, 50000], "airborne": true,
@@ -504,7 +508,7 @@ mod tests {
         // is what `persist(loadPersisted())` stored, taken from the TypeScript under bun
         let settings = |label_size: &str, exaggeration: &str| {
             format!(
-                r#"{{"settings":{{"mode":"aircraft","alsoShow":[],"basemap":"dark","labels":true,"labelSize":{label_size},"buildings":true,"aircraftLabels":false,"daylight":true,"weather":false,"adsb":true,"railMap":false,"railShows":"speeds","sky":"live","tiltShift":false,"terrain":false,"exaggeration":{exaggeration},"theme":"callout"}},"filters":{{"categories":[0,1,2,3,4,5,6,7,8,9,10,11],"altitude":[0,50000],"airborne":true,"onGround":true,"airlines":[],"types":[],"airports":[],"text":""}},"trainFilters":{{"hiddenKinds":[],"hiddenOperators":[],"delayedOnly":false,"sort":"delay"}},"shipFilters":{{"hiddenKinds":[],"motion":"all","hiddenSizes":[],"hideOld":false,"sort":"size"}}}}"#
+                r#"{{"settings":{{"mode":"aircraft","alsoShow":[],"basemap":"dark","labels":true,"labelSize":{label_size},"buildings":true,"aircraftLabels":false,"daylight":true,"weather":false,"adsb":true,"railMap":false,"railShows":"speeds","sky":"live","tiltShift":false,"terrain":false,"exaggeration":{exaggeration},"theme":"callout","devMode":false}},"filters":{{"categories":[0,1,2,3,4,5,6,7,8,9,10,11],"altitude":[0,50000],"airborne":true,"onGround":true,"airlines":[],"types":[],"airports":[],"text":""}},"trainFilters":{{"hiddenKinds":[],"hiddenOperators":[],"delayedOnly":false,"sort":"delay"}},"shipFilters":{{"hiddenKinds":[],"motion":"all","hiddenSizes":[],"hideOld":false,"sort":"size"}}}}"#
             )
         };
         assert_eq!(persisted_json(&Persisted::default()), settings("1", "10"));
@@ -535,6 +539,7 @@ mod tests {
                 terrain: true,
                 exaggeration: 3.0,
                 theme: "one-of-mine".into(),
+                dev_mode: true,
             },
             filters: Filters {
                 categories: vec![0, 3],
@@ -599,6 +604,7 @@ mod tests {
             ("railMap", |s| s.rail_map),
             ("tiltShift", |s| s.tilt_shift),
             ("terrain", |s| s.terrain),
+            ("devMode", |s| s.dev_mode),
         ] {
             let default = field(&DEFAULT_SETTINGS);
             assert_eq!(field(&merge(json!({ key: !default }))), !default, "{key}");

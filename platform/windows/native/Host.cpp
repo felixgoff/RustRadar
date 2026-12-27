@@ -789,6 +789,8 @@ struct Host {
         auto layout = obj(last, L"layout");
         auto inset = frame_window ? frame_window.TitleBar().RightInset() / scale() : 0.0;
         bar.move(pixels(0, 0, (std::max)(w - inset, 1.0), BAR));
+        auto whole = w;
+        w -= static_cast<float>(num(last, L"dev"));  // the developers' panel's, under this interface
         for (auto& [id, panel] : panels)
             if (panel->wanted) place(id, *panel, w, h);
 
@@ -799,7 +801,7 @@ struct Host {
         notices_island.move(pixels((w - said) / 2, BAR + 66, said, measure(notices, said).Height));
         auto free = obj(layout, L"map");
         auto size = measure(key);
-        key_island.move(pixels((num(free, L"left") + w - num(free, L"right") - size.Width) / 2, h - num(free, L"bottom") - size.Height - 16, size.Width, size.Height));
+        key_island.move(pixels((num(free, L"left") + whole - num(free, L"right") - size.Width) / 2, h - num(free, L"bottom") - size.Height - 16, size.Width, size.Height));
     }
 
     /// One panel where the theme has it.
@@ -861,7 +863,7 @@ struct Host {
         if (v.ValueType() == JsonValueType::Array && v.GetArray().Size() == 2) point = {v.GetArray().GetNumberAt(0), v.GetArray().GetNumberAt(1)};
         auto [w, h] = room();
         for (auto& [id, panel] : panels)
-            if (panel->wanted && !str(obj(panel->spec, L"at"), L"beside").empty()) place(id, *panel, w, h);
+            if (panel->wanted && !str(obj(panel->spec, L"at"), L"beside").empty()) place(id, *panel, w - num(last, L"dev"), h);
     }
 
     // -- the document on screen

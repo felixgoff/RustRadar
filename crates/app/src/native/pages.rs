@@ -104,7 +104,7 @@ impl Pages {
         if s.keys_open() {
             self.keys_page(state)
         } else if s.help_open() {
-            let rows = shortcuts::rows().iter().map(|(keys, title)| json!({ "kind": "keys", "id": title, "title": title, "hint": "", "keys": keys.join("  ") })).collect();
+            let rows = shortcuts::rows(state.dev_mode()).iter().map(|(keys, title)| json!({ "kind": "keys", "id": title, "title": title, "hint": "", "keys": keys.join("  ") })).collect();
             json!({ "id": "help", "title": shortcuts::TITLE, "groups": [group("", rows)] })
         } else if s.filters_open() {
             let (shown, total) = count(state, now_ms);
@@ -339,6 +339,7 @@ impl Pages {
             "copyTheme" => return Some(vec![Action::ThemeFile(File::Copy)]),
             "removeTheme" => return Some(vec![Action::ThemeFile(File::Remove)]),
             "heard" => return Some(vec![Action::ThemeFile(File::Heard)]),
+            "openDev" => return Some(vec![Action::Open(Open::Dev, true)]),
             "resetFilters" => return Some(vec![reset(state)]),
             _ => return None,
         }

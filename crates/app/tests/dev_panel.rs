@@ -4,14 +4,19 @@
 //!   clipboard), the select narrows the list to one source, Pause, Clear and the close button
 //!   answer;
 //! - `the_selected_train`: the train tab, Copy copies its dump; with a demo train its id and dump;
+//! - `the_controls_and_the_live_data`: the controls' presses are handed on;
 //! - `on_a_phone`: the panel as wide as the window.
 
 use std::sync::{Arc, Mutex};
 
 use egui::{Event, Pos2, RawInput, Rect, Vec2};
 use rustradar_app::ui::dev_panel::{self, DevLog, Shown, Tab};
+use rustradar_app::state::dev::Ask;
+use rustradar_app::state::shortcuts::Open;
+use rustradar_app::state::{Action, AppState, Startup};
 use rustradar_app::ui::theme;
 use rustradar_backend::devlog::Entry;
+use rustradar_scene::camera::ViewState;
 
 const DESKTOP: [u32; 2] = [1440, 900];
 const PHONE: [u32; 2] = [390, 844];
@@ -139,7 +144,7 @@ impl Canvas {
 }
 
 fn open(now_ms: f64) -> Shown<'static> {
-    Shown { open: true, dialog_open: false, now_ms, train: None, stops: None, route: None }
+    Shown { state: None, open: true, dialog_open: false, now_ms, train: None, stops: None, route: None }
 }
 
 /// The calls: empty, listed, opened; the controls answer.
@@ -148,6 +153,7 @@ fn the_calls() {
     let mut c = Canvas::new(DESKTOP);
     let fake = Fake::default();
     dev_panel::install_log(&c.ctx, Box::new(fake.clone()));
+    c.with(|p| p.tab = Tab::Calls);
     c.settle(open(0.0));
     assert!(c.with(|p| p.entries.is_empty()));
 
@@ -196,8 +202,8 @@ fn the_selected_train() {
     let mut c = Canvas::new(DESKTOP);
     dev_panel::install_log(&c.ctx, Box::new(Fake::default()));
     c.settle(open(0.0));
-    // the second tab
-    c.click(Pos2::new(1070.0, 18.0), open(100.0));
+    // the last tab
+    c.click(Pos2::new(1190.0, 18.0), open(100.0));
     assert_eq!(c.with(|p| p.tab), Tab::Train);
     c.settle(open(200.0));
     // Copy copies the dump
@@ -221,4 +227,27 @@ fn on_a_phone() {
     dev_panel::install_log(&c.ctx, Box::new(fake));
     let rect = c.settle(open(0.0)).rect.expect("the panel");
     assert!(rect.left() <= 0.0 && rect.right() >= PHONE[0] as f32, "{rect:?}");
+}
+
+/// The controls hand their press on; the live data has every part.
+#[test]
+fn the_controls_and_the_live_data() {
+    let mut state = AppState::new(Startup::default(), None, None, None, ViewState::INITIAL, [1440.0, 900.0]);
+    assert!(state.set_open(Open::Dev, true));
+    let mut c = Canvas::new(DESKTOP);
+    dev_panel::install_log(&c.ctx, Box::new(Fake::default()));
+    c.settle(Shown { state: Some(&state), ..open(0.0) });
+    assert_eq!(c.with(|p| p.tab), Tab::Control);
+    // down the left edge, every button there: the first rocket, then a launch of it among the others
+    let mut asked = Vec::new();
+    for y in (40..860).step_by(12) {
+        let (answer, _) = c.click(Pos2::new(900.0, y as f32), Shown { state: Some(&state), ..open(100.0) });
+        asked.extend(answer.action);
+    }
+    assert!(asked.iter().any(|a| matches!(a, Action::Dev(Ask::Launch { .. }))), "{asked:?}");
+    assert!(asked.contains(&Action::Dev(Ask::Reset)), "{asked:?}");
+    let live = dev_panel::live_text(&state, NOW_MS as f64);
+    for part in ["Frames", "Camera", "Traffic", "Sky", "Next rocket launches", "App"] {
+        assert!(live.contains(part), "{live}");
+    }
 }

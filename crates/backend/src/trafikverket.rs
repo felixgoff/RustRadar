@@ -372,7 +372,7 @@ fn products() -> &'static Products {
 
 /// Dev builds: remember each product seen (and say so the first time).
 fn products_seen(run: &Service) {
-    if !crate::devlog::ENABLED {
+    if !crate::devlog::enabled() {
         return;
     }
     let key = (run.product_code.clone(), run.product.clone());
@@ -749,7 +749,7 @@ pub fn train(
         delay_minutes: delay,
         position_unix: report.at_ms / 1000,
         frames,
-        reports: if crate::devlog::ENABLED {
+        reports: if crate::devlog::enabled() {
             let sight = |r: &Report, latest| crate::trains::Sighting {
                 lat: r.lat,
                 lon: r.lon,
@@ -761,7 +761,7 @@ pub fn train(
         } else {
             Vec::new()
         },
-        predicted: if crate::devlog::ENABLED { predicted } else { Vec::new() },
+        predicted: if crate::devlog::enabled() { predicted } else { Vec::new() },
         cars: service.and_then(|s| s.cars),
         tail,
         structures,
@@ -1381,7 +1381,7 @@ pub fn start_operator_streams(notifier: Notifier) {
                     task.abort();
                 }
                 let label = format!("operator {}{}", if k.0.is_empty() { "unknown" } else { &k.0 }, if k.1 > 0 { format!(" ({})", k.1 + 1) } else { String::new() });
-                if crate::devlog::ENABLED {
+                if crate::devlog::enabled() {
                     eprintln!("[stream] {label}: {} trains", numbers.len());
                 }
                 let (notifier, query, key) = (notifier.clone(), trains_query(&numbers), key.clone());
@@ -1418,7 +1418,7 @@ async fn stream_positions(
         }
     };
     let any = std::sync::atomic::AtomicBool::new(false);
-    if crate::devlog::ENABLED {
+    if crate::devlog::enabled() {
         eprintln!("[stream] {label}: open");
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u8, String)>();
@@ -1446,7 +1446,7 @@ async fn stream_positions(
                     }
                     heard(reports.len());
                     any.store(true, std::sync::atomic::Ordering::Relaxed);
-                    if first && crate::devlog::ENABLED {
+                    if first && crate::devlog::enabled() {
                         eprintln!("[stream] {label}: live");
                     }
                     first = false;
@@ -1559,7 +1559,7 @@ pub fn start_view_streams(notifier: Notifier) {
             if wanted.is_empty() {
                 continue;
             }
-            if crate::devlog::ENABLED {
+            if crate::devlog::enabled() {
                 eprintln!("[stream] view: {} trains", wanted.len());
             }
             let (notifier, query, stream_key) = (notifier.clone(), trains_query(&wanted), key.clone());

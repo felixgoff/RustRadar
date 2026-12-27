@@ -29,8 +29,24 @@ pub struct Subsolar {
     pub lon: f64,
 }
 
-/// Subsolar point (latitude = declination), low-precision solar almanac.
+thread_local! {
+    static SHIFT_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(0.0) };
+}
+
+/// How far the sun is ahead of the clock, ms: the developers' panel tries other times of day. One
+/// for the thread's one map, as [`crate::geo::middle`] is.
+pub fn shift_ms() -> f64 {
+    SHIFT_MS.get()
+}
+
+pub fn set_shift_ms(ms: f64) {
+    SHIFT_MS.set(ms);
+}
+
+/// Subsolar point (latitude = declination), low-precision solar almanac, at `time` and
+/// [`shift_ms`] on.
 pub fn subsolar_point(time: f64) -> Subsolar {
+    let time = time + shift_ms();
     let d = time / 86_400_000.0 - 10_957.5; // days since J2000.0
     let g = (357.529 + 0.98560028 * d) * DEG;
     let q = 280.459 + 0.98564736 * d;

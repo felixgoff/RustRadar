@@ -186,7 +186,7 @@ impl<M> Bands<M> {
     /// every time), and their mesh for that projection, made by `build(quads, globe)` unless this
     /// minute already has it.
     pub fn mesh(&mut self, now_ms: f64, globe: bool, build: impl FnOnce(&[NightQuad], bool) -> M) -> &M {
-        let minute = (now_ms / MINUTE_MS).floor();
+        let minute = ((now_ms + rustradar_core::sun::shift_ms()) / MINUTE_MS).floor();
         if self.minute != Some(minute) {
             self.minute = Some(minute);
             self.quads = night_polygons(now_ms);

@@ -38,20 +38,21 @@ impl Realistic {
     /// Fills its layers' inputs in `scene` from `state` (see [`super::SceneBuilder::build`]).
     pub fn build(&mut self, state: &AppState, scene: &mut SceneInput) {
         let settings = &state.persisted.settings;
+        let chosen = state.dev.weather.unwrap_or(settings.sky);
         // (live weather: `state::weather`'s, none until it has come)
-        scene.sky = sky::Input { shown: true, weather: sky_conditions(settings.sky, state.weather.conditions()), daylight: settings.daylight };
+        scene.sky = sky::Input { shown: true, weather: sky_conditions(chosen, state.weather.conditions()), daylight: settings.daylight };
         // the tilt-shift (R11; `tiltShift && basemap === "realistic"`: the map checks the basemap),
         // the rain overlay, which falls as the map's light says it rains, and the bloom, which
         // comes with the night
         scene.post = post::Input { tilt_shift: settings.tilt_shift, rain: true, bloom: true, occlusion: true };
         // the ground's tiles and textures (R2; drawn on the realistic basemap only)
         // with today's snow and sea ice and these weeks' plants while the sky is today's too
-        let snow = state.snow.picture().filter(|_| settings.sky == Sky::Live).map(|m| ground::Snow(m.0.clone()));
-        let plants = state.greenness.picture().filter(|_| settings.sky == Sky::Live).map(|m| ground::Plants(m.clone()));
-        scene.ground = ground::Input { snow, plants, conditions: settings.sky == Sky::Live, ..ground::Input::SHOWN };
-        scene.lightning = lightning::Input(state.lightning.picture().filter(|_| settings.sky == Sky::Live).cloned());
-        scene.launches = rockets::Input(state.launches.list().filter(|_| settings.sky == Sky::Live).cloned());
-        scene.aurora = sky::Aurora(state.aurora.picture().filter(|_| settings.sky == Sky::Live).cloned());
+        let snow = state.snow.picture().filter(|_| chosen == Sky::Live).map(|m| ground::Snow(m.0.clone()));
+        let plants = state.greenness.picture().filter(|_| chosen == Sky::Live).map(|m| ground::Plants(m.clone()));
+        scene.ground = ground::Input { snow, plants, conditions: chosen == Sky::Live, ..ground::Input::SHOWN };
+        scene.lightning = lightning::Input(state.dev.storm.clone().or_else(|| state.lightning.picture().filter(|_| chosen == Sky::Live).cloned()));
+        scene.launches = rockets::Input(state.dev.launches.clone().or_else(|| state.launches.list().filter(|_| chosen == Sky::Live).cloned()));
+        scene.aurora = sky::Aurora(state.dev.aurora.clone().or_else(|| state.aurora.picture().filter(|_| chosen == Sky::Live).cloned()));
         // the latest cloud picture (R10; `cloudPicture`'s, the bytes shared): the map draws it on
         // the realistic basemap while the zoom shows the clouds
         scene.clouds = clouds::Input { picture: state.clouds.picture().map(|p| clouds::Picture(p.jpeg.clone())) };

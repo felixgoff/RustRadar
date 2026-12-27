@@ -27,6 +27,8 @@ struct Document: Decodable {
     var layout: Arrangement
     /// A phone on its side: how wide the column with the panels is.
     var column: CGFloat?
+    /// How much of the right side is the developers' panel's, under this interface.
+    var dev: CGFloat
     var folded: Bool
     var mapOnly: Bool
     var browsing: Bool

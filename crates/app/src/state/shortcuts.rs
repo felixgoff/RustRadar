@@ -225,7 +225,7 @@ impl AppState {
     /// whatever else wants it.
     pub fn shortcut(&self, press: &Press, typing: bool) -> Option<Shortcut> {
         let m = press.modifiers;
-        if cfg!(debug_assertions) && (m.ctrl || m.meta) && m.shift && press.key_d {
+        if self.dev_mode() && (m.ctrl || m.meta) && m.shift && press.key_d {
             return Some(Shortcut::Act(Action::ToggleOpen(Open::Dev)));
         }
         // the keys page is modal: it handles its own keys, Escape included

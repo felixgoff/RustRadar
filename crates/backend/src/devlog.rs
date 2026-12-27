@@ -1,19 +1,33 @@
-//! In dev builds, every call the app makes to the outside
+//! In dev builds and in dev mode (the setting), every call the app makes to the outside
 //! APIs (Trafikverket, the train and ship sources, the track tiles): what was
 //! asked and what came back. Each is summed up in one line in the terminal
 //! and kept (the last few hundred) for the dev panel (Ctrl/Cmd+Shift+D).
 //! `RUSTRADAR_LOG_BODIES=1` also prints each answer in full to the terminal.
 //!
-//! Release builds record nothing. API keys are blanked out of what is kept.
+//! Otherwise nothing is recorded. API keys are blanked out of what is kept.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use serde::Serialize;
 
-/// Whether calls are recorded: dev builds only.
-pub const ENABLED: bool = cfg!(debug_assertions);
+static DEV_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Whether calls are recorded: in dev builds, and in dev mode.
+pub fn enabled() -> bool {
+    cfg!(debug_assertions) || DEV_MODE.load(Ordering::Relaxed)
+}
+
+/// Dev mode on or off; what was recorded goes with it.
+pub fn set_dev_mode(on: bool) {
+    DEV_MODE.store(on, Ordering::Relaxed);
+    if !enabled() {
+        clear();
+    }
+}
+
 /// Calls kept.
 const KEEP: usize = 400;
 /// Each answer is kept up to this many bytes.
@@ -91,7 +105,7 @@ pub struct Call {
 
 /// Starts recording a call to `source`.
 pub fn start(source: &str, method: &str, url: &str, request: Option<&str>) -> Option<Call> {
-    ENABLED.then(|| Call {
+    enabled().then(|| Call {
         source: source.to_owned(),
         method: method.to_owned(),
         url: redact(url),
@@ -164,7 +178,7 @@ pub fn received(source: &str, url: &str, body: &str) {
     }
 }
 
-/// The calls recorded after `since` (an entry id), oldest first; none in release builds.
+/// The calls recorded after `since` (an entry id), oldest first.
 pub fn entries(since: Option<u64>) -> Vec<Entry> {
     let since = since.unwrap_or(0);
     let log = log().lock().unwrap_or_else(|e| e.into_inner());

@@ -129,8 +129,9 @@ struct ThemeView: View {
     @ViewBuilder private func panels(_ document: Document, _ size: CGSize, _ edges: EdgeInsets) -> some View {
         let stage = Stage(model: model, document: document)
         // a phone on its side: the panels in a column, the map beside them
-        let room = CGSize(width: document.column ?? size.width, height: size.height)
-        let phone = document.column != nil || size.width < 744
+        let beside = CGSize(width: size.width - document.dev, height: size.height)
+        let room = CGSize(width: document.column ?? beside.width, height: size.height)
+        let phone = document.column != nil || beside.width < 744
         // the themes were drawn under a phone's 47 px status bar, and with none in a window
         #if os(macOS)
         let shift: CGFloat = 0
@@ -155,9 +156,9 @@ struct ThemeView: View {
                     PanelBox(stage: stage, panel: panel, room: room, shift: shift, keyboard: model.keyboard)
                 }
             }
-            notices(stage, shift: shift)
+            notices(stage, shift: shift).frame(width: beside.width)
             #if os(macOS)
-            SettingsPanel(model: model, look: document.look, open: model.settingsAt != nil, room: size)
+            SettingsPanel(model: model, look: document.look, open: model.settingsAt != nil, room: beside)
             #endif
         }
         .font(.system(size: scaled(document.look.textSize)))

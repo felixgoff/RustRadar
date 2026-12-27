@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::{fs, io};
 
-use rustradar_core::theme::{Case, DEFAULT, Look, Layout, MAX_BYTES, THEMES, Theme, built_in};
+use rustradar_core::theme::{Case, DEFAULT, Free, Look, Layout, MAX_BYTES, THEMES, Theme, built_in};
 
 use super::{AppState, Setting};
 use crate::requests::{Pending, Requests};
@@ -17,6 +17,9 @@ const FOLDER: &str = "themes";
 /// Narrower than this, or lower than [`PHONE_HEIGHT`], a window has a theme's phone layout.
 pub const PHONE_WIDTH: f64 = 744.0;
 pub const PHONE_HEIGHT: f64 = 500.0;
+/// The developers' panel's width, and the narrowest window that has the interface beside it.
+pub const DEV_WIDTH: f64 = 562.0;
+pub const DEV_BESIDE: f64 = 952.0;
 /// The phone layout's width on a phone on its side; the map has the rest.
 pub const COLUMN: f64 = 390.0;
 
@@ -265,6 +268,7 @@ impl AppState {
 
     pub fn case(&self) -> Case {
         let [w, h] = self.controller.size();
+        let w = w - self.dev_inset()[0];
         let phone = w < PHONE_WIDTH || h <= PHONE_HEIGHT;
         Case {
             windows: self.themes.windows,
@@ -283,7 +287,18 @@ impl AppState {
     }
 
     pub fn layout(&self) -> Layout {
-        self.theme().layout(&self.case())
+        let mut layout = self.theme().layout(&self.case());
+        let [right, bottom] = self.dev_inset();
+        if right + bottom > 0.0 {
+            // the panel is under the interface: nothing of it may stand there
+            layout.window = None;
+            layout.map.right += right as f32;
+        }
+        if bottom > 0.0 {
+            layout.panels.clear();
+            layout.map = Free { bottom: bottom as f32, ..Free::default() };
+        }
+        layout
     }
 
     /// Where the map's centre goes: the middle of what the panels leave open, CSS pixels from the

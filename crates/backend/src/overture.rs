@@ -59,8 +59,9 @@ pub const ATTRIBUTION: &str = "Building heights and landmarks: © Overture Maps 
 /// A `--fixture` folder's archive, as `cargo xtask fixtures` keeps it (with the catalogue it was
 /// picked by, `overture/catalog.json`).
 pub const FIXTURE: &str = "overture/buildings.pmtiles";
-/// The map's `layers::roofs::ESTIMATES_FILE`.
-pub const ESTIMATES_FILE: &str = "building-heights.pmtiles";
+/// EUBUCCO's building heights in Europe, made and published by
+/// `.github/workflows/building-heights.yml` from `scripts/building-heights.py`.
+pub const ESTIMATES: &str = "https://github.com/felixgoff/RustRadar/releases/download/building-heights-1/building-heights.pmtiles";
 /// Directories kept (pmtiles.js's `SharedPromiseCache` default, its header counted among them).
 pub const DIRECTORIES_KEPT: usize = 100;
 /// How long an ask (the catalogue, or one range of the archive) may take.
@@ -198,6 +199,15 @@ impl Archive {
         }
     }
 
+    /// The archive at `url`, which has no releases to choose from, asked with `http`.
+    pub fn at(http: reqwest::Client, url: &str) -> Self {
+        let mut archive = Self::network(http, "", url);
+        if let Source::Network { release, .. } = &mut archive.source {
+            *release = tokio::sync::OnceCell::new_with(Some(String::new()));
+        }
+        archive
+    }
+
     /// The archive in the file at `path`.
     pub fn file(path: impl Into<PathBuf>) -> Self {
         Archive { source: Source::File { path: path.into(), reader: Mutex::new(None) }, zoom: ZOOM }
@@ -307,16 +317,14 @@ pub async fn tile(z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
     archive.tile(x, y).await
 }
 
-/// Tile `z/x/y` of EUBUCCO's building heights (`scripts/building-heights.py`), from the file
-/// [`ESTIMATES_FILE`] in the folder `dir`; none where there is no such file.
-/// shortcut: a file put there by hand, until Europe's is hosted and read as [`Archive::network`] reads.
-pub fn estimates_tile(dir: &Path, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
-    static ESTIMATES: OnceLock<Archive> = OnceLock::new();
-    let path = dir.join(ESTIMATES_FILE);
-    if z != ZOOM || !path.is_file() {
+/// Tile `z/x/y` of EUBUCCO's building heights ([`ESTIMATES`]), as [`tile`].
+pub async fn estimates_tile(z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
+    static EUBUCCO: OnceLock<Option<Archive>> = OnceLock::new();
+    if z != ZOOM {
         return Ok(None);
     }
-    ESTIMATES.get_or_init(|| Archive::file(path)).tile_now(x, y)
+    let estimates = EUBUCCO.get_or_init(|| Some(Archive::at(client()?, ESTIMATES)));
+    estimates.as_ref().ok_or("no HTTP client for EUBUCCO")?.tile(x, y).await
 }
 
 #[cfg(test)]
@@ -377,18 +385,6 @@ mod tests {
         let data = fixture().parent().unwrap().parent().unwrap().to_owned();
         assert!(Archive::fixture(&data).is_some() && Archive::fixture(&data.join("tiles")).is_some());
         assert!(Archive::fixture(Path::new("/nonexistent")).is_none());
-    }
-
-    /// EUBUCCO's file is read where it was put, and nothing is wrong where it wasn't.
-    #[test]
-    fn building_heights_from_a_folder_with_and_without_the_file() {
-        assert_eq!(estimates_tile(Path::new("/nonexistent"), ZOOM, 9013, 4817), Ok(None));
-        let dir = std::env::temp_dir().join(format!("rustradar-heights-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::copy(fixture(), dir.join(ESTIMATES_FILE)).unwrap();
-        let (held, zoomed_out) = (estimates_tile(&dir, ZOOM, 9013, 4817), estimates_tile(&dir, ZOOM - 1, 4506, 2408));
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert!(held.unwrap().is_some() && zoomed_out == Ok(None));
     }
 
     /// An HTTP server on 127.0.0.1 serving `file` with range requests (206) at
@@ -461,6 +457,22 @@ mod tests {
         // one directory (the root) and a range per tile held
         assert_eq!(asked.len(), 2 + HELD.len(), "{asked:?}");
         assert_eq!(tile(13, 4506, 2408).await, Ok(None));
+        // an archive at an address of its own asks no catalogue
+        let archive = Archive::at(client(), &format!("{base}/2026-10-21.0/buildings.pmtiles"));
+        assert_eq!(archive.tile(9013, 4817).await, local.tile_now(9013, 4817));
+    }
+
+    /// The published building heights, from the network: `cargo test -p rustradar-backend
+    /// published_building_heights -- --ignored`.
+    #[tokio::test]
+    #[ignore = "reads the network"]
+    async fn published_building_heights() {
+        for (place, x, y) in [("Lund", 8792, 5125), ("Paris", 8299, 5636)] {
+            let start = std::time::Instant::now();
+            let tile = estimates_tile(ZOOM, x, y).await.expect("read").expect("held");
+            eprintln!("{place}: {} buildings, {:?}", u32::from_le_bytes(tile[..4].try_into().unwrap()), start.elapsed());
+        }
+        assert_eq!(estimates_tile(ZOOM, 4824, 6158).await, Ok(None), "New York");
     }
 
     /// Where the catalogue can't be read the tile fails and no archive is asked for; the next ask

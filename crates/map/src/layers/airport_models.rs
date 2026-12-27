@@ -16,21 +16,30 @@
 //!   the towers' red obstruction lights (by day too, the top one flashing) and the car parks' roof
 //!   lamps at night.
 //!
+//! **Jet bridges** go to the aircraft parked by them ([`models::bridges::dock`]): a bridge moves to
+//! the door of one that parks there and back when it leaves, its vertices alone written again; for
+//! an aircraft that was not drawn before, it is there at once. Its shadow follows once it stands.
+//!
 //! **When**: on the realistic basemap with its buildings shown, from zoom [`MIN_ZOOM`]; otherwise
 //! nothing is drawn and no tile building is left out (what was made is kept for when they show
 //! again). On the 3D terrain every vertex stands on the ground under it (`Drape::Offset`), stood
 //! again when that ground changes: each foot once ([`Made::feet`]: a wall's top and bottom share
 //! one), into a buffer kept for it.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use glam::DVec2;
 use rustradar_core::geo::Basemap;
 use rustradar_core::model::AirportFeature;
+use rustradar_core::motion::aircraft::Phase;
+use rustradar_scene::aircraft::GroupModel;
+use rustradar_scene::airport_models::bridges::{Cab, Parked, dock};
 use rustradar_scene::airport_models::{self as models, AirportModels as Built, Caster, MASK_TEXELS, ModelLight, ModelVertex, ReplaceMask};
 use rustradar_scene::tess::buildings::Footprints;
 use rustradar_scene::camera::world_to_lng_lat;
 
+use super::aircraft::assets::published;
 use super::apron_lights::Floodlit;
 use super::ground::load_textures;
 use super::buildings_realistic::{Replaced, ReplacedMasks};
@@ -99,6 +108,12 @@ pub struct Made {
     pub casters: Option<Arc<ModelCasters>>,
 }
 
+/// Turns a vertex's place (metres from `origin`) into `anchor`'s frame.
+fn to_anchor(origin: [f64; 2], anchor: &Anchor, v: &mut ModelVertex) {
+    let [u, w, _] = anchor.local(models::place_of(origin, [v.position[0], v.position[1]]), 0.0);
+    v.position = [u, w, v.position[2]];
+}
+
 /// Makes the models of `features`, their vertices turned into an anchor's frame (u east, v south,
 /// metres up).
 pub fn make(features: &[AirportFeature]) -> Made {
@@ -108,8 +123,8 @@ pub fn make(features: &[AirportFeature]) -> Made {
     let mut foot_of: Vec<u32> = Vec::with_capacity(models.vertices.len());
     let mut seen: std::collections::HashMap<[u32; 2], u32> = std::collections::HashMap::new();
     for v in &mut models.vertices {
-        let [u, w, _] = anchor.local(models::place_of(origin, [v.position[0], v.position[1]]), 0.0);
-        v.position = [u, w, v.position[2]];
+        to_anchor(origin, &anchor, v);
+        let [u, w, _] = v.position;
         let foot = *seen.entry([u.to_bits(), w.to_bits()]).or_insert_with(|| {
             feet.push([u, w]);
             (feet.len() - 1) as u32
@@ -155,6 +170,22 @@ struct OnGpu {
     ground: wgpu::Buffer,
     masks: Option<wgpu::TextureView>,
     corners: Vec<[[f64; 2]; 2]>,
+    /// The shadows' footprints, the bridges' as they last stood.
+    casters: Option<Arc<ModelCasters>>,
+    docking: Docking,
+}
+
+/// The jet bridges' cabs: where each is and is going.
+#[derive(Default)]
+struct Docking {
+    cabs: Vec<Cab>,
+    to: Vec<Cab>,
+    /// The aircraft parked by them, and all drawn, when last looked.
+    parked: Vec<Parked>,
+    drawn: HashSet<u32>,
+    /// When the cabs last moved, local ms.
+    at_ms: f64,
+    moving: bool,
 }
 
 /// `airport_model.wgsl`'s pipeline and its group 3 (its params and the buildings' scanned
@@ -368,7 +399,9 @@ impl AirportModels {
         });
         let corners = made.masks.iter().map(|k| [k.north_west, k.south_east]).collect();
         let lights = Arc::new(m.lights.clone());
-        self.gpu = Some(OnGpu { of: made.clone(), lights, mesh, ground, masks, corners });
+        let rest: Vec<Cab> = m.bridges.iter().map(|b| b.rest).collect();
+        let docking = Docking { cabs: rest.clone(), to: rest, ..Default::default() };
+        self.gpu = Some(OnGpu { of: made.clone(), lights, mesh, ground, masks, corners, casters: made.casters.clone(), docking });
         self.stood_on = None;
         // (the new masks handed over in the same frame)
         self.masks_shown = false;
@@ -388,13 +421,64 @@ impl AirportModels {
                 view: g.masks.clone(),
                 corners: g.corners.clone(),
                 masks: g.of.masks.clone(),
-                casters: g.of.casters.clone(),
+                casters: g.casters.clone(),
             },
             _ => ReplacedMasks { version: self.versions, ..Default::default() },
         };
         self.replaced.set(masks);
         self.masks_shown = show;
         self.fresh_masks = true;
+    }
+
+    /// Moves the jet bridges to the aircraft parked by them, for this frame; those that moved.
+    fn dock(&mut self, cx: &PrepareCx<'_>) -> Vec<usize> {
+        let Some(g) = &mut self.gpu else { return Vec::new() };
+        let (m, d) = (&g.of.models, &mut g.docking);
+        if m.bridges.is_empty() {
+            return Vec::new();
+        }
+        let near = |at: DVec2| m.bridges.iter().any(|b| b.rotunda().distance_squared(at) < 120.0 * 120.0);
+        let mut parked = Vec::new();
+        let mut drawn = HashSet::new();
+        for group in &cx.scene.aircraft.scene.groups {
+            let GroupModel::Published { name, .. } = &group.model else { continue };
+            let Some(model) = published().and_then(|p| p.get(name)).filter(|a| a.gear.is_some()) else { continue };
+            for i in &group.instances {
+                drawn.insert(i.id);
+                let at = m.local([i.pose.lon, i.pose.lat]);
+                if i.pose.phase == Phase::Parked && near(at) {
+                    parked.push(Parked::new(i.id, at, i.pose.heading, model.length, model.span));
+                }
+            }
+        }
+        parked.sort_by_key(|p| p.id);
+        let s = ((cx.local_now_ms - d.at_ms) / 1000.0).clamp(0.0, 0.25);
+        d.at_ms = cx.local_now_ms;
+        let mut changed = vec![false; d.cabs.len()];
+        if parked != d.parked {
+            for (k, (cab, serves)) in dock(&m.bridges, &parked).into_iter().enumerate() {
+                d.to[k] = cab;
+                // (the first aircraft drawn: nothing to move from)
+                if d.drawn.is_empty() || serves.is_some_and(|id| !d.drawn.contains(&id)) {
+                    d.cabs[k] = cab;
+                    changed[k] = true;
+                }
+            }
+            d.parked = parked;
+        }
+        d.drawn = drawn;
+        for (k, b) in m.bridges.iter().enumerate() {
+            if d.cabs[k] != d.to[k] {
+                d.cabs[k] = b.toward(d.cabs[k], d.to[k], s);
+                changed[k] = true;
+            }
+        }
+        let was = std::mem::replace(&mut d.moving, d.cabs != d.to);
+        if !d.moving && (was || changed.contains(&true)) {
+            g.casters = ModelCasters::of(&m.casters_with(&d.cabs)).map(Arc::new);
+            self.masks_shown = false;
+        }
+        (0..changed.len()).filter(|&k| changed[k]).collect()
     }
 
     fn off(&mut self) {
@@ -525,6 +609,7 @@ impl Layer for AirportModels {
         }
         // (until the new build is uploaded, the old one stays drawn with its masks)
         self.waiting = !self.upload(cx, &made);
+        let mut moved = self.dock(cx);
         let Some(g) = &self.gpu else {
             self.off();
             self.waiting = true;
@@ -544,27 +629,37 @@ impl Layer for AirportModels {
                     (a, b) => a.is_none() && b.is_none(),
                 }
         };
+        let foot_at = |foot: [f32; 2]| {
+            if !terrain && lit.lights.is_none() {
+                return [0.0; 4];
+            }
+            let at = lon_lat_of(&on.anchor, foot);
+            let h = if terrain { ground.at(at) as f32 } else { 0.0 };
+            let l = lit.lights.as_ref().map_or([0.0; 3], |lights| lights.light_at(at));
+            [h, l[0] as f32, l[1] as f32, l[2] as f32]
+        };
         if !self.stood_on.as_ref().is_some_and(same) {
             // (each foot once: a wall's top and bottom, a roof's corner on its walls')
-            let feet: Vec<[f32; 4]> = on
-                .feet
-                .iter()
-                .map(|&foot| {
-                    if !terrain && lit.lights.is_none() {
-                        return [0.0; 4];
-                    }
-                    let at = lon_lat_of(&on.anchor, foot);
-                    let h = if terrain { ground.at(at) as f32 } else { 0.0 };
-                    let l = lit.lights.as_ref().map_or([0.0; 3], |lights| lights.light_at(at));
-                    [h, l[0] as f32, l[1] as f32, l[2] as f32]
-                })
-                .collect();
+            let feet: Vec<[f32; 4]> = on.feet.iter().map(|&foot| foot_at(foot)).collect();
             self.baked.clear();
             self.baked.extend(on.foot_of.iter().map(|&k| feet[k as usize]));
             if !self.baked.is_empty() {
                 cx.gpu.queue.write_buffer(&g.ground, 0, bytemuck::cast_slice(&self.baked));
             }
             self.stood_on = Some((version, lit.lights.clone()));
+            // (made at rest: those away from it stood where they are)
+            moved = (0..on.models.bridges.len()).filter(|&k| g.docking.cabs[k] != on.models.bridges[k].rest).collect();
+        }
+        for k in moved {
+            let b = &on.models.bridges[k];
+            let mut vertices = b.mesh(g.docking.cabs[k]);
+            debug_assert_eq!(vertices.len(), b.vertices.len());
+            for v in &mut vertices {
+                to_anchor(on.models.origin, &on.anchor, v);
+            }
+            let stands: Vec<[f32; 4]> = vertices.iter().map(|v| foot_at([v.position[0], v.position[1]])).collect();
+            g.mesh.rewrite(&cx.gpu.queue, b.vertices.start, &vertices);
+            cx.gpu.queue.write_buffer(&g.ground, 16 * b.vertices.start as u64, bytemuck::cast_slice(&stands));
         }
         let flood_gain = if lit.lights.is_some() { (lit.gain * FLOOD_SHARE) as f32 } else { 0.0 };
         self.shader.prepare(cx, flood_gain);
@@ -591,6 +686,11 @@ impl Layer for AirportModels {
 
     fn drape(&self) -> Drape {
         Drape::Offset
+    }
+
+    fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
+        // (every frame while a jet bridge moves)
+        (self.slot.is_some() && self.gpu.as_ref().is_some_and(|g| g.docking.moving)).then_some(now_ms)
     }
 }
 
@@ -796,6 +896,47 @@ mod tests {
         assert!(settles(&gpu, &mut renderer), "{:?}", renderer.pending_layers());
         renderer.update(scene(view, vec![gate, terminal, stand]));
         assert!(settles(&gpu, &mut renderer), "{:?}", renderer.pending_layers());
+    }
+
+    /// A jet bridge moves, a frame at a time, to an aircraft that comes to park by it, then stands.
+    #[test]
+    fn a_bridge_moves_to_an_aircraft_that_parks() {
+        use rustradar_core::liveries::DEFAULT_LIVERY;
+        use rustradar_core::model::LiveFlight;
+        use rustradar_core::motion::aircraft::Pose;
+        use rustradar_scene::aircraft::{AircraftBuilder, Inputs};
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        let view = ViewState { latitude: 59.65, longitude: 17.93, zoom: 17.5, pitch: 45.0, bearing: 0.0, position: None };
+        // metres east and north
+        let at = |x: f64, y: f64| [17.93 + x / 56_254.0, 59.65 + y / 111_320.0];
+        let gate = AirportFeature { kind: Kind::Gate, r#ref: None, height_m: None, levels: None, min_height_m: None, roof: None, roof_height_m: None, points: vec![at(0.0, 0.0)], area: false, holes: Vec::new() };
+        let terminal = AirportFeature { kind: Kind::Terminal, points: vec![at(-60.0, 0.0), at(60.0, 0.0), at(60.0, 40.0), at(-60.0, 40.0), at(-60.0, 0.0)], area: true, ..gate.clone() };
+        let bridge = AirportFeature { kind: Kind::JetBridge, points: vec![at(-14.0, 0.0), at(-14.0, -10.0), at(-14.0, -30.0)], ..gate.clone() };
+        let features = Arc::new(vec![gate, terminal, bridge]);
+        let flight = LiveFlight { id: 1, lon: 17.93, lat: 59.65, typecode: "A320".into(), icon: "A320".into(), on_ground: true, ..Default::default() };
+        let inputs = Inputs { view, size: [400.0, 300.0], exaggeration: 1.0, show_aircraft: true, labelling: false, selected: None, follow: false, hovered: None };
+        let mut frame = |ms: f64, phase: Phase| {
+            let [lon, lat] = at(0.0, -34.0);
+            let pose = Pose { lon, lat, alt_ft: 0.0, heading: 0.0, track: 0.0, pitch: 0.0, bank: 0.0, gear: 1.0, phase };
+            let mut s = scene(view, Vec::new());
+            s.airport_osm.features = features.clone();
+            s.buildings = crate::layers::buildings::Input::SHOWN;
+            s.aircraft.scene = AircraftBuilder::new().build(&inputs, published(), [&flight], |_| pose, |_| DEFAULT_LIVERY);
+            s.local_now_ms = NOON + ms;
+            renderer.update(s);
+            renderer.prepare(&gpu, NOON + ms);
+            (renderer.next_frame_ms(NOON + ms) == Some(NOON + ms), !renderer.pending_layers().contains(&"airport-models"))
+        };
+        // taxiing in: the bridge waits
+        let ready = std::time::Instant::now();
+        while !frame(0.0, Phase::Taxi).1 {
+            assert!(ready.elapsed().as_secs() < 60, "never made");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!frame(0.0, Phase::Taxi).0);
+        let moving = (1..400).take_while(|&i| frame(f64::from(i) * 200.0, Phase::Parked).0).count();
+        assert!((10..200).contains(&moving), "{moving} frames of a fifth of a second");
     }
 
     /// The models' shadows' footprints: in the zoom-16 tile at their first point, closed rings,

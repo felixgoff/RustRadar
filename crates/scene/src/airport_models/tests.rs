@@ -489,3 +489,39 @@ fn a_building_s_axis_is_its_walls() {
         }
     }
 }
+
+/// A bridge goes to the forward left door of an aircraft parked by it, a step at a time and with as
+/// many vertices as before; the others stay as they are.
+#[test]
+fn a_bridge_docks_at_a_parked_aircraft() {
+    use super::bridges::{Parked, dock};
+    let f = pier();
+    let m = build(&f);
+    assert_eq!(m.bridges.len(), 6);
+    let stands = stands(&f);
+    assert!(stands.len() == 6 && stands.iter().all(|s| s.heading.abs() < 1e-6));
+    // an A320 on the second stand, its nose at the stop 15 m off the wall
+    let nose = m.local(at(100.0, -15.0));
+    let p = Parked::new(7, nose - DVec2::new(0.0, 18.8), 0.0, 37.6, 35.8);
+    let to = dock(&m.bridges, &[p]);
+    let k = to.iter().position(|t| t.1 == Some(7)).expect("docked");
+    assert_eq!(to.iter().filter(|t| t.1.is_some()).count(), 1);
+    let cab = to[k].0;
+    assert!(cab.at.x < nose.x - 3.0 && (cab.at.y - (nose.y - 5.0)).abs() < 1e-6 && cab.facing.x > 0.999, "{cab:?} {nose}");
+    assert!(m.bridges.iter().zip(&to).enumerate().all(|(i, (b, t))| i == k || t.0 == b.rest));
+    let b = &m.bridges[k];
+    let (mut c, mut steps) = (b.rest, 0);
+    while c != cab {
+        let next = b.toward(c, cab, 0.1);
+        assert!(next.at.distance(c.at) < 0.7);
+        assert_eq!(b.mesh(next).len(), b.vertices.len());
+        (c, steps) = (next, steps + 1);
+        assert!(steps < 1000, "never there: {c:?} {cab:?}");
+    }
+    // its shadow with it: the tunnel's footprint alone changed
+    let mut cabs: Vec<_> = m.bridges.iter().map(|b| b.rest).collect();
+    let rest = m.casters_with(&cabs);
+    assert!(rest == m.casters, "at rest as made");
+    cabs[k] = cab;
+    assert_eq!(m.casters_with(&cabs).iter().zip(&rest).filter(|(a, b)| a != b).count(), 1);
+}

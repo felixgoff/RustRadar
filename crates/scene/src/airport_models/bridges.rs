@@ -17,6 +17,10 @@
 //! Where bridges would cross or touch (a stand mapped for two aircraft sizes, each with its own
 //! bridge), only one is made ([`APART_M`]).
 //!
+//! **Docked** ([`dock`]): a bridge whose cab can reach the forward left door of an aircraft parked
+//! there turns about its rotunda and stretches or shortens its tunnel to it; one at rest that would
+//! touch a parked aircraft is drawn in. [`Bridge::toward`] moves one a moment on.
+//!
 //! Every bridge: a fixed link from the wall, the rotunda on its column, the tunnel in three
 //! telescoping sections each a little bigger than the last ([`STEP_M`]), sloping from the
 //! terminal's floor ([`ROOT_Z_M`]) down to the door's sill ([`CAB_Z_M`]), the drive bogie under
@@ -26,7 +30,7 @@ use glam::DVec2;
 use rustradar_core::model::{AirportFeature, AirportFeatureKind as Kind};
 
 use super::mesh::Mesh;
-use super::{BRIDGE, CONCRETE, DARK, Material, STEEL, hash};
+use super::{BRIDGE, CONCRETE, DARK, Material, ModelVertex, STEEL, hash};
 use crate::apron_lights::{Local, Ring, segment_distance, stand_of};
 
 /// A stand is a contact stand where its stop point is within this far of a terminal...
@@ -81,6 +85,154 @@ pub struct Made {
     pub paths: Vec<[DVec2; 2]>,
     /// The outline of each stretch (for its shadow), local metres.
     pub tunnels: Vec<Vec<DVec2>>,
+    pub bridges: Vec<Bridge>,
+}
+
+/// A made bridge, to be moved: where its rotunda and its cab at rest are, its vertices in the
+/// models' and its tunnel's outline among [`Made::tunnels`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bridge {
+    link: Vec<DVec2>,
+    pub rest: Cab,
+    seed: u64,
+    pub vertices: std::ops::Range<usize>,
+    pub tunnel: usize,
+}
+
+/// Where a bridge's cab is and the way it faces (local metres, a unit vector).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cab {
+    pub at: DVec2,
+    pub facing: DVec2,
+}
+
+/// An aircraft parked by the bridges, local metres: its nose, the way it points, how long it is
+/// and half as wide as its fuselage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Parked {
+    pub id: u32,
+    pub nose: DVec2,
+    pub heading: DVec2,
+    pub length_m: f64,
+    pub half_m: f64,
+}
+
+/// A docked tunnel at least and at most this long; its cab at rest at most this far from the door.
+const DOCKED_M: [f64; 2] = [7.0, 50.0];
+const DOCK_REACH_M: f64 = 40.0;
+/// How fast a cab moves (metres a second) and a bridge and its cab turn (radians a second).
+const CAB_MS: f64 = 1.5;
+const TURN: f64 = 0.12;
+
+impl Parked {
+    /// One centred at `centre`, pointing to `heading` (degrees).
+    pub fn new(id: u32, centre: DVec2, heading: f64, length_m: f64, span_m: f64) -> Self {
+        let heading = DVec2::from_angle((90.0 - heading).to_radians());
+        // (fuselages: regional jets', single-aisles', twin-aisles')
+        let half_m = if span_m > 43.0 { 3.0 } else if length_m > 32.0 { 2.0 } else { 1.5 };
+        Parked { id, nose: centre + heading * (0.5 * length_m), heading, length_m, half_m }
+    }
+
+    /// The cab at its forward left door, its bellows on the fuselage.
+    pub fn door(&self) -> Cab {
+        let left = self.heading.perp();
+        let back = if self.half_m > 2.5 { 7.0 } else { 5.0 };
+        Cab { at: self.nose - self.heading * back + left * (self.half_m + 0.5 * CAB_M[0] + 0.6), facing: -left }
+    }
+
+    /// How far a tunnel comes from its middle line.
+    fn from(&self, tunnel: [DVec2; 2]) -> f64 {
+        segments_apart(tunnel, [self.nose, self.nose - self.heading * self.length_m])
+    }
+}
+
+impl Bridge {
+    pub fn rotunda(&self) -> DVec2 {
+        self.link[self.link.len() - 1]
+    }
+
+    /// Whether its cab can stand at `door` of `p`.
+    fn reaches(&self, p: &Parked, door: Cab) -> bool {
+        let (r, way) = (self.rotunda(), door.at - self.rotunda());
+        let rest = self.rest.at - r;
+        (DOCKED_M[0]..=DOCKED_M[1]).contains(&way.length())
+            && door.at.distance(self.rest.at) <= DOCK_REACH_M
+            && way.angle_to(rest).abs() < 1.7
+            && way.normalize().dot(door.facing) > -0.3
+            && p.from([r, door.at]) > p.half_m + 0.5
+    }
+
+    /// `cab` moved toward `to` for `s` seconds: turned about the rotunda, stretched, the cab turned.
+    pub fn toward(&self, cab: Cab, to: Cab, s: f64) -> Cab {
+        let r = self.rotunda();
+        let (a, b) = (cab.at - r, to.at - r);
+        let turned = |from: DVec2, to: DVec2| {
+            let t = from.angle_to(to);
+            if t.abs() <= TURN * s { to.normalize_or_zero() } else { DVec2::from_angle(TURN * s * t.signum()).rotate(from.normalize_or_zero()) }
+        };
+        let way = b.length() - a.length();
+        let out = if way.abs() <= CAB_MS * s { b.length() } else { a.length() + CAB_MS * s * way.signum() };
+        let next = Cab { at: r + turned(a, b) * out, facing: turned(cab.facing, to.facing) };
+        if next.at.distance(to.at) < 1e-3 && next.facing.distance(to.facing) < 1e-3 { to } else { next }
+    }
+
+    /// Its vertices with its cab at `cab`, as many as it was made with.
+    pub fn mesh(&self, cab: Cab) -> Vec<ModelVertex> {
+        let mut mesh = Mesh::default();
+        bridge(&mut mesh, &self.link, cab.at, cab.facing, self.seed);
+        mesh.vertices
+    }
+
+    /// Its tunnel's outline with its cab at `cab`.
+    pub fn outline(&self, cab: Cab) -> Vec<DVec2> {
+        outline(self.rotunda(), cab.at)
+    }
+}
+
+/// The outline of a stretch from `a` to `b`.
+fn outline(a: DVec2, b: DVec2) -> Vec<DVec2> {
+    let side = (b - a).normalize_or_zero().perp() * (0.5 * TUNNEL_M[0] + 0.3);
+    vec![a - side, b - side, b + side, a + side]
+}
+
+/// Where each bridge's cab belongs with `parked` there: at the door of the aircraft it serves (one
+/// bridge each, the nearest that reaches it clear of the others), else at rest, drawn in from an
+/// aircraft in its way. Beside it the aircraft served.
+pub fn dock(bridges: &[Bridge], parked: &[Parked]) -> Vec<(Cab, Option<u32>)> {
+    let mut out: Vec<(Cab, Option<u32>)> = bridges.iter().map(|b| (b.rest, None)).collect();
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+    for (i, b) in bridges.iter().enumerate() {
+        for (j, p) in parked.iter().enumerate() {
+            let door = p.door();
+            if b.reaches(p, door) {
+                pairs.push((door.at.distance(b.rest.at), i, j));
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    for (_, i, j) in pairs {
+        let p = &parked[j];
+        let tunnel = [bridges[i].rotunda(), p.door().at];
+        let clash = |(k, b): (usize, &Bridge)| k != i && out[k].1.is_some() && segments_apart(tunnel, [b.rotunda(), out[k].0.at]) < APART_M;
+        if out[i].1.is_some() || out.iter().any(|o| o.1 == Some(p.id)) || bridges.iter().enumerate().any(clash) {
+            continue;
+        }
+        out[i] = (p.door(), Some(p.id));
+    }
+    for i in 0..bridges.len() {
+        let (b, r) = (&bridges[i], bridges[i].rotunda());
+        if out[i].1.is_some() {
+            continue;
+        }
+        let docked: Vec<[DVec2; 2]> = (0..bridges.len()).filter(|&k| out[k].1.is_some()).map(|k| [bridges[k].rotunda(), out[k].0.at]).collect();
+        let free = |at: DVec2| parked.iter().all(|p| p.from([r, at]) > p.half_m + 0.5 * CAB_M[1] + 1.0) && docked.iter().all(|&t| segments_apart(t, [r, at]) >= APART_M);
+        let way = b.rest.at - r;
+        let mut shorter = (0..8).map(|k| r + way * (1.0 - 0.1 * f64::from(k))).filter(|at| at.distance(r) >= MIN_TUNNEL_M);
+        if let Some(at) = shorter.clone().find(|&at| free(at)).or(shorter.next_back()) {
+            out[i].0.at = at;
+        }
+    }
+    out
 }
 
 /// The nearest point to `q` on `ring`'s outline (its holes' too), and how far.
@@ -245,7 +397,9 @@ pub(crate) fn build(mesh: &mut Mesh, local: &Local, features: &[AirportFeature],
     }
     let mut made = Made::default();
     for p in &kept {
+        let first = mesh.vertices.len();
         bridge(mesh, &p.link, p.cab, p.facing, p.seed);
+        let vertices = first..mesh.vertices.len();
         if p.mapped {
             made.mapped += 1;
         } else {
@@ -253,12 +407,13 @@ pub(crate) fn build(mesh: &mut Mesh, local: &Local, features: &[AirportFeature],
         }
         for [a, b] in p.links().chain(std::iter::once(p.tunnel())) {
             made.paths.push([a, b]);
-            let along = (b - a).normalize_or_zero();
-            if along == DVec2::ZERO {
-                continue;
+            if a != b {
+                made.tunnels.push(outline(a, b));
             }
-            let side = along.perp() * (0.5 * TUNNEL_M[0] + 0.3);
-            made.tunnels.push(vec![a - side, b - side, b + side, a + side]);
+        }
+        // (a stub of a tunnel, its cab against its rotunda, stays as it is)
+        if p.rotunda().distance(p.cab) >= MIN_TUNNEL_M {
+            made.bridges.push(Bridge { link: p.link.clone(), rest: Cab { at: p.cab, facing: p.facing }, seed: p.seed, vertices, tunnel: made.tunnels.len() - 1 });
         }
     }
     made

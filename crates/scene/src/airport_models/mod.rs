@@ -234,6 +234,10 @@ pub struct AirportModels {
     /// How many of each were made (logs, tests): terminals, hangars, car parks, towers, masts,
     /// jet bridges mapped and made.
     pub counts: Counts,
+    /// The jet bridges, to be moved to the aircraft parked by them ([`bridges::dock`]), and the
+    /// first of their tunnels' among `casters`.
+    pub bridges: Vec<bridges::Bridge>,
+    pub tunnel_casters: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -253,6 +257,46 @@ impl AirportModels {
     pub fn lon_lat(&self, p: [f32; 2]) -> [f64; 2] {
         place_of(self.origin, p)
     }
+
+    /// `at` in the metres the bridges are in.
+    pub fn local(&self, at: [f64; 2]) -> DVec2 {
+        Local::new(self.origin).to(at)
+    }
+
+    /// The shadows' footprints with the bridges' cabs at `cabs`.
+    pub fn casters_with(&self, cabs: &[bridges::Cab]) -> Vec<Caster> {
+        let local = Local::new(self.origin);
+        let mut casters = self.casters.clone();
+        for (b, cab) in self.bridges.iter().zip(cabs) {
+            casters[self.tunnel_casters + b.tunnel].rings = vec![b.outline(*cab).into_iter().map(|p| local.from(p)).collect()];
+        }
+        casters
+    }
+}
+
+/// An aircraft's nose stops at least this far from the terminal's wall, metres.
+const NOSE_CLEAR_M: f64 = 4.0;
+
+/// The stands of `features` a parked aircraft is drawn on: those with a way to point.
+pub fn stands(features: &[AirportFeature]) -> Vec<rustradar_core::motion::aircraft::stands::Stand> {
+    let Some(origin) = origin(features) else { return Vec::new() };
+    let local = Local::new(origin);
+    let buildings: Vec<DVec2> =
+        features.iter().filter(|f| matches!(f.kind, Kind::Terminal | Kind::Hangar | Kind::JetBridge | Kind::Gate)).flat_map(|f| f.points.iter().map(|&p| local.to(p))).collect();
+    let terminals: Vec<Ring> = features.iter().filter(|f| f.kind == Kind::Terminal && f.area).filter_map(|f| area_of(&local, f)).collect();
+    features
+        .iter()
+        .filter(|f| f.kind == Kind::Stand)
+        .filter_map(|f| {
+            let pts: Vec<DVec2> = f.points.iter().map(|&p| local.to(p)).collect();
+            let s = apron_lights::stand_of(&pts, &buildings).filter(|s| s.nose != DVec2::ZERO)?;
+            // (a line drawn on to the wall, or through it: its stop back from it)
+            let clear = |at: &DVec2| !terminals.iter().any(|t| t.contains(*at) || t.near(*at, NOSE_CLEAR_M));
+            let stop = (0..30).map(|m| s.stop - s.nose * f64::from(m)).find(clear).unwrap_or(s.stop);
+            let [lon, lat] = local.from(stop);
+            Some(rustradar_core::motion::aircraft::stands::Stand { lon, lat, heading: s.nose.x.atan2(s.nose.y).to_degrees() })
+        })
+        .collect()
 }
 
 /// The `[lon, lat]` of `p`, metres east and north of `origin`.
@@ -478,6 +522,7 @@ pub fn build(features: &[AirportFeature]) -> AirportModels {
     let made = bridges::build(&mut mesh, &local, features, &terminals);
     counts.bridges_mapped = made.mapped;
     counts.bridges_made = made.made;
+    let tunnels = made.tunnels.len();
     for b in &made.tunnels {
         cast(vec![b.as_slice()], bridges::ROOT_Z_M + bridges::TUNNEL_M[1], false);
     }
@@ -503,7 +548,9 @@ pub fn build(features: &[AirportFeature]) -> AirportModels {
 
     signs::build(&mut mesh, &local, features);
 
-    AirportModels { origin, vertices: mesh.vertices, indices: mesh.indices, lights, masks: masks(&local, &replaced), casters, counts }
+    // (the masts' alone come after the tunnels')
+    let tunnel_casters = casters.len() - counts.masts - tunnels;
+    AirportModels { origin, vertices: mesh.vertices, indices: mesh.indices, lights, masks: masks(&local, &replaced), casters, counts, bridges: made.bridges, tunnel_casters }
 }
 
 /// A made mast's pole stands at least this far from a jet bridge and a stand's line (its lead-in,

@@ -73,6 +73,7 @@
 use std::sync::Arc;
 
 use rustradar_core::geo::Basemap;
+use rustradar_core::launches::Shown;
 use rustradar_core::model::{LiveFlight, f32_as_js};
 use rustradar_map::io::{self, Fetch};
 use rustradar_map::jobs::{Job, JobPoll};
@@ -80,7 +81,8 @@ use rustradar_map::layers::aircraft::assets;
 use rustradar_map::tiles::TileRuntime;
 use rustradar_scene::aircraft_models::size_of;
 use rustradar_scene::camera::{self as cam, FLAT_ABOVE_ZOOM, FOLLOW_MAX_PITCH, FollowLock, LIMITS, Limits, ViewState};
-use rustradar_scene::controller::{EASE_BACK_MS, locked_view, released_ease_back};
+use rustradar_scene::controller::{EASE_BACK_MS, LockedView, ViewPatch, locked_view, released_ease_back};
+use rustradar_scene::rockets;
 use rustradar_scene::hillshade::{GroundHeights, GroundTile, decode_terrarium};
 use rustradar_scene::tiles::TileIndex;
 
@@ -120,7 +122,25 @@ pub struct Camera {
     follow_seen: bool,
     /// The ground's height under the camera (step 5).
     ground: Ground,
+    rocket: Option<Rocket>,
 }
+
+/// The rocket the camera follows.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rocket {
+    /// Its launch's.
+    pub name: String,
+    /// Its middle, `[lon, lat, metres]`, and its length, metres; none until the camera has gone to it.
+    pub at: Option<([f64; 3], f64)>,
+}
+
+/// Following a rocket the map stays the flat one: only there can the camera's target be so high up.
+/// shortcut: so no view of it from space while it is followed; needs a raised target on the globe.
+const ROCKET_MIN_ZOOM: f64 = FLAT_ABOVE_ZOOM + 0.05;
+/// The camera swoops in on it so long, ms, and ends this many of its lengths off, seen from its side.
+const ROCKET_IN_MS: f64 = 1500.0;
+const ROCKET_LENGTHS: f64 = 6.5;
+const ROCKET_PITCH: f64 = 75.0;
 
 impl Default for Camera {
     fn default() -> Self {
@@ -134,6 +154,7 @@ impl Default for Camera {
             raised: false,
             follow_seen: false,
             ground: Ground::default(),
+            rocket: None,
         }
     }
 }
@@ -217,9 +238,26 @@ impl Camera {
         self.selected.as_ref().filter(|_| self.follow)
     }
 
-    /// Whether the camera is locked on an aircraft (`follow && selected`).
+    /// Whether the camera is locked on an aircraft (`follow && selected`) or a rocket.
     pub fn following(&self) -> bool {
-        self.locked_flight().is_some()
+        self.locked_flight().is_some() || self.rocket_at().is_some()
+    }
+
+    /// The rocket followed.
+    pub fn rocket(&self) -> Option<&Rocket> {
+        self.rocket.as_ref()
+    }
+
+    fn rocket_at(&self) -> Option<([f64; 3], f64)> {
+        self.rocket.as_ref()?.at
+    }
+
+    /// The camera goes to the rocket of the launch `name` and along with it
+    /// ([`super::AppState::aim_at_rocket`]).
+    pub fn follow_rocket(&mut self, name: String) {
+        if self.rocket.as_ref().is_none_or(|r| r.name != name) {
+            self.rocket = Some(Rocket { name, at: None });
+        }
     }
 
     /// How far the locked camera may tilt now (`lockedMaxPitch`): 85°, or less on the globe so
@@ -235,6 +273,9 @@ impl Camera {
 
     /// What the follow limits read of the locked flight on a map `height_px` CSS pixels high.
     fn follow_lock(&self, height_px: f64) -> Option<FollowLock> {
+        if let Some(([_, latitude, _], length)) = self.rocket_at() {
+            return Some(FollowLock { latitude, max_zoom: cam::follow_max_zoom(length, latitude, Some(height_px)), max_pitch: FOLLOW_MAX_PITCH });
+        }
         let flight = self.locked_flight()?;
         let latitude = f32_as_js(flight.lat);
         Some(FollowLock { latitude, max_zoom: cam::follow_max_zoom(size_m(flight), latitude, Some(height_px)), max_pitch: self.locked_max_pitch })
@@ -293,6 +334,11 @@ impl Camera {
 
         // 4: re-aimed at the aircraft as it is drawn now, with the follow limits
         let aimed = match self.locked_flight() {
+            // (also while the view zooms or turns: a rocket would be kilometres away after that)
+            _ if self.rocket_at().is_some() => self.rocket_at().map(|([longitude, latitude, up], _)| {
+                let view = cx.controller.view();
+                LockedView { view: ViewState { longitude, latitude, position: Some([0.0, 0.0, up]), zoom: view.zoom.max(ROCKET_MIN_ZOOM), ..view }, max_pitch: FOLLOW_MAX_PITCH }
+            }),
             Some(flight) if now > cx.controller.transition_until() => {
                 let pose = cx.motion.pose(flight, cx.clocks.feed_ms);
                 Some(locked_view(&cx.controller.view(), &pose, exaggeration, height))
@@ -354,6 +400,57 @@ impl Camera {
             }
         }
         self.was_locked = locked;
+    }
+}
+
+impl super::AppState {
+    /// Before [`Self::advance_camera`]: where the followed rocket is now, its pad's ground `ground`
+    /// high. The first time the camera goes to it. It lets go once the rocket is gone, or something else
+    /// is picked.
+    pub fn aim_at_rocket(&mut self, ground: impl Fn([f64; 2]) -> f64, now_ms: f64) {
+        let Some(rocket) = &self.camera.rocket else { return };
+        let picked = self.flight.selected_id().is_some()
+            || self.flight.place().is_some()
+            || self.trains.selected_id().is_some()
+            || self.ships.selected_ship_id().is_some()
+            || self.airport.code().is_some();
+        let shown = self.launches_shown().filter(|_| !picked && self.basemap() == Basemap::Realistic);
+        let launch = shown.as_ref().and_then(|l| l.iter().find(|l| l.name == rocket.name));
+        let t = launch.and_then(|l| match rockets::shown(l, now_ms) {
+            Shown::Nothing => None,
+            Shown::OnPad => Some(0.0),
+            Shown::Flying(t) => Some(t).filter(|t| *t < rockets::ORBIT_S),
+        });
+        let (Some(launch), Some(t)) = (launch, t) else {
+            self.let_go_of_rocket();
+            return;
+        };
+        let (at, length) = (rockets::middle(launch, t, ground(launch.pad)), launch.length_m);
+        if rocket.at.is_none() {
+            let view = self.controller.view();
+            let [longitude, latitude, up] = at;
+            let close = ROCKET_LENGTHS * length / (cam::CAMERA_HEIGHTS * self.controller.size()[1].max(1.0));
+            let zoom = (rustradar_core::geo::meters_per_pixel(0.0, latitude) / close).log2();
+            let bearing = rockets::azimuth(launch) - 90.0;
+            self.controller.set_view(ViewState { longitude, latitude, position: Some([0.0, 0.0, up]), zoom: view.zoom.max(ROCKET_MIN_ZOOM), ..view });
+            let to = ViewPatch { zoom: Some(zoom), pitch: Some(ROCKET_PITCH), bearing: Some(bearing), ..ViewPatch::default() };
+            self.controller.go_to(to, ROCKET_IN_MS, now_ms);
+        }
+        if let Some(rocket) = &mut self.camera.rocket {
+            rocket.at = Some((at, length));
+        }
+    }
+
+    /// The camera stops following a rocket: it looks at the ground below from as high as it is. Returns
+    /// whether it followed one.
+    pub fn let_go_of_rocket(&mut self) -> bool {
+        let Some(rocket) = self.camera.rocket.take() else { return false };
+        if let Some(([_, latitude, up], _)) = rocket.at {
+            let view = self.controller.view();
+            let off = cam::camera_distance_m(view.zoom, latitude, self.controller.size()[1]);
+            self.controller.set_view(ViewState { zoom: view.zoom - (1.0 + up.max(0.0) / off).log2(), ..view });
+        }
+        true
     }
 }
 
@@ -529,6 +626,57 @@ mod tests {
         let altitude = elevation(pose.alt_ft, effective_exaggeration(s.persisted.settings.exaggeration, v.zoom));
         let [x, y, _] = viewport_for(&v, s.controller.size()).project([pose.lon, pose.lat, altitude]);
         (pose, (x - SIZE[0] / 2.0).hypot(y - SIZE[1] / 2.0))
+    }
+
+    /// Clicked, a rocket stays in the middle of the view from its pad to space, on the flat map; Escape, C,
+    /// a click beside it or its end lets go, the camera left looking at the ground from as high.
+    #[test]
+    fn the_camera_follows_a_rocket() {
+        use rustradar_core::launches::{Launch, Precision, Status};
+        let falcon = Launch {
+            name: "Falcon 9 | Test".into(),
+            rocket: "Falcon 9".into(),
+            net_ms: T0,
+            precision: Precision::Minute,
+            status: Status::Go,
+            pad: [-80.5772, 28.562],
+            length_m: 70.0,
+            diameter_m: 3.7,
+            orbit: "LEO".into(),
+        };
+        let following = |now: f64| {
+            let mut s = state(view(-80.5772, 28.562, 14.0, 0.0, 40.0));
+            s.apply(crate::state::Action::SetBasemap(Basemap::Realistic), now);
+            s.dev.launches = Some([falcon.clone()].into());
+            s.camera.follow_rocket(falcon.name.clone());
+            s.aim_at_rocket(|_| 0.0, now);
+            s
+        };
+        for t in [-600.0, 5.0, 75.0, 300.0, 500.0] {
+            let mut s = following(T0 + t * 1000.0);
+            for ms in [0.0, 800.0, 1600.0, 1700.0] {
+                let now = T0 + t * 1000.0 + ms;
+                s.aim_at_rocket(|_| 0.0, now);
+                s.advance_camera(now);
+                let launch = &s.launches_shown().unwrap()[0];
+                let at = rockets::middle(launch, (now - T0) / 1000.0, 0.0);
+                let v = s.controller.view();
+                let [x, y, _] = viewport_for(&v, SIZE).project(at);
+                assert!((x - 550.0).hypot(y - 360.0) < 3.0 && v.zoom > 12.0, "{t} s and {ms} ms: {x} {y} {}", v.zoom);
+            }
+        }
+        let mut s = following(T0 + 300_000.0);
+        s.advance_camera(T0 + 300_000.0);
+        assert!(s.let_go_of_rocket() && !s.let_go_of_rocket());
+        // (the next frame lowers the target)
+        s.advance_camera(T0 + 300_016.0);
+        let v = s.controller.view();
+        assert!(v.position == Some([0.0; 3]) && v.zoom < 9.0, "{v:?}");
+        let mut s = following(T0 + 300_000.0);
+        assert!(s.toggle_following(T0) && s.camera.rocket().is_none());
+        let mut s = following(T0 + 300_000.0);
+        s.aim_at_rocket(|_| 0.0, T0 + 600_000.0);
+        assert!(s.camera.rocket().is_none(), "it is in orbit");
     }
 
     #[test]

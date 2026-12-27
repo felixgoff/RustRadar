@@ -31,6 +31,7 @@ pub mod hillshade;
 pub mod labels_map;
 pub mod landcover;
 pub mod landcover_ground;
+pub mod launch_pads;
 pub mod lightning;
 pub mod lod;
 pub mod look;

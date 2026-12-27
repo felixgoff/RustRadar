@@ -249,7 +249,7 @@ impl AppState {
             '?' => act(Action::ToggleOpen(Open::Help)),
             'f' => act(Action::ToggleOpen(Open::Filters)),
             'c' => {
-                let selected = self.flight.selected_id().is_some() || self.trains.selected().is_some() || self.ships.selected().is_some();
+                let selected = self.camera.rocket().is_some() || self.flight.selected_id().is_some() || self.trains.selected().is_some() || self.ships.selected().is_some();
                 when(selected, Action::ToggleFollow)
             }
             '1' => act(Action::SetBasemap(Basemap::Dark)),
@@ -290,6 +290,8 @@ impl AppState {
             self.shortcuts.filters_open = false;
         } else if self.themes.show(Shown::Browsing, false) || self.themes.show(Shown::MapOnly, false) || self.themes.show(Shown::Details, false) {
             // (closed by the asking)
+        } else if self.let_go_of_rocket() {
+            // (it was followed)
         } else if self.flight.place().is_some() {
             self.flight.set_place(None);
         } else if self.flight.selected_id().is_some() {
@@ -318,6 +320,7 @@ impl AppState {
             || self.themes.shows(Shown::Browsing)
             || self.themes.shows(Shown::MapOnly)
             || self.themes.shows(Shown::Details)
+            || self.camera.rocket().is_some()
             || self.flight.place().is_some()
             || self.flight.selected_id().is_some()
             || self.ships.selected_ship_id().is_some()
@@ -346,7 +349,9 @@ impl AppState {
     /// `followingVehicle = !followingVehicle` with a train or a ship): the camera follows what is
     /// selected or lets go. Returns whether anything was selected.
     pub fn toggle_following(&mut self, now_ms: f64) -> bool {
-        if self.flight.selected_id().is_some() {
+        if self.let_go_of_rocket() {
+            // (a click on it follows it)
+        } else if self.flight.selected_id().is_some() {
             self.toggle_follow(now_ms);
         } else if self.trains.selected().is_some() {
             self.trains.toggle_following();

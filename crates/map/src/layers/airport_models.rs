@@ -85,7 +85,9 @@ pub const GROUND_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferL
 #[derive(Debug, Clone, Copy, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ModelParams {
     pub flood: f32,
-    pub pad: [f32; 3],
+    /// How many times higher than an apron's they reach.
+    pub reach: f32,
+    pub pad: [f32; 2],
 }
 
 /// The share of the apron floodlights' light on the ground under them the models take (they
@@ -291,6 +293,11 @@ impl ModelShader {
 
     /// Its group for this frame, the floodlights' light taken `flood` strong.
     pub(super) fn prepare(&mut self, cx: &mut PrepareCx<'_>, flood: f32) {
+        self.prepare_lit(cx, flood, 1.0);
+    }
+
+    /// [`Self::prepare`], the floodlights reaching `reach` times as high as an apron's.
+    pub(super) fn prepare_lit(&mut self, cx: &mut PrepareCx<'_>, flood: f32, reach: f32) {
         load_textures(cx);
         self.textures_loading = cx.textures.pending();
         let ready = cx.textures.ready;
@@ -309,7 +316,7 @@ impl ModelShader {
             });
             self.params_group = Some((ready, group));
         }
-        cx.gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&ModelParams { flood, pad: [0.0; 3] }));
+        cx.gpu.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&ModelParams { flood, reach, pad: [0.0; 2] }));
     }
 
     /// Sets the pipeline and its groups; false before the first [`Self::prepare`].

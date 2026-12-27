@@ -711,6 +711,9 @@ pub fn plant_tile(features: &[Feature], tile: TileIndex, date_ms: f64, around: &
             Block::Clear(_) => {}
         }
     }
+    for (at, r) in crate::launch_pads::kept_clear(tile.z, tile.x, tile.y) {
+        stroke_line(&mut blocked, &[at, at], r * g, 1);
+    }
 
     // conifers: a third in the south of Sweden, three quarters in the north; the same pattern elsewhere by latitude
     let wood_conifers = js_min(0.8, js_max(0.15, 0.35 + (mid_lat.abs() - 56.0) * 0.12));

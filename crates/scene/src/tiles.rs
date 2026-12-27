@@ -69,6 +69,8 @@ const REF_POINTS_11: [[f64; 2]; 11] = [
 /// The flat map's frustum selection takes the rule's zoom everywhere up to this pitch; above it,
 /// far tiles are coarser (`viewport.pitch <= 60`).
 pub const FLAT_LOD_ABOVE_PITCH: f64 = 60.0;
+/// With the camera's target higher than this far tiles are coarser at any pitch, metres (no aircraft is).
+const RAISED_LOD_ABOVE_M: f64 = 20_000.0;
 
 // --- tile ids ------------------------------------------------------------------------------------
 
@@ -238,8 +240,10 @@ pub fn osm_tile_indices(viewport: &Viewport, max_z: f64, z_range: Option<[f64; 2
     let units_per_meter = viewport.distance_scales.units_per_meter[2];
     let elevation_min = or0(z_range.map_or(0.0, |r| r[0] * units_per_meter));
     let elevation_max = or0(z_range.map_or(0.0, |r| r[1] * units_per_meter));
-    // always load at the current zoom level if the pitch is small
-    let min_z = if !viewport.is_globe() && viewport.pitch <= FLAT_LOD_ABOVE_PITCH { max_z } else { 0.0 };
+    // always load at the current zoom level if the pitch is small (not from beside a rocket high up:
+    // it would be thousands of tiles)
+    let high = viewport.center.z > RAISED_LOD_ABOVE_M * units_per_meter;
+    let min_z = if !viewport.is_globe() && viewport.pitch <= FLAT_LOD_ABOVE_PITCH && !high { max_z } else { 0.0 };
     // the extent to OSM positions (y down from the north, 512 units round)
     let bounds = bounds.map(|[min_lng, min_lat, max_lng, max_lat]| {
         let top_left = lng_lat_to_world([min_lng, max_lat]);
@@ -765,6 +769,19 @@ mod tests {
         assert!(tile_indices(&vp, &TilesetOptions { visible_min_zoom: Some(13.5), ..VECTOR_TILES }).is_empty());
         assert!(tile_indices(&vp, &TilesetOptions { visible_max_zoom: Some(13.0), ..VECTOR_TILES }).is_empty());
         assert!(!tile_indices(&vp, &TilesetOptions { visible_min_zoom: Some(13.0), visible_max_zoom: Some(14.0), ..VECTOR_TILES }).is_empty());
+    }
+
+    /// Beside a rocket 150 km up the flat map takes coarser tiles far off, not thousands of its own zoom's.
+    #[test]
+    fn high_up_the_flat_map_takes_coarser_tiles() {
+        let at = |up: f64| {
+            let v = crate::camera::ViewState { longitude: -80.6, latitude: 28.6, zoom: 14.0, pitch: 50.0, bearing: 0.0, position: Some([0.0, 0.0, up]) };
+            let tiles = tile_indices(&crate::camera::viewport_for(&v, [1100.0, 720.0]), &VECTOR_TILES);
+            (tiles.len(), tiles.iter().map(|t| t.z).min())
+        };
+        assert_eq!(at(0.0).1, Some(14));
+        let (count, coarsest) = at(150_000.0);
+        assert!(count < 400 && coarsest < Some(12), "{count} {coarsest:?}");
     }
 
     #[test]

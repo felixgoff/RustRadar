@@ -716,6 +716,10 @@ impl MapRenderer {
         // (a fresh copy each frame: nothing is taken from the stored one)
         let mut budget = self.upload_budget;
         let mut frame_look = crate::look::frame_look(&self.scene.sky, &self.view.view, self.view.size, local_now_ms);
+        let (v, height) = (&self.view.view, self.view.size[1]);
+        if let Some([_, _, up]) = v.position {
+            frame_look = frame_look.from_height(up - self.scene.stands_on.at([v.longitude, v.latitude]), crate::look::camera_metres(v, height));
+        }
         let snow = self.scene.ground.snow.as_ref();
         frame_look.lying = snow.map_or(0.0, |s| s.at(self.view.view.longitude, self.view.view.latitude));
         self.textures.set_snow(&gpu.device, &gpu.queue, snow);

@@ -106,6 +106,8 @@ pub struct Look {
     pub flash: [f64; 4],
     /// Whether that light is a rocket's flame, on the land alone: 1, else 0.
     pub fire: f64,
+    /// How dark the sky is for the height the camera follows a rocket at, 0 to 1 ([`Look::from_height`]).
+    pub high: f64,
 }
 
 /// The sun's light above the air, as the shading's units go.
@@ -292,10 +294,19 @@ pub fn look_for(c: &Conditions, sun: Rgb, camera_metres: f64) -> Look {
         waves: c.waves,
         flash: [0.0; 4],
         fire: 0.0,
+        high: 0.0,
     }
 }
 
 impl Look {
+    /// The light as the camera sees it when what it looks at is `over` metres over the ground (a rocket):
+    /// the land far below as clear as when it is looked at itself, the sky dark towards space.
+    pub fn from_height(self, over: f64, camera_metres: f64) -> Self {
+        let camera = camera_metres.max(AERIAL_NEAREST_M);
+        let clear = camera / (camera + 3.0 * over.max(0.0));
+        Look { haze_density: self.haze_density * clear, haze_aerial: self.haze_aerial * clear, high: smooth(12_000.0, 90_000.0, over), ..self }
+    }
+
     /// How much of what is `metres` from the camera gets through the air to it (`rl_clear`).
     pub fn clear_at(&self, metres: f64) -> f64 {
         let x = metres * self.haze_aerial;
@@ -377,7 +388,7 @@ fn bytes(c: [u8; 3]) -> Rgb {
 pub fn sky_gradient(l: &Look, top: f64, horizon: f64, sun_at: Option<[f64; 2]>, space: f64) -> SkyGradient {
     let display_rgb = |c: Rgb, exposure: f64| display_rgb(c.map(|v| shoulder(v * exposure, l.shoulder)), 1.0);
     let elevation_colour = |deg: f64| mix(l.sky_horizon, l.sky_zenith, clamp01((deg * DEG).sin()).sqrt());
-    let at_top = mix(bytes(display_rgb(elevation_colour(js_max(top, 0.0)), l.exposure)), SPACE_TOP, space).map(|v| js_round(v) as u8);
+    let at_top = mix(bytes(display_rgb(elevation_colour(js_max(top, 0.0)), l.exposure)), SPACE_TOP, js_max(space, l.high)).map(|v| js_round(v) as u8);
     let at_horizon = mix(bytes(display_rgb(l.haze_color, l.exposure)), SPACE_HORIZON, space).map(|v| js_round(v) as u8);
     let at = js_round(clamp01(horizon) * 100.0);
     let sun = max3(l.sun_color);
@@ -422,7 +433,7 @@ pub fn night_sky(l: &Look, space: f64) -> NightSky {
     let afterglow = afterglow(l) * (1.0 - space);
     // (none, and no azimuth, when there is no afterglow: by day the night sky is the default)
     let sun_azimuth = if afterglow > 0.0 { l.sun_dir[0].atan2(l.sun_dir[1]) } else { 0.0 };
-    NightSky { stars: l.night_sky * near, glow: l.night * l.night * near, afterglow, sun_azimuth }
+    NightSky { stars: js_max(l.night_sky, l.high * l.high) * near, glow: l.night * l.night * near, afterglow, sun_azimuth }
 }
 
 /// The blue hour's afterglow over the horizon the sun has set behind, 0 to 1: the twilight, none
@@ -549,6 +560,16 @@ mod tests {
         assert!(sum(low) < sum(high));
         assert!(low[0] / low[2] > high[0] / high[2]);
         assert!(low[0] > low[2]);
+    }
+
+    /// Beside a rocket high up the land below stays clear and the sky goes dark; at the ground nothing changes.
+    #[test]
+    fn from_a_rockets_height_the_land_is_clear_and_the_sky_dark() {
+        let l = look(PRESETS.sunny, sun_at_south(40.0));
+        assert_eq!(l.from_height(0.0, 500.0), l);
+        let up = l.from_height(150_000.0, 500.0);
+        assert!(up.clear_at(150_000.0) > 0.5 && l.clear_at(150_000.0) < 0.3, "{} {}", up.clear_at(150_000.0), l.clear_at(150_000.0));
+        assert!(up.high == 1.0 && night_sky(&up, 0.0).stars > 0.9 && night_sky(&l, 0.0).stars == 0.0);
     }
 
     #[test]

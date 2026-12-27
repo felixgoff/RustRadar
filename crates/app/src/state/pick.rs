@@ -97,7 +97,8 @@ use rustradar_core::hover::{HoverInfo, HoverLoader, HoverStatus, hover_info, rou
 use rustradar_core::model::{FlightDetails, LiveFlight, Ship, Train, f32_as_js};
 use rustradar_map::SceneInput;
 use rustradar_scene::camera::{ViewState, Viewport, viewport_for};
-use rustradar_scene::pick::PickList;
+use rustradar_scene::declutter::Rect;
+use rustradar_scene::pick::{DepthTest, PickList};
 use rustradar_scene::ships::{ModelPick, ShipPick};
 use rustradar_scene::trains::{CarPick, TrainPick};
 
@@ -121,6 +122,8 @@ pub enum Target {
     Train(TrainPick),
     /// A signal (`train-signals`, item T8): its place in the block set's signals. A tooltip only.
     Signal(usize),
+    /// A rocket on its pad or in flight, or its words: its launch's name.
+    Rocket(String),
 }
 
 /// The pickable things of `scene` laid out in `viewport`, in deck's draw order: the ships' models
@@ -142,7 +145,10 @@ pub fn picks(scene: &SceneInput, viewport: &Viewport) -> PickList<Target> {
 /// `view` on a `size` CSS-pixel canvas, at the scene's map scale.
 pub fn pick_at(scene: &SceneInput, view: &rustradar_scene::camera::ViewState, size: [f64; 2], pointer: [f64; 2]) -> Option<Target> {
     let viewport = viewport_for(view, size);
-    let list = picks(scene, &viewport);
+    let mut list = picks(scene, &viewport);
+    for (name, [left, top, right, bottom]) in rustradar_map::layers::rockets::picks(scene, view, size) {
+        list.rect(Target::Rocket(name), Rect::new(left, top, right, bottom), 0.0, DepthTest::Always);
+    }
     list.pick(&viewport, pointer, scene.map_scale).map(|hit| hit.key.clone())
 }
 
@@ -437,6 +443,10 @@ impl AppState {
                 None => pick_at(scene, &self.controller.view(), self.controller.size(), click.at),
             };
             wants.scene |= self.click_map(target, local_ms);
+            if self.camera.rocket().is_some_and(|r| r.at.is_none()) {
+                // (the next frame goes to it)
+                wants.wake_at(local_ms);
+            }
         }
 
         let view = (self.controller.view(), self.controller.size());
@@ -544,6 +554,7 @@ impl AppState {
             Target::Signal(index) => scene.blocks.scene.signal_tip(*index).map(|tip| Tip::signal(&tip)),
             // an `aerodrome_label`: its feature's name (`nameOf(p)`)
             Target::Label(Some(code)) => scene.labels.drawn.labels().into_iter().find(|l| l.iata.as_ref() == Some(code)).map(|l| Tip::airport(&l.name)),
+            Target::Rocket(name) => Some(Tip::rocket(name)),
             Target::Label(None) | Target::Aircraft(_) => None,
         }
     }
@@ -578,12 +589,19 @@ impl AppState {
             }
             // a signal: pickable, but a click does nothing
             Some(Target::Signal(_)) => {}
+            Some(Target::Rocket(name)) if self.camera.rocket().is_some_and(|r| r.name == name) => {}
+            // a rocket: nothing else picked, and the camera goes along with it
+            Some(Target::Rocket(name)) => {
+                self.click_map(None, local_ms);
+                self.camera.follow_rocket(name);
+            }
             // onselect(null): `place = null; selectShip(null); selectTrain(null); select(null)`
             None => {
                 self.flight.set_place(None);
                 self.select_ship(None, local_ms);
                 self.select_train(None, local_ms);
                 self.select_flight(None, SelectOptions::default(), local_ms);
+                self.let_go_of_rocket();
             }
         }
         before != (self.flight.selected_id(), self.airport.code().map(str::to_owned), self.flight.place().is_some(), self.trains.selected_id().map(str::to_owned), self.ships.selected_ship_id())

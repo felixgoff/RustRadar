@@ -324,6 +324,7 @@ impl Engine {
         // following a train or ship: flown to, then kept in the middle where it was last drawn
         let vehicle = self.scene.vehicle_at(&self.state);
         self.state.follow_vehicle(vehicle, local_ms);
+        self.state.aim_at_rocket(|pad| self.map.scene().stands_on.at(pad), local_ms);
         let (_, camera_wants) = self.state.advance_camera(local_ms);
         wants.merge(camera_wants);
         // hover and clicks against the scene the map draws, before the scene refresh (A9): a new

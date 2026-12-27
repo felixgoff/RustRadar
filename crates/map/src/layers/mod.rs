@@ -26,7 +26,6 @@
 //! | [`apron_lights::ApronLightMaps`] | the realistic airports' floodlights' light on the aprons (lighting the ground's colour) | — |
 //! | [`clouds::Clouds`] | 3h `clouds-*` | R10 |
 //! | [`lightning::Lightning`] | the port's own | |
-//! | [`rockets::Rockets`] | the port's own | |
 //! | [`vector_map::VectorMap`] | 3k `map-*`, 3l `aeroway-true-*` | B2, B3 |
 //! | [`rail::Rail`] | 4 rail network | T4, T7 |
 //! | [`radar::Radar`] | 5a, 5b radar tiles, lifted radar, measured volumes | W1–W4 |
@@ -45,6 +44,7 @@
 //! | [`blocks::Blocks`] | 12 signal blocks | T5 |
 //! | [`trains::Trains`] | 13–17 train route, halo, trains, sightings, ring | T2, T3, T6, T9 |
 //! | [`labels::Labels`] | 18 `label-tiles`, `labels` | B4 |
+//! | [`rockets::Rockets`] | the port's own | |
 //! | [`route::Route`] | 19–21 trail shadow, trail, route | A8 |
 //! | [`markers::Markers`] | 22–24 route airports, focused airport, searched place | A8 |
 //! | [`aircraft::Aircraft`] | 25–29 shadows, gear and models, icon outlines, icons, labels | A2, A4–A7 |
@@ -493,7 +493,6 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(objects::MapObjects::new(init, glow.clone())),
         Box::new(traffic::Traffic::with_glow(init, &glow)),
         Box::new(lightning::Lightning::new(init, glow.clone(), cloud_picture)),
-        Box::new(rockets::Rockets::new(init)),
         Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
         Box::new(apron_lights::ApronLights::with_glow(init, glow.clone(), floodlit.clone())),
         Box::new(street_lights::StreetLights::with_glow(init, glow.clone())),
@@ -503,6 +502,8 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
         Box::new(blocks::Blocks::new(init)),
         Box::new(trains::Trains::new(init)),
         Box::new(labels::Labels::new(init)),
+        // (over the places' names: a rocket the camera follows is nearer than any of them)
+        Box::new(rockets::Rockets::new(init)),
         Box::new(route::Route::new(init)),
         Box::new(markers::Markers::new(init)),
         Box::new(aircraft::Aircraft::with_glow(init, glow).floodlit_by(floodlit)),

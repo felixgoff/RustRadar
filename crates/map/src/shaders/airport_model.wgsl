@@ -114,9 +114,10 @@ const UP: vec3<f32> = vec3<f32>(0.0, 0.0, 1.0);
 // under it a face takes (0 by day)
 struct ModelParams {
     flood: f32,
+    // how many times higher than an apron's they reach
+    reach: f32,
     pad0: f32,
     pad1: f32,
-    pad2: f32,
 }
 @group(3) @binding(0) var<uniform> params: ModelParams;
 // the buildings' texture arrays (`textures::BUILDING_TEXTURES`): colour, normal, and roughness
@@ -171,7 +172,7 @@ fn vs_model(v: ModelIn) -> ModelOut {
     out.extent = v.extent;
     out.material = v.material;
     out.tint = v.tint;
-    let high = 1.0 - smoothstep(FLOOD_HEIGHT_M.x, FLOOD_HEIGHT_M.y, v.position.z);
+    let high = 1.0 - smoothstep(FLOOD_HEIGHT_M.x, FLOOD_HEIGHT_M.y, v.position.z / params.reach);
     out.flood = rl_linear(v.ground.yzw) * (params.flood * FLOOD_LIGHT * high);
     return out;
 }
@@ -682,6 +683,6 @@ fn fs_model(o: ModelOut, @builtin(front_facing) front: bool) -> @location(0) vec
     }
     // the floodlights' light on it: the walls and sides facing the apron, none on a roof (the light
     // under it, baked at its corners and spread over its triangles, is not on it)
-    c += s.albedo * o.flood * (flood_share * (1.0 - smoothstep(0.5, 0.9, face.z)));
+    c += s.albedo * o.flood * (flood_share * max(1.0 - smoothstep(0.5, 0.9, face.z), select(0.0, 0.6, (flags & FLAG_FLOODLIT) != 0u)));
     return vec4<f32>(rl_display(rl_aerial(rl, c)), 1.0);
 }

@@ -14,12 +14,14 @@ use rustradar_core::launches::{Launch, Precision, Shown, Status};
 use rustradar_scene::airport_models::ModelVertex;
 use rustradar_scene::airport_models::mesh::Mesh;
 use rustradar_scene::camera::{SEEN_M, ViewState, mercator_units_per_meter};
+use rustradar_scene::launch_pads;
 use rustradar_scene::look::Look;
 use rustradar_scene::rockets::{self, IGNITION_S, ORBIT_S};
 use rustradar_scene::text::{FontSettings, GlyphAtlas};
 
 use super::airport_models::ModelShader;
 use super::lightning::{Buffer, NEAR_ZOOM, km_apart};
+use super::objects::{PAD_LIGHT, PAD_LIGHT_REACH};
 use super::markers::{CODE_COLOR, CODE_FACE, MARKER_LINE, PLACE_FACE, PLACE_NAME_COLOR, lay_out};
 use super::{DrawCx, Drape, Init, Layer, Pass, PrepareCx};
 use crate::frame::{FrameSlot, ViewFrame};
@@ -72,11 +74,26 @@ fn in_view(view: &ViewFrame, [lon, lat, h]: [f64; 3]) -> bool {
     (-0.15 * w..1.15 * w).contains(&x) && (-0.15 * high..1.15 * high).contains(&y)
 }
 
-/// Where the foot of `launch` is `t` seconds after lift-off, `[lon, lat, metres]`, over ground `ground` high.
-fn foot(launch: &Launch, t: f64, ground: f64) -> [f64; 3] {
-    let [height, along] = rockets::climb(t);
-    let [lon, lat] = rockets::place(launch, along);
-    [lon, lat, ground + height]
+/// The launches to click on in `view` (one that flies while it is there to follow): what each is called,
+/// and where it and its words are on the screen, `[left, top, right, bottom]`.
+pub fn picks(scene: &SceneInput, view: &ViewState, size: [f64; 2]) -> Vec<(String, [f64; 4])> {
+    let now = scene.local_now_ms;
+    if showing(scene, now).next().is_none() {
+        return Vec::new();
+    }
+    let view = ViewFrame::new(view, size, 1.0, 0.0);
+    let of = |(l, shown): (&Launch, Shown)| {
+        let t = if let Shown::Flying(t) = shown { t } else { 0.0 };
+        let ground = scene.stands_on.at(l.pad);
+        let foot = rockets::foot(l, t, ground);
+        let [x, y, _] = view.viewport.project(foot);
+        let [lon, lat, up] = rockets::middle(l, t, ground);
+        let [mx, my, _] = view.viewport.project([lon, lat, up]);
+        let (tx, ty) = (2.0 * mx - x, 2.0 * my - y);
+        let across = [x.min(tx) - 70.0, x.max(tx) + 70.0];
+        (t < ORBIT_S && in_view(&view, foot)).then(|| (l.name.clone(), [across[0], y.min(ty) - 46.0, across[1], y.max(ty) + 6.0]))
+    };
+    showing(scene, now).filter_map(of).collect()
 }
 
 /// A rocket's flame's light on the land (`Look::flash`) while there is one near the view: by night strong,
@@ -87,11 +104,11 @@ pub fn light(scene: &SceneInput, view: &ViewFrame, look: &Look, now_ms: f64) -> 
     }
     let lit = showing(scene, now_ms).filter_map(|(l, shown)| {
         let Shown::Flying(t) = shown else { return None };
-        let bright = rockets::flame(t) * (0.25 + 0.95 * look.night.max(look.twilight));
+        let bright = rockets::flame(t) * (0.25 + 0.6 * look.night.max(look.twilight));
         (bright > 0.0 && km_apart(l.pad, &view.view) < 60.0).then_some((l, t, bright))
     });
     let (l, t, bright) = lit.max_by(|a, b| a.2.total_cmp(&b.2))?;
-    let [lon, lat, h] = foot(l, t, scene.stands_on.at(l.pad));
+    let [lon, lat, h] = rockets::foot(l, t, scene.stands_on.at(l.pad));
     // (from a little up: at its foot it would only graze the ground)
     let eye = look::twin::to_camera(view, [lon, lat, h + 0.6 * l.length_m]);
     Some([-eye.x, -eye.y, -eye.z, bright])
@@ -196,7 +213,7 @@ pub struct Rockets {
     ground: Buffer,
     indices: Option<wgpu::Buffer>,
     /// The rockets made, by their names and sizes.
-    models: Vec<((String, f64), Mesh)>,
+    models: Vec<((String, f64, bool), Mesh)>,
     dots: Circle,
     dot_style: circle::Style,
     marks: circle::Instances,
@@ -265,10 +282,10 @@ impl Rockets {
     }
 
     /// The model of `launch`'s rocket: its place in `models`.
-    fn model(&mut self, launch: &Launch) -> usize {
-        let key = (launch.rocket.clone(), launch.length_m);
+    fn model(&mut self, launch: &Launch, upper: bool) -> usize {
+        let key = (launch.rocket.clone(), launch.length_m, upper);
         self.models.iter().position(|(k, _)| *k == key).unwrap_or_else(|| {
-            self.models.push((key, rockets::model(launch)));
+            self.models.push((key, rockets::model(launch, upper)));
             self.models.len() - 1
         })
     }
@@ -288,19 +305,16 @@ fn flame(launch: &Launch, t: f64, height: f64, day: f64, at: [f32; 3], down: [f6
     let wide = 0.5 * launch.diameter_m * thin;
     let pale = (1.3 / thin.sqrt()).min(1.0) * (1.0 - 0.15 * day);
     let to = |l: f64| [0, 1, 2].map(|k| (f64::from(at[k]) + down[k] * l) as f32);
-    let (outer, inner, shine) =
-        if rockets::second(t) { ([0.36, 0.5, 1.0], [0.8, 0.9, 1.0], [0.72, 0.82, 1.0]) } else { ([1.0, 0.44, 0.1], [1.0, 0.9, 0.62], [1.0, 0.66, 0.32]) };
-    let mut strip = |from: f64, l: f64, w: [f64; 2], c: [f64; 3], k: f64| {
-        let [r, g, b] = c.map(|c| (c * k * pale) as f32);
-        strips.push(StripInstance { a: to(from), b: to(l), size: [w[0] as f32, w[1] as f32, 0.0, 1.0], colour: [r, g, b, 0.0] });
-    };
-    strip(-0.02 * long, long, [1.7 * wide, 3.0 * wide], outer, 1.5);
-    strip(-0.02 * long, 0.6 * long, [1.25 * wide, 1.0 * wide], inner, 2.4);
+    let (outer, shine) = if rockets::second(t) { ([0.14, 0.2, 0.42], [0.6, 0.7, 0.9]) } else { ([1.0, 0.44, 0.1], [1.0, 0.66, 0.32]) };
+    // (its last: how much of the shock diamonds shows, as in the thick air low down)
+    let size = [2.6 * wide, 3.2 * wide, 0.0, 1.0 + 1.0 / (thin * thin)].map(|v| v as f32);
+    let [r, g, b] = outer.map(|c| (c * 1.6 * pale) as f32);
+    strips.push(StripInstance { a: to(0.0), b: to(long), size, colour: [r, g, b, 0.0] });
     let mut glow = |l: f64, radius: f64, px: f64, k: f64| {
         puffs.push(PuffInstance { at: to(l), size: [radius as f32, px as f32], kind: [(k * strong.sqrt() * (1.0 - 0.25 * day)) as f32, 0.0, 0.0, 1.0], light: shine.map(|c| c as f32) });
     };
-    glow(0.12 * long, 7.0 * wide / thin.sqrt(), 6.0, 1.1);
-    glow(0.3 * long, 3.2 * launch.length_m, 9.0, 0.25);
+    glow(0.12 * long, 6.0 * wide / thin.sqrt(), 6.0, 0.6);
+    glow(0.3 * long, 3.2 * launch.length_m, 9.0, 0.2);
 }
 
 impl Layer for Rockets {
@@ -326,16 +340,17 @@ impl Layer for Rockets {
         let day = 1.0 - cx.look.night.max(cx.look.twilight);
         let sun_over = |[lon, lat]: [f64; 2]| look::sun_at(scene.sky.daylight, now, &ViewState { longitude: lon, latitude: lat, ..view.view })[2];
         let (mut strips, mut puffs, mut vertices, mut indices) = (Vec::new(), Vec::new(), Vec::new(), Vec::<u32>::new());
-        let (mut marks, mut lines) = (Vec::new(), Vec::new());
+        let mut under = Vec::new();
+        let (mut marks, mut lines, mut smoke) = (Vec::new(), Vec::new(), Vec::new());
         for (launch, shown) in showing(scene, now) {
             let ground = scene.stands_on.at(launch.pad);
             let t = if let Shown::Flying(t) = shown { t } else { f64::NEG_INFINITY };
             let flying = t > f64::NEG_INFINITY;
-            let at = foot(launch, t.max(0.0), ground);
+            let at = rockets::foot(launch, t, ground);
             let trail = if flying { rockets::trail(t) } else { Vec::new() };
             let placed: Vec<[f64; 3]> = trail.iter().map(|p| {
                 let [lon, lat] = rockets::place(launch, p[1]);
-                [lon, lat, ground + p[0]]
+                [lon, lat, ground + rockets::mount(launch) + p[0]]
             }).collect();
             let pad = [launch.pad[0], launch.pad[1], ground];
             if !in_view(view, at) && !in_view(view, pad) && !placed.iter().any(|p| in_view(view, *p)) {
@@ -355,6 +370,7 @@ impl Layer for Rockets {
             // CSS pixels tall (`CAMERA_HEIGHTS` screen heights off, the screen's height is a height)
             let tall = launch.length_m * view.size[1] * look::CAMERA_HEIGHTS / away;
 
+            let [up, along] = rockets::climb(t.max(0.0));
             // the trail from far off; the second stage's from near too
             for (pair, p) in placed.windows(2).zip(trail.windows(2)) {
                 let first = p[0][0] < rockets::climb(rockets::STAGE_S)[0];
@@ -367,29 +383,55 @@ impl Layer for Rockets {
                 let alpha = 0.85 * thick * (0.12 + 0.88 * lit);
                 let [r, g, b] = [0, 1, 2].map(|k| ((light[k] * 1.1).min(1.0).powf(1.0 / 2.2).max([0.16, 0.18, 0.22][k]) * alpha) as f32);
                 let (metres, px) = if first { (120.0 + 0.012 * p[1][0], 2.4) } else { (160.0, 2.0) };
+                // (narrow at the rocket, for whoever is beside it)
+                let wide = |p: &[f64; 3]| metres.min(0.012 * (up - p[0]).hypot(along - p[1])) as f32;
                 strips.push(StripInstance {
                     a: anchor.local([pair[0][0], pair[0][1]], pair[0][2]),
                     b: anchor.local([pair[1][0], pair[1][1]], pair[1][2]),
-                    size: [metres as f32, metres as f32, px, 0.0],
+                    size: [wide(&p[0]), wide(&p[1]), px, 0.0],
                     colour: [r, g, b, alpha as f32],
                 });
             }
-            let foot_local = anchor.local([at[0], at[1]], at[2]);
             if flying {
                 let up = sun_over(launch.pad);
                 if near > 0.0 {
-                    // shortcut: not sorted by how far off they are; all much the same colour, it hardly shows
+                    let eye = look::twin::to_camera(view, pad);
                     for p in rockets::smoke(launch, t, cx.look.wind) {
                         let [lon, lat] = rockets::place(launch, p.along);
                         let [u, v, h] = anchor.local([lon, lat], ground + p.at[2]);
-                        puffs.push(PuffInstance {
-                            at: [u + (p.at[0] * to_local) as f32, v - (p.at[1] * to_local) as f32, h],
+                        let at = [u + (p.at[0] * to_local) as f32, v - (p.at[1] * to_local) as f32, h];
+                        let off = [eye.x - f64::from(at[0]) / to_local, eye.y + f64::from(at[1]) / to_local, eye.z + ground - f64::from(h)];
+                        let far = off.iter().map(|o| o * o).sum::<f64>();
+                        smoke.push((far, PuffInstance {
+                            at,
                             size: [p.radius as f32, 0.0],
-                            kind: [(p.thick * near) as f32, (p.hot * (1.0 - 0.55 * day)) as f32, p.own as f32, 0.0],
+                            kind: [(p.thick * near) as f32, (p.hot * (1.0 - 0.75 * day)) as f32, p.own as f32, 0.0],
                             light: sunlight(up, p.at[2], cloud).map(|c| c as f32),
-                        });
+                        }));
                     }
+                    // (the furthest first: the near ones over them)
+                    smoke.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    puffs.extend(smoke.drain(..).map(|s| s.1));
                 }
+            }
+            // (the ship it stands on, if it is one)
+            let ship = launch_pads::at(launch.pad).filter(|p| p.sails() && tall >= MODEL_PX && in_view(view, pad)).map(|p| {
+                let (mesh, first, base) = (p.ship(), indices.len() as u32, vertices.len() as i32);
+                let [x, y, _] = anchor.local(launch.pad, ground);
+                vertices.extend(rockets::posed(&mesh, 0.0, 0.0, 1.0, [f64::from(x) / to_local, -f64::from(y) / to_local, 0.0], to_local));
+                indices.extend_from_slice(&mesh.indices);
+                let [r, g, b] = PAD_LIGHT;
+                under.resize(vertices.len(), [ground as f32, r, g, b]);
+                (first..indices.len() as u32, base)
+            });
+            self.drawn.push(Drawn { slot: cx.frames.push(&anchor.frame(view)), strips: first_strip..strips.len() as u32, puffs: first_puff..puffs.len() as u32, model: ship });
+
+            // (measured from where it is: a thousand kilometres from its pad an f32 is too coarse for it)
+            let anchor = Anchor::at([at[0], at[1]]);
+            let to_local = mercator_units_per_meter(at[1]) / Anchor::SCALE;
+            let (first_strip, first_puff) = (strips.len() as u32, puffs.len() as u32);
+            let foot_local = anchor.local([at[0], at[1]], at[2]);
+            if flying {
                 let way = rockets::points(azimuth, lean);
                 flame(launch, t, at[2] - ground, day, foot_local, [-way.x * to_local, way.y * to_local, -way.z], &mut strips, &mut puffs);
             }
@@ -400,11 +442,15 @@ impl Layer for Rockets {
                 let near = if view.is_globe() { 1.0 } else { near };
                 let to = to_camera * (1.0 - near);
                 let at = [f64::from(foot_local[0]) / to_local + to.x, -f64::from(foot_local[1]) / to_local + to.y, f64::from(foot_local[2]) + to.z];
-                let k = self.model(launch);
+                let k = self.model(launch, rockets::second(t));
                 let mesh = &self.models[k].1;
                 let (first, base) = (indices.len() as u32, vertices.len() as i32);
                 vertices.extend(rockets::posed(mesh, azimuth, lean, near, at, to_local));
                 indices.extend_from_slice(&mesh.indices);
+                // (under the pad's floodlights until it has left them)
+                let [r, g, b] = if at[2] - ground < 300.0 && !view.is_globe() { PAD_LIGHT } else { [0.0; 3] };
+                under.resize(vertices.len(), [ground as f32, r, g, b]);
+                vertices[base as usize..].iter_mut().for_each(|v| v.position[2] -= ground as f32);
                 model = Some((first..indices.len() as u32, base));
             }
             self.drawn.push(Drawn { slot: cx.frames.push(&anchor.frame(view)), strips: first_strip..strips.len() as u32, puffs: first_puff..puffs.len() as u32, model });
@@ -443,8 +489,8 @@ impl Layer for Rockets {
             self.puff_buffer.write(cx, &puffs);
         }
         if !vertices.is_empty() {
-            self.solid.prepare(cx, 0.0);
-            self.ground.write(cx, &vec![[0.0f32; 4]; vertices.len()]);
+            self.solid.prepare_lit(cx, cx.look.night.max(cx.look.twilight) as f32, PAD_LIGHT_REACH);
+            self.ground.write(cx, &under);
             self.vertices.write::<ModelVertex>(cx, &vertices);
             let bytes: &[u8] = bytemuck::cast_slice(&indices);
             if self.indices.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
@@ -578,8 +624,25 @@ mod tests {
         };
         assert_eq!(at(-60.0), None);
         let [_, _, up, bright] = at(5.0).unwrap();
-        assert!(up < 0.0 && (0.9..1.4).contains(&bright), "{up} {bright}");
+        assert!(up < 0.0 && (0.7..1.2).contains(&bright), "{up} {bright}");
         assert_eq!(at(154.0), None, "between its stages");
+    }
+
+    /// It is there to click on while it stands or flies in view, and no longer once in orbit.
+    #[test]
+    fn it_can_be_clicked_on() {
+        let v = view(15.0, 60.0);
+        let at = |t: f64| {
+            let mut s = scene(v, &[launch()]);
+            s.local_now_ms = NET + t * 1000.0;
+            picks(&s, &v, SIZE)
+        };
+        for t in [-600.0, 3.0] {
+            let [(name, [left, top, right, bottom])] = &at(t)[..] else { panic!("one to click on") };
+            assert_eq!(name, "Falcon 9 | Test");
+            assert!((*left..*right).contains(&240.0) && (*top..*bottom).contains(&150.0), "{t} s: {left} {top} {right} {bottom}");
+        }
+        assert!(at(ORBIT_S + 10.0).is_empty());
     }
 
     /// The rocket, its light and its words on the map; from space its trail; nothing on the globe's far side.

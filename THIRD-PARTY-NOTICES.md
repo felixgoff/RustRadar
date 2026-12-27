@@ -43,7 +43,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Ships © VesselFinder | VesselFinder |
 | Radar: NOAA MRMS, RainViewer | NOAA MRMS (`noaa-mrms-pds`, open data), RainViewer |
 | Imagery: Esri, Maxar, Earthstar Geographics | Esri World Imagery |
-| Map, names and buildings: OpenFreeMap, © OpenMapTiles, © OpenStreetMap contributors | OpenFreeMap vector tiles (OpenStreetMap data, ODbL); chimneys, lighthouses, sea marks, level crossings, ski lifts and slopes and airports through the Overpass API |
+| Map, names and buildings: OpenFreeMap, © OpenMapTiles, © OpenStreetMap contributors | OpenFreeMap vector tiles (OpenStreetMap data, ODbL); chimneys, lighthouses, sea marks, level crossings, ski lifts and slopes and airports through the Overpass API; where many of the launch pads are and which way they lie (`crates/scene/src/launch_pads.rs`) |
 | Rail overlay: © OpenStreetMap contributors, style CC-BY-SA 2.0 OpenRailwayMap | OpenRailwayMap |
 | Terrain: © Mapterhorn (Lantmäteriet, Kartverket, Copernicus GLO-30 and others); Mapzen Terrain Tiles (AWS Open Data): USGS 3DEP, SRTM, GMTED2010; NOAA ETOPO1; Copernicus EU-DEM; and others | Mapterhorn, Mapzen Terrain Tiles |
 | Textures: Streets GL (MIT) | see above |
@@ -65,7 +65,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Lightning: © EUMETSAT | EUMETView, Meteosat Third Generation Lightning Imager (`mtg_fd:li_afa`), EUMETSAT data policy |
 | Lightning statistics: SMHI | SMHI open data, lightning archive (CC BY 4.0), worked up into the strokes, gaps and strengths in `crates/scene/src/lightning.rs`; no records are shipped |
 | Northern lights: NOAA SWPC | NOAA Space Weather Prediction Center, OVATION aurora forecast (public domain) |
-| Rocket launches: The Space Devs | Launch Library 2 ("free to use the data in any way, shape, or form"; no formal licence) |
+| Rocket launches: The Space Devs | Launch Library 2 ("free to use the data in any way, shape, or form"; no formal licence), and where the other launch pads are |
 | Weather: MET Norway | MET Norway Locationforecast and Oceanforecast (CC BY 4.0) |
 
 Aircraft close up wear paint by FlightGear's painters, fetched while one is close from

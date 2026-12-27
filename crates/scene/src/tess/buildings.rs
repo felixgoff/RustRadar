@@ -1475,6 +1475,14 @@ pub fn tessellate_realistic_with(
     let sgl = tile.z >= crate::streets_gl::SGL_ZOOM;
     let mut b = RealisticBuilder::new(tile, tile.z >= close_from_zoom, sgl);
     let name = if sgl { SGL_SOURCE_LAYER } else { SOURCE_LAYER };
+    // (a launch pad's own model stands in for what is mapped on it)
+    let pads: Vec<_> = crate::launch_pads::kept_clear(tile.z, tile.x, tile.y).collect();
+    let on_pad = |rings: &[Vec<[f32; 2]>]| {
+        let mut box_of = Anchors::default();
+        box_of.push(0, rings.first().map_or(&[], Vec::as_slice));
+        let [x, y] = box_of.at[0].map(f64::from);
+        pads.iter().any(|(at, r)| (at[0] - x).hypot(at[1] - y) < *r)
+    };
     for layer in mvt::layers_named(bytes, &[name]) {
         let heights = Heights::of(&layer);
         // every building of the layer first, so that each can be told whether it stands on
@@ -1512,7 +1520,7 @@ pub fn tessellate_realistic_with(
             if cancelled() {
                 return Err(Cancelled);
             }
-            for (rings, &seed) in polygons.iter().zip(seeds) {
+            for (rings, &seed) in polygons.iter().zip(seeds).filter(|(rings, _)| pads.is_empty() || !on_pad(rings)) {
                 let foot = hosts.foot(rings, read.height(), b.metres_per_unit);
                 let building = match read {
                     Read::Sgl { height, cast, building, properties } => RealisticBuilding {

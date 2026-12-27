@@ -167,7 +167,8 @@ impl TileFetcher for BackendTiles {
                     let answer = rustradar_backend::overture::base_tile(tile.z, tile.x, tile.y).await?;
                     return Ok(match obstacles_of(&tiles, tile).await {
                         Some(list) => obstacles::with_obstacles(tile, answer, &list),
-                        None => answer,
+                        // (nothing mapped there: a launch pad may still stand in it)
+                        None => Some(answer.unwrap_or_default()),
                     });
                 }
                 if &*source == rustradar_map::layers::objects::OSM_MARKS {

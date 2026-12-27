@@ -58,6 +58,11 @@ fn vs_puff(@builtin(vertex_index) index: u32, s: PuffIn) -> PuffOut {
     let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u)) * 2.0 - 1.0;
     let radius = max(s.size.x * pixels_at(p.clip.w), s.size.y);
     out.clip = kept(p.clip + vec4<f32>(corner * radius * 2.0 / globals.viewport.xy * p.clip.w, 0.0, 0.0));
+    // (as deep as its top, or what lies on the ground cuts a straight line through it)
+    let top = project_local(s.at + vec3<f32>(0.0, 0.0, select(min(s.size.x, 60.0), s.size.x, s.kind.w > 0.5)));
+    if (top.clip.w > 0.0) {
+        out.clip.z = min(out.clip.z, top.clip.z / top.clip.w * p.clip.w);
+    }
     out.at = corner;
     out.kind = s.kind;
     out.light = s.light;
@@ -77,13 +82,14 @@ fn fs_puff(in: PuffOut) -> @location(0) vec4<f32> {
         return vec4<f32>(in.light * shine * in.kind.x * rl_clear(rl), 0.0);
     }
     let t = in.at * 0.16 + in.kind.z * vec2<f32>(7.0, 3.0);
-    let n = 0.6 * rl_noise(t, 9.0) + 0.4 * rl_noise(t, 23.0);
-    let thick = in.kind.x * (1.0 - smoothstep(0.35, 1.0, sqrt(r2) + 0.55 * (n - 0.5)));
+    let n = 0.5 * rl_noise(t, 9.0) + 0.3 * rl_noise(t, 23.0) + 0.2 * rl_noise(t, 53.0);
+    // (billows eat into its edge, or each would show as a ball)
+    let thick = in.kind.x * (1.0 - smoothstep(0.2, 1.0, sqrt(r2) + 1.1 * (n - 0.5) * (1.0 - r2))) * (1.0 - smoothstep(0.8, 1.0, r2));
     // a ball, lit from where the sun is
     let v = normalize(in.eye);
     let right = normalize(cross(vec3<f32>(0.0, 0.0, 1.0), v) + vec3<f32>(1e-4, 0.0, 0.0));
     let up = cross(v, right);
-    let round = right * in.at.x + up * in.at.y + v * sqrt(max(1.0 - r2, 0.0));
+    let round = normalize(right * in.at.x + up * in.at.y + v * (0.5 + 1.6 * n));
     let turned = clamp(0.5 + 0.5 * dot(round, normalize(in.sun)), 0.0, 1.0);
     let sun = in.light * (0.3 + 0.7 * turned) / max(rlight.exposure, 1e-6);
     let fire = FIRE * in.kind.y * (0.9 + 0.5 * n) / max(rlight.exposure, 1e-6);
@@ -99,8 +105,8 @@ fn fs_puff(in: PuffOut) -> @location(0) vec4<f32> {
 struct StripIn {
     @location(0) a: vec3<f32>,
     @location(1) b: vec3<f32>,
-    // half its width at each end, metres, at least so many CSS pixels, and 1 for a flame, which dies away
-    // towards its second end
+    // half its width at each end, metres, at least so many CSS pixels, and for a flame 1 and how much its
+    // shock diamonds show (0 to 1)
     @location(2) size: vec4<f32>,
     @location(3) colour: vec4<f32>,
 }
@@ -140,8 +146,29 @@ fn vs_strip(@builtin(vertex_index) index: u32, s: StripIn) -> StripOut {
 
 @fragment
 fn fs_strip(in: StripOut) -> @location(0) vec4<f32> {
-    let s = in.at.x;
-    let dies = mix(1.0, (1.0 - s) * (1.0 - s) * smoothstep(0.0, 0.06, s), in.flame);
+    if (in.flame > 0.5) {
+        return vec4<f32>(flame(in.at, in.colour.rgb, in.flame - 1.0), 0.0);
+    }
     let across = max(exp(-3.5 * in.at.y * in.at.y) - 0.03, 0.0);
-    return in.colour * (dies * across);
+    return in.colour * across;
+}
+
+// A flame's light: from the nozzles' width it opens, its edge torn by what streams past, about a white core
+// that dies first; `at` along it (0 to 1) and across (-1 to 1).
+fn flame(at: vec2<f32>, colour: vec3<f32>, diamonds: f32) -> vec3<f32> {
+    let s = at.x;
+    // (in thin air it bursts out from the nozzle: a cone)
+    let low = sqrt(diamonds);
+    let open = smoothstep(0.0, 0.6, s);
+    let y = at.y / mix(0.34 * low, 1.0, mix(sqrt(open), open, low));
+    // (`rl_noise` repeats every whole step)
+    let past = fract(rlight.time * 1.7);
+    let n = 0.6 * rl_noise(vec2<f32>(0.31 * at.y + 0.5, 0.9 * s - past), 11.0) + 0.4 * rl_noise(vec2<f32>(0.4 * at.y + 0.2, 1.4 * s - past), 29.0);
+    let left = 1.0 - s;
+    let body = (1.0 - smoothstep(0.1, 1.0, abs(y) + 1.2 * (n - 0.5) * smoothstep(0.0, 0.5, s))) * left * left * (0.7 + 0.6 * n);
+    let core = exp(-9.0 * y * y) * left * left * left;
+    let shock = 0.5 + 0.5 * cos(62.0 * s);
+    let bright = diamonds * shock * shock * exp(-5.0 * s - 26.0 * y * y);
+    let edge = 1.0 - smoothstep(0.85, 1.0, abs(at.y));
+    return (colour * body + mix(colour, vec3<f32>(1.0, 0.95, 0.85), 0.75) * (1.5 * core + 0.9 * bright)) * edge * smoothstep(0.0, 0.015, s);
 }

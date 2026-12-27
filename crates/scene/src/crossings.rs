@@ -92,7 +92,7 @@ impl Crossing {
             let foot = post.at.as_vec2().to_array();
             let mut strut = |a: DVec3, b: DVec3, width_m: f32, colour| {
                 let place = |p: DVec3| [p.x as f32, p.y as f32, p.z as f32];
-                out.push(Strut { a: place(a), b: place(b), width_m, colour, feet: [foot; 2], mix: [0.0; 2] });
+                out.push(Strut { a: place(a), b: place(b), width_m, colour, lit: false, feet: [foot; 2], mix: [0.0; 2] });
             };
             if post.length_m > 0.0 {
                 let (sin, cos) = ((1.0 - down) * 85f64.to_radians()).sin_cos();

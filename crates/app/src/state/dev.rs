@@ -9,6 +9,7 @@ use rustradar_core::launches::{Launch, Precision, Status};
 use rustradar_core::settings::Mode;
 use rustradar_core::sun::{local_sun, set_shift_ms, sun_direction};
 use rustradar_core::weather::Sky;
+use rustradar_scene::launch_pads;
 
 use super::shortcuts::Open;
 use super::trains::Trains;
@@ -164,6 +165,14 @@ impl AppState {
         } else {
             [0.0, (h / 2.0).round()]
         }
+    }
+
+    /// The launches the realistic map shows: the panel's test, else the real ones under today's sky,
+    /// each on its pad where that is known better than the list has it.
+    pub fn launches_shown(&self) -> Option<Arc<[Launch]>> {
+        let live = self.dev.weather.unwrap_or(self.persisted.settings.sky) == Sky::Live;
+        let list = self.dev.launches.as_ref().or_else(|| self.launches.list().filter(|_| live))?;
+        Some(list.iter().map(|l| Launch { pad: launch_pads::at(l.pad).map_or(l.pad, |p| p.at), ..l.clone() }).collect())
     }
 
     pub fn set_dev_mode(&mut self, on: bool, now_ms: f64) -> bool {

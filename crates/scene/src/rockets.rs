@@ -11,6 +11,7 @@ use rustradar_core::geo::sphere::destination;
 use rustradar_core::launches::{Launch, Shown};
 
 use crate::airport_models::mesh::Mesh;
+use crate::launch_pads;
 use crate::airport_models::{DARK, Material, ModelVertex, PAINTED};
 
 /// The engines light so long before lift-off, seconds.
@@ -109,6 +110,26 @@ pub fn place(launch: &Launch, along: f64) -> [f64; 2] {
     destination(launch.pad, azimuth(launch), along)
 }
 
+/// How high the pad holds its foot over the ground, metres.
+pub fn mount(launch: &Launch) -> f64 {
+    launch_pads::at(launch.pad).map_or(0.0, |p| p.foot_m())
+}
+
+/// Where the foot of `launch` is `t` seconds after lift-off, `[lon, lat, metres]`, over ground `ground` high.
+pub fn foot(launch: &Launch, t: f64, ground: f64) -> [f64; 3] {
+    let [height, along] = climb(t.max(0.0));
+    let [lon, lat] = place(launch, along);
+    [lon, lat, ground + mount(launch) + height]
+}
+
+/// Its middle: what a camera that follows it looks at.
+pub fn middle(launch: &Launch, t: f64, ground: f64) -> [f64; 3] {
+    let (t, half) = (t.max(0.0), 0.5 * launch.length_m * if second(t) { 1.0 - UPPER_FROM } else { 1.0 });
+    let ([height, along], lean) = (climb(t), lean(t));
+    let [lon, lat] = place(launch, along + half * lean.sin());
+    [lon, lat, ground + mount(launch) + height + half * lean.cos()]
+}
+
 /// A cloud of smoke: how far along the rocket's way it was left, metres; how far the wind has taken it from
 /// there, east and north, and how high it is over the pad's ground; how far round, how thick (0 to 1), how
 /// much the flame still lights it, and a random number of its own.
@@ -135,6 +156,7 @@ pub fn smoke(launch: &Launch, t: f64, wind: [f64; 2]) -> Vec<Puff> {
     let mut out = Vec::new();
     let size = (launch.length_m / 70.0).clamp(0.3, 1.8);
     let drift = |height: f64, age: f64| wind.map(|w| w * (1.0 + height / 2500.0).min(5.0) * age);
+    let trench = launch_pads::at(launch.pad).and_then(|p| p.trench());
     for k in 0..PAD_PUFFS {
         let (a, b, c) = (random(k), random(k + 1000), random(k + 2000));
         let age = t + IGNITION_S - 11.0 * k as f64 / PAD_PUFFS as f64;
@@ -142,9 +164,15 @@ pub fn smoke(launch: &Launch, t: f64, wind: [f64; 2]) -> Vec<Puff> {
         if !(0.0..life).contains(&age) {
             continue;
         }
-        let way = TAU * a;
+        // (the first thrown out go furthest: they roll out as one front)
+        let far = 0.3 * b + 0.7 * (1.0 - k as f64 / PAD_PUFFS as f64);
+        // (out both ends of the flame trench, or all round)
+        let (way, reach) = match trench {
+            Some(deg) => (deg.to_radians() + if k % 2 == 0 { 0.5 * TAU } else { 0.0 } + (2.0 * a - 1.0) * (1.4 - 0.8 * far), 190.0),
+            None => (TAU * a, 110.0),
+        };
         // (thrown out fast, then rolling to a stop)
-        let out_m = size * (30.0 + 190.0 * b) * (1.0 - (-age / 7.0).exp());
+        let out_m = size * (12.0 + reach * far) * (1.0 - (-age / 7.0).exp());
         let up = size * (4.0 + 26.0 * c * (1.0 - (-age / 12.0).exp())) + 0.25 * age;
         let [east, north] = drift(up, 0.6 * age);
         out.push(Puff {
@@ -152,11 +180,11 @@ pub fn smoke(launch: &Launch, t: f64, wind: [f64; 2]) -> Vec<Puff> {
             at: [out_m * way.sin() + east, out_m * way.cos() + north, up],
             radius: size * (9.0 + 30.0 * (1.0 - (-age / 9.0).exp())) + 0.35 * age,
             thick: 0.62 * (age / 0.6).min(1.0) * (1.0 - age / life).powf(1.3),
-            hot: flame(t) * (-climb(t)[0] / (90.0 * size)).exp() * (-out_m / (120.0 * size)).exp(),
+            hot: 0.55 * flame(t) * (-climb(t)[0] / (90.0 * size)).exp() * (-out_m / (60.0 * size)).exp(),
             own: b,
         });
     }
-    let (mut height, mut k) = (0.0, 0);
+    let (mut height, mut k, foot) = (0.0, 0, mount(launch));
     while height < 0.96 * STAGE_M[0] {
         let step = 9.0 * size.min(1.0) + 0.026 * height;
         let left = STAGE_S * (height / STAGE_M[0]).powf(1.0 / GROW[0]);
@@ -173,9 +201,10 @@ pub fn smoke(launch: &Launch, t: f64, wind: [f64; 2]) -> Vec<Puff> {
             let bend = [height / 1100.0 + 1.3, height / 1700.0].map(|a| a.sin() * age * (0.6 + height / 9000.0).min(6.0));
             out.push(Puff {
                 along: climb(left)[1],
-                at: [east + bend[0], north + bend[1], height],
+                at: [east + bend[0], north + bend[1], foot + height],
                 radius: step * (0.95 + 0.35 * own) * (0.55 + 0.45 * (age / 1.5).min(1.0)) + 0.5 * age.min(120.0),
-                thick: 0.6 * (1.0 - 0.6 * height / STAGE_M[0]) * (1.0 - age / life).powf(1.4),
+                // (close behind the rocket `plume`'s take its place)
+                thick: 0.6 * (1.0 - 0.6 * height / STAGE_M[0]) * (1.0 - age / life).powf(1.4) * ((climb(t)[0] - height) / (2.5 * step)).min(1.0),
                 hot: flame(t) * ((height - climb(t)[0]) / (120.0 * size)).exp(),
                 own,
             });
@@ -183,7 +212,40 @@ pub fn smoke(launch: &Launch, t: f64, wind: [f64; 2]) -> Vec<Puff> {
         height += step;
         k += 1;
     }
+    plume(launch, t, size, &mut out);
     out
+}
+
+/// The smoke just behind the first stage's flame: streaming back from it, small at first and ever wider,
+/// until it is as wide as what stays in the air.
+fn plume(launch: &Launch, t: f64, size: f64, out: &mut Vec<Puff>) {
+    if !(0.0..STAGE_S).contains(&t) {
+        return;
+    }
+    const RATIO: f64 = 1.2;
+    let ([up, _], strong) = (climb(t), flame(t));
+    let speed = (climb(t + 0.5)[0] - up).max(1.0) * 2.0 / lean(t).cos().max(0.2);
+    let from = 0.45 * launch.length_m;
+    let steps = (3.0 * (9.0 * size.min(1.0) + 0.026 * up) / from).max(1.5).log(RATIO);
+    let flow = 9.0 * t;
+    for k in 0..steps.ceil() as usize {
+        let far = k as f64 + flow.fract();
+        let behind = from * RATIO.powf(far);
+        let [height, along] = climb(t - behind / speed);
+        if behind > speed * t || height < 3.0 {
+            break;
+        }
+        let own = random((k as f64 - flow.floor()).rem_euclid(5000.0) as usize);
+        let fades = (far / 2.0).min((steps - far) / 4.0).clamp(0.0, 1.0);
+        out.push(Puff {
+            along,
+            at: [0.0, 0.0, mount(launch) + height],
+            radius: 0.6 * launch.diameter_m + (0.17 + 0.07 * own) * behind,
+            thick: 0.6 * strong.min(1.0) * fades * (1.0 - 0.75 * up / STAGE_M[0]),
+            hot: strong * (-behind / (110.0 * size)).exp(),
+            own,
+        });
+    }
 }
 
 /// The trail as a line from far off, oldest first: how high, how far along, how thick (0 to 1). After the
@@ -239,11 +301,14 @@ const FAMILIES: [Family; 20] = [
 ];
 
 const SIDES: usize = 24;
+/// Where the second stage begins, of the rocket's length.
+pub const UPPER_FROM: f64 = 0.62;
 
 /// The rocket standing upright on its engines, metres round its foot.
 /// shortcut: its size and its family's main shape and colours, not each rocket's own; draw the ones most
 /// often launched by hand if they are looked at closely.
-pub fn model(launch: &Launch) -> Mesh {
+/// `upper`: what flies on without the first stage and the boosters.
+pub fn model(launch: &Launch, upper: bool) -> Mesh {
     let (_, (boosters, long, thick), head, [body, band, side]) =
         FAMILIES.into_iter().find(|f| launch.rocket.contains(f.0)).unwrap_or(("", (0, 0.0, 0.0), 1.0, [WHITE, BLACK, WHITE]));
     let mut mesh = Mesh::default();
@@ -261,16 +326,22 @@ pub fn model(launch: &Launch) -> Mesh {
         }
     };
     let bell = 0.02 * l;
-    round(DVec2::ZERO, 0.62 * r, 0.4 * r, 0.0, bell, Material::new(DARK, 0));
-    round(DVec2::ZERO, r, r, bell, 0.05 * l, paint(band));
-    round(DVec2::ZERO, r, r, 0.05 * l, 0.6 * l, paint(body));
-    round(DVec2::ZERO, r, r, 0.6 * l, 0.66 * l, paint(band));
-    round(DVec2::ZERO, r, r, 0.66 * l, 0.78 * l, paint(body));
-    round(DVec2::ZERO, r, head * r, 0.78 * l, 0.8 * l, paint(WHITE));
+    if upper {
+        round(DVec2::ZERO, 0.75 * r, 0.25 * r, 0.0, 0.045 * l, Material::new(DARK, 0));
+    } else {
+        round(DVec2::ZERO, 0.62 * r, 0.4 * r, 0.0, bell, Material::new(DARK, 0));
+        round(DVec2::ZERO, r, r, bell, 0.05 * l, paint(band));
+        round(DVec2::ZERO, r, r, 0.05 * l, 0.6 * l, paint(body));
+        round(DVec2::ZERO, r, r, 0.6 * l, 0.66 * l, paint(band));
+    }
+    // (the upper stage's foot is its bell's)
+    let down = if upper { UPPER_FROM * l } else { 0.0 };
+    round(DVec2::ZERO, r, r, 0.66 * l - down, 0.78 * l - down, paint(body));
+    round(DVec2::ZERO, r, head * r, 0.78 * l - down, 0.8 * l - down, paint(WHITE));
     let tip = (4.2 * head * r).min(0.14 * l);
-    round(DVec2::ZERO, head * r, head * r, 0.8 * l, l - tip, paint(WHITE));
-    nose(&mut round, DVec2::ZERO, head * r, l - tip, tip, paint(WHITE));
-    for k in 0..boosters {
+    round(DVec2::ZERO, head * r, head * r, 0.8 * l - down, l - tip - down, paint(WHITE));
+    nose(&mut round, DVec2::ZERO, head * r, l - tip - down, tip, paint(WHITE));
+    for k in 0..if upper { 0 } else { boosters } {
         let a = TAU * (k as f64 + 0.5) / boosters as f64;
         let rb = thick * r;
         let at = DVec2::new(a.cos(), a.sin()) * (r + 1.04 * rb);
@@ -279,6 +350,25 @@ pub fn model(launch: &Launch) -> Mesh {
         round(at, rb, rb, bell, 0.12 * top, paint(band));
         round(at, rb, rb, 0.12 * top, top - 3.0 * rb, paint(side));
         nose(&mut round, at, rb, top - 3.0 * rb, 3.0 * rb, paint(side));
+    }
+    // four things round it, `out` of its radius from its middle: `half` out, across, from `z0` to `z1`
+    let mut fins = |turn: f64, count: usize, out: f64, half: [f64; 2], [z0, z1]: [f64; 2], m: Material| {
+        for k in 0..count {
+            let axis = DVec2::from_angle(TAU * (k as f64 + turn) / count as f64);
+            mesh.cuboid(axis * out * r, axis, half.map(|h| h * r), z0 * l - down, z1 * l - down, true, m);
+        }
+    };
+    if launch.rocket.contains("Falcon") && !upper {
+        // its folded legs and its grid fins
+        fins(0.5, 4, 1.0, [0.16, 0.34], [0.03, 0.2], paint(BLACK));
+        fins(0.0, 4, 1.18, [0.2, 0.3], [0.6, 0.605], paint(GREY));
+    } else if launch.rocket.contains("Starship") {
+        // the ship's flaps, and the booster's grid fins
+        fins(0.0, 2, 1.35, [0.4, 0.07], [0.67, 0.75], paint(BLACK));
+        fins(0.0, 2, 1.2, [0.35, 0.07], [0.88, 0.93], paint(BLACK));
+        if !upper {
+            fins(0.5, 4, 1.3, [0.3, 0.3], [0.565, 0.57], paint(GREY));
+        }
     }
     mesh
 }
@@ -349,6 +439,12 @@ mod tests {
         assert!((h - 200_000.0).abs() < 1.0 && (d - 2_000_000.0).abs() < 1.0);
         assert!((6500.0..8500.0).contains(&speed(539.0)), "{}", speed(539.0));
         assert_eq!(climb(700.0), climb(ORBIT_S));
+        let l = launch("Falcon 9", CAPE, "LEO");
+        // (it stands on its pad's deck)
+        assert!((5.0..9.0).contains(&mount(&l)) && mount(&launch("Falcon 9", [10.0, 50.0], "LEO")) == 0.0);
+        assert_eq!(foot(&l, -60.0, 5.0)[2], 5.0 + mount(&l));
+        assert!((middle(&l, -60.0, 5.0)[2] - 40.0 - mount(&l)).abs() < 0.01);
+        assert!(middle(&l, 300.0, 0.0)[0] > foot(&l, 300.0, 0.0)[0]);
     }
 
     /// The flame never flashes: but for lighting and going out it changes by less than a tenth.
@@ -395,11 +491,13 @@ mod tests {
     /// As long and as wide as the real one, boosters where its family has them, and leaning the way it flies.
     #[test]
     fn the_model_is_the_rockets_size() {
-        let of = |name| model(&launch(name, CAPE, "LEO"));
+        let of = |name| model(&launch(name, CAPE, "LEO"), false);
         let reach = |m: &Mesh, k: usize| m.vertices.iter().map(|v| f64::from(v.position[k])).fold(0.0, f64::max);
         let falcon = of("Falcon 9 Block 5");
         assert!((reach(&falcon, 2) - 70.0).abs() < 0.01 && (reach(&falcon, 0) - 1.85 * 1.4).abs() < 0.01);
-        assert!(reach(&of("Falcon Heavy"), 1) > 4.0 && of("Something new").vertices.len() == falcon.vertices.len());
+        assert!(reach(&of("Falcon Heavy"), 1) > 4.0 && (reach(&of("Something new"), 2) - 70.0).abs() < 0.01);
+        // (its second stage alone: from its bell up)
+        assert!((reach(&model(&launch("Falcon 9", CAPE, "LEO"), true), 2) - 70.0 * (1.0 - UPPER_FROM)).abs() < 0.01);
         // (upright its tip is 70 m over its foot, laid over east 70 m east of it)
         let tip = |lean: f64, k: usize| {
             let v = posed(&falcon, 90.0, lean, 1.0, [0.0, 0.0, 5.0], 2.0);

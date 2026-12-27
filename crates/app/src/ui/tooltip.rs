@@ -56,6 +56,8 @@ pub const PADDING: Vec2 = Vec2::new(theme::SPACE_3, theme::SPACE_2);
 pub const SIGNAL_NOTE: &str = "From where the trains are, not the signal itself";
 /// An airport's tooltip under its name.
 pub const AIRPORT_NOTE: &str = "Open departures and arrivals";
+/// A rocket's.
+pub const ROCKET_NOTE: &str = "Follow with the camera";
 
 /// A row's class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +132,11 @@ impl Tip {
         }
         rows.push((if age.stale { Class::Warn } else { Class::Sub }, age.label));
         Tip::new(rows)
+    }
+
+    /// A rocket's: its launch's name, and what a click does.
+    pub fn rocket(name: &str) -> Tip {
+        Tip::new([(Class::Head, name.replace(" | ", " · ")), (Class::Sub, ROCKET_NOTE.to_owned())])
     }
 
     /// A signal's (G:3401-3413), from the block layers' [`SignalTip`] (its name and aspect, and

@@ -8,13 +8,15 @@
 // the least it is wide, CSS pixels, and the faintest that is still drawn
 const HAIR_PX: f32 = 1.0;
 const FAINTEST: f32 = 0.06;
+// the floodlights' light on a launch pad's
+const FLOOD: vec3<f32> = vec3<f32>(0.34, 0.32, 0.27);
 
 struct StrutIn {
     // its ends: local u, v (frame units) and metres up, the ground included
     @location(0) a: vec3<f32>,
     @location(1) b: vec3<f32>,
     @location(2) width_m: f32,
-    // sRGB
+    // sRGB; a: 1 where floodlights light it at night
     @location(3) colour: vec4<f32>,
 }
 
@@ -25,6 +27,7 @@ struct StrutOut {
     @location(2) t: vec2<f32>,
     @location(3) c: vec2<f32>,
     @location(4) @interpolate(flat) colour: vec4<f32>,
+    @location(5) @interpolate(flat) lit: f32,
 }
 
 @vertex
@@ -59,6 +62,7 @@ fn vs_strut(@builtin(vertex_index) index: u32, s: StrutIn) -> StrutOut {
     out.t = rl.t;
     out.c = rl.c;
     out.colour = vec4<f32>(s.colour.rgb, shown);
+    out.lit = s.colour.a * max(rlight.night, rlight.twilight);
     return out;
 }
 
@@ -68,6 +72,7 @@ fn fs_strut(o: StrutOut) -> @location(0) vec4<f32> {
     let v = normalize(rl.eye);
     // (round: the side seen is lit from about where it faces)
     let n = normalize(v + vec3<f32>(0.0, 0.0, 0.6));
-    let c = rl_shade(rl, rl_linear(o.colour.rgb), n, v, 0.6, 0.2, 1.0, rl_sun_visible(rl), 1.0);
+    let albedo = rl_linear(o.colour.rgb);
+    let c = rl_shade(rl, albedo, n, v, 0.6, 0.2, 1.0, rl_sun_visible(rl), 1.0) + albedo * (o.lit * FLOOD);
     return vec4<f32>(rl_display(rl_aerial(rl, c)), o.colour.a);
 }

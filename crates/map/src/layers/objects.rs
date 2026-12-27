@@ -18,6 +18,7 @@
 //! footprints as the airport models do if they look afloat.
 
 use rustradar_core::geo::Basemap;
+use rustradar_scene::airport_models::FLOODLIT;
 use rustradar_scene::crossings::Crossing;
 use rustradar_scene::lod::{Lod, TILE_SIZE};
 use rustradar_scene::objects::{self, LANDMARKS_ZOOM, Light, MARKS_ZOOM, Objects, Shows, Strut};
@@ -71,6 +72,11 @@ fn shows(l: &Light, day: bool) -> bool {
 /// again for it once its tips have gone about a pixel, within these, ms.
 const TURNS_PX: f64 = 12.0;
 const TURN_MS: [f64; 2] = [1000.0 / 30.0, 100.0];
+
+/// The floodlights' light on a launch pad (as `airport_model.wgsl` takes it), and how many times further
+/// up than an apron's they reach.
+pub(super) const PAD_LIGHT: [f32; 3] = [0.56, 0.54, 0.5];
+pub(super) const PAD_LIGHT_REACH: f32 = 5.0;
 
 /// A crossing's arms take so long to come down or go up, and its two lights each stay on so long, ms.
 const ARMS_MS: f64 = 6000.0;
@@ -150,7 +156,8 @@ fn instance(s: &Strut, ground: impl Fn([f32; 2]) -> f32) -> StrutInstance {
     let under = s.feet.map(ground);
     let up = |[u, v, h]: [f32; 3], t: f32| [u, v, h + under[0] + (under[1] - under[0]) * t];
     let [r, g, b] = s.colour;
-    StrutInstance { a: up(s.a, s.mix[0]), b: up(s.b, s.mix[1]), width_m: s.width_m, colour: [r, g, b, 255] }
+    let lit = if s.lit { 255 } else { 0 };
+    StrutInstance { a: up(s.a, s.mix[0]), b: up(s.b, s.mix[1]), width_m: s.width_m, colour: [r, g, b, lit] }
 }
 
 fn scene_tile(t: TileIndex) -> objects::TileIndex {
@@ -246,7 +253,10 @@ impl TileObjects {
             last.1
         };
         if let Some(b) = &self.ground {
-            let under: Vec<[f32; 4]> = self.of.feet.iter().map(|f| [ground(*f), 0.0, 0.0, 0.0]).collect();
+            let under: Vec<[f32; 4]> = self.of.feet.iter().zip(&self.of.vertices).map(|(f, v)| {
+                let [r, g, b] = if v.material[2] & FLOODLIT != 0 { PAD_LIGHT } else { [0.0; 3] };
+                [ground(*f), r, g, b]
+            }).collect();
             gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&under));
         }
         let ground = |at: [f32; 2]| if footing.is_empty() { 0.0 } else { footing.at(tile, f64::from(at[0]), f64::from(at[1])) as f32 };
@@ -475,7 +485,7 @@ impl Layer for MapObjects {
             return;
         }
         self.light.prepare(cx);
-        self.solid.prepare(cx, 0.0);
+        self.solid.prepare_lit(cx, cx.look.night.max(cx.look.twilight) as f32, PAD_LIGHT_REACH);
         // (most only at night: a flash that hardly shows by day would keep the map drawing)
         self.lamps.set_params(&cx.gpu.queue, &Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT));
         self.by_day.set_params(&cx.gpu.queue, &Params::new(&cx.look, cx.local_now_ms, &BY_DAY));

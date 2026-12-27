@@ -27,6 +27,7 @@ pub use crate::bridges::TileIndex;
 use crate::bridges::metres_per_unit;
 use crate::camera::lng_lat_to_world;
 use crate::crossings::{self, Crossing};
+use crate::launch_pads;
 use crate::obstacles::{self, Kind, Lit, OTHER_M, TURBINE_M};
 
 /// The zoom of Overture's `base` tiles, and of the squares [`marks`] are asked for in.
@@ -41,6 +42,8 @@ pub struct Strut {
     pub b: [f32; 3],
     pub width_m: f32,
     pub colour: [u8; 3],
+    /// Whether floodlights light it at night.
+    pub lit: bool,
     /// The two places it hangs from (tile units), and how far from the first to the second `a` and
     /// `b` are: the ground under them is theirs, not that under a wire.
     pub feet: [[f32; 2]; 2],
@@ -144,7 +147,7 @@ const USUAL_SPAN_M: f64 = 300.0;
 /// Models being made: in metres round the tile's corner.
 pub(crate) struct Builder {
     size_m: f64,
-    mesh: Mesh,
+    pub(crate) mesh: Mesh,
     out: Objects,
 }
 
@@ -202,12 +205,30 @@ impl Builder {
         self.hang(a, b, width_m, colour, [foot, foot], [0.0; 2]);
     }
 
+    /// A strut under floodlights.
+    pub(crate) fn lit_strut(&mut self, a: DVec3, b: DVec3, width_m: f64, colour: [u8; 3], foot: DVec2) {
+        self.strut(a, b, width_m, colour, foot);
+        if let Some(s) = self.out.struts.last_mut() {
+            s.lit = true;
+        }
+    }
+
+    /// All the mesh got since the last call stands on the ground at `foot`.
+    pub(crate) fn stand_on(&mut self, foot: DVec2) {
+        self.stand(Some(foot));
+    }
+
+    /// The red light on the top, `height` metres up, of what is high enough for one.
+    pub(crate) fn warn(&mut self, at: DVec2, height: f64) {
+        self.obstruction(at, height, height, Lit::Unknown);
+    }
+
     fn hang(&mut self, a: DVec3, b: DVec3, width_m: f64, colour: [u8; 3], feet: [DVec2; 2], mix: [f64; 2]) {
         let place = |p: DVec3| {
             let [u, v] = self.units(p.truncate());
             [u, v, p.z as f32]
         };
-        let strut = Strut { a: place(a), b: place(b), width_m: width_m as f32, colour, feet: feet.map(|f| self.units(f)), mix: mix.map(|m| m as f32) };
+        let strut = Strut { a: place(a), b: place(b), width_m: width_m as f32, colour, lit: false, feet: feet.map(|f| self.units(f)), mix: mix.map(|m| m as f32) };
         self.out.struts.push(strut);
     }
 
@@ -216,7 +237,7 @@ impl Builder {
         self.lamp(at, height_m, colour, size_m, false, Shows::Night);
     }
 
-    fn lamp(&mut self, at: DVec2, height_m: f64, colour: [u8; 3], size_m: f64, steady: bool, shows: Shows) {
+    pub(crate) fn lamp(&mut self, at: DVec2, height_m: f64, colour: [u8; 3], size_m: f64, steady: bool, shows: Shows) {
         let at = self.units(at);
         self.out.lights.push(Light { at, height_m: height_m as f32, colour, size_m: size_m as f32, steady, shows });
     }
@@ -652,7 +673,14 @@ fn round(f: &Feature<'_>, k: f64) -> Option<(DVec2, f64)> {
     (r > 0.5 && size.max_element() < 2.5 * r && size.min_element() > 1.6 * r).then_some((0.5 * (min + max), r))
 }
 
-/// The landmarks of Overture's `base` tile `tile`.
+/// `[lon, lat]` in `tile`: tiles east and north of its north-west corner.
+fn place_in(tile: TileIndex, lon_lat: [f64; 2]) -> DVec2 {
+    let n = f64::from(1u32 << tile.z.min(30));
+    let [x, y] = lng_lat_to_world(lon_lat);
+    DVec2::new(x / 512.0 * n - f64::from(tile.x), f64::from(tile.y) - (512.0 - y) / 512.0 * n)
+}
+
+/// The landmarks of Overture's `base` tile `tile`, and the launch pads there.
 pub fn landmarks(tile: TileIndex, bytes: &[u8]) -> Objects {
     let mut b = Builder::new(tile);
     let listed = obstacles::in_tile(bytes, b.size_m);
@@ -766,6 +794,12 @@ pub fn landmarks(tile: TileIndex, bytes: &[u8]) -> Objects {
         }
     }
     b.power(&pylons, &lines);
+    for pad in launch_pads::PADS {
+        let at = place_in(tile, pad.at) * b.size_m;
+        if b.mine(at) && !pad.sails() {
+            pad.build(&mut b, at);
+        }
+    }
     b.finish()
 }
 
@@ -787,11 +821,7 @@ fn colour_of(name: &str) -> Option<[u8; 3]> {
 pub fn marks(tile: TileIndex, json_bytes: &[u8]) -> Option<Objects> {
     let json: Value = serde_json::from_slice(json_bytes).ok()?;
     let mut b = Builder::new(tile);
-    let n = f64::from(1u32 << tile.z.min(30));
-    let place = |lon_lat: [f64; 2]| {
-        let [x, y] = lng_lat_to_world(lon_lat);
-        DVec2::new(x / 512.0 * n - f64::from(tile.x), f64::from(tile.y) - (512.0 - y) / 512.0 * n)
-    };
+    let place = |lon_lat| place_in(tile, lon_lat);
     let elements = json["elements"].as_array()?;
     let mut chimneys = Vec::new();
     for e in elements {

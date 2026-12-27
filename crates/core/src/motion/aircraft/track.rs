@@ -382,6 +382,11 @@ pub struct Track {
     /// The heading the offset draws (deg), which the heading's spring follows.
     pub snap_hd: f64,
 
+    // the stand it is drawn on, how far eased onto it (0..1), and when last drawn
+    pub stand: Option<super::stands::Stand>,
+    pub stand_gate: f64,
+    pub stand_ms: f64,
+
     // gear animation
     /// -1 until the first pose sets it.
     pub gear_target: f64,
@@ -522,6 +527,9 @@ impl Track {
             snap_vn: 0.0,
             snap_vh: 0.0,
             snap_hd: 0.0,
+            stand: None,
+            stand_gate: 0.0,
+            stand_ms: ninf,
 
             gear_target: -1.0,
             gear_from: 0.0,

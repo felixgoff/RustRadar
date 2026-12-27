@@ -62,6 +62,7 @@ pub mod predict;
 pub mod qnh;
 pub mod samples;
 pub mod spline;
+pub mod stands;
 pub mod taxi_snap;
 pub mod track;
 
@@ -287,6 +288,11 @@ pub struct World {
     /// Taxiway networks by airport (ICAO code), as loaded: insertion order, as a JavaScript `Map`
     /// (remove with `shift_remove`, which keeps the others' order).
     pub taxiways: IndexMap<String, Arc<TaxiNetwork>>,
+    /// The stands parked aircraft are drawn on, those taken, and how long an aircraft is, metres
+    /// (0: never on a stand).
+    pub stands: Vec<stands::Stand>,
+    pub taken: Vec<stands::Taken>,
+    pub length_of: fn(&LiveFlight) -> f64,
     pub scratch: Scratch,
 }
 
@@ -305,6 +311,9 @@ impl Default for World {
             qnh_around: HashMap::new(),
             qnh_version: 0,
             taxiways: IndexMap::new(),
+            stands: Vec::new(),
+            taken: Vec::new(),
+            length_of: |_| 0.0,
             scratch: Scratch::default(),
         }
     }
@@ -446,6 +455,15 @@ impl Motion {
                 }
             }
         }
+    }
+
+    /// The stands of the airports near the view, in place of those before, and how long an aircraft
+    /// is, metres (0: never on a stand).
+    pub fn set_stands(&mut self, stands: Vec<stands::Stand>, length_of: fn(&LiveFlight) -> f64) {
+        self.world.length_of = length_of;
+        // (an aircraft on a stand no longer there lets go of it)
+        self.world.taken.retain(|t| stands.contains(&t.stand()));
+        self.world.stands = stands;
     }
 
     pub fn has_taxiways(&self, icao: &str) -> bool {

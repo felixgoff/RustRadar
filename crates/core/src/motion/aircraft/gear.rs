@@ -64,13 +64,17 @@ impl Motion {
     ///
     /// [`Motion::pose_raw`] draws the model at the drawn time; then a slow aircraft on the
     /// ground is drawn on its airport's taxiway centrelines (when any network is loaded, or the
-    /// snap is still fading out), pitch and bank are clamped, and the gear animated.
+    /// snap is still fading out), a parked one on its stand, pitch and bank are clamped, and the gear animated.
     pub fn pose(&mut self, f: &LiveFlight, now_ms: f64) -> Pose {
         let (mut raw, t) = self.pose_raw(f, now_ms);
         let Motion { tracks, world } = self;
         let tr = tracks.get_mut(&f.id).expect("pose_raw keeps the track it drew");
         if !world.taxiways.is_empty() || tr.snap_gate > 0.0 {
             world.taxi_snap(tr, &mut raw, now_ms, t);
+        }
+        if !world.stands.is_empty() || tr.stand.is_some() {
+            let length_m = (world.length_of)(f);
+            world.stand(f.id, tr, &mut raw, length_m, now_ms);
         }
         Pose {
             lon: raw.lon,

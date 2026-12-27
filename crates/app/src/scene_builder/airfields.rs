@@ -16,12 +16,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use rustradar_core::geo::{Basemap, meters_per_pixel};
-use rustradar_core::model::{Airport, AirportFeature, Runway, TaxiLine};
+use rustradar_core::model::{Airport, AirportFeature, LiveFlight, Runway, TaxiLine};
 use rustradar_map::SceneInput;
+use rustradar_map::layers::aircraft::assets::published;
 use rustradar_map::layers::airfield_lights::{self, MIN_ZOOM as LIGHTS_MIN_ZOOM};
 use rustradar_map::layers::airport_paint::{Input, MIN_ZOOM};
 use rustradar_map::layers::apron_lights;
 use rustradar_map::look::CAMERA_HEIGHTS;
+use rustradar_scene::airport_models;
 use rustradar_scene::camera::ViewState;
 
 use crate::state::AppState;
@@ -36,6 +38,12 @@ pub const LINES_MIN_ZOOM: f64 = 7.0;
 pub const MAX_LINES: usize = 60;
 /// An airport's runways reach this far from its reference point, metres.
 const AIRPORT_REACH_M: f64 = 5000.0;
+
+/// How long `f` is, metres, for the stand it parks on: 0 for what doesn't park on one (no published
+/// aeroplane with landing gear: ground vehicles, balloons, helicopters).
+fn length_of(f: &LiveFlight) -> f64 {
+    published().and_then(|m| m.for_flight(&f.typecode, &f.icon)).filter(|a| a.gear.is_some()).map_or(0.0, |a| a.length)
+}
 
 /// What one painted airport was made from: its code, its runways' place and count, its lines, its
 /// OSM bundle.
@@ -164,7 +172,7 @@ impl Airfields {
         }
         let now = scene.local_now_ms;
         let radius = reach_m(&view, scene.size) + AIRPORT_REACH_M;
-        let AppState { aircraft, flight, taxiways, airport_osm, .. } = state;
+        let AppState { aircraft, flight, taxiways, airport_osm, motion, .. } = state;
         let near = airports_near(aircraft.reference_airports(), [view.longitude, view.latitude], radius, MAX_AIRPORTS);
         let mut key = Vec::with_capacity(near.len());
         for (i, airport) in near.iter().enumerate() {
@@ -204,6 +212,8 @@ impl Airfields {
             if now_key != osm_key(&self.key) {
                 let bundles: Vec<Arc<Vec<AirportFeature>>> = now_key.iter().filter_map(|(code, _)| airport_osm.features(code).cloned()).collect();
                 self.osm = apron_lights::Input { features: Arc::new(join_bundles(bundles.iter().map(|b| b.as_slice()))) };
+                // (parked aircraft are drawn on them)
+                motion.set_stands(airport_models::stands(&self.osm.features), length_of);
             }
             self.key = key;
         }

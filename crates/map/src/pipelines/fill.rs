@@ -149,11 +149,16 @@ impl<V: Pod> Mesh<V> {
         };
         let index_count = if vertices.is_empty() { 0 } else { indices.len() as u32 };
         Mesh {
-            vertices: buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX),
+            vertices: buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST),
             indices: buffer(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX),
             index_count,
             vertex: PhantomData,
         }
+    }
+
+    /// Writes `vertices` in place of its own from the `first` on.
+    pub fn rewrite(&self, queue: &wgpu::Queue, first: usize, vertices: &[V]) {
+        queue.write_buffer(&self.vertices, (first * size_of::<V>()) as u64, bytemuck::cast_slice(vertices));
     }
 
     /// How many indices it draws (three per triangle).

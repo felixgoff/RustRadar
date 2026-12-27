@@ -1,0 +1,26 @@
+# Europe's building heights (scripts/building-heights.py), published as a pre-release the app reads
+# with range requests. Runs only on a push to the branch `building-heights-data`. A new set takes a
+# new tag, here and in `crates/backend/src/overture.rs`: installed apps read the old one.
+name: Building heights
+on:
+  push:
+    branches: [building-heights-data]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      TAG: building-heights-1
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: pipx install uv
+      - run: uv run scripts/building-heights.py --check
+      - run: uv run scripts/building-heights.py building-heights.pmtiles all
+      - run: ls -l building-heights.pmtiles
+      - run: |
+          gh release create "$TAG" building-heights.pmtiles --prerelease --latest=false --target "$GITHUB_SHA" \
+            --title "Building heights (map data, not an app version)" \
+            --notes "Map data that RustRadar reads a little at a time; there is nothing to install here. Building heights in Europe from [EUBUCCO v0.2](https://docs.eubucco.com/v0.2/), © OpenStreetMap contributors and others, [ODbL](https://opendatacommons.org/licenses/odbl/1-0/). Made by \`scripts/building-heights.py\`."

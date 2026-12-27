@@ -153,10 +153,6 @@ impl Pages {
             login.push(button("signOut", keys::SIGN_OUT, idle));
         }
         let trafikverket = vec![self.text("trafikverket", keys::API_KEY, "", false, &form.trafikverket)];
-        let lantmateriet = vec![
-            self.text("lantmaterietUser", keys::USER_NAME, "", false, &form.lantmateriet_user),
-            self.text("lantmaterietPassword", keys::PASSWORD, "", true, &form.lantmateriet_password),
-        ];
         let mut file = vec![toggle("withLogin", keys::WITH_LOGIN, "", self.keys.with_login)];
         if !crate::platform::PHONE {
             file.push(button("importKeys", keys::IMPORT, idle));
@@ -176,12 +172,6 @@ impl Pages {
                     group(keys::TRAFIKVERKET, trafikverket),
                     format!("{}{}{}", keys::TRAFIKVERKET_NOTE, keys::TRAFIKVERKET_LINK, keys::TRAFIKVERKET_NOTE_END),
                     json!({ "title": keys::TRAFIKVERKET_LINK, "url": keys::TRAFIKVERKET_URL }),
-                    None,
-                ),
-                with(
-                    group(keys::LANTMATERIET, lantmateriet),
-                    format!("{}{}{}", keys::LANTMATERIET_NOTE, keys::LANTMATERIET_LINK, keys::LANTMATERIET_NOTE_END),
-                    json!({ "title": keys::LANTMATERIET_LINK, "url": keys::LANTMATERIET_URL }),
                     None,
                 ),
                 with(group("File", file), keys::FINE_PRINT.to_owned(), Value::Null, None),
@@ -246,16 +236,6 @@ impl Pages {
             "trafikverket" => {
                 self.typed("trafikverket", value?);
                 self.keys.form.trafikverket = value?.to_owned();
-                return Some(vec![]);
-            }
-            "lantmaterietUser" => {
-                self.typed("lantmaterietUser", value?);
-                self.keys.form.lantmateriet_user = value?.to_owned();
-                return Some(vec![]);
-            }
-            "lantmaterietPassword" => {
-                self.typed("lantmaterietPassword", value?);
-                self.keys.form.lantmateriet_password = value?.to_owned();
                 return Some(vec![]);
             }
             "withLogin" => {

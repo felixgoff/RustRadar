@@ -16,13 +16,13 @@ pub use crate::model::Keys;
 pub const FORMAT: &str = "rustradar-keys";
 
 /// The keys' names in the file, in the order of [`Keys`] (`keys.ts:19` `FIELDS`).
-pub const FIELDS: [&str; 8] =
-    ["fr24Email", "fr24Password", "trafiklabGtfs", "trafiklabGtfsStatic", "trafiklabOxyfi", "trafikverket", "lantmaterietUser", "lantmaterietPassword"];
+pub const FIELDS: [&str; 6] =
+    ["fr24Email", "fr24Password", "trafiklabGtfs", "trafiklabGtfsStatic", "trafiklabOxyfi", "trafikverket"];
 
-/// The Flightradar24 and Lantmäteriet logins, which a file leaves out unless asked.
-const LOGIN: [&str; 4] = ["fr24Email", "fr24Password", "lantmaterietUser", "lantmaterietPassword"];
+/// The Flightradar24 login, which a file leaves out unless asked.
+const LOGIN: [&str; 2] = ["fr24Email", "fr24Password"];
 
-fn fields(keys: &Keys) -> [(&'static str, &str); 8] {
+fn fields(keys: &Keys) -> [(&'static str, &str); 6] {
     [
         ("fr24Email", &keys.fr24_email),
         ("fr24Password", &keys.fr24_password),
@@ -30,12 +30,10 @@ fn fields(keys: &Keys) -> [(&'static str, &str); 8] {
         ("trafiklabGtfsStatic", &keys.trafiklab_gtfs_static),
         ("trafiklabOxyfi", &keys.trafiklab_oxyfi),
         ("trafikverket", &keys.trafikverket),
-        ("lantmaterietUser", &keys.lantmateriet_user),
-        ("lantmaterietPassword", &keys.lantmateriet_password),
     ]
 }
 
-fn fields_mut(keys: &mut Keys) -> [(&'static str, &mut String); 8] {
+fn fields_mut(keys: &mut Keys) -> [(&'static str, &mut String); 6] {
     [
         ("fr24Email", &mut keys.fr24_email),
         ("fr24Password", &mut keys.fr24_password),
@@ -43,14 +41,12 @@ fn fields_mut(keys: &mut Keys) -> [(&'static str, &mut String); 8] {
         ("trafiklabGtfsStatic", &mut keys.trafiklab_gtfs_static),
         ("trafiklabOxyfi", &mut keys.trafiklab_oxyfi),
         ("trafikverket", &mut keys.trafikverket),
-        ("lantmaterietUser", &mut keys.lantmateriet_user),
-        ("lantmaterietPassword", &mut keys.lantmateriet_password),
     ]
 }
 
 /// The shareable file (`keys.ts:24`): `{ "format", "version": 1, "keys": { the keys that are set } }`,
 /// pretty-printed with two spaces as `JSON.stringify(…, null, 2)` does, and a final newline.
-/// Without `with_login`, the Flightradar24 and Lantmäteriet logins stay out of it.
+/// Without `with_login`, the Flightradar24 login stays out of it.
 pub fn keys_file(keys: &Keys, with_login: bool) -> String {
     #[derive(Serialize)]
     struct File<'a> {
@@ -147,8 +143,6 @@ mod tests {
             trafiklab_gtfs_static: String::new(),
             trafiklab_oxyfi: String::new(),
             trafikverket: "tv".to_owned(),
-            lantmateriet_user: "lm".to_owned(),
-            lantmateriet_password: "lm-pw".to_owned(),
         }
     }
 
@@ -161,7 +155,6 @@ mod tests {
         let file = parse(&keys_file(&all(), false));
         assert_eq!(file["keys"], serde_json::json!({ "trafiklabGtfs": "gtfs", "trafikverket": "tv" }));
         assert_eq!(parse(&keys_file(&all(), true))["keys"]["fr24Password"], "pw");
-        assert_eq!(parse(&keys_file(&all(), true))["keys"]["lantmaterietPassword"], "lm-pw");
     }
 
     #[test]

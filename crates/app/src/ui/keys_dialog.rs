@@ -18,14 +18,13 @@
 //!    `Email` and `Password` (label 12 px at 600 `--text-2`, 4 px over a 36 px [`TextField`]) and,
 //!    signed in, the `Sign out` button; 8 apart;
 //! 3. the **Trafikverket** fieldset: the note with `api.trafikinfo.trafikverket.se` as a link
-//!    (`--amber`, underlined; opened in the system browser) and the field `API key`, then the
-//!    **Lantmäteriet** one: its note and link the same way, the fields `User name` and `Password`;
+//!    (`--amber`, underlined; opened in the system browser) and the field `API key`;
 //! 4. the status line (12 px, `--live`, or `--danger` for an error; at least 14.4 px high);
 //! 5. the actions: the primary button (`Save and sign in` when the form holds an email and a
 //!    password and either differs from what is saved, else `Save`; the spinner in it while busy;
 //!    disabled, at half opacity, while busy or with nothing changed), then at the right `Import…`
 //!    and `Export` (disabled while busy);
-//! 6. the checkbox `Include the logins in the export` (a dark box at 4, 3 in
+//! 6. the checkbox `Include the Flightradar24 login in the export` (a dark box at 4, 3 in
 //!    its 19 px row, the word 8 px after its margin; the whole row toggles it);
 //! 7. the fine print (11 px `--text-3`).
 //!
@@ -105,27 +104,19 @@ pub const TRAFIKVERKET_LINK: &str = "api.trafikinfo.trafikverket.se";
 pub const TRAFIKVERKET_URL: &str = "https://api.trafikinfo.trafikverket.se/";
 pub const TRAFIKVERKET_NOTE_END: &str = ".";
 pub const API_KEY: &str = "API key";
-/// The Lantmäteriet fieldset, the same way.
-pub const LANTMATERIET: &str = "Lantmäteriet";
-pub const LANTMATERIET_NOTE: &str = "Measured heights and roofs for Sweden's buildings. Free account from ";
-pub const LANTMATERIET_LINK: &str = "geotorget.lantmateriet.se";
-pub const LANTMATERIET_URL: &str = "https://geotorget.lantmateriet.se/";
-pub const LANTMATERIET_NOTE_END: &str = ", with access to Laserdata Nedladdning, skog and Markhöjdmodell Nedladdning (both free).";
-pub const USER_NAME: &str = "User name";
 /// The actions.
 pub const SAVE: &str = "Save";
 pub const SAVE_AND_SIGN_IN: &str = "Save and sign in";
 pub const IMPORT: &str = "Import…";
 pub const EXPORT: &str = "Export";
 /// The checkbox's word and the fine print.
-pub const WITH_LOGIN: &str = "Include the logins in the export";
+pub const WITH_LOGIN: &str = "Include the Flightradar24 login in the export";
 pub const FINE_PRINT: &str = "Kept on this device in plain text. An exported file holds the keys as they are: share it only with people you'd give the keys to.";
 /// The exported file's name.
 pub const FILE_NAME: &str = "rustradar-keys.json";
 /// The statuses.
 pub const SAVED: &str = "Saved";
 pub const SIGNED_IN_SUFFIX: &str = ", signed in to Flightradar24";
-pub const LANTMATERIET_SUFFIX: &str = ", Lantmäteriet accepts the login";
 pub const SIGNED_OUT: &str = "Signed out";
 /// What the asks answer without a backend.
 pub const NO_BACKEND: &str = "Not available: the app's backend didn't start.";
@@ -232,10 +223,6 @@ pub trait KeysFeeds: Send {
     fn sign_in(&mut self, email: String, password: String) -> Answer<Result<SessionInfo, String>>;
     /// `signOut()`.
     fn sign_out(&mut self) -> Answer<Result<SessionInfo, String>>;
-    /// Whether Lantmäteriet takes the login saved.
-    fn check_lantmateriet(&mut self) -> Answer<Result<(), String>> {
-        Answer::ready(Err(NO_BACKEND.into()))
-    }
     /// `save_export({fileName, contents})`: where the file went.
     fn export(&mut self, file_name: &str, contents: String) -> Answer<Result<PathBuf, String>>;
     /// `revealItemInDir(path)`, failures ignored.
@@ -274,11 +261,6 @@ impl KeysFeeds for BackendFeeds {
     fn sign_out(&mut self) -> Answer<Result<SessionInfo, String>> {
         // swaps the client for a copy without the session: nothing to wait for
         Answer::ready(Ok(self.backend.sign_out()))
-    }
-
-    fn check_lantmateriet(&mut self) -> Answer<Result<(), String>> {
-        let backend = self.backend.clone();
-        self.requests.request(async move { backend.check_lantmateriet().await }).into()
     }
 
     fn export(&mut self, file_name: &str, contents: String) -> Answer<Result<PathBuf, String>> {
@@ -386,8 +368,6 @@ enum Job {
     Save { ask: Answer<Result<Keys, String>>, login_changed: bool, done: String },
     /// The sign-in after a save.
     SignIn { ask: Answer<Result<SessionInfo, String>>, done: String },
-    /// Lantmäteriet's login tried, after a save that changed it (and the sign-in).
-    Lantmateriet { ask: Answer<Result<(), String>>, done: String },
     /// `signOut()`: the sign-out; then the keys saved without the password.
     SignOut { ask: Answer<Result<SessionInfo, String>> },
     SignedOutSave { ask: Answer<Result<Keys, String>> },
@@ -407,8 +387,6 @@ pub struct Dialog {
     pub status: Option<Status>,
     load: Option<Answer<Keys>>,
     jobs: Vec<Job>,
-    /// The save under way changed Lantmäteriet's login: it is tried after.
-    try_lantmateriet: bool,
     exports: Vec<Answer<Result<PathBuf, String>>>,
     picks: Vec<Answer<Picked>>,
     /// Opened from a sign-in prompt (`focusLogin`), and where the keyboard goes back on closing.
@@ -482,8 +460,6 @@ impl Dialog {
         self.busy = true;
         self.status = None;
         let login_changed = self.login_differs(&next);
-        let lantmateriet = |k: &Keys| (k.lantmateriet_user.clone(), k.lantmateriet_password.clone());
-        self.try_lantmateriet = lantmateriet(&next) != lantmateriet(&self.saved) && !next.lantmateriet_user.is_empty() && !next.lantmateriet_password.is_empty();
         let ask = self.feeds().save(next);
         self.jobs.push(Job::Save { ask, login_changed, done });
     }
@@ -592,15 +568,6 @@ impl Dialog {
         changed
     }
 
-    /// A save is through: `done` says so, unless Lantmäteriet's login is yet to be tried.
-    fn finish(&mut self, done: String) -> Option<Job> {
-        if std::mem::take(&mut self.try_lantmateriet) {
-            return Some(Job::Lantmateriet { ask: self.feeds().check_lantmateriet(), done });
-        }
-        self.status = Status::ok(done);
-        None
-    }
-
     /// Job `i`'s answer if it came: `Some(Some(next))` when another ask follows, `Some(None)` when
     /// it is done, `None` while it waits.
     fn step(&mut self, i: usize, actions: &mut Vec<Action>) -> Option<Option<Job>> {
@@ -617,30 +584,18 @@ impl Dialog {
                             let ask = self.feeds().sign_in(email, password);
                             return Some(Some(Job::SignIn { ask, done }));
                         }
-                        if let Some(next) = self.finish(done) {
-                            return Some(Some(next));
-                        }
+                        self.status = Status::ok(done);
                     }
                     Err(e) => self.status = Status::error(message(&e)),
                 }
                 None
             }
-            Job::Lantmateriet { ask, done } => {
-                self.status = match ask.poll()? {
-                    Ok(()) => Status::ok(format!("{done}{LANTMATERIET_SUFFIX}")),
-                    Err(e) => Status::error(message(&e)),
-                };
-                None
-            }
             Job::SignIn { ask, done } => {
                 let answer = ask.poll()?;
-                let done = format!("{done}{SIGNED_IN_SUFFIX}");
                 match answer {
                     Ok(session) => {
                         actions.push(Action::Session(session));
-                        if let Some(next) = self.finish(done) {
-                            return Some(Some(next));
-                        }
+                        self.status = Status::ok(format!("{done}{SIGNED_IN_SUFFIX}"));
                     }
                     Err(e) => self.status = Status::error(message(&e)),
                 }
@@ -720,8 +675,8 @@ struct Asked {
 pub struct Placed {
     /// The card, border included.
     pub card: Rect,
-    /// The fields' frames: email, password, API key, Lantmäteriet's user name and password.
-    pub fields: [Rect; 5],
+    /// The three fields' frames: email, password, API key.
+    pub fields: [Rect; 3],
     /// The primary button, `Import…` (nothing on phones), `Export`, `Sign out` (nothing signed
     /// out), the checkbox's row, the link's first row, the close button.
     pub primary: Rect,
@@ -736,7 +691,7 @@ pub struct Placed {
 impl Default for Placed {
     fn default() -> Self {
         let none = Rect::NOTHING;
-        Placed { card: none, fields: [none; 5], primary: none, import: none, export: none, sign_out: none, check: none, link: none, close: none }
+        Placed { card: none, fields: [none; 3], primary: none, import: none, export: none, sign_out: none, check: none, link: none, close: none }
     }
 }
 
@@ -831,19 +786,9 @@ fn content(ui: &mut Ui, d: &mut Dialog, signed_in: bool, asked: &mut Asked, plac
     // Trafikverket
     legend(ui, TRAFIKVERKET, None);
     ui.add_space(LEGEND_PAD);
-    placed.link = note_with_link(ui, width, [TRAFIKVERKET_NOTE, TRAFIKVERKET_LINK, TRAFIKVERKET_NOTE_END], TRAFIKVERKET_URL);
+    placed.link = note_with_link(ui, width);
     ui.add_space(FIELDSET_GAP);
     placed.fields[2] = field(ui, "trafikverket", API_KEY, &mut d.form.trafikverket, false, busy, asked).0;
-    ui.add_space(GAP);
-
-    // Lantmäteriet
-    legend(ui, LANTMATERIET, None);
-    ui.add_space(LEGEND_PAD);
-    note_with_link(ui, width, [LANTMATERIET_NOTE, LANTMATERIET_LINK, LANTMATERIET_NOTE_END], LANTMATERIET_URL);
-    ui.add_space(FIELDSET_GAP);
-    placed.fields[3] = field(ui, "lantmateriet user", USER_NAME, &mut d.form.lantmateriet_user, false, busy, asked).0;
-    ui.add_space(FIELDSET_GAP);
-    placed.fields[4] = field(ui, "lantmateriet password", PASSWORD, &mut d.form.lantmateriet_password, true, busy, asked).0;
     ui.add_space(GAP);
 
     // the status line
@@ -923,16 +868,16 @@ fn field(ui: &mut Ui, salt: &str, label: &str, text: &mut String, password: bool
     (shown.frame, id)
 }
 
-/// A note, its link to `url` and its end (the link's rows clickable, underlined); answers the link's
+/// The Trafikverket note with its link (the link's rows clickable, underlined); answers the link's
 /// first row.
-fn note_with_link(ui: &mut Ui, width: f32, [note, name, end]: [&str; 3], url: &str) -> Rect {
+fn note_with_link(ui: &mut Ui, width: f32) -> Rect {
     let style = note_style();
-    let mut job = text::wrapped(note, &style, width);
-    text::append(&mut job, name, &style.color(theme::AMBER));
-    text::append(&mut job, end, &style);
+    let mut job = text::wrapped(TRAFIKVERKET_NOTE, &style, width);
+    text::append(&mut job, TRAFIKVERKET_LINK, &style.color(theme::AMBER));
+    text::append(&mut job, TRAFIKVERKET_NOTE_END, &style);
     // the link's characters (a glyph per character, a row's newline counting one)
-    let start = note.chars().count();
-    let chars = start..start + name.chars().count();
+    let start = TRAFIKVERKET_NOTE.chars().count();
+    let chars = start..start + TRAFIKVERKET_LINK.chars().count();
     let galley = ui.painter().layout_job(job);
     let rows = galley.rows.len().max(1) as f32;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, rows * style.line_px()), Sense::hover());
@@ -957,9 +902,9 @@ fn note_with_link(ui: &mut Ui, width: f32, [note, name, end]: [&str; 3], url: &s
     }
     ui.painter().galley(rect.min, galley, Color32::PLACEHOLDER);
     if link != Rect::NOTHING {
-        let response = ui.interact(link, shortcuts::id(("keys link", url)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let response = ui.interact(link, shortcuts::id("keys link"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         if response.clicked() {
-            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            ui.ctx().open_url(egui::OpenUrl::new_tab(TRAFIKVERKET_URL));
         }
         if response.has_focus() {
             focus_ring(ui.painter(), link, 0);
@@ -1101,11 +1046,6 @@ mod tests {
             Answer::ready(Ok(SessionInfo { authenticated: false, expires: None }))
         }
 
-        fn check_lantmateriet(&mut self) -> Answer<Result<(), String>> {
-            self.script().asked.push("try Lantmäteriet".into());
-            Answer::ready(Ok(()))
-        }
-
         fn export(&mut self, file_name: &str, contents: String) -> Answer<Result<PathBuf, String>> {
             let mut s = self.script();
             s.asked.push(format!("export {file_name} {contents}"));
@@ -1198,28 +1138,6 @@ mod tests {
         assert_eq!(poll(&mut d), [Action::Session(session)]);
         assert!(!d.busy);
         assert_eq!(d.status, Status::ok("Saved, signed in to Flightradar24"));
-    }
-
-    /// Lantmäteriet's login is tried once it is saved, and only when it changed.
-    #[test]
-    fn a_new_lantmateriet_login_is_tried() {
-        let (mut d, fake) = with_fake();
-        d.open();
-        poll(&mut d);
-        d.form.lantmateriet_user = "lm".into();
-        d.form.lantmateriet_password = "pw".into();
-        assert_eq!(d.primary_label(), SAVE);
-        d.submit();
-        fake.script().saves[0].send(Ok(d.form.clone())).unwrap();
-        poll(&mut d);
-        assert_eq!(fake.asked().last().unwrap(), "try Lantmäteriet");
-        assert_eq!(d.status, Status::ok("Saved, Lantmäteriet accepts the login"));
-        assert!(!d.busy);
-        d.form.trafikverket = "abc".into();
-        d.submit();
-        fake.script().saves[1].send(Ok(d.form.clone())).unwrap();
-        poll(&mut d);
-        assert_eq!(d.status, Status::ok(SAVED));
     }
 
     #[test]

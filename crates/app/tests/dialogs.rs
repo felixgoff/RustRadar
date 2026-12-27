@@ -34,15 +34,13 @@ const DESKTOP: [u32; 2] = [1440, 900];
 /// Both dialogs in an egui context of their own.
 struct Canvas {
     ctx: egui::Context,
-    /// Where the last pass put the keys dialog's parts.
-    placed: Option<keys_dialog::Placed>,
 }
 
 impl Canvas {
     fn new() -> Self {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
-        Canvas { ctx, placed: None }
+        Canvas { ctx }
     }
 
     /// A pass of both dialogs for `state` at egui time `time`: the actions they asked for.
@@ -52,13 +50,12 @@ impl Canvas {
             time: Some(time),
             ..Default::default()
         };
-        let (mut actions, mut placed) = (Vec::new(), None);
+        let mut actions = Vec::new();
         let mut output = self.ctx.run_ui(raw, |ui| {
             shortcuts::ui(ui.ctx(), state, &mut actions);
-            placed = keys_dialog::ui(ui.ctx(), state, &mut actions);
+            keys_dialog::ui(ui.ctx(), state, &mut actions);
         });
         output.textures_delta.clear();
-        self.placed = placed;
         actions
     }
 
@@ -204,13 +201,7 @@ fn the_dialogs_through_the_window() {
         w.frame(&gpu, Vec::new(), now + 1000.0 + f64::from(t) * 100.0);
     }
     // a click in the email field, then p: typed, not the aircraft's focus
-    let image = w.target.read(&gpu).expect("read back");
-    save(&image, "u17-keys-window.png");
-    let mut open = state();
-    open.set_open(Open::Keys, true);
-    let mut canvas = keys_canvas(Keys::default());
-    canvas.settle(&open);
-    let email = canvas.placed.expect("the keys dialog").fields[0].center();
+    let email = Pos2::new(720.0, 341.0);
     let press = |pressed| Event::PointerButton { pos: email, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::default() };
     w.frame(&gpu, vec![Event::PointerMoved(email), press(true)], now + 1400.0);
     w.frame(&gpu, vec![press(false)], now + 1500.0);

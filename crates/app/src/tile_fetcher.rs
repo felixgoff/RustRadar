@@ -47,9 +47,6 @@ pub const STREETS_GL_TEMPLATE: &str = "https://tiles.streets.gl/vector/{z}/{x}/{
 /// How often a request in flight looks whether it was cancelled.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
-/// ... and one that may wait for a login, a tile each.
-const LOGIN_POLL: Duration = Duration::from_secs(1);
-
 /// What a source name stands for.
 #[derive(Clone)]
 enum Entry {
@@ -151,7 +148,6 @@ impl TileFetcher for BackendTiles {
         // (a spawn from the main thread: through the runtime's handle, doc 07 §11.4)
         self.rt.spawn(async move {
             let FetchRequest { source, tile, cancel } = request;
-            let waits = &*source == rustradar_core::lm_heights::SOURCE;
             let get = async {
                 // the rail map's tracks (T4): the backend's own rail tiles, kept for routing
                 // (`railtiles:` today), not a URL of the table
@@ -182,10 +178,6 @@ impl TileFetcher for BackendTiles {
                 // files with range requests (`--fixture` folders: `DirTiles` reads their recording)
                 if &*source == rustradar_map::layers::trees::CANOPY {
                     return rustradar_backend::canopy::tile(tile.z, tile.x, tile.y).await;
-                }
-                // how high Sweden's roofs are, with the user's own login
-                if &*source == rustradar_core::lm_heights::SOURCE {
-                    return rustradar_backend::lm_heights::tile(tiles.root(), tile.z, tile.x, tile.y).await;
                 }
                 // the land cover (R8): a tile's classes, NMD's and WorldCover's pictures put
                 // together by `backend::landcover` (`--fixture` folders: `DirTiles` puts theirs)
@@ -243,7 +235,7 @@ impl TileFetcher for BackendTiles {
             let result = tokio::select! {
                 result = get => result,
                 // nobody waits: stop the download, answer nothing
-                () = cancelled(&cancel, if waits { LOGIN_POLL } else { CANCEL_POLL }) => return,
+                () = cancelled(&cancel) => return,
             };
             if tx.send(result.map_err(FetchError::Failed)).is_ok() {
                 wake();
@@ -281,9 +273,9 @@ async fn obstacles_of(tiles: &Tiles, tile: TileIndex) -> Option<Vec<u8>> {
 }
 
 /// Resolves once `cancel` is set.
-async fn cancelled(cancel: &Cancel, every: Duration) {
+async fn cancelled(cancel: &Cancel) {
     while !cancel.is_cancelled() {
-        tokio::time::sleep(every).await;
+        tokio::time::sleep(CANCEL_POLL).await;
     }
 }
 

@@ -74,7 +74,7 @@ use std::time::Instant;
 use super::airport_models::ModelCasters;
 use super::building_shadows::BuildingShadows;
 use super::buildings::{BuildingSelect, LodFade, extent, faded_frame, shadow_frame};
-use super::roofs::{self, Measurements, Overture, Roofs};
+use super::roofs::{self, Overture, Roofs};
 use super::{ByteSize, DrawCx, Init, Layer, Pass, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::FrameSlot;
 use crate::io;
@@ -132,7 +132,7 @@ impl ByteSize for RealisticTile {
 /// The decode step, on the worker pool (`None` for a tile with no buildings), without Overture's
 /// heights (the layer's own decode has them: [`roofs::decode`]).
 pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel) -> Result<Option<RealisticTile>, String> {
-    roofs::decode(tile, bytes, cancel, None, None)
+    roofs::decode(tile, bytes, cancel, None)
 }
 
 /// A tile on the GPU.
@@ -500,8 +500,6 @@ pub struct BuildingsRealistic {
     shadows: BuildingShadows,
     /// Streets GL's tiles' pitched roofs (R6).
     roofs: Roofs,
-    /// Sweden's buildings as Lantmäteriet's heights measure them.
-    measured: Measurements,
     /// Tiles on screen left standing on an older ground this frame (Z3).
     unstood: usize,
     /// The crossfade as tiles refine.
@@ -517,8 +515,6 @@ impl BuildingsRealistic {
     pub fn with_replaced(init: &Init<'_>, replaced: Replaced) -> Self {
         // (Streets GL's tiles with Overture's heights where they have none: R6)
         let overture = Overture::new(init.tiles);
-        let measured = Measurements::new(init.tiles);
-        let measuring = measured.clone();
         let tiles = init.tile_set(
             sources(),
             BuildingSelect::new(tess::city_lod()),
@@ -528,7 +524,7 @@ impl BuildingsRealistic {
                 refinement: Refinement::KeepCoarserUntilIn,
                 ..Default::default()
             },
-            move |tile, bytes, cancel| roofs::decode(tile, &bytes, cancel, Some(&overture), Some(&measuring)),
+            move |tile, bytes, cancel| roofs::decode(tile, &bytes, cancel, Some(&overture)),
         );
         let shader = BuildingShader::with_replaced(init, "realistic buildings", replaced);
         let pipeline = |fragment_entry| shader.pipeline(init, "realistic buildings", "vs_building", fragment_entry, DrawState::NO_CULL);
@@ -547,7 +543,6 @@ impl BuildingsRealistic {
             models_shadow: None,
             shadows,
             roofs,
-            measured,
             unstood: 0,
             fade: LodFade::default(),
         }
@@ -587,15 +582,9 @@ impl Layer for BuildingsRealistic {
             self.look = None;
             self.shadows.clear();
             self.fade.clear();
-            self.measured.arrived(|_| false);
             return;
         }
         cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| upload(&gpu.device, tile, decoded));
-        let tiles = &self.tiles;
-        let arrived = self.measured.arrived(|t| tiles.state(t).is_some());
-        if !arrived.is_empty() {
-            self.tiles.reload_where(|t| arrived.contains(&t));
-        }
         load_textures(cx);
         self.textures_loading = cx.textures.pending();
         self.look = Some(self.shader.prepare(cx));
@@ -672,7 +661,7 @@ impl Layer for BuildingsRealistic {
     }
 
     fn pending(&self) -> bool {
-        self.shown && (self.tiles.loading() || self.textures_loading || self.shadows.pending() || self.unstood > 0 || self.fade.busy() || self.measured.busy())
+        self.shown && (self.tiles.loading() || self.textures_loading || self.shadows.pending() || self.unstood > 0 || self.fade.busy())
     }
 }
 

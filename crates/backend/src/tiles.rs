@@ -461,7 +461,7 @@ pub(crate) fn write_file(file: &Path, bytes: &[u8]) -> std::io::Result<i64> {
 }
 
 /// Marks a file used now.
-pub(crate) fn touch(file: &Path) {
+fn touch(file: &Path) {
     let _ = fs::File::options().append(true).open(file).and_then(|f| f.set_modified(SystemTime::now()));
 }
 
@@ -473,7 +473,7 @@ pub(crate) fn trim_at_start(dir: PathBuf) {
 
 /// Counts the files under `root`; past `cap`, removes the least recently used down to nine tenths
 /// of it. The bytes left.
-pub(crate) fn trim_dir(root: &Path, cap: u64) -> u64 {
+fn trim_dir(root: &Path, cap: u64) -> u64 {
     let mut files = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {

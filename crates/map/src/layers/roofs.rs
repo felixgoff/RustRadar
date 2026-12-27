@@ -59,14 +59,11 @@ use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::io::Read;
 use std::path::Path;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rustradar_core::lm_heights;
 use rustradar_core::mvt::{self, GeomType};
-use rustradar_scene::landcover::in_sweden;
-use rustradar_scene::measured_roofs::{self, Heights, Measured};
 use rustradar_scene::overture::{self, Building, Feature, Geometry, Height, Polygons};
 use rustradar_scene::roofs::{RoofInput, pitched, roof_parts};
 use rustradar_scene::streets_gl::{Properties, sgl_building};
@@ -80,7 +77,7 @@ use super::buildings_realistic::BuildingShader;
 use super::{DrawCx, Init};
 use crate::frame::FrameSlot;
 use crate::io::{FetchError, FetchRequest, FetchResult};
-use crate::jobs::{Cancel, Job, JobPoll};
+use crate::jobs::Cancel;
 use crate::pipelines::fill;
 use crate::state::DrawState;
 use crate::tiles::TileRuntime;
@@ -462,149 +459,6 @@ pub fn overture_heights(
     Ok(given)
 }
 
-// --- Sweden's measured buildings -----------------------------------------------------------------------
-
-/// A tile's buildings as measured, by the feature's place in its layer.
-type MeasuredTile = Arc<HashMap<usize, Measured>>;
-
-/// Where a tile's measuring is.
-enum Measuring {
-    /// Its heights are asked for; the outlines they are for.
-    Asked(Cancel, Receiver<FetchResult>, Outlines),
-    Fitting(Job<HashMap<usize, Measured>>),
-    /// (empty: nothing there is measured)
-    Done(MeasuredTile),
-}
-
-/// The buildings to measure in a tile: their places in their layer and outlines in metres.
-type Outlines = Vec<(usize, Rings)>;
-
-/// A polygon in metres: its outline, then its holes.
-type Rings = Vec<Vec<[f64; 2]>>;
-
-/// The tile runtime's generation they are of, and the tiles.
-type MeasuringTiles = (u64, HashMap<TileIndex, Measuring>);
-
-/// Tiles measured are kept past this many only while they are cached.
-const MEASURED_KEPT: usize = 1024;
-
-/// Sweden's buildings as Lantmäteriet's heights ([`lm_heights::SOURCE`]) measure them. No tile waits
-/// for them: it is decoded as it is mapped, and again once they have come ([`Self::arrived`]).
-#[derive(Clone)]
-pub struct Measurements(Arc<Mutex<MeasuringTiles>>, TileRuntime);
-
-impl Measurements {
-    pub fn new(runtime: &TileRuntime) -> Self {
-        Measurements(Arc::new(Mutex::new((runtime.generation(), HashMap::new()))), runtime.clone())
-    }
-
-    fn lock(&self) -> MutexGuard<'_, MeasuringTiles> {
-        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // (a new fetcher starts over, as every tile set does)
-        if kept.0 != self.1.generation() {
-            *kept = (self.1.generation(), HashMap::new());
-        }
-        kept
-    }
-
-    /// What Streets GL's tile `tile` (`bytes`, as served) is measured as, if that is known; asked for
-    /// if it is not yet. (On the worker pool.)
-    fn of(&self, tile: TileIndex, bytes: &[u8]) -> Option<MeasuredTile> {
-        if tile.z != lm_heights::ZOOM || !in_sweden(tile.x, tile.y, tile.z) {
-            return None;
-        }
-        match self.lock().1.get(&tile) {
-            Some(Measuring::Done(measured)) => return Some(Arc::clone(measured)),
-            Some(_) => return None,
-            None => {}
-        }
-        let outlines = outlines(tile, bytes);
-        if !outlines.is_empty() {
-            let cancel = Cancel::new();
-            let answer = self.1.fetcher().fetch(FetchRequest { source: Arc::from(lm_heights::SOURCE), tile, cancel: cancel.clone() });
-            self.lock().1.insert(tile, Measuring::Asked(cancel, answer, outlines));
-        }
-        None
-    }
-
-    /// The tiles measured since the last frame, to be decoded again; an ask for a tile no longer
-    /// `cached` is dropped. (On the main thread, after the tiles' update.)
-    pub fn arrived(&self, cached: impl Fn(TileIndex) -> bool) -> Vec<TileIndex> {
-        let mut kept = self.lock();
-        let full = kept.1.len() > MEASURED_KEPT;
-        let mut arrived = Vec::new();
-        kept.1.retain(|&tile, state| {
-            if !cached(tile) && (full || !matches!(state, Measuring::Done(_))) {
-                if let Measuring::Asked(cancel, ..) = state {
-                    cancel.cancel();
-                }
-                return false;
-            }
-            if let Measuring::Asked(_, answer, outlines) = state {
-                match answer.try_recv() {
-                    Err(TryRecvError::Empty) => return true,
-                    Ok(Ok(Some(bytes))) => {
-                        let outlines = std::mem::take(outlines);
-                        *state = Measuring::Fitting(self.1.pool.spawn(f64::MAX, move |_| {
-                            let Some(heights) = Heights::read(&bytes) else { return HashMap::new() };
-                            let metres = tile_metres(tile);
-                            outlines.iter().filter_map(|(index, rings)| Some((*index, measured_roofs::measure(rings, metres, &heights)?))).collect()
-                        }));
-                    }
-                    Ok(Ok(None)) => *state = Measuring::Done(MeasuredTile::default()),
-                    // (asked again when the tile next comes)
-                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => return false,
-                }
-            }
-            if let Measuring::Fitting(job) = state {
-                match job.poll() {
-                    JobPoll::Pending => {}
-                    JobPoll::Done(measured) => {
-                        if !measured.is_empty() {
-                            arrived.push(tile);
-                        }
-                        *state = Measuring::Done(Arc::new(measured));
-                    }
-                    JobPoll::Cancelled | JobPoll::Lost => return false,
-                }
-            }
-            true
-        });
-        arrived
-    }
-
-    /// Whether a tile is being measured now, its heights here.
-    pub fn busy(&self) -> bool {
-        self.lock().1.values().any(|s| matches!(s, Measuring::Fitting(_)))
-    }
-}
-
-/// A tile's width in metres on the ground, at its middle.
-fn tile_metres(tile: TileIndex) -> f64 {
-    let [_, lat] = tess::tile_middle(tile);
-    (EARTH_CIRCUMFERENCE * (lat * DEG).cos()) / 2f64.powi(tile.z as i32)
-}
-
-/// A polygon's rings in metres east and north of its tile's north-west corner.
-fn in_metres(rings: &[Vec<[f32; 2]>], tile_metres: f64) -> Rings {
-    rings.iter().map(|ring| ring.iter().map(|&[u, v]| [f64::from(u) * tile_metres, -f64::from(v) * tile_metres]).collect()).collect()
-}
-
-/// The buildings of a Streets GL tile that are mapped simply enough to be measured.
-fn outlines(tile: TileIndex, bytes: &[u8]) -> Outlines {
-    let Some(layer) = mvt::layers_named(bytes, &[SGL_SOURCE_LAYER]).into_iter().next() else { return Vec::new() };
-    let metres = tile_metres(tile);
-    let mut found: Vec<(usize, bool, Rings)> = Vec::new();
-    for (index, feature) in layer.features().enumerate().filter(|(_, f)| f.kind == GeomType::Polygon) {
-        let polygons = tess::binary_polygons(&feature, layer.extent);
-        // (one height for several outlines would be none of theirs)
-        let plain = polygons.len() == 1 && measured_roofs::plain(&feature.json_properties());
-        found.extend(polygons.iter().map(|rings| (index, plain, in_metres(rings, metres))));
-    }
-    let in_parts = measured_roofs::in_parts(&found.iter().map(|f| f.2.as_slice()).collect::<Vec<_>>());
-    found.into_iter().zip(in_parts).filter(|((_, plain, _), in_parts)| *plain && !in_parts).map(|((index, _, rings), _)| (index, rings)).collect()
-}
-
 // --- the roofs ---------------------------------------------------------------------------------------
 
 /// deck's `METER_OFFSETS` from the tile's north-west corner (`[west, north, 0]`), as its
@@ -721,7 +575,9 @@ impl TileRoofs {
 /// heights, [`Given::apply`]). `cancelled` is asked between buildings.
 pub fn tile_roofs(tile: TileIndex, bytes: &[u8], adjust: &dyn Fn(usize, &mut Properties), cancelled: &dyn Fn() -> bool) -> Result<TileRoofs, Cancelled> {
     let mut out = TileRoofs::default();
-    let tile_metres = tile_metres(tile);
+    let [_, lat] = tess::tile_middle(tile);
+    // a tile's width in metres on the ground, at its middle
+    let tile_metres = (EARTH_CIRCUMFERENCE * (lat * DEG).cos()) / 2f64.powi(tile.z as i32);
     for layer in mvt::layers_named(bytes, &[SGL_SOURCE_LAYER]) {
         for (index, feature) in layer.features().enumerate() {
             if cancelled() {
@@ -752,7 +608,8 @@ pub fn tile_roofs(tile: TileIndex, bytes: &[u8], adjust: &dyn Fn(usize, &mut Pro
             let roof_colour = b.roof_colour.as_deref().map(|c| tess::building_style(0, 0.0, Some(c), BuildingLook::default()));
             for rings in &polygons {
                 // its rings, in metres (the tile's y runs south)
-                let own = in_metres(rings, tile_metres);
+                let own: Vec<Vec<[f64; 2]>> =
+                    rings.iter().map(|ring| ring.iter().map(|&[u, v]| [f64::from(u) * tile_metres, -f64::from(v) * tile_metres]).collect()).collect();
                 let parts = roof_parts(&RoofInput {
                     ring: &own[0],
                     holes: &own[1..],
@@ -792,24 +649,17 @@ pub fn tile_roofs(tile: TileIndex, bytes: &[u8], adjust: &dyn Fn(usize, &mut Pro
 }
 
 /// A realistic tile's decode step (the buildings layer's, on the worker pool): Streets GL's tiles
-/// with Overture's heights (when `overture` is given; none without), what is `measured` of them
-/// over that, and their pitched roofs, then
+/// with Overture's heights (when `overture` is given; none without) and their pitched roofs, then
 /// `tess::tessellate_realistic_with`; OpenFreeMap's as R4 decodes them. `None` for a tile with no
 /// buildings.
-pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel, overture: Option<&Overture>, measured: Option<&Measurements>) -> Result<Option<RealisticTile>, String> {
+pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel, overture: Option<&Overture>) -> Result<Option<RealisticTile>, String> {
     let cancelled = || cancel.is_cancelled();
     let sgl = tile.z >= rustradar_scene::streets_gl::SGL_ZOOM;
     let given = match overture {
         Some(overture) if sgl => overture_heights(tile, bytes, |points| overture.heights_at(points, cancel)).map_err(|Cancelled| "cancelled".to_owned())?,
         _ => Given::default(),
     };
-    let measured = measured.filter(|_| sgl).and_then(|m| m.of(tile, bytes));
-    let adjust = |index: usize, p: &mut Properties| {
-        given.apply(index, p);
-        if let Some(m) = measured.as_ref().and_then(|m| m.get(&index)) {
-            m.give(p);
-        }
-    };
+    let adjust = |index: usize, p: &mut Properties| given.apply(index, p);
     let mut decoded = match tess::tessellate_realistic_with(tile, bytes, CITY_CLOSE_ZOOM, &cancelled, &adjust) {
         Ok(decoded) => decoded,
         Err(tess::Cancelled) => return Err("cancelled".into()),
@@ -830,7 +680,7 @@ pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel, overture: Option<&
 pub(crate) fn decode_from_fixtures(tile: TileIndex, bytes: &[u8], cancel: &Cancel) -> Result<Option<RealisticTile>, String> {
     static FIXTURES: std::sync::OnceLock<Overture> = std::sync::OnceLock::new();
     let overture = FIXTURES.get_or_init(|| Overture::new(&TileRuntime::new(Arc::new(crate::io::DirTiles::fixtures()), Arc::new(crate::jobs::Pool::new(1)))));
-    decode(tile, bytes, cancel, Some(overture), None)
+    decode(tile, bytes, cancel, Some(overture))
 }
 
 /// Which pixels of `view` the pitched roofs of `tiles` cover (each triangle projected and filled,
@@ -1240,8 +1090,8 @@ mod tests {
         }
         assert!(taller > 0 && kept > 0);
         // the tile's decode takes them: a building's walls stand to Overture's height
-        let plain = decode(tile, &bytes, &Cancel::new(), None, None).expect("decoded").expect("buildings");
-        let heighted = decode(tile, &bytes, &Cancel::new(), Some(&overture), None).expect("decoded").expect("buildings");
+        let plain = decode(tile, &bytes, &Cancel::new(), None).expect("decoded").expect("buildings");
+        let heighted = decode(tile, &bytes, &Cancel::new(), Some(&overture)).expect("decoded").expect("buildings");
         let top = |t: &RealisticTile| t.vertices.iter().map(|v| v.position[2]).fold(0.0f32, f32::max);
         eprintln!("the tallest wall {} m, with Overture's heights {} m", top(&plain), top(&heighted));
         assert_ne!(plain.footprints.heights, heighted.footprints.heights);
@@ -1367,7 +1217,7 @@ mod tests {
             }
             // on the GPU: where deck draws them, within the tile give or take the buildings over its
             // edge, each in its colour and as today's shader reads it
-            let decoded = decode(tile, &bytes, &Cancel::new(), None, None).expect("decoded").expect("buildings");
+            let decoded = decode(tile, &bytes, &Cancel::new(), None).expect("decoded").expect("buildings");
             assert_eq!(decoded.roofs, roofs.vertices(tile));
             for (k, (v, colour)) in decoded.roofs.iter().zip(&roofs.colors).enumerate() {
                 assert_eq!((v.style, &v.tint[..3]), (roofs.style(k), &colour[..]));
@@ -1676,37 +1526,5 @@ mod tests {
         let close = |p: [u8; 4], q: [u8; 4], d: u8| (0..3).all(|i| p[i].abs_diff(q[i]) <= d);
         assert!(close(a, b, 24), "{a:?} against {b:?}");
         assert!(!close(a, c, 12), "{a:?} against the ground's {c:?}");
-    }
-
-    /// Measured heights come late: a tile is decoded as mapped, told of once they are here, and
-    /// decoded with them then; an ask for a tile that went is dropped, and none is made abroad.
-    #[test]
-    fn a_tile_is_decoded_again_once_it_is_measured() {
-        let tile = TileIndex::new(36057, 19275, 16);
-        let bytes = sgl_fixture(tile);
-        // every roof 9 m over the ground
-        let fetcher = Arc::new(FnFetcher(|source: &str, _: TileIndex| {
-            assert_eq!(source, lm_heights::SOURCE);
-            let codes = [(21.0, lm_heights::ACROSS), (12.0, lm_heights::GROUND_ACROSS)].map(|(m, n)| vec![lm_heights::code(m).to_le_bytes(); n * n].concat());
-            Ok(Some(codes.concat()))
-        }));
-        let runtime = TileRuntime::new(fetcher, Arc::new(crate::jobs::Pool::new(1)));
-        let measured = Measurements::new(&runtime);
-        let heights = |t: Option<RealisticTile>| t.expect("buildings").vertices.iter().filter(|v| (v.position[2] - 9.0).abs() < 1e-3).count();
-        let decoded = || decode(tile, &bytes, &Cancel::new(), None, Some(&measured)).expect("decoded");
-        let mapped = heights(decoded());
-        assert!(measured.arrived(|_| true).is_empty() && measured.busy());
-        runtime.pool.wait_idle();
-        assert_eq!(measured.arrived(|t| t == tile), [tile]);
-        let after = heights(decoded());
-        assert!(after > mapped + 500, "{after} corners 9 m up, {mapped} before");
-        assert!(measured.arrived(|_| true).is_empty() && !measured.busy());
-
-        let later = TileIndex::new(36057, 19274, 16);
-        assert!(measured.of(later, &sgl_fixture(later)).is_none());
-        assert!(measured.arrived(|_| false).is_empty());
-        assert!(!measured.lock().1.contains_key(&later) && measured.lock().1.contains_key(&tile));
-        let abroad = TileIndex::new(10485, 25000, 16);
-        assert!(measured.of(abroad, &bytes).is_none() && !measured.lock().1.contains_key(&abroad));
     }
 }

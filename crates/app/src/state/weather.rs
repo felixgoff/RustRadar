@@ -128,6 +128,8 @@ struct Out {
     answer: Answer<Result<Forecast, String>>,
 }
 
+type PressureAsk = (Arc<Airport>, Answer<Result<Forecast, String>>);
+
 /// Live weather for the realistic map's sky.
 pub struct Weather {
     source: Source,
@@ -142,7 +144,7 @@ pub struct Weather {
     /// Whether airports' air pressures are asked for (from the network only).
     pressures: bool,
     /// The airport whose pressure is asked for, and the answer on the way.
-    pressure_out: Option<(Arc<Airport>, Answer<Result<Forecast, String>>)>,
+    pressure_out: Option<PressureAsk>,
     /// When an airport's pressure (by its place's bits) was last asked for, local ms.
     pressure_tried: HashMap<[u64; 2], f64>,
     /// An airport's pressure has come: MET Norway is credited.
@@ -460,7 +462,7 @@ mod tests {
         let mut w = Weather::with_feed(Some(Box::new(canned.clone())));
         let field = Arc::new(Airport { iata: "FLD".into(), icao: "FLDX".into(), lat: 45.0, lon: 10.0, alt: Some(0), ..Default::default() });
         let mut motion = Motion::new();
-        motion.set_airports(&[field.clone()]);
+        motion.set_airports(std::slice::from_ref(&field));
         let flight = |id, alt| LiveFlight { id, lat: 45.05, lon: 10.0, alt, speed: 150, timestamp_ms: T0 as _, ..Default::default() };
         let drawn = [flight(1, 35_000), flight(2, 2_000)].map(|f| (f.id, motion.pose(&f, T0).phase));
         w.pressures_for(&drawn, &mut motion, T0, T0);

@@ -216,6 +216,11 @@ impl DirTiles {
             };
             return crate::layers::roofs::archive_tile(&archive, tile);
         }
+        if source == crate::layers::roofs::ESTIMATES {
+            use crate::layers::roofs::{ESTIMATES_FILE, archive_tile};
+            let file = [self.root.join(ESTIMATES_FILE), self.root.join("..").join(ESTIMATES_FILE)].into_iter().find(|p| p.is_file());
+            return file.map_or(Ok(None), |file| archive_tile(&file, tile));
+        }
         // the survey's road widths (R9): Trafikverket's answer needs the user's own key, which a
         // fixture folder never holds, so it has none (as today's app without a key), not a miss
         use crate::layers::ground::roads::{ROAD_CONDITIONS, ROAD_TRAFFIC, ROAD_WIDTHS};

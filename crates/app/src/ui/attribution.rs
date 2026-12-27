@@ -57,7 +57,7 @@ use rustradar_scene::canopy::CANOPY_ATTRIBUTION;
 use rustradar_scene::clouds::CLOUDS_ATTRIBUTION;
 use rustradar_scene::hillshade::TERRAIN_ATTRIBUTION;
 use rustradar_scene::landcover::{LANDCOVER_ATTRIBUTION, in_sweden_at};
-use rustradar_scene::overture::OVERTURE_ATTRIBUTION;
+use rustradar_scene::overture::{EUBUCCO_ATTRIBUTION, OVERTURE_ATTRIBUTION};
 use rustradar_scene::rail::rail_attribution;
 use rustradar_scene::street_trees::STREET_TREES_ATTRIBUTION;
 use rustradar_scene::streets_gl::{SGL_ATTRIBUTION, SGL_ZOOM};
@@ -235,7 +235,7 @@ impl Conditions {
 pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
     let realistic = c.basemap == Basemap::Realistic;
     let close_in = realistic && c.zoom >= f64::from(SGL_ZOOM) - 0.5;
-    let rows: [Option<Cow<'static, str>>; 26] = [
+    let rows: [Option<Cow<'static, str>>; 27] = [
         c.aircraft_on.then_some(Cow::Borrowed(if c.authenticated { FLIGHT_DATA_SIGNED_IN } else { FLIGHT_DATA })),
         c.weather.then_some(Cow::Borrowed(RADAR)),
         (c.basemap == Basemap::Satellite).then_some(Cow::Borrowed(IMAGERY)),
@@ -248,6 +248,7 @@ pub fn credits(c: &Conditions) -> Vec<Cow<'static, str>> {
         realistic.then_some(Cow::Borrowed(TEXTURES)),
         close_in.then_some(Cow::Borrowed(SGL_ATTRIBUTION)),
         (realistic && c.zoom >= LANDMARKS_ZOOM).then_some(Cow::Borrowed(OVERTURE_ATTRIBUTION)),
+        close_in.then_some(Cow::Borrowed(EUBUCCO_ATTRIBUTION)),
         // the ground where the map leaves it unmapped, and what plants the trees close in
         (realistic && c.zoom >= LANDCOVER_ZOOM).then_some(Cow::Borrowed(LANDCOVER_ATTRIBUTION)),
         (realistic && c.zoom >= TREES_ZOOM).then(|| Cow::Owned(format!("{CANOPY_ATTRIBUTION}{SEPARATOR}{STREET_TREES_ATTRIBUTION}"))),
@@ -530,7 +531,7 @@ mod tests {
     use super::*;
 
     /// Every row of doc 06 §2.6 with its condition, in the documented order.
-    const ROWS: [&str; 26] = [
+    const ROWS: [&str; 27] = [
         FLIGHT_DATA,
         RADAR,
         IMAGERY,
@@ -542,6 +543,7 @@ mod tests {
         TEXTURES,
         SGL_ATTRIBUTION,
         OVERTURE_ATTRIBUTION,
+        EUBUCCO_ATTRIBUTION,
         LANDCOVER_ATTRIBUTION,
         "Canopy height: Meta & WRI (CC BY 4.0), via TGE Labs · Street trees: Malmö stad, Umeå kommun (CC0)",
         ROAD_WIDTHS,
@@ -573,12 +575,12 @@ mod tests {
             6 => Conditions { ships_on: true, ..c },
             7 => Conditions { rail_map: true, ..c },
             8 => Conditions { terrain: true, ..c },
-            9..=16 => Conditions { daylight: true, ..realistic([11.0, 15.5, 15.5, 12.0, 14.5, 14.0, 11.0, 10.9][n - 9]) },
-            17 => Conditions { sky: Sky::Live, live_weather: true, daylight: true, ..realistic(11.0) },
-            18 => Conditions { daylight: true, ..realistic(11.0) },
-            19 => Conditions { daylight: true, in_sweden: true, ..realistic(12.0) },
-            20 => Conditions { daylight: true, in_sweden: true, ..realistic(11.0) },
-            21..=25 => Conditions { sky: Sky::Live, daylight: true, ..realistic(11.0) },
+            9..=17 => Conditions { daylight: true, ..realistic([11.0, 15.5, 15.5, 15.5, 12.0, 14.5, 14.0, 11.0, 10.9][n - 9]) },
+            18 => Conditions { sky: Sky::Live, live_weather: true, daylight: true, ..realistic(11.0) },
+            19 => Conditions { daylight: true, ..realistic(11.0) },
+            20 => Conditions { daylight: true, in_sweden: true, ..realistic(12.0) },
+            21 => Conditions { daylight: true, in_sweden: true, ..realistic(11.0) },
+            22..=26 => Conditions { sky: Sky::Live, daylight: true, ..realistic(11.0) },
             _ => c,
         }
     }
@@ -594,7 +596,7 @@ mod tests {
 
     #[test]
     fn each_of_the_19_conditions_brings_its_credit_in_the_documented_order() {
-        for n in 1..=26 {
+        for n in 1..=27 {
             let got = credits(&only(n));
             assert!(got.iter().any(|c| c == ROWS[n - 1]), "row {n}: {got:?}");
             in_order(&got);
@@ -626,15 +628,15 @@ mod tests {
         };
         // close in: all but the satellite's imagery and the clouds
         let got = credits(&all);
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 15].contains(i)).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 16].contains(i)).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
         // far out: the clouds, none of the close-in rows
         let got = credits(&Conditions { zoom: 5.0, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13, 17, 18, 19].contains(i)).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| ![2, 9, 10, 11, 12, 13, 14, 18, 19, 20].contains(i)).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
         // on satellite: the imagery, none of the realistic rows
         let got = credits(&Conditions { basemap: Basemap::Satellite, ..all });
-        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 25).map(|(_, r)| *r).collect();
+        let want: Vec<&str> = ROWS.iter().enumerate().filter(|(i, _)| *i < 8 || *i == 26).map(|(_, r)| *r).collect();
         assert_eq!(got, want);
     }
 
@@ -646,7 +648,7 @@ mod tests {
         assert!(!has(Conditions { authenticated: true, ..Default::default() }, FLIGHT_DATA_SIGNED_IN), "only with aircraft on");
         assert!(has(realistic(15.5), SGL_ATTRIBUTION) && !has(realistic(15.49), SGL_ATTRIBUTION));
         assert!(has(realistic(12.0), LANDCOVER_ATTRIBUTION) && !has(realistic(11.99), LANDCOVER_ATTRIBUTION));
-        assert!(has(realistic(14.5), ROWS[12]) && !has(realistic(14.49), ROWS[12]));
+        assert!(has(realistic(14.5), ROWS[13]) && !has(realistic(14.49), ROWS[13]));
         assert!(has(realistic(14.0), ROAD_WIDTHS) && !has(realistic(13.99), ROAD_WIDTHS));
         assert!(has(realistic(10.99), CLOUDS_ATTRIBUTION) && !has(realistic(11.0), CLOUDS_ATTRIBUTION));
         assert!(has(realistic(3.0), EARTH_DAY) && !has(realistic(3.0), EARTH_DAY_NIGHT));
@@ -658,7 +660,7 @@ mod tests {
         // the realistic rows only there
         for basemap in [Basemap::Dark, Basemap::Satellite] {
             let got = credits(&Conditions { basemap, zoom: 16.0, daylight: true, ..Default::default() });
-            assert!(got.iter().all(|c| !ROWS[8..18].contains(&c.as_ref())), "{basemap:?}: {got:?}");
+            assert!(got.iter().all(|c| !ROWS[8..19].contains(&c.as_ref())), "{basemap:?}: {got:?}");
         }
     }
 

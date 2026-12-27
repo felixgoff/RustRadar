@@ -59,6 +59,8 @@ pub const ATTRIBUTION: &str = "Building heights and landmarks: © Overture Maps 
 /// A `--fixture` folder's archive, as `cargo xtask fixtures` keeps it (with the catalogue it was
 /// picked by, `overture/catalog.json`).
 pub const FIXTURE: &str = "overture/buildings.pmtiles";
+/// The map's `layers::roofs::ESTIMATES_FILE`.
+pub const ESTIMATES_FILE: &str = "building-heights.pmtiles";
 /// Directories kept (pmtiles.js's `SharedPromiseCache` default, its header counted among them).
 pub const DIRECTORIES_KEPT: usize = 100;
 /// How long an ask (the catalogue, or one range of the archive) may take.
@@ -305,6 +307,18 @@ pub async fn tile(z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
     archive.tile(x, y).await
 }
 
+/// Tile `z/x/y` of EUBUCCO's building heights (`scripts/building-heights.py`), from the file
+/// [`ESTIMATES_FILE`] in the folder `dir`; none where there is no such file.
+/// shortcut: a file put there by hand, until Europe's is hosted and read as [`Archive::network`] reads.
+pub fn estimates_tile(dir: &Path, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
+    static ESTIMATES: OnceLock<Archive> = OnceLock::new();
+    let path = dir.join(ESTIMATES_FILE);
+    if z != ZOOM || !path.is_file() {
+        return Ok(None);
+    }
+    ESTIMATES.get_or_init(|| Archive::file(path)).tile_now(x, y)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -363,6 +377,18 @@ mod tests {
         let data = fixture().parent().unwrap().parent().unwrap().to_owned();
         assert!(Archive::fixture(&data).is_some() && Archive::fixture(&data.join("tiles")).is_some());
         assert!(Archive::fixture(Path::new("/nonexistent")).is_none());
+    }
+
+    /// EUBUCCO's file is read where it was put, and nothing is wrong where it wasn't.
+    #[test]
+    fn building_heights_from_a_folder_with_and_without_the_file() {
+        assert_eq!(estimates_tile(Path::new("/nonexistent"), ZOOM, 9013, 4817), Ok(None));
+        let dir = std::env::temp_dir().join(format!("rustradar-heights-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(fixture(), dir.join(ESTIMATES_FILE)).unwrap();
+        let (held, zoomed_out) = (estimates_tile(&dir, ZOOM, 9013, 4817), estimates_tile(&dir, ZOOM - 1, 4506, 2408));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(held.unwrap().is_some() && zoomed_out == Ok(None));
     }
 
     /// An HTTP server on 127.0.0.1 serving `file` with range requests (206) at

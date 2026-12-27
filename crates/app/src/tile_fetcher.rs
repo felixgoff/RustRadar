@@ -159,6 +159,9 @@ impl TileFetcher for BackendTiles {
                 if &*source == rustradar_map::layers::roofs::OVERTURE {
                     return rustradar_backend::overture::tile(tile.z, tile.x, tile.y).await;
                 }
+                if &*source == rustradar_map::layers::roofs::ESTIMATES {
+                    return rustradar_backend::overture::estimates_tile(tiles.root(), tile.z, tile.x, tile.y);
+                }
                 // the landmarks (`layers::objects`): Overture's `base` theme, and what only Overpass has
                 if &*source == rustradar_map::layers::objects::OVERTURE_BASE {
                     let answer = rustradar_backend::overture::base_tile(tile.z, tile.x, tile.y).await?;
@@ -611,7 +614,7 @@ mod tests {
         use rustradar_scene::camera::ViewState;
         use rustradar_scene::overture as scene;
         assert_eq!(roofs::OVERTURE, backend::NAME);
-        assert_eq!(roofs::OVERTURE_FIXTURE, backend::FIXTURE);
+        assert_eq!((roofs::OVERTURE_FIXTURE, roofs::ESTIMATES_FILE), (backend::FIXTURE, backend::ESTIMATES_FILE));
         assert_eq!((scene::CATALOG, scene::ZOOM, scene::OVERTURE_ATTRIBUTION), (backend::CATALOG, backend::ZOOM, backend::ATTRIBUTION));
         assert_eq!(scene::archive_url("2026-09-23.1"), backend::archive_url(backend::ARCHIVE, "2026-09-23.1"));
         let data = io::fixture_tiles_dir().parent().unwrap().to_owned();

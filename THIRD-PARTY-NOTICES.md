@@ -49,6 +49,7 @@ Each credit is shown in the map's attribution line while its data is on screen, 
 | Textures: Streets GL (MIT) | see above |
 | Map data close in: Streets GL (tiles.streets.gl), © OpenStreetMap contributors | Streets GL tiles |
 | Building heights and landmarks: © Overture Maps Foundation, © OpenStreetMap (ODbL) | Overture Maps, themes `buildings` and `base` |
+| Building heights in Europe: EUBUCCO, © OpenStreetMap contributors and others (ODbL) | [EUBUCCO v0.2](https://docs.eubucco.com/v0.2/) (ODbL), estimated and official heights, without the buildings of Prague and Abruzzo that have other licences |
 | Airport signs and lines: X-Plane Scenery Gateway | X-Plane Scenery Gateway airports by its contributors (GNU GPL), downloaded by the app from <https://gateway.x-plane.com>, none in this repository |
 | Land cover: NMD2023 Naturvårdsverket · ESA WorldCover 2021 | Naturvårdsverket NMD, ESA WorldCover (CC BY 4.0) |
 | Canopy height: Meta & WRI (CC BY 4.0), via TGE Labs | Meta/WRI canopy height map v2 |

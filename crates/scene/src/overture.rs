@@ -48,6 +48,8 @@ pub struct Building {
     pub bbox: [f64; 4],
     pub height: f64,
     pub floors: f64,
+    /// Whether the height is Microsoft's machine-learned one, which runs low.
+    pub guessed: bool,
 }
 
 /// Tall enough to say: what a building is given, metres or floors.
@@ -55,6 +57,8 @@ pub struct Building {
 pub struct Height {
     pub height: f64,
     pub floors: f64,
+    /// [`Building::guessed`].
+    pub guessed: bool,
 }
 
 /// Whether a point is inside a ring (even-odd).
@@ -152,6 +156,8 @@ pub fn tall_buildings(features: impl IntoIterator<Item = Feature>) -> Vec<Buildi
         if !(height > 0.0 || floors > 0.0) {
             continue;
         }
+        // (`@height_source` says OpenStreetMap where only the outline is its)
+        let guessed = height > 0.0 && f.properties.get("sources").and_then(Value::as_str).is_some_and(|s| s.contains("Microsoft ML Buildings"));
         let polygons = match f.geometry {
             Geometry::Polygon(polygon) => vec![polygon],
             Geometry::MultiPolygon(polygons) => polygons,
@@ -168,7 +174,7 @@ pub fn tall_buildings(features: impl IntoIterator<Item = Feature>) -> Vec<Buildi
                 (west, east) = (js_min(west, x), js_max(east, x));
                 (south, north) = (js_min(south, y), js_max(north, y));
             }
-            out.push(Building { ring, bbox: [west, south, east, north], height, floors });
+            out.push(Building { ring, bbox: [west, south, east, north], height, floors, guessed });
         }
     }
     out
@@ -214,12 +220,77 @@ pub fn heights_at(points: &[[f64; 2]], loaded: &HashMap<(i64, i64), Vec<Building
                 if best.is_none_or(|best| {
                     b.height > best.height || (b.height == 0.0 && best.height == 0.0 && b.floors > best.floors)
                 }) {
-                    best = Some(Height { height: b.height, floors: b.floors });
+                    best = Some(Height { height: b.height, floors: b.floors, guessed: b.guessed });
                 }
             }
             best
         })
         .collect()
+}
+
+/// EUBUCCO's credit.
+pub const EUBUCCO_ATTRIBUTION: &str = "Building heights in Europe: EUBUCCO, © OpenStreetMap contributors and others (ODbL)";
+
+/// How far the middle of an EUBUCCO building may be from the middle of the one it is, metres.
+const NEAR_M: f64 = 8.0;
+
+/// EUBUCCO's estimates in the zoom-[`ZOOM`] tile `x`/`y`, as `scripts/building-heights.py` packs
+/// them: buildings of no outline, their box their middle. None in a tile that isn't one.
+pub fn estimates_of(bytes: &[u8], x: u32, y: u32) -> Vec<Building> {
+    let Some((count, columns)) = bytes.split_first_chunk::<4>() else { return Vec::new() };
+    let count = u32::from_le_bytes(*count) as usize;
+    if count.checked_mul(5) != Some(columns.len()) {
+        return Vec::new();
+    }
+    let (across, rest) = columns.split_at(2 * count);
+    let (down, heights) = rest.split_at(2 * count);
+    let n = 2f64.powi(ZOOM as i32);
+    let mut px = 0.0;
+    across
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(down.as_chunks::<2>().0)
+        .zip(heights)
+        .map(|((&dx, &py), &height)| {
+            px += f64::from(u16::from_le_bytes(dx));
+            let py = f64::from(u16::from_le_bytes(py));
+            let [lon, lat] = lon_lat((f64::from(x) + px / 65536.0) / n, (f64::from(y) + py / 65536.0) / n);
+            Building { ring: Vec::new(), bbox: [lon, lat, lon, lat], height: f64::from(height) / 2.0, floors: 0.0, guessed: true }
+        })
+        .collect()
+}
+
+/// The height of the estimate nearest a building's middle, if one is near enough to be it.
+/// `loaded` is as in [`heights_at`], of [`estimates_of`].
+pub fn estimate_at(span: &Span, loaded: &HashMap<(i64, i64), Vec<Building>>) -> Option<f64> {
+    let [lon, lat] = span.middle;
+    let north = 6_378_137.0 * PI / 180.0;
+    let east = north * (lat * PI / 180.0).cos();
+    let mut best = (span.reach.max(NEAR_M), None);
+    for b in loaded.get(&tile_of(lon, lat)).map_or(&[][..], Vec::as_slice) {
+        let far = ((b.bbox[0] - lon) * east).hypot((b.bbox[1] - lat) * north);
+        if far <= best.0 {
+            best = (far, Some(b.height));
+        }
+    }
+    best.1
+}
+
+/// Overture's word on a building and EUBUCCO's estimate of it, put together: a mapped height, else
+/// mapped floors, else the estimate (against Copenhagen's laser scans it misses by 1.6 m where
+/// Microsoft's heights miss by 2.0 m and run 1.9 m low), else what Overture has.
+pub fn with_estimate(found: Option<Height>, estimate: Option<f64>) -> Option<Height> {
+    match (found, estimate) {
+        (Some(h), Some(_)) if h.guessed && h.floors > 0.0 => Some(Height { height: 0.0, floors: h.floors, guessed: false }),
+        (Some(Height { guessed: true, .. }) | None, Some(height)) => Some(Height { height, floors: 0.0, guessed: true }),
+        _ => found,
+    }
+}
+
+/// Longitude and latitude of a place on the map, 0 to 1 from its north-west corner.
+fn lon_lat(x: f64, y: f64) -> [f64; 2] {
+    [x * 360.0 - 180.0, ((PI * (1.0 - 2.0 * y)).sinh().atan() * 180.0) / PI]
 }
 
 /// A binary tile's polygons (loaders.gl's), as far as they are read here: in the tile's own
@@ -241,6 +312,9 @@ pub struct Span {
     pub start: usize,
     pub end: usize,
     pub at: [f64; 2],
+    /// The middle of their box (longitude, latitude), and a quarter of its shorter side, metres.
+    pub middle: [f64; 2],
+    pub reach: f64,
 }
 
 /// The buildings of a Streets GL tile (`x, y, z`) with neither a height nor levels mapped: their
@@ -259,9 +333,14 @@ pub fn unheighted(polygons: &Polygons, x: u32, y: u32, z: u32) -> Vec<Span> {
     while start < count {
         let mut end = start;
         let (mut sx, mut sy) = (0.0, 0.0);
+        let (mut low, mut high) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
         while end < count && ids[end] == ids[start] {
             sx += position(end * size);
             sy += position(end * size + 1);
+            for axis in 0..2 {
+                let p = position(end * size + axis);
+                (low[axis], high[axis]) = (low[axis].min(p), high[axis].max(p));
+            }
             end += 1;
         }
         if !(mapped(heights, start) || mapped(levels, start)) {
@@ -269,7 +348,9 @@ pub fn unheighted(polygons: &Polygons, x: u32, y: u32, z: u32) -> Vec<Span> {
             let (px, py) = (sx / k, sy / k);
             let lon = ((f64::from(x) + px) / n) * 360.0 - 180.0;
             let lat = ((PI * (1.0 - (2.0 * (f64::from(y) + py)) / n)).sinh().atan() * 180.0) / PI;
-            spans.push(Span { start, end, at: [lon, lat] });
+            let middle = lon_lat((f64::from(x) + (low[0] + high[0]) / 2.0) / n, (f64::from(y) + (low[1] + high[1]) / 2.0) / n);
+            let tile_m = 2.0 * PI * 6_378_137.0 * (middle[1] * PI / 180.0).cos() / n;
+            spans.push(Span { start, end, at: [lon, lat], middle, reach: (high[0] - low[0]).min(high[1] - low[1]) * tile_m / 4.0 });
         }
         start = end;
     }
@@ -332,6 +413,35 @@ mod tests {
 
     fn square(x: f64, y: f64, s: f64) -> Vec<[f64; 2]> {
         vec![[x, y], [x + s, y], [x + s, y + s], [x, y + s], [x, y]]
+    }
+
+    /// EUBUCCO's tile, packed as `scripts/building-heights.py` packs it, is matched to the building
+    /// whose middle is near, and comes after what is mapped but before Microsoft's heights.
+    #[test]
+    fn eubucco_s_estimates_and_when_they_are_used() {
+        let (x, y) = tile_of(13.193, 55.704);
+        // two buildings, half a tile apart, 9.5 and 20.5 m tall
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        for n in [16384u16, 32768, 32768, 32768] {
+            bytes.extend(n.to_le_bytes());
+        }
+        bytes.extend([19, 41]);
+        let estimates = estimates_of(&bytes, x as u32, y as u32);
+        assert_eq!(estimates.iter().map(|b| b.height).collect::<Vec<_>>(), [9.5, 20.5]);
+        assert!(estimates_of(&bytes[..9], 0, 0).is_empty() && estimates_of(&[], 0, 0).is_empty());
+
+        let [lon, lat, ..] = estimates[1].bbox;
+        let loaded = HashMap::from([((x, y), estimates)]);
+        let at = |metres: f64, reach| estimate_at(&Span { start: 0, end: 0, at: [0.0; 2], middle: [lon, lat + metres / 111_320.0], reach }, &loaded);
+        assert_eq!([at(0.0, 0.0), at(7.0, 0.0), at(9.0, 0.0), at(9.0, 20.0)], [Some(20.5), Some(20.5), None, Some(20.5)]);
+
+        let known = |height, floors, guessed| Some(Height { height, floors, guessed });
+        assert_eq!(with_estimate(known(30.0, 0.0, false), Some(9.5)), known(30.0, 0.0, false));
+        assert_eq!(with_estimate(known(0.0, 3.0, false), Some(9.5)), known(0.0, 3.0, false));
+        assert_eq!(with_estimate(known(7.0, 3.0, true), Some(9.5)), known(0.0, 3.0, false));
+        assert_eq!(with_estimate(known(7.0, 0.0, true), Some(9.5)), known(9.5, 0.0, true));
+        assert_eq!(with_estimate(None, Some(9.5)), known(9.5, 0.0, true));
+        assert_eq!(with_estimate(known(7.0, 0.0, true), None), known(7.0, 0.0, true));
     }
 
     fn feature(geometry: Geometry, properties: Value) -> Feature {
@@ -427,10 +537,10 @@ mod tests {
             heights_at(&points, &loaded),
             [
                 // the taller by height
-                Some(Height { height: 40.0, floors: 0.0 }),
-                Some(Height { height: 0.0, floors: 3.0 }),
+                Some(Height { height: 40.0, floors: 0.0, guessed: false }),
+                Some(Height { height: 0.0, floors: 3.0, guessed: false }),
                 // by floors where neither has a height
-                Some(Height { height: 0.0, floors: 5.0 }),
+                Some(Height { height: 0.0, floors: 5.0, guessed: false }),
                 None,
                 None,
             ]

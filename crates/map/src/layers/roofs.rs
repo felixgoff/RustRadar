@@ -64,7 +64,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rustradar_core::mvt::{self, GeomType};
-use rustradar_scene::overture::{self, Building, Feature, Geometry, Height, Polygons};
+use rustradar_scene::overture::{self, Building, Feature, Geometry, Height, Polygons, Span};
 use rustradar_scene::roofs::{RoofInput, pitched, roof_parts};
 use rustradar_scene::streets_gl::{Properties, sgl_building};
 use rustradar_scene::tess::buildings::{
@@ -89,6 +89,11 @@ pub const OVERTURE: &str = "overture";
 /// A fixture folder's archive of Overture's buildings (`backend::overture::FIXTURE`), in the
 /// folder or beside its `tiles` folder.
 pub const OVERTURE_FIXTURE: &str = "overture/buildings.pmtiles";
+
+/// EUBUCCO's estimated heights, as the tile fetcher is asked for them: the tiles of
+/// [`ESTIMATES_FILE`], which a fixture folder may hold too.
+pub const ESTIMATES: &str = "building-heights";
+pub const ESTIMATES_FILE: &str = "building-heights.pmtiles";
 
 /// A window bay and a storey (`BAY_M`, `STOREY_M`): a gable's texture, in its units.
 const BAY_M: f64 = tess::BAY_M;
@@ -143,7 +148,7 @@ impl Store {
 /// clone shares the tiles. Used from the worker pool: [`Self::heights_at`] waits for the tiles it
 /// needs.
 #[derive(Clone)]
-pub struct Overture(Arc<(Mutex<Store>, Condvar, TileRuntime)>);
+pub struct Overture(Arc<(Mutex<Store>, Condvar, TileRuntime, Option<Overture>)>);
 
 impl std::fmt::Debug for Overture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -174,10 +179,16 @@ impl Drop for ForgetLoading<'_> {
 pub struct Cancelled;
 
 impl Overture {
-    /// Overture's tiles through `runtime`'s fetcher.
+    /// Overture's tiles through `runtime`'s fetcher, and beside them, kept the same way,
+    /// EUBUCCO's estimates.
     pub fn new(runtime: &TileRuntime) -> Self {
+        Self::with(runtime, Some(Self::with(runtime, None)))
+    }
+
+    /// Overture's tiles with their `estimates`; the estimates' own without.
+    fn with(runtime: &TileRuntime, estimates: Option<Overture>) -> Self {
         let store = Store { generation: runtime.generation(), tiles: HashMap::new(), order: VecDeque::new() };
-        Overture(Arc::new((Mutex::new(store), Condvar::new(), runtime.clone())))
+        Overture(Arc::new((Mutex::new(store), Condvar::new(), runtime.clone(), estimates)))
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {
@@ -227,7 +238,8 @@ impl Overture {
         match self.fetch(x, y, cancel) {
             None => Err(Cancelled),
             Some(Ok(bytes)) => {
-                let buildings = Arc::new(bytes.map_or_else(Vec::new, |bytes| tall_buildings_of(&bytes, x, y)));
+                let read = if self.0.3.is_some() { tall_buildings_of } else { overture::estimates_of };
+                let buildings = Arc::new(bytes.map_or_else(Vec::new, |bytes| read(&bytes, x, y)));
                 let mut store = self.lock();
                 if store.generation == generation && matches!(store.tiles.get(&key), Some(Kept::Loading)) {
                     store.tiles.insert(key, Kept::Ready(Arc::clone(&buildings)));
@@ -242,7 +254,8 @@ impl Overture {
     /// Asks the fetcher for tile `x`/`y` and waits for the answer; `None` once `cancel` is set.
     fn fetch(&self, x: u32, y: u32, cancel: &Cancel) -> Option<FetchResult> {
         let asked = Cancel::new();
-        let request = FetchRequest { source: Arc::from(OVERTURE), tile: TileIndex::new(x, y, overture::ZOOM), cancel: asked.clone() };
+        let source = if self.0.3.is_some() { OVERTURE } else { ESTIMATES };
+        let request = FetchRequest { source: Arc::from(source), tile: TileIndex::new(x, y, overture::ZOOM), cancel: asked.clone() };
         let answer = self.0.2.fetcher().fetch(request);
         loop {
             match answer.recv_timeout(WAIT_STEP) {
@@ -257,9 +270,19 @@ impl Overture {
         }
     }
 
-    /// The tallest Overture building (or part) at each point (`heightsAt`): the points' zoom-14
-    /// tiles each loaded once ([`Self::tile`]), then `scene::overture::heights_at`.
-    pub fn heights_at(&self, points: &[[f64; 2]], cancel: &Cancel) -> Result<Vec<Option<Height>>, Cancelled> {
+    /// What is known of each building's height: the tallest Overture building (or part) at its
+    /// middle (`heightsAt`), and EUBUCCO's estimate where that is better.
+    pub fn heights_at(&self, spans: &[Span], cancel: &Cancel) -> Result<Vec<Option<Height>>, Cancelled> {
+        let points: Vec<[f64; 2]> = spans.iter().map(|s| s.at).collect();
+        let found = overture::heights_at(&points, &self.load(&points, cancel)?);
+        let Some(estimates) = &self.0.3 else { return Ok(found) };
+        let middles: Vec<[f64; 2]> = spans.iter().map(|s| s.middle).collect();
+        let estimates = estimates.load(&middles, cancel)?;
+        Ok(spans.iter().zip(found).map(|(span, found)| overture::with_estimate(found, overture::estimate_at(span, &estimates))).collect())
+    }
+
+    /// The zoom-14 tiles the points are in, each loaded once ([`Self::tile`]).
+    fn load(&self, points: &[[f64; 2]], cancel: &Cancel) -> Result<HashMap<(i64, i64), Vec<Building>>, Cancelled> {
         let n = 1i64 << overture::ZOOM;
         let mut loaded: HashMap<(i64, i64), Vec<Building>> = HashMap::new();
         for (x, y) in overture::tiles_of(points) {
@@ -267,7 +290,7 @@ impl Overture {
             let buildings = if (0..n).contains(&x) && (0..n).contains(&y) { self.tile(x as u32, y as u32, cancel)?.as_ref().clone() } else { Vec::new() };
             loaded.insert((x, y), buildings);
         }
-        Ok(overture::heights_at(points, &loaded))
+        Ok(loaded)
     }
 }
 
@@ -413,7 +436,7 @@ impl Given {
 pub fn overture_heights(
     tile: TileIndex,
     bytes: &[u8],
-    heights_at: impl FnOnce(&[[f64; 2]]) -> Result<Vec<Option<Height>>, Cancelled>,
+    heights_at: impl FnOnce(&[Span]) -> Result<Vec<Option<Height>>, Cancelled>,
 ) -> Result<Given, Cancelled> {
     let Some(layer) = mvt::layers_named(bytes, &[SGL_SOURCE_LAYER]).into_iter().next() else { return Ok(Given::default()) };
     let numeric = [numeric_column(&layer, "height"), numeric_column(&layer, "levels")];
@@ -448,8 +471,7 @@ pub fn overture_heights(
     if spans.is_empty() {
         return Ok(Given::default());
     }
-    let points: Vec<[f64; 2]> = spans.iter().map(|s| s.at).collect();
-    let found = heights_at(&points)?;
+    let found = heights_at(&spans)?;
     let mut given = Given { found: found.iter().any(Option::is_some), numeric, heights: HashMap::new() };
     for (span, height) in spans.iter().zip(found) {
         if let Some(height) = height {

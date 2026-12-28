@@ -844,8 +844,8 @@ impl App {
         let now = self.clock.now_ms();
         let (Some(launch), view) = (&mut self.launch, &mut self.view) else { return };
         match launch.poll(event_loop, view.as_ref().map(|v| &v.gpu)) {
-            // the first data is asked for while the check holds the window back, and read as it
-            // comes: when that is sets the aircraft's clock (an update found: nothing is shown)
+            // while the check holds the window back its first data is asked for, and read as it comes
+            // (that moment sets the aircraft's clock); none once there is an update to install
             crate::update::splash::Step::Wait => {
                 if let Some(view) = view
                     && launch.shown().is_none()

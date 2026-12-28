@@ -720,14 +720,17 @@ impl Launch {
         step
     }
 
-    /// Takes the splash window's events; false for another window's.
+    /// Takes the splash window's events, and while it is open the main window's redraws too: that one
+    /// is hidden, and each redraw would ask for the next (egui answers "repaint" to any). False for
+    /// anything else.
     pub fn window_event(&mut self, gpu: &Gpu, id: WindowId, event: &WindowEvent) -> bool {
         match &mut self.splash {
             Some(splash) if splash.id() == id => {
                 splash.window_event(gpu, event);
                 true
             }
-            _ => false,
+            Some(_) => matches!(event, WindowEvent::RedrawRequested),
+            None => false,
         }
     }
 
@@ -1082,6 +1085,7 @@ mod tests {
             started: Instant,
             opened_at: Option<Instant>,
             frames: usize,
+            main_redraws: usize,
             steps: Vec<Step>,
         }
 
@@ -1091,6 +1095,7 @@ mod tests {
                 let step = launch.poll(event_loop, self.main.as_ref().map(|m| &m.1));
                 if launch.splash_open() && self.opened_at.is_none() {
                     self.opened_at = Some(Instant::now());
+                    self.main.as_ref().unwrap().0.request_redraw();
                     let splash = launch.splash.as_ref().unwrap();
                     let (at, size) = (splash.window.outer_position().unwrap(), splash.window.inner_size());
                     let monitor = event_loop.primary_monitor().unwrap().size();
@@ -1134,10 +1139,14 @@ mod tests {
 
             fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
                 if let (Some(launch), Some((main, gpu))) = (&mut self.launch, &self.main) {
-                    if matches!(event, WindowEvent::RedrawRequested) && main.id() != id {
+                    let redraw = matches!(event, WindowEvent::RedrawRequested);
+                    if redraw && main.id() != id {
                         self.frames += 1;
                     }
-                    assert!(launch.window_event(gpu, id, &event) || main.id() == id);
+                    // the splash's events, and the hidden main window's redraws behind it
+                    let taken = launch.window_event(gpu, id, &event);
+                    assert_eq!(taken, main.id() != id || (redraw && launch.splash_open()));
+                    self.main_redraws += usize::from(taken && main.id() == id);
                 }
             }
 
@@ -1167,6 +1176,7 @@ mod tests {
             started: Instant::now(),
             opened_at: None,
             frames: 0,
+            main_redraws: 0,
             steps: Vec::new(),
         };
         event_loop.run_app(&mut harness).unwrap();
@@ -1176,6 +1186,7 @@ mod tests {
         assert!(shown_for > 1.0, "{shown_for} s");
         assert!(harness.frames as f64 > shown_for * 20.0, "it moved: {} frames in {shown_for} s", harness.frames);
         assert!((harness.frames as f64) < shown_for * 64.0 + 2.0, "at most 60 a second: {} in {shown_for} s", harness.frames);
+        assert!(harness.main_redraws > 0, "the hidden main window's redraw was dropped");
         assert_eq!(harness.launch.as_ref().unwrap().shown(), Some(Shown::INSTALLING));
     }
 

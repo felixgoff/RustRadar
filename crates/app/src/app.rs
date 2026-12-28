@@ -168,7 +168,7 @@ pub struct Engine {
 }
 
 /// Every picture this long after tiles came while more are due (one takes in only a few), ms.
-const ARRIVING_MS: f64 = 250.0;
+const ARRIVING_MS: f64 = 1000.0;
 
 /// How fast the realistic water's swell runs (`lib/seen_ground.wgsl`), Mercator metres a second.
 const SWELL_M_S: f64 = 16.4;

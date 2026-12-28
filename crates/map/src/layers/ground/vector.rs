@@ -22,7 +22,7 @@ use rustradar_scene::ground::GROUND_LAYERS;
 use rustradar_scene::tess::ground::{self as tess, GroundTile, GroundVertex};
 use rustradar_scene::tiles::VECTOR_TILES;
 
-use super::{GroundShader, LineMesh, LineWidth};
+use super::{GroundShader, LineMesh, LineWidth, Lines};
 use crate::frame::FrameSlot;
 use crate::io;
 use crate::jobs::Cancel;
@@ -113,18 +113,14 @@ impl GroundGlobe {
     }
 
     /// Each tile's areas, edging and lines.
-    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, areas: &wgpu::RenderPipeline, lines: &wgpu::RenderPipeline) {
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, areas: &wgpu::RenderPipeline, lines: &Lines) {
         for &(slot, tile) in &self.drawn {
             let Some(meshes) = self.tiles.get(tile) else { continue };
             if meshes.areas.index_count() > 0 {
                 shader.begin(pass, areas, LineWidth::Hairline);
                 shader.draw_areas(pass, cx, slot, &meshes.areas);
             }
-            if !meshes.edges.is_empty() || !meshes.lines.is_empty() {
-                shader.begin(pass, lines, LineWidth::Hairline);
-                shader.draw_edges(pass, cx, slot, &meshes.edges, LineWidth::Hairline);
-                shader.draw_lines(pass, cx, slot, &meshes.lines);
-            }
+            shader.draw_edged(pass, cx, lines, (slot, tile), [&meshes.edges, &meshes.lines], LineWidth::Hairline);
         }
     }
 

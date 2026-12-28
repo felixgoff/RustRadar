@@ -68,7 +68,7 @@ pub use rustradar_scene::ground_rails::{PLATFORM_TILES, PLATFORMS_MIN_PIXELS, RA
 
 use super::bridges::{self, BridgeStructures, StandingBridges, TileBridges};
 use super::city::DECKS;
-use super::{GroundShader, LineMesh, LineWidth, load_textures};
+use super::{GroundShader, LineMesh, LineWidth, Lines, load_textures};
 use crate::frame::FrameSlot;
 use crate::jobs::Cancel;
 use crate::layers::vector_map::{CLIP_MARK, CLIP_RESET, CLIPPED, MAX_REQUESTS};
@@ -355,22 +355,18 @@ pub struct PlatformMeshes {
 /// What one set of line passes is drawn with: the ground shader's lines pipeline, the bridges'
 /// structures, and the lines' minimum width.
 struct LinePipelines<'a> {
-    lines: &'a wgpu::RenderPipeline,
+    lines: &'a Lines,
     structures: &'a BridgeStructures,
     width: LineWidth,
 }
 
 /// A tile's line passes and bridges in its frame.
-fn draw_passes(pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, slot: FrameSlot, m: &LineMeshes, p: &LinePipelines<'_>) {
-    if !m.edges.is_empty() || !m.lines.is_empty() {
-        shader.begin(pass, p.lines, p.width);
-        shader.draw_edges(pass, cx, slot, &m.edges, p.width);
-        shader.draw_lines(pass, cx, slot, &m.lines);
-    }
+fn draw_passes(pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, (slot, tile): (FrameSlot, TileIndex), m: &LineMeshes, p: &LinePipelines<'_>) {
+    shader.draw_edged(pass, cx, p.lines, (slot, tile), [&m.edges, &m.lines], p.width);
     p.structures.draw_shadows(pass, cx, slot, m.structures.as_ref());
     let stands = if cx.scene.terrain.shown { m.standing.is_some() } else { m.structures.is_some() };
     if !stands && (!m.bridge_edges.is_empty() || !m.bridge_lines.is_empty()) {
-        shader.begin(pass, p.lines, p.width);
+        shader.begin(pass, &p.lines.whole, p.width);
         shader.draw_lines(pass, cx, slot, &m.bridge_edges);
         shader.draw_lines(pass, cx, slot, &m.bridge_lines);
     }
@@ -423,8 +419,8 @@ pub enum Shown {
 pub struct GroundRails {
     shader: GroundShader,
     /// The tracks on the flat map (clipped) and on the globe (not).
-    flat_lines: wgpu::RenderPipeline,
-    globe_lines: wgpu::RenderPipeline,
+    flat_lines: Lines,
+    globe_lines: Lines,
     /// The bridges' structures.
     structures: BridgeStructures,
     /// The platforms standing and their lines, in [`SOLID`].
@@ -432,7 +428,7 @@ pub struct GroundRails {
     /// The platforms standing on the 3D terrain, unclipped (`NO_CULL`, item G3): the stencil's
     /// square lies at sea level.
     platform_areas_on_terrain: wgpu::RenderPipeline,
-    platform_lines: wgpu::RenderPipeline,
+    platform_lines: Lines,
     /// The 3D track (item R13): its beds and rails, its sleepers (one box, instanced), the beds'
     /// shadows.
     track: wgpu::RenderPipeline,
@@ -475,12 +471,12 @@ impl GroundRails {
         );
         let track_shadows = fill::Fill::new(init, "ground-rails track shadows", DrawState::SURFACE_NO_CULL);
         GroundRails {
-            flat_lines: shader.lines(init, "ground-rails-flat", CLIPPED),
-            globe_lines: shader.lines(init, "ground-rails-globe", DrawState::SURFACE_NO_CULL),
+            flat_lines: shader.edged_lines(init, "ground-rails-flat", CLIPPED, true),
+            globe_lines: shader.edged_lines(init, "ground-rails-globe", DrawState::SURFACE_NO_CULL, false),
             structures: BridgeStructures::new(init, "ground rails bridges", &shader),
             platform_areas: shader.platforms(init, "ground-platforms", SOLID),
             platform_areas_on_terrain: shader.platforms(init, "ground-platforms on the terrain", DrawState::NO_CULL),
-            platform_lines: shader.lines(init, "ground-platforms lines", SOLID),
+            platform_lines: shader.edged_lines(init, "ground-platforms lines", SOLID, false),
             track: shader.track(init, "ground-rails track", DrawState::NO_CULL),
             sleepers: shader.sleepers(init, "ground-rails sleepers", DrawState::NO_CULL),
             sleeper_box: {
@@ -670,7 +666,7 @@ impl Layer for GroundRails {
                 let p = LinePipelines { lines: &self.globe_lines, structures: &self.structures, width: RAILS_WIDTH };
                 for &(slot, tile) in self.rails_drawn.iter().filter(|(_, t)| cx.meets(*t)) {
                     if let Some(m) = self.globe.get(tile) {
-                        draw_passes(pass, cx, shader, slot, m, &p);
+                        draw_passes(pass, cx, shader, (slot, tile), m, &p);
                     }
                 }
             }
@@ -679,7 +675,7 @@ impl Layer for GroundRails {
                 for &(slot, tile) in self.rails_drawn.iter().filter(|(_, t)| cx.meets(*t)) {
                     let Some(m) = self.flat.get(tile).filter(|_| draped) else { continue };
                     self.clip.mark(pass, cx, slot);
-                    draw_passes(pass, cx, shader, slot, m, &p);
+                    draw_passes(pass, cx, shader, (slot, tile), m, &p);
                     self.clip.reset(pass, cx, slot);
                 }
                 for &(slot, tile) in self.rails_drawn.iter().filter(|_| standing) {
@@ -710,7 +706,7 @@ impl Layer for GroundRails {
                         m.platforms.draw(pass);
                     }
                     if draped {
-                        draw_passes(pass, cx, shader, slot, &m.lines, &p);
+                        draw_passes(pass, cx, shader, (slot, tile), &m.lines, &p);
                         self.clip.reset(pass, cx, slot);
                     }
                 }

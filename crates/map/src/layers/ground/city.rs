@@ -87,7 +87,7 @@ use rustradar_scene::tiles::TileBounds;
 use super::bridges::{self, BridgeStructures, StandingBridges, TileBridges};
 use super::roads::{Roads, Survey};
 use super::vector::{Decoded, GroundGlobe};
-use super::{GroundShader, GroundVertex, LineMesh, LineWidth};
+use super::{GroundShader, GroundVertex, LineMesh, LineWidth, Lines};
 use crate::frame::FrameSlot;
 use crate::io::{self, Fetch, TileFetcher};
 use crate::jobs::Cancel;
@@ -330,7 +330,7 @@ pub struct GroundCity {
     tiles: TileSet<Decoded, CityMeshes>,
     /// The ground shader's areas and lines inside the tile's square ([`SQUARE`]).
     areas: wgpu::RenderPipeline,
-    lines: wgpu::RenderPipeline,
+    lines: Lines,
     /// The water's stencil ([`WATER_MARK`]), drawn while [`GroundCity::mark_water`] asks.
     water: wgpu::RenderPipeline,
     marks_water: bool,
@@ -381,7 +381,7 @@ impl GroundCity {
         GroundCity {
             tiles,
             areas: shader.areas(init, "city ground areas", SQUARE),
-            lines: shader.lines(init, "city ground lines", SQUARE),
+            lines: shader.edged_lines(init, "city ground lines", SQUARE, true),
             water: shader.water(init, "city ground water", WATER_MARK),
             marks_water: false,
             structures: BridgeStructures::new(init, "city ground bridges", shader),
@@ -505,33 +505,25 @@ impl GroundCity {
                 shader.begin(pass, &self.water, width);
                 shader.draw_areas(pass, cx, slot, &m.water);
             }
-            if !m.edges.is_empty() || !m.lines.is_empty() {
-                shader.begin(pass, &self.lines, width);
-                shader.draw_edges(pass, cx, slot, &m.edges, width);
-                shader.draw_lines(pass, cx, slot, &m.lines);
-            }
+            shader.draw_edged(pass, cx, &self.lines, (slot, tile), [&m.edges, &m.lines], width);
             self.structures.draw_shadows(pass, cx, slot, m.structures.as_ref());
             // (those that stand, on the 3D terrain or without it, are drawn after all the ground)
             let stands = if cx.scene.terrain.shown { m.standing.is_some() } else { m.structures.is_some() };
             if !stands && (!m.bridge_edges.is_empty() || !m.bridge_lines.is_empty()) {
-                shader.begin(pass, &self.lines, width);
+                shader.begin(pass, &self.lines.whole, width);
                 shader.draw_lines(pass, cx, slot, &m.bridge_edges);
                 shader.draw_lines(pass, cx, slot, &m.bridge_lines);
             }
             clip.seal.draw(pass, cx, slot, &clip.seal_style, &clip.square);
         }
         let under = || under.drawn().rev().filter(|(_, t, _)| cx.meets(*t));
-        for (slot, _, m) in under() {
+        for (slot, tile, m) in under() {
             clip.mark.draw(pass, cx, slot, &clip.mark_style, &clip.square);
             if m.areas.index_count() > 0 {
                 shader.begin(pass, &self.areas, LineWidth::Hairline);
                 shader.draw_areas(pass, cx, slot, &m.areas);
             }
-            if !m.edges.is_empty() || !m.lines.is_empty() {
-                shader.begin(pass, &self.lines, LineWidth::Hairline);
-                shader.draw_edges(pass, cx, slot, &m.edges, LineWidth::Hairline);
-                shader.draw_lines(pass, cx, slot, &m.lines);
-            }
+            shader.draw_edged(pass, cx, &self.lines, (slot, tile), [&m.edges, &m.lines], LineWidth::Hairline);
             clip.seal.draw(pass, cx, slot, &clip.seal_style, &clip.square);
         }
         // (the low bits back to 0 for what is drawn after, and the reference with them)

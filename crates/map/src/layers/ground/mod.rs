@@ -45,15 +45,17 @@ pub mod roads;
 pub mod vector;
 
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use rustradar_core::geo::Basemap;
 use rustradar_scene::ground::{LINE_MIN_PIXELS, SURFACE_COUNT, surface_table};
+use rustradar_scene::lod::tile_distance_m;
 pub use rustradar_scene::tess::ground::GroundVertex;
 
-use super::{DrawCx, Init, Layer, Pass, PrepareCx};
-use crate::frame::FrameSlot;
+use super::{DrawCx, Init, Layer, Pass, PrepareCx, TileIndex};
+use crate::frame::{FrameSlot, ViewFrame};
 use crate::look::{LightUniform, Look};
 use crate::pipelines::path::{MAX_SAFE_INTEGER, Segment as PathSegment};
 use crate::pipelines::{Desc, build_blended};
@@ -212,6 +214,10 @@ pub const SEGMENT_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBuffer
 const CORNERS: [[f32; 2]; 6] = [[0.0, 0.0], [0.0, -1.0], [0.0, 1.0], [1.0, -1.0], [1.0, 1.0], [1.0, 0.0]];
 /// deck's `SEGMENT_INDICES`.
 const CORNER_INDICES: [u16; 12] = [0, 1, 2, 1, 4, 2, 1, 3, 4, 3, 5, 4];
+/// Those of [`CORNER_INDICES`] between its joints: all a strip has.
+const STRIP: Range<u32> = 3..9;
+/// Lines narrower than this on the screen, dots, are drawn as strips ([`Lines`]).
+const STRIP_DOTS: f64 = 10.0;
 const CORNER_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: 8,
     step_mode: wgpu::VertexStepMode::Vertex,
@@ -245,6 +251,21 @@ impl LineMesh {
     pub fn is_empty(&self) -> bool {
         self.count == 0
     }
+}
+
+/// A layer's pipelines for its tiles' lines ([`GroundShader::edged_lines`]): deck's, whose round joints
+/// and ends are cut from squares, and on the flat map plain strips, half as dear, for lines too thin to
+/// show which they are.
+pub struct Lines {
+    whole: wgpu::RenderPipeline,
+    strips: Option<wgpu::RenderPipeline>,
+}
+
+/// Whether lines `widest` metres wide show under [`STRIP_DOTS`] wide even where `tile` is nearest.
+fn show_thin(view: &ViewFrame, tile: TileIndex, widest: f32) -> bool {
+    let viewport = &view.viewport;
+    let dots_at_1_m = viewport.focal_distance * viewport.height * view.map_scale;
+    f64::from(widest) * dots_at_1_m < STRIP_DOTS * tile_distance_m(viewport, tile, [0.0; 2])
 }
 
 // ------------------------------------------------------------------ textures
@@ -404,6 +425,12 @@ impl GroundShader {
         self.pipeline(init, label, "vs_line", "fs_line", &[Some(CORNER_LAYOUT), Some(SEGMENT_LAYOUT)], state)
     }
 
+    /// [`Self::lines`], and on the flat map (`flat`) the strips' pipeline too (`vs_strip`, `fs_strip`).
+    pub fn edged_lines(&self, init: &Init<'_>, label: &str, state: DrawState, flat: bool) -> Lines {
+        let strips = || self.pipeline(init, label, "vs_strip", "fs_strip", &[Some(CORNER_LAYOUT), Some(SEGMENT_LAYOUT)], state);
+        Lines { whole: self.lines(init, label, state), strips: flat.then(strips) }
+    }
+
     /// The standing areas' pipeline (`vs_platform`, `fs_area`; [`rails::PLATFORM_LAYOUT`]: the
     /// platforms, item R9; with [`rails::PLATFORM_GROUND_LAYOUT`] the ground under each vertex on
     /// the 3D terrain, item G3) with `state`.
@@ -508,24 +535,37 @@ impl GroundShader {
         mesh.draw(pass);
     }
 
-    /// [`Self::draw_lines`] for the edging under a tile's lines: none far out, where it is as thin
-    /// a hairline as the lines that then cover it.
-    pub fn draw_edges(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, frame: FrameSlot, mesh: &LineMesh, width: LineWidth) {
-        // (`vs_line`'s `width_pixels`; a cover's scale is its own)
-        let pixels = f64::from(mesh.widest * cx.view.globals.centre[2] * cx.view.globals.pixels_per_unit);
-        if cx.pass == Pass::Cover || pixels > width.min_pixels() {
-            self.draw_lines(pass, cx, frame, mesh);
+    /// Draws a tile's lines over their edging in its frame, after [`Self::prepare`]. (A cover's scale is
+    /// its own, not the view's: all of them are drawn there, and whole.)
+    pub fn draw_edged(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, pipelines: &Lines, (frame, tile): (FrameSlot, TileIndex), [edges, lines]: [&LineMesh; 2], width: LineWidth) {
+        if edges.is_empty() && lines.is_empty() {
+            return;
         }
+        let on_map = cx.pass == Pass::Map;
+        let strips = pipelines.strips.as_ref().filter(|_| on_map && show_thin(cx.view, tile, edges.widest.max(lines.widest)));
+        let corners = if strips.is_some() { STRIP } else { 0..CORNER_INDICES.len() as u32 };
+        self.begin(pass, strips.unwrap_or(&pipelines.whole), width);
+        // (no edging far out, where it is as thin a hairline as the lines that then cover it: the
+        // shader's `half_width`)
+        let pixels = f64::from(edges.widest * cx.view.globals.centre[2] * cx.view.globals.pixels_per_unit);
+        if !on_map || pixels > width.min_pixels() {
+            self.draw_segments(pass, cx, frame, edges, corners.clone());
+        }
+        self.draw_segments(pass, cx, frame, lines, corners);
     }
 
     /// Draws a tile's lines in its frame, after [`Self::begin`] with a lines' pipeline.
     pub fn draw_lines(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, frame: FrameSlot, mesh: &LineMesh) {
+        self.draw_segments(pass, cx, frame, mesh, 0..CORNER_INDICES.len() as u32);
+    }
+
+    fn draw_segments(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, frame: FrameSlot, mesh: &LineMesh, corners: Range<u32>) {
         let Some(buffer) = &mesh.buffer else { return };
         cx.bind_frame(pass, frame);
         pass.set_vertex_buffer(0, self.corners.slice(..));
         pass.set_index_buffer(self.corner_indices.slice(..), wgpu::IndexFormat::Uint16);
         pass.set_vertex_buffer(1, buffer.slice(..));
-        pass.draw_indexed(0..CORNER_INDICES.len() as u32, 0, 0..mesh.count);
+        pass.draw_indexed(corners, 0, 0..mesh.count);
     }
 }
 
@@ -537,7 +577,7 @@ impl GroundShader {
 pub struct Ground {
     shader: GroundShader,
     areas: wgpu::RenderPipeline,
-    lines: wgpu::RenderPipeline,
+    lines: Lines,
     globe: vector::GroundGlobe,
     /// The flat map's tiles by distance (R3).
     city: city::GroundCity,
@@ -552,7 +592,7 @@ impl Ground {
     pub fn new(init: &Init<'_>) -> Self {
         let shader = GroundShader::new(init, "ground");
         let areas = shader.areas(init, "ground areas", DrawState::SURFACE_NO_CULL);
-        let lines = shader.lines(init, "ground lines", DrawState::SURFACE_NO_CULL);
+        let lines = shader.edged_lines(init, "ground lines", DrawState::SURFACE_NO_CULL, false);
         let city = city::GroundCity::new(init, &shader);
         Ground { shader, areas, lines, globe: vector::GroundGlobe::new(init), city, shown: false, textures_loading: false, look: None }
     }
@@ -1070,11 +1110,21 @@ mod tests {
     /// loading (as the ground loads them).
     struct Strokes {
         shader: GroundShader,
-        pipeline: wgpu::RenderPipeline,
+        pipelines: Lines,
         mesh: LineMesh,
         slot: Option<FrameSlot>,
         anchor: DVec2,
         loading: bool,
+    }
+
+    impl Strokes {
+        fn new(gpu: &crate::gpu::Gpu, renderer: &MapRenderer, anchor: DVec2, segments: &[PathSegment], strips: bool) -> Self {
+            let init = renderer.init(gpu);
+            let shader = GroundShader::new(&init, "test strokes");
+            let pipelines = shader.edged_lines(&init, "test strokes", DrawState::SURFACE_NO_CULL, strips);
+            let mesh = LineMesh::new(&gpu.device, "test strokes", segments);
+            Strokes { shader, pipelines, mesh, slot: None, anchor, loading: true }
+        }
     }
 
     impl Layer for Strokes {
@@ -1090,9 +1140,9 @@ mod tests {
         }
 
         fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-            self.shader.begin(pass, &self.pipeline, LineWidth::Hairline);
+            let none = LineMesh { buffer: None, count: 0, widest: 0.0 };
             if let Some(slot) = self.slot {
-                self.shader.draw_lines(pass, cx, slot, &self.mesh);
+                self.shader.draw_edged(pass, cx, &self.pipelines, (slot, STROKE_TILE), [&none, &self.mesh], LineWidth::Hairline);
             }
         }
 
@@ -1103,6 +1153,8 @@ mod tests {
 
     /// Local units of [`Strokes`] (world units each): 128 px at zoom 17.
     const STROKE_SCALE: f64 = 1.0 / 1024.0;
+    /// The tile [`Strokes`]' places are in: Stockholm's.
+    const STROKE_TILE: TileIndex = TileIndex::new(9014, 4818, 14);
 
     /// The ground's lines as deck's PathLayer draws them with the ground's props: metres wide
     /// (`widthUnits: "meters"`), round caps reaching half the width past each end, at least
@@ -1123,11 +1175,8 @@ mod tests {
         paths.push(&[[-2.0, -1.0, 0.0], [2.0, -1.0, 0.0]], &Paint { path_type: PathType::Open, ..Paint::solid(explicit(32), 11.0) });
         paths.push(&[[-2.0, 1.0, 0.0], [2.0, 1.0, 0.0]], &Paint { path_type: PathType::Open, ..Paint::solid(explicit(35), 2.6) });
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
-        let init = renderer.init(&gpu);
-        let shader = GroundShader::new(&init, "test strokes");
-        let pipeline = shader.lines(&init, "test strokes", DrawState::SURFACE_NO_CULL);
-        let mesh = LineMesh::new(&gpu.device, "test strokes", &paths.finish());
-        renderer.add_layer(Box::new(Strokes { shader, pipeline, mesh, slot: None, anchor, loading: true }));
+        let strokes = Strokes::new(&gpu, &renderer, anchor, &paths.finish(), true);
+        renderer.add_layer(Box::new(strokes));
         let mut scene = SceneInput::new(view, SIZE, 1.0, Basemap::Realistic);
         scene.local_now_ms = MIDSUMMER;
         // (the light of a fine noon, the sky not drawn: the lines on the map's own background)
@@ -1159,6 +1208,51 @@ mod tests {
         eprintln!("the track's pattern repeats every {period} px; a full width is {width:.2} px");
         assert!(row.iter().any(|&g| (g - mean).abs() > 8.0), "a plain line: {row:?}");
         assert!((period as f64 - width).abs() <= 1.5 || (period as f64 - 2.0 * width).abs() <= 1.5, "{period} px");
+    }
+
+    /// Lines too thin to show it are drawn as strips, which look as deck's lines do: bends of every kind,
+    /// closed rings and open ends, 6 dots wide. Closer in the lines are deck's own, dot for dot.
+    #[test]
+    fn thin_lines_are_strips_that_look_the_same() {
+        use rustradar_scene::geom::path::{LocalMercator, Paint, PathBuilder, PathType};
+        let Some(gpu) = gpu() else { return };
+        let at = |zoom| ViewState { latitude: 59.3293, longitude: 18.0686, zoom, pitch: 0.0, bearing: 20.0, position: None };
+        let anchor = DVec2::from_array(lng_lat_to_world([18.0686, 59.3293]));
+        let picture = |zoom: f64, strips: bool| {
+            let mut paths = PathBuilder::new(LocalMercator::new(anchor, STROKE_SCALE));
+            let road = Paint::solid(rustradar_scene::tess::ground::explicit(rustradar_scene::ground::paint(32, [255, 255, 255])), 7.5);
+            for i in 0..9 {
+                // (a bend of 20° more each time, its ways 48 dots long at zoom 15)
+                let (x, y, turn) = (f64::from(i % 3) * 4.0 - 4.0, f64::from(i / 3) * 4.0 - 4.0, f64::from(i + 1) * 0.349);
+                paths.push(&[[x - 1.5, y, 0.0], [x, y, 0.0], [x + 1.5 * turn.cos(), y + 1.5 * turn.sin(), 0.0]], &Paint { path_type: PathType::Open, ..road });
+            }
+            paths.push(&[[-7.0, -7.0, 0.0], [7.0, -7.0, 0.0], [7.0, 7.0, 0.0], [-7.0, 7.0, 0.0], [-7.0, -7.0, 0.0]], &road);
+            let mut renderer = MapRenderer::new(&gpu, FORMAT);
+            let strokes = Strokes::new(&gpu, &renderer, anchor, &paths.finish(), strips);
+            renderer.add_layer(Box::new(strokes));
+            let mut scene = SceneInput::new(at(zoom), SIZE, 1.0, Basemap::Realistic);
+            scene.local_now_ms = MIDSUMMER;
+            scene.sky = sky::Input { shown: false, weather: Some(PRESETS.sunny), daylight: true };
+            render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered")
+        };
+        // how much of what the lines cover changes, in all
+        let changed = |zoom: f64| {
+            let (whole, strips) = (picture(zoom, false), picture(zoom, true));
+            save(&whole, &format!("ground-lines-{zoom}-whole.png"));
+            save(&strips, &format!("ground-lines-{zoom}-strips.png"));
+            let background = whole.pixel(550, 100);
+            let (mut covered, mut off) = (0.0, 0.0);
+            for (x, y) in (0..whole.height).flat_map(|y| (0..whole.width).map(move |x| (x, y))) {
+                let (a, b) = (f64::from(whole.pixel(x, y)[1]), f64::from(strips.pixel(x, y)[1]));
+                covered += (a - f64::from(background[1])).abs();
+                off += (a - b).abs();
+            }
+            off / covered
+        };
+        let (thin, near) = (changed(15.0), changed(17.0));
+        eprintln!("changed: {thin:.4} thin, {near:.4} near");
+        assert!(0.0 < thin && thin < 0.03, "{thin}");
+        assert_eq!(near, 0.0);
     }
 
     /// Doc 04 §6.8's weather on the ground: the rain darkens what is paved (a road, its plain

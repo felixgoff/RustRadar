@@ -267,19 +267,21 @@ fn fine_noise(t: vec2<f32>, n: f32) -> f32 {
     );
 }
 
+// One size of it, metres across, `depth` strong: none where a pixel is as large.
+fn fine_grain(t: vec2<f32>, cells: f32, size: f32, depth: f32) -> f32 {
+    let n = max(1.0, floor(rlight.period_metres / size));
+    let seen = 1.0 - smoothstep(0.3, 1.0, n * cells);
+    if (seen <= 0.0) {
+        return 0.0;
+    }
+    return depth * seen * (fine_noise(t, n) - 0.5);
+}
+
 // What the ground's pictures are too coarse for right under the camera: blades and tufts on grass,
 // grit on what is `paved` (0 to 1), as a factor of its colour. `cells` is `rl_cells(t)`: each size
 // goes before a pixel is as large.
 fn close_detail(t: vec2<f32>, cells: f32, paved: f32) -> f32 {
-    let sizes = mix(vec3<f32>(1.3, 0.4, 0.13), vec3<f32>(0.9, 0.2, 0.06), paved);
-    let depth = mix(vec3<f32>(0.14, 0.2, 0.26), vec3<f32>(0.06, 0.09, 0.16), paved);
-    var f = 1.0;
-    for (var i = 0; i < 3; i++) {
-        let n = max(1.0, floor(rlight.period_metres / sizes[i]));
-        let seen = 1.0 - smoothstep(0.3, 1.0, n * cells);
-        if (seen > 0.0) {
-            f += depth[i] * seen * (fine_noise(t, n) - 0.5);
-        }
-    }
-    return f;
+    return 1.0 + fine_grain(t, cells, mix(1.3, 0.9, paved), mix(0.14, 0.06, paved))
+        + fine_grain(t, cells, mix(0.4, 0.2, paved), mix(0.2, 0.09, paved))
+        + fine_grain(t, cells, mix(0.13, 0.06, paved), mix(0.26, 0.16, paved));
 }

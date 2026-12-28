@@ -10,7 +10,8 @@
 // rectangle, the tiles' polygons; `vs_platform`/`fs_area` for extruded ones whose sides face their
 // own way, the platforms), `vs_line`/`fs_line` for lines (deck's PathLayer with widths in
 // metres, round joints and caps, `geometry.uv` for the textures laid along a line; GLSL's
-// `RL_LINE`: a line's sides lie a way out from its middle, and lines take no town lights).
+// `RL_LINE`: a line's sides lie a way out from its middle, and lines take no town lights),
+// `vs_strip`/`fs_strip` for those of them a few dots wide on the flat map.
 //
 // What differs from the GLSL, and why (doc 04 §16.2):
 // - a feature's paint arrives as explicit integers, tint and surface id (`Uint8x4`, flat), not as
@@ -296,6 +297,27 @@ struct Segment {
     @location(7) types: u32,
 }
 
+// Half a line's width at the view's centre, common units (`project_size_to_pixel(width, UNIT.meters)`).
+fn half_width(segment: Segment) -> f32 {
+    // (a terrain cover pass is squeezed onto the hills: its hairlines twice as wide, or they fade)
+    let min_pixels = ground.line.x * select(1.0, 2.0, globals.mercator.y > 0.5);
+    return 0.5 * clamp(segment.width * globals.centre.z * globals.pixels_per_unit, min_pixels, ground.line.y) / globals.pixels_per_unit;
+}
+
+// A line's vertex at `rel`, `m` its place for the light (`rl_vertex`), its middle `d` from the view's centre.
+fn line_vertex(rel: vec3<f32>, m: vec2<f32>, d: vec2<f32>, paint: vec4<u32>) -> GroundOut {
+    let rl = rl_vertex(rel, m);
+    var out: GroundOut;
+    out.clip = globals.centre_cam * vec4<f32>(rel, 1.0);
+    out.eye = rl.eye;
+    out.sun = rl.sun;
+    out.t = rl.t;
+    out.c = rl.c;
+    out.e = earth_place(d);
+    out.paint = paint;
+    return out;
+}
+
 // deck 9.4's `path-layer-vertex.glsl` (not billboarded, no dashes, no antialiasing) with the
 // ground's props: `widthUnits: "meters"`, `widthScale` 1, `widthMinPixels` and `widthMaxPixels`
 // from the uniform, `jointRounded` and `capRounded`; worked out as `shaders/path.wgsl` does (the
@@ -310,29 +332,22 @@ fn vs_line(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     let curr_local = select(segment.start, segment.end, is_end);
     let next_local = select(segment.end, segment.right, is_end);
 
-    // project_size_to_pixel(width, UNIT.meters): the view centre's scale
-    // (a terrain cover pass is squeezed onto the hills: its hairlines twice as wide, or they fade)
-    let min_pixels = ground.line.x * select(1.0, 2.0, globals.mercator.y > 0.5);
-    let width_pixels = clamp(segment.width * globals.centre.z * globals.pixels_per_unit, min_pixels, ground.line.y) / 2.0;
-
-    let prev_position = project_local(prev_local).rel;
     let curr_position = project_local(curr_local).rel;
-    let next_position = project_local(next_local).rel;
-    // project_pixel_size
-    let width = vec2<f32>(width_pixels / globals.pixels_per_unit);
+    let width = half_width(segment);
 
-    // getLineJoinOffset
-    var delta_a3 = curr_position - prev_position;
-    var delta_b3 = next_position - curr_position;
-    let rotation = local_basis(curr_local.xy);
-    delta_a3 = delta_a3 * rotation;
-    delta_b3 = delta_b3 * rotation;
-    let delta_a = delta_a3.xy / width;
-    let delta_b = delta_b3.xy / width;
+    // getLineJoinOffset (the flat map's plane is the tile's own: the neighbours need no projecting)
+    let half_widths = vec2<f32>(frame.scale, -frame.scale) / width;
+    var delta_a = (curr_local.xy - prev_local.xy) * half_widths;
+    var delta_b = (next_local.xy - curr_local.xy) * half_widths;
+    if (globals.mode != MODE_FLAT) {
+        let rotation = local_basis(curr_local.xy);
+        delta_a = ((curr_position - project_local(prev_local).rel) * rotation).xy / width;
+        delta_b = ((project_local(next_local).rel - curr_position) * rotation).xy / width;
+    }
     let len_a = length(delta_a);
     let len_b = length(delta_b);
-    let dir_a = select(vec2<f32>(0.0, 0.0), normalize(delta_a), len_a > 0.0);
-    let dir_b = select(vec2<f32>(0.0, 0.0), normalize(delta_b), len_b > 0.0);
+    let dir_a = delta_a / max(len_a, 1e-20);
+    let dir_b = delta_b / max(len_b, 1e-20);
     let perp_a = vec2<f32>(-dir_a.y, dir_a.x);
     let perp_b = vec2<f32>(-dir_b.y, dir_b.x);
     var tangent = dir_a + dir_b;
@@ -348,12 +363,10 @@ fn vs_line(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     let corner_position = side_of_path * turn_direction;
 
     var miter_size = 1.0 / max(sin_half_a, EPSILON);
-    miter_size = mix(
-        min(miter_size, max(len_a, len_b) / max(cos_half_a, EPSILON)),
-        miter_size,
-        step(0.0, corner_position),
-    );
-    var offset_vec = mix(miter_vec * miter_size, perp, step(0.5, corner_position))
+    if (corner_position < 0.0) {
+        miter_size = min(miter_size, max(len_a, len_b) / max(cos_half_a, EPSILON));
+    }
+    var offset_vec = select(miter_vec * miter_size, perp, corner_position >= 0.5)
         * (side_of_path + is_joint * turn_direction);
 
     let is_start_cap = len_a == 0.0 || (!is_end && (segment.types & START_CAP) != 0u);
@@ -366,30 +379,54 @@ fn vs_line(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     let offset_from_start_of_path = offset_vec + delta_a * select(0.0, 1.0, is_end);
     // the vertex's offset east and north (common units), and in the render frame
     let side = offset_vec * width;
-    let rel = curr_position + rotation * vec3<f32>(side, 0.0);
+    var rel = curr_position + vec3<f32>(side, 0.0);
 
     // the light's terms where the vertex is (on the globe: its middle's place, out across the
     // line's width; on the flat map: its own place)
     let d = local_offset(curr_local.xy);
-    var m = rl_mercator(d) + rl_line_side(d, side / globals.centre.z);
-    if (globals.mode == MODE_FLAT) {
-        m = rel.xy;
+    var m = rel.xy;
+    if (globals.mode != MODE_FLAT) {
+        rel = curr_position + local_basis(curr_local.xy) * vec3<f32>(side, 0.0);
+        m = rl_mercator(d) + rl_line_side(d, side / globals.centre.z);
     }
-    let rl = rl_vertex(rel, m);
 
-    var out: GroundOut;
-    out.clip = globals.centre_cam * vec4<f32>(rel, 1.0);
-    out.eye = rl.eye;
-    out.sun = rl.sun;
-    out.t = rl.t;
-    out.c = rl.c;
-    out.e = earth_place(d);
-    out.paint = segment.paint;
-    out.wall = vec3<f32>(0.0);
+    var out = line_vertex(rel, m, d, segment.paint);
     // vPathPosition (no dashes): across −1 to 1, along from the segment's start in half widths
     out.uv = vec2<f32>(dot(offset_from_start_of_path, perp), dot(offset_from_start_of_path, dir));
     out.corner_offset = offset_vec;
     out.path_length = l;
+    return out;
+}
+
+// A line's piece as one plain strip, on the flat map where the line is a few dots wide
+// (`layers::ground::STRIP_DOTS`): two triangles, its sides out to where they meet the next piece's
+// (past a sharp bend its own square end), an open end as much further as a round one covers.
+// Nothing is cut from it (`fs_strip`): a `discard` has the GPU colour all the ground beneath as well.
+@vertex
+fn vs_strip(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
+    let is_end = corner.x > 0.0;
+    let at = select(segment.start, segment.end, is_end);
+    let width = half_width(segment);
+    // the ways to here and on from here, half widths east and north
+    let half_widths = vec2<f32>(frame.scale, -frame.scale) / width;
+    let here = (at.xy - select(segment.left.xy, segment.start.xy, is_end)) * half_widths;
+    let on = (select(segment.end.xy, segment.right.xy, is_end) - at.xy) * half_widths;
+    let own = select(on, here, is_end);
+    let next = select(here, on, is_end);
+    let l = length(own);
+    let next_l = length(next);
+    let dir = own / max(l, 1e-20);
+    var offset = vec2<f32>(-dir.y, dir.x) * corner.y;
+    let middle = dir + next / max(next_l, 1e-20);
+    if (next_l == 0.0 || (segment.types & select(START_CAP, END_CAP, is_end)) != 0u) {
+        offset += dir * select(-0.785, 0.785, is_end);
+    } else if (dot(middle, middle) > 1.8) {
+        offset = vec2<f32>(-middle.y, middle.x) * (2.0 * corner.y / dot(middle, middle));
+    }
+    let d = local_offset(at.xy);
+    let rel = flat_rel(d, at.z + frame.z_offset) + vec3<f32>(offset * width, 0.0);
+    var out = line_vertex(rel, rel.xy, d, segment.paint);
+    out.uv = vec2<f32>(corner.y, dot(offset, dir) + select(0.0, l, is_end));
     return out;
 }
 
@@ -436,6 +473,18 @@ fn dries_of(id: u32, tint: vec3<u32>) -> f32 {
         return select(0.75, 0.38, plain || id == 1u);
     }
     return select(0.0, 0.6, id == 2u && !plain);
+}
+
+// The nearest field's point so far (`near`: its square, and how far off it is, squared) against the one
+// in square `o`, 0.1 or more inside its sides: not worked out where even that would be farther.
+fn nearer_field(p: vec2<f32>, o: vec2<f32>, near: vec3<f32>) -> vec3<f32> {
+    let least = max(max(o + 0.1 - p, p - o - 0.9), vec2<f32>(0.0));
+    if (dot(least, least) >= near.z) {
+        return near;
+    }
+    let q = o + 0.1 + 0.8 * vec2<f32>(rl_hash(o, 40.0), rl_hash(o + 17.0, 40.0));
+    let dist = dot(p - q, p - q);
+    return select(near, vec3<f32>(o, dist), dist < near.z);
 }
 
 // `fs:DECKGL_FILTER_COLOR`: the colour of the ground of `g`, an area's or a line's (`line`, GLSL's
@@ -534,21 +583,18 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
                 a = 3.14159 * paint.r;
                 tint = vec3<f32>(1.0);
             } else {
+                // (its own square first, then those beside it: most points have none nearer in the others)
                 let cell = floor(p);
-                var best = 1e9;
-                var near = cell;
-                for (var y = -1; y <= 1; y++) {
-                    for (var x = -1; x <= 1; x++) {
-                        let o = cell + vec2<f32>(f32(x), f32(y));
-                        let q = o + 0.1 + 0.8 * vec2<f32>(rl_hash(o, 40.0), rl_hash(o + 17.0, 40.0));
-                        let dist = dot(p - q, p - q);
-                        if (dist < best) {
-                            best = dist;
-                            near = o;
-                        }
-                    }
-                }
-                seed = rl_hash(near + 29.0, 40.0);
+                var near = nearer_field(p, cell, vec3<f32>(cell, 1e9));
+                near = nearer_field(p, cell + vec2<f32>(-1.0, 0.0), near);
+                near = nearer_field(p, cell + vec2<f32>(1.0, 0.0), near);
+                near = nearer_field(p, cell + vec2<f32>(0.0, -1.0), near);
+                near = nearer_field(p, cell + vec2<f32>(0.0, 1.0), near);
+                near = nearer_field(p, cell + vec2<f32>(-1.0, -1.0), near);
+                near = nearer_field(p, cell + vec2<f32>(1.0, -1.0), near);
+                near = nearer_field(p, cell + vec2<f32>(-1.0, 1.0), near);
+                near = nearer_field(p, cell + vec2<f32>(1.0, 1.0), near);
+                seed = rl_hash(near.xy + 29.0, 40.0);
                 layer += floor(seed * 2.999);
                 a = 6.2832 * fract(seed * 7.31);
             }
@@ -556,8 +602,6 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
             uv = turn * uv;
             gx = turn * gx;
             gy = turn * gy;
-            let first = ground.surfaces[2u * FARMLAND].x;
-            c3 = (mean_colour(first) + mean_colour(first + 1.0) + mean_colour(first + 2.0)) / 3.0;
             even = mix(0.5, 0.85, smoothstep(0.004, 0.04, 40.0 * cells_c));
             shade = 0.93 + 0.14 * fract(seed * 3.7);
             crops = smoothstep(0.35, 0.9, 3.0 * cells_t);
@@ -570,6 +614,9 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
                 c3 = mix(CROPS[kind + from_], CROPS[kind + (from_ + 1u) % 6u], fract(month)) * shade;
                 even = 1.0;
                 shade = 1.0;
+            } else {
+                let first = ground.surfaces[2u * FARMLAND].x;
+                c3 = (mean_colour(first) + mean_colour(first + 1.0) + mean_colour(first + 2.0)) / 3.0;
             }
         }
         // (the images are stored top row first: v runs up them)
@@ -709,4 +756,9 @@ fn fs_line(g: GroundOut) -> @location(0) vec4<f32> {
         discard;
     }
     return colour;
+}
+
+@fragment
+fn fs_strip(g: GroundOut) -> @location(0) vec4<f32> {
+    return ground_colour(g, true);
 }

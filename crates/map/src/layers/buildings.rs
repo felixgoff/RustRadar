@@ -1094,14 +1094,19 @@ pub(crate) mod tests {
         }
     }
 
-    /// On the 3D terrain (Zermatt's) the tiles come in standing, their heights worked out by the
-    /// workers that decoded them. Once the ground under them changes (here the terrain goes) they
-    /// stand as they stood, the layer pending, until the workers have the new ones.
+    /// On the 3D terrain (a plateau 40 m up) the tiles come in standing, their heights worked out by
+    /// the workers that decoded them. Once the ground under them changes (here the terrain goes)
+    /// they stand as they stood, the layer pending, until the workers have the new ones.
     #[test]
     fn workers_stand_the_buildings_on_the_ground() {
         let Some(gpu) = gpu() else { return };
+        let mut plateau = std::io::Cursor::new(Vec::new());
+        // (terrarium's 32768 + 40 m)
+        image::RgbImage::from_pixel(256, 256, image::Rgb([128, 40, 0])).write_to(&mut plateau, image::ImageFormat::Png).expect("a PNG");
+        let (plateau, fixtures) = (plateau.into_inner(), DirTiles::fixtures());
+        let tiles = move |source: &str, tile| if source == io::MAPTERHORN { Ok(Some(plateau.clone())) } else { fixtures.read(source, tile) };
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
-        renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
+        renderer.set_tiles(Arc::new(io::FnFetcher(tiles)), None);
         renderer.remove_layer("buildings");
         let watch = Rc::new(RefCell::new(Buildings::new(&renderer.init(&gpu))));
         renderer.add_layer(Box::new(Watch(Rc::clone(&watch))));
@@ -1114,6 +1119,7 @@ pub(crate) mod tests {
             renderer.update(scene.clone());
             renderer.prepare(&gpu, NOW);
             gpu.queue.submit([]);
+            let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
             std::thread::sleep(Duration::from_millis(5));
             let buildings = watch.borrow();
             let old = buildings.tiles.visible().filter(|(tile, m)| m.standing.stale(*tile, renderer.ground())).count();

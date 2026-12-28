@@ -1627,6 +1627,7 @@ mod tests {
             loop {
                 self.renderer.prepare(self.gpu, MORNING);
                 self.gpu.queue.submit([]);
+                let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
                 let waiting = self.renderer.pending_layers();
                 if waiting.iter().all(|&l| l == "watch") && self.watch.borrow().tiles().is_loaded() {
                     break;
@@ -1656,7 +1657,9 @@ mod tests {
         let asked = later.asked();
         later.answer(true);
         town.shot();
-        (0..20).for_each(|_| town.renderer.prepare(&gpu, MORNING));
+        for _ in 0..20 {
+            town.renderer.prepare(&gpu, MORNING);
+        }
         assert_eq!(later.asked(), asked);
         assert!(!town.renderer.pending());
     }

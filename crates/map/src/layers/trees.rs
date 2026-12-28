@@ -43,7 +43,11 @@
 //! - **On the 3D terrain** (item Z3, `terrain::ground`; deck's offset mode for a mesh layer's
 //!   instances): each tree, and its shadow, stands on the ground under it, through an instance
 //!   buffer of the ground's heights ([`Standing`]) raised again where the terrain tiles under the
-//!   tile change.
+//!   tile change, on a worker: a tile that comes in shows once its trees stand there, and those there
+//!   stay as they stood until their new heights are in.
+//! - **Far off** ([`Way`]; not in today's app) the trees are drawn more cheaply, and look a little
+//!   simpler: from [`FAR_M`] on lit once a tree, past [`TURN_M`] on one card each. The nearer ones, all
+//!   of them close in, are drawn as ever.
 //!
 //! How it is checked (the tests below): a fixture tile planted by this layer holds as many trees
 //! as `plant_tile` plants from the same tile and surroundings, and as many as `tree-layer.ts`'s

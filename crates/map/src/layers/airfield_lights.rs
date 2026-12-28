@@ -24,7 +24,8 @@
 //!
 //! Drawn after the trees, so walls, trees and the ground in front of a light hide it (it tests the
 //! depth without writing it), under the aircraft and labels. On the 3D terrain each light stands
-//! on the ground under it (`Drape::Offset`), stood again when that ground changes.
+//! on the ground under it (`Drape::Offset`), stood again on the worker pool when that ground
+//! changes ([`OnGround`]); until then they stand as they stood.
 
 use std::sync::Arc;
 
@@ -37,6 +38,8 @@ use rustradar_core::weather::Conditions;
 use rustradar_scene::airfield_lights::{Beam, FLASH_WHITE, Light, build};
 use rustradar_scene::airport_paint::RunwayQuad;
 
+use super::airport_models::{OnGround, tile_of};
+use super::terrain::ground::Ground;
 use super::{DrawCx, Drape, Init, Layer, PrepareCx};
 use crate::frame::{FrameSlot, ViewFrame};
 use crate::jobs::{Job, JobPoll};
@@ -254,6 +257,27 @@ impl Flashes {
     }
 }
 
+/// Lights in their places on the ground: their anchor, the steady ones and the flashing ones.
+struct Placed {
+    anchor: Anchor,
+    steady: Vec<Instance>,
+    flashing: Vec<Instance>,
+    flashes: Flashes,
+}
+
+impl Placed {
+    fn new(lights: &[Light], ground: &Ground) -> Self {
+        let anchor = Anchor::at(lights.first().map_or([0.0; 2], |l| l.at));
+        let place = |l: &Light| instance(l, anchor.local(l.at, l.height_m + ground.at(l.at)));
+        Placed {
+            anchor,
+            steady: lights.iter().filter(|l| l.flash.is_none()).map(place).collect(),
+            flashing: lights.iter().filter(|l| l.flash.is_some()).map(place).collect(),
+            flashes: Flashes::new(lights),
+        }
+    }
+}
+
 /// The lights: the glow pipeline, the steady lights and the flashing ones (each set with its own
 /// clock and frames), the lights of the last input.
 pub struct AirfieldLights {
@@ -264,14 +288,14 @@ pub struct AirfieldLights {
     far: Sprites,
     far_slot: Option<FrameSlot>,
     anchor: Anchor,
-    lights: Vec<Light>,
+    lights: Arc<Vec<Light>>,
     /// What `lights` were made from.
     built: Option<Built>,
     /// The lights being made on the pool, and from what.
     building: Option<(Built, Job<Vec<Light>>)>,
     flashes: Flashes,
-    /// The ground the instances stand on ([`super::terrain::ground::Ground::version`]).
-    stood_on: Option<u64>,
+    /// `lights` standing on the ground.
+    standing: OnGround<Placed>,
     slot: Option<FrameSlot>,
 }
 
@@ -292,11 +316,11 @@ impl AirfieldLights {
             far_slot: None,
             glow,
             anchor: Anchor::at([0.0, 0.0]),
-            lights: Vec::new(),
+            lights: Arc::default(),
             built: None,
             building: None,
             flashes: Flashes::default(),
-            stood_on: None,
+            standing: OnGround::new([]),
             slot: None,
         }
     }
@@ -361,27 +385,21 @@ impl Layer for AirfieldLights {
             if let Some(lights) = made {
                 self.built = Some(from.clone());
                 self.building = None;
-                if let Some(first) = lights.first() {
-                    self.anchor = Anchor::at(first.at);
-                }
-                self.flashes = Flashes::new(&lights);
-                self.lights = lights;
-                self.stood_on = None;
+                self.standing = OnGround::new(lights.iter().map(|l| tile_of(l.at)));
+                self.lights = Arc::new(lights);
             }
         }
         if self.built.is_none() {
             self.slot = None;
             return;
         }
-        // (standing on the 3D terrain's ground, again when that changes)
-        let ground = &scene.stands_on;
-        if self.stood_on != Some(ground.version()) {
-            let place = |l: &Light| instance(l, self.anchor.local(l.at, l.height_m + ground.at(l.at)));
-            let steady: Vec<Instance> = self.lights.iter().filter(|l| l.flash.is_none()).map(place).collect();
-            let flashing: Vec<Instance> = self.lights.iter().filter(|l| l.flash.is_some()).map(place).collect();
-            self.steady.write(&cx.gpu.device, &cx.gpu.queue, &steady);
-            self.flashing.write(&cx.gpu.device, &cx.gpu.queue, &flashing);
-            self.stood_on = Some(ground.version());
+        // (standing on the 3D terrain's ground, again when that changes under them)
+        let lights = self.lights.clone();
+        if let Some(placed) = self.standing.stand(&cx.tiles.pool, &scene.stands_on, move |ground| Placed::new(&lights, ground)) {
+            self.steady.write(&cx.gpu.device, &cx.gpu.queue, &placed.steady);
+            self.flashing.write(&cx.gpu.device, &cx.gpu.queue, &placed.flashing);
+            self.anchor = placed.anchor;
+            self.flashes = placed.flashes;
         }
         let params = Params::new(&cx.look, cx.local_now_ms, &style);
         let params = Params { gain: params.gain * full_share(scene.view.zoom) as f32, ..params };
@@ -392,7 +410,7 @@ impl Layer for AirfieldLights {
     }
 
     fn pending(&self) -> bool {
-        self.building.is_some()
+        self.building.is_some() || (self.slot.is_some() && self.standing.pending())
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {

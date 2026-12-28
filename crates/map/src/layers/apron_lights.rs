@@ -27,8 +27,8 @@
 //! uploaded once (within the frame's upload budget).
 //!
 //! On the 3D terrain the heads and the light maps' grids ([`GRID`] cells a side) stand on the
-//! ground under them (`Drape::Offset`: drawn in the map pass), stood again when that ground
-//! changes.
+//! ground under them (`Drape::Offset`: drawn in the map pass), stood again on the worker pool when
+//! that ground changes ([`OnGround`]); until then they stand as they stood.
 
 use std::sync::{Arc, Mutex};
 
@@ -37,7 +37,9 @@ use rustradar_core::model::AirportFeature;
 use rustradar_scene::apron_lights::{ApronLights as Built, LightMap, MAX_TEXELS, Mast, build};
 
 use super::airfield_lights::full_share;
+use super::airport_models::{OnGround, tile_of, tiles_between};
 use super::street_lights;
+use super::terrain::ground::Ground;
 use super::{DrawCx, Drape, Init, Layer, PrepareCx};
 use crate::frame::FrameSlot;
 use crate::jobs::{Job, JobPoll};
@@ -185,10 +187,18 @@ fn multiply_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: multiply, alpha: keep }), write_mask: wgpu::ColorWrites::ALL }
 }
 
-/// A light map on the GPU: its texture's bind group, and its grid once stood on the ground.
+/// A light map on the GPU: its texture's bind group, and its grid on the ground.
 struct MapOnGpu {
     group: wgpu::BindGroup,
-    mesh: Option<Mesh<Vertex>>,
+    mesh: Mesh<Vertex>,
+}
+
+/// The light maps' grids ([`grid`]) standing on the ground, and their anchor.
+type Grids = (Anchor, Vec<(Vec<Vertex>, Vec<u32>)>);
+
+/// Where the masts of `lights` and their light on the ground are measured from.
+fn anchor(lights: &Built) -> Anchor {
+    Anchor::at(lights.masts.first().map_or([0.0; 2], |m| m.at))
 }
 
 /// The floodlights' light on the ground: makes the lights, draws the light maps.
@@ -200,15 +210,18 @@ pub struct ApronLightMaps {
     add: wgpu::RenderPipeline,
     map_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// The light maps drawn, in `anchor`'s frame.
     maps: Vec<MapOnGpu>,
     anchor: Anchor,
     lights: Arc<Built>,
+    /// The bind groups of `lights`' maps uploaded so far.
+    groups: Vec<wgpu::BindGroup>,
+    /// The grids of `lights`' maps.
+    standing: OnGround<Grids>,
     /// What `lights` were made from.
     built: Option<Arc<Vec<AirportFeature>>>,
     /// The lights being made on the pool, and from what.
     building: Option<(Arc<Vec<AirportFeature>>, Job<Built>)>,
-    /// The ground the grids stand on ([`super::terrain::ground::Ground::version`]).
-    stood_on: Option<u64>,
     slot: Option<FrameSlot>,
 }
 
@@ -278,9 +291,10 @@ impl ApronLightMaps {
             maps: Vec::new(),
             anchor: Anchor::at([0.0, 0.0]),
             lights: Arc::default(),
+            groups: Vec::new(),
+            standing: OnGround::new([]),
             built: None,
             building: None,
-            stood_on: None,
             slot: None,
         }
     }
@@ -292,8 +306,8 @@ impl ApronLightMaps {
 
     /// Uploads the light maps not yet on the GPU, within the frame's budget; whether all are.
     fn upload_maps(&mut self, cx: &mut PrepareCx<'_>) -> bool {
-        while self.maps.len() < self.lights.maps.len() {
-            let map = &self.lights.maps[self.maps.len()];
+        while self.groups.len() < self.lights.maps.len() {
+            let map = &self.lights.maps[self.groups.len()];
             if !cx.budget.take(map.rgba.len() * 4 / 3) {
                 return false;
             }
@@ -307,8 +321,7 @@ impl ApronLightMaps {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 ],
             });
-            self.maps.push(MapOnGpu { group, mesh: None });
-            self.stood_on = None;
+            self.groups.push(group);
         }
         true
     }
@@ -356,12 +369,9 @@ impl Layer for ApronLightMaps {
             if let Some(lights) = made {
                 self.built = Some(from.clone());
                 self.building = None;
-                if let Some(first) = lights.masts.first() {
-                    self.anchor = Anchor::at(first.at);
-                }
+                self.standing = OnGround::new(lights.maps.iter().flat_map(|m| tiles_between(&[m.north_west, m.south_east].map(tile_of))));
                 self.lights = Arc::new(lights);
-                self.maps.clear();
-                self.stood_on = None;
+                self.groups.clear();
             }
         }
         if self.built.is_none() || self.lights.masts.is_empty() {
@@ -370,16 +380,19 @@ impl Layer for ApronLightMaps {
         }
         let gain = map_gain(&cx.look) * full_share(scene.view.zoom);
         self.floodlit.set(Lit { lights: Some(self.lights.clone()), gain });
-        let uploaded = self.upload_maps(cx);
-        // (standing on the 3D terrain's ground, again when that changes)
-        let ground = &scene.stands_on;
-        if uploaded && self.stood_on != Some(ground.version()) {
-            let anchor = self.anchor;
-            for (gpu_map, map) in self.maps.iter_mut().zip(&self.lights.maps) {
-                let (vertices, indices) = grid(map, |at| anchor.local(at, ground.at(at) + LIFT_M));
-                gpu_map.mesh = Some(Mesh::new(&cx.gpu.device, "apron light map", &vertices, &indices));
+        // (standing on the 3D terrain's ground, again when that changes under them; the maps drawn
+        // stay until the new ones are uploaded and stand)
+        if self.upload_maps(cx) {
+            let lights = self.lights.clone();
+            let place = move |ground: &Ground| {
+                let anchor = anchor(&lights);
+                (anchor, lights.maps.iter().map(|map| grid(map, |at| anchor.local(at, ground.at(at) + LIFT_M))).collect())
+            };
+            if let Some((anchor, grids)) = self.standing.stand(&cx.tiles.pool, &scene.stands_on, place) {
+                self.anchor = anchor;
+                let mesh = |(vertices, indices): &(Vec<_>, Vec<_>)| Mesh::new(&cx.gpu.device, "apron light map", vertices, indices);
+                self.maps = self.groups.iter().zip(&grids).map(|(group, grid)| MapOnGpu { group: group.clone(), mesh: mesh(grid) }).collect();
             }
-            self.stood_on = Some(ground.version());
         }
         let params = Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT);
         self.params.set_params(&cx.gpu.queue, &Params { gain: gain as f32, ..params });
@@ -387,7 +400,7 @@ impl Layer for ApronLightMaps {
     }
 
     fn pending(&self) -> bool {
-        self.building.is_some() || (self.slot.is_some() && self.maps.len() < self.lights.maps.len())
+        self.building.is_some() || (self.slot.is_some() && (self.groups.len() < self.lights.maps.len() || self.standing.pending()))
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -401,9 +414,8 @@ impl Layer for ApronLightMaps {
             pass.set_bind_group(glow::PARAMS_GROUP, self.params.params_group(), &[]);
             cx.bind_frame(pass, slot);
             for map in &self.maps {
-                let Some(mesh) = &map.mesh else { continue };
                 pass.set_bind_group(MAP_GROUP, &map.group, &[]);
-                mesh.draw(pass);
+                map.mesh.draw(pass);
             }
         }
     }
@@ -419,11 +431,11 @@ pub struct ApronLights {
     heads: Sprites,
     floodlit: Floodlit,
     anchor: Anchor,
-    /// The lights the heads were written from, and the ground they stand on.
-    written: Option<(Arc<Built>, u64)>,
+    /// The lights whose heads are drawn, or will be once they stand.
+    lights: Option<Arc<Built>>,
+    /// Their heads standing on the ground, and their anchor.
+    standing: OnGround<(Anchor, Vec<Instance>)>,
     slot: Option<FrameSlot>,
-    /// Kept from frame to frame.
-    scratch: Vec<Instance>,
 }
 
 impl ApronLights {
@@ -434,9 +446,9 @@ impl ApronLights {
             glow,
             floodlit,
             anchor: Anchor::at([0.0, 0.0]),
-            written: None,
+            lights: None,
+            standing: OnGround::new([]),
             slot: None,
-            scratch: Vec::new(),
         }
     }
 }
@@ -451,18 +463,17 @@ impl Layer for ApronLights {
             self.slot = None;
             return;
         };
-        let ground = &cx.scene.stands_on;
-        let fresh = self.written.as_ref().is_some_and(|(w, v)| Arc::ptr_eq(w, &lights) && *v == ground.version());
-        if !fresh {
-            if let Some(first) = lights.masts.first() {
-                self.anchor = Anchor::at(first.at);
-            }
-            let anchor = self.anchor;
-            let heads = &mut self.scratch;
-            heads.clear();
-            heads.extend(lights.masts.iter().map(|m| head(m, anchor.local(m.at, m.height_m + ground.at(m.at)))));
-            self.heads.write(&cx.gpu.device, &cx.gpu.queue, heads);
-            self.written = Some((lights, ground.version()));
+        if !self.lights.as_ref().is_some_and(|l| Arc::ptr_eq(l, &lights)) {
+            self.standing = OnGround::new(lights.masts.iter().map(|m| tile_of(m.at)));
+            self.lights = Some(lights.clone());
+        }
+        let place = move |ground: &Ground| {
+            let anchor = anchor(&lights);
+            (anchor, lights.masts.iter().map(|m| head(m, anchor.local(m.at, m.height_m + ground.at(m.at)))).collect::<Vec<_>>())
+        };
+        if let Some((anchor, heads)) = self.standing.stand(&cx.tiles.pool, &cx.scene.stands_on, place) {
+            self.anchor = anchor;
+            self.heads.write(&cx.gpu.device, &cx.gpu.queue, &heads);
         }
         let params = Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT);
         self.heads.set_params(&cx.gpu.queue, &Params { gain: (street_lights::lamp_gain(&cx.look) * full_share(cx.scene.view.zoom)) as f32, ..params });
@@ -475,6 +486,10 @@ impl Layer for ApronLights {
             return;
         }
         self.heads.draw(pass, &self.glow, cx, slot);
+    }
+
+    fn pending(&self) -> bool {
+        self.slot.is_some() && self.standing.pending()
     }
 
     fn drape(&self) -> Drape {

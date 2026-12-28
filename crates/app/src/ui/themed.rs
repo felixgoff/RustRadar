@@ -8,6 +8,7 @@
 //! wide as its content) is the size of the frame before, kept in [`Themed::sizes`].
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use egui::emath::GuiRounding;
 use egui::epaint::shape_transform::adjust_colors;
@@ -16,7 +17,7 @@ use egui::{
     Area, Color32, ComboBox, Context, CornerRadius, Id, Key, LayerId, OpenUrl, Order, Pos2, Rect, Response, Role, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
     Vec2, WidgetInfo, pos2, vec2,
 };
-use rustradar_core::theme::{At, Color, Edge, Kind, Look, Node, Panel, Side, Style as As};
+use rustradar_core::theme::{At, Color, Edge, Kind, Layout, Look, Node, Panel, Side, Style as As};
 use rustradar_core::settings::Mode;
 use serde_json::{Value, json};
 
@@ -46,6 +47,8 @@ const STATUS_BAR: f32 = 47.0;
 pub struct Themed {
     pub model: Model,
     document: Value,
+    /// The layout the document was made for: it holds only what that shows.
+    layout: Option<Arc<Layout>>,
     due_ms: f64,
     /// Where what is picked is on the map.
     pub at: Option<[f64; 2]>,
@@ -126,15 +129,17 @@ impl Themed {
     /// window's bottom a phone's sheet covers.
     pub fn ui(&mut self, ctx: &Context, state: &AppState, now_ms: f64, actions: &mut Vec<Action>) -> f32 {
         shell::keys(ctx, state, actions);
-        if self.model.poll(state, now_ms, actions) || now_ms >= self.due_ms {
+        let layout = state.layout();
+        if self.model.poll(state, now_ms, actions) || now_ms >= self.due_ms || self.layout.as_ref() != Some(&layout) {
             self.due_ms = now_ms + EVERY_MS;
             self.document = self.model.document(state, now_ms);
+            self.layout = Some(Arc::clone(&layout));
         }
         // ages and countdowns tick once a second
         ctx.request_repaint_after_secs(1.0);
 
         let document = std::mem::take(&mut self.document);
-        let (look, layout) = (state.look(), state.layout());
+        let look = state.look();
         let mut window = ctx.viewport_rect();
         window.max.x -= state.dev_inset()[0] as f32;
         let column = state.column().map(|c| c as f32);
@@ -181,16 +186,15 @@ impl Themed {
             actions.push(Action::SetMenu(on.then_some(Menu::Settings)));
         }
         let sent = draw.sent;
-        let pressed = !sent.is_empty();
+        // what was asked for shows in the next frame; the row under the pointer is lit on the map alone
+        if !actions.is_empty() || sent.iter().any(|c| c["do"] != "hover") {
+            self.due_ms = 0.0;
+        }
         for command in sent {
             match self.model.action(state, &command, now_ms) {
                 Some(asked) => actions.extend(asked),
                 None => log::warn!("themed: not a command: {} {}", command["do"], command["id"]),
             }
-        }
-        // what was asked for shows in the next frame
-        if pressed || !actions.is_empty() {
-            self.due_ms = 0.0;
         }
         self.document = document;
         if self.due_ms == 0.0 {
@@ -1541,7 +1545,7 @@ impl Draw<'_> {
         for tick in list(chart, "xTicks") {
             let text = word(tick, "text");
             let wide = self.width(ui, text, small, 400);
-            let x = (rect.left() + (number(tick, "at") - from) / span * plot.x - wide / 2.0).clamp(rect.left(), rect.right() - wide);
+            let x = (rect.left() + (number(tick, "at") - from) / span * plot.x - wide / 2.0).clamp(rect.left(), (rect.right() - wide).max(rect.left()));
             if x >= end {
                 self.text(ui, pos2(x, rect.bottom() + 5.0), text, small, 400, self.muted(), wide + 1.0);
                 end = x + wide + 1.0;
@@ -1935,15 +1939,22 @@ mod tests {
     use crate::state::flight::SelectOptions;
     use crate::{Options, headless};
 
-    /// The interface of the theme `id` in a window, pressed at `at`; what that asked for.
+    /// The interface pressed at `at`; what that asked for.
     fn pressed(themed: &mut Themed, ctx: &Context, state: &AppState, at: Pos2) -> Vec<Action> {
-        let mut actions = Vec::new();
         let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        for events in [vec![], vec![], vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![]] {
+        frames(themed, ctx, state, [vec![], vec![], vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![]])
+    }
+
+    /// The interface in a window, a frame for each of `events`, all at one moment; what they asked for.
+    fn frames<const N: usize>(themed: &mut Themed, ctx: &Context, state: &AppState, events: [Vec<egui::Event>; N]) -> Vec<Action> {
+        let mut asked = Vec::new();
+        for events in events {
+            let mut actions = Vec::new();
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 750.0))), events, ..Default::default() };
             ctx.run_ui(input, |ui| _ = themed.ui(ui.ctx(), state, 0.0, &mut actions)).textures_delta.clear();
+            asked.extend(actions);
         }
-        actions
+        asked
     }
 
     #[test]
@@ -1957,6 +1968,43 @@ mod tests {
         assert_eq!(pressed(&mut themed, &ctx, &s, pos2(277.0, 90.0)), [Action::ToggleOpen(Open::Filters)]);
         // the map's first button, right of nothing picked: the settings
         assert_eq!(pressed(&mut themed, &ctx, &s, pos2(1030.0, 35.0)), [Action::SetMenu(Some(Menu::Settings))]);
+    }
+
+    /// A row under the pointer makes no new document; a list that comes to be shown does, at once.
+    #[test]
+    fn a_new_document_is_made_only_when_it_shows() {
+        let ctx = Context::default();
+        theme::apply(&ctx);
+        let mut themed = Themed::new(&ctx);
+        let demo = crate::state::Startup { demo: true, ..Default::default() };
+        let mut s = AppState::new(demo, None, None, None, rustradar_scene::camera::ViewState::INITIAL, [1200.0, 750.0]);
+        s.persisted.settings.mode = Mode::Trains;
+        s.poll(0.0);
+        let rows = |themed: &Themed| list(&themed.document["list"], "rows").len();
+        assert_eq!((frames(&mut themed, &ctx, &s, [vec![], vec![]]), rows(&themed)), (vec![], 0));
+        s.persisted.settings.theme = "side-cards".into();
+        assert_eq!((frames(&mut themed, &ctx, &s, [vec![], vec![]]), rows(&themed)), (vec![], 6));
+        let over = frames(&mut themed, &ctx, &s, [vec![egui::Event::PointerMoved(pos2(150.0, 260.0))], vec![]]);
+        assert!(matches!(over[..], [Action::HoverTrain(Some(_)), ..]), "{over:?}");
+        assert_eq!(themed.due_ms, EVERY_MS);
+    }
+
+    /// A theme of the user's own can leave a chart no room, or less than none.
+    #[test]
+    fn a_chart_with_no_room_is_drawn_all_the_same() {
+        let ctx = Context::default();
+        theme::apply(&ctx);
+        let s = AppState::new(crate::state::Startup::default(), None, None, None, rustradar_scene::camera::ViewState::INITIAL, [1200.0, 750.0]);
+        let doc = json!({ "detail": { "chart": {
+            "points": [{ "t": 0, "altitude": 0 }, { "t": 280, "altitude": 38_000 }], "top": 45_000,
+            "xTicks": [{ "at": 0, "text": "14:00" }, { "at": 280, "text": "20:00" }],
+        } } });
+        for width in [-60.0, 0.0, 5.0, 300.0] {
+            let mut draw = Draw { left: 0.0, look: &s.look(), doc: &doc, state: &s, phone: false, sizes: &mut HashMap::new(), sent: Vec::new(), settings: None, focus: false, top: None };
+            let mut took = Vec2::ZERO;
+            ctx.run_ui(Default::default(), |ui| took = draw.chart(ui, Id::unique("chart"), pos2(20.0, 20.0), vec2(width, 74.0))).textures_delta.clear();
+            assert_eq!(took.x, width);
+        }
     }
 
     /// `RUSTRADAR_POSE=1 RUSTRADAR_POSES=FOLDER`: every theme as egui draws it, to hold beside its

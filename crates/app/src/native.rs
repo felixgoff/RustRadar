@@ -29,6 +29,8 @@ use rustradar_core::places::place_detail;
 use rustradar_core::settings::{EXAGGERATION_RANGE, MODES, Mode};
 use rustradar_core::ship_list::{ShipSort, ship_title};
 use rustradar_core::text::group_thousands;
+use rustradar_core::theme::Kind;
+use rustradar_core::train_list::TrainSort;
 use rustradar_scene::rail::{SPEED_LEGEND_UNIT, next_shown_zoom, rail_speeds, speed_legend, speed_legend_shown};
 use serde_json::{Value, json};
 
@@ -205,9 +207,10 @@ impl Native {
                     self.retry_map = true;
                     continue;
                 }
-                _ => {}
+                // the row is lit on the map: the document stays as it is
+                Some("hover") => {}
+                _ => self.due_ms = 0.0,
             }
-            self.due_ms = 0.0;
             match self.model.action(state, &command, local_ms) {
                 Some(actions) => {
                     for action in actions {
@@ -292,6 +295,7 @@ fn hover_of(card: Option<&HoverCard>, tip: Option<&tooltip::Shown>) -> Value {
 pub struct Model {
     pub pages: Pages,
     details: Details,
+    order: Order,
     /// The map stopped: what went wrong, and everything about it to copy.
     pub error: Option<(String, String)>,
     /// How often the search was asked to take the keyboard (the key /).
@@ -362,20 +366,23 @@ impl Model {
             .filter(|m| *m != Mode::Trains || state.trains.offered())
             .map(|m| json!({ "id": m.as_str(), "title": mode_title(m), "shown": m == s.mode || s.also_show.contains(&m) }))
             .collect();
+        let layout = state.layout();
+        // (a debug build's picture that picks the list's first waits for it, shown or not)
+        let listed = layout.has(&[Kind::List, Kind::Heading]) || cfg!(debug_assertions) && std::env::var_os("RUSTRADAR_SHOW").is_some();
         #[allow(unused_mut)]
         let mut document = json!({
             "look": state.look(),
-            "layout": state.layout(),
+            "layout": *layout,
             "column": state.column(),
             // how much of its right side is the developers' panel's
             "dev": state.dev_inset()[0],
             "folded": state.themes.shows(Shown::Folded), "mapOnly": state.themes.shows(Shown::MapOnly), "browsing": state.themes.shows(Shown::Browsing), "details": state.details_open(),
-            "quick": self.pages.quick(state),
+            "quick": if layout.has(&[Kind::QuickFilters]) { self.pages.quick(state) } else { vec![] },
             "mode": s.mode.as_str(),
             "modeTitle": mode_title(s.mode),
             "modes": modes,
             "search": search_of(state, now_ms, self.focus),
-            "list": list_of(state, now_ms),
+            "list": if listed { list_of(state, now_ms, &mut self.order) } else { unlisted(s.mode) },
             "detail": self.details.document(state, now_ms),
             "page": self.pages.document(state, now_ms),
             "notices": self.pages.notices(state, self.error.as_ref()),
@@ -560,7 +567,37 @@ fn search_of(state: &AppState, now_ms: f64, focus: u32) -> Value {
     })
 }
 
-fn list_of(state: &AppState, now_ms: f64) -> Value {
+/// A list that no panel shows: its title alone, which the button back to it says.
+fn unlisted(mode: Mode) -> Value {
+    let title = match mode {
+        Mode::Aircraft => flight_list::TITLE,
+        Mode::Trains => train_list::TITLE,
+        Mode::Ships => ship_list::TITLE,
+    };
+    json!({ "title": title, "watched": false, "columns": [], "total": 0, "rows": [], "phase": "rows", "message": "" })
+}
+
+/// A list's order, kept until what it is made of changes: comparing hundreds of names takes longer
+/// than the rest of a document.
+#[derive(Default)]
+struct Order {
+    of: Value,
+    /// Places in what is loaded.
+    places: Vec<usize>,
+}
+
+impl Order {
+    /// What `list` makes of `all`, made again only when `of` is new.
+    fn keep<'a, T>(&mut self, of: Value, all: &'a [T], list: impl FnOnce() -> Vec<&'a T>) -> Vec<&'a T> {
+        if self.of != of {
+            self.places = list().into_iter().filter_map(|t| all.element_offset(t)).collect();
+            self.of = of;
+        }
+        self.places.iter().filter_map(|&n| all.get(n)).collect()
+    }
+}
+
+fn list_of(state: &AppState, now_ms: f64, order: &mut Order) -> Value {
     let view = state.controller.view();
     let centre = search::list_centre(view.latitude, view.longitude);
     let query = state.search.list_query(state.persisted.settings.mode);
@@ -590,8 +627,12 @@ fn list_of(state: &AppState, now_ms: f64) -> Value {
             json!({ "title": flight_list::TITLE, "watched": true, "columns": ["Flight", "From", "To", "Aircraft", "Watching"], "total": rows.len(), "rows": rows, "phase": phase, "message": message, "canRetry": true })
         }
         Mode::Trains => {
-            let sort = state.persisted.train_filters.sort;
-            let listed = train_list::listed(state, query, now_ms);
+            let (trains, filters) = (&state.trains, &state.persisted.train_filters);
+            let sort = filters.sort;
+            // trains only leave as their run ends: as many are the same ones
+            let running = trains.matching(filters, query, now_ms).count();
+            let of = json!(["trains", trains.trains_generation(), filters, query, running, (sort == TrainSort::Distance).then_some([centre.lat, centre.lon])]);
+            let listed = order.keep(of, trains.trains(), || train_list::listed(state, query, now_ms));
             let rows: Vec<Value> = listed
                 .iter()
                 .take(LIST_MAX)
@@ -611,8 +652,10 @@ fn list_of(state: &AppState, now_ms: f64) -> Value {
             json!({ "title": train_list::TITLE, "watched": false, "columns": ["Train", "To", "Operator", "Kind", ""], "total": listed.len(), "rows": rows, "phase": phase, "message": message, "sort": sorts(id_of(&sort), all), "showAll": show_all })
         }
         Mode::Ships => {
-            let sort: ShipSort = state.persisted.ship_filters.sort;
-            let listed = ship_list::listed(state, query);
+            let filters = &state.persisted.ship_filters;
+            let sort = filters.sort;
+            let of = json!(["ships", state.ships.ships_generation(), filters, query, (sort == ShipSort::Distance).then_some([centre.lat, centre.lon])]);
+            let listed = order.keep(of, state.ships.ships(), || ship_list::listed(state, query));
             let sizes = ships::sizes_known(view.zoom);
             let rows: Vec<Value> = listed
                 .iter()
@@ -705,6 +748,8 @@ mod tests {
     use rustradar_scene::camera::ViewState;
 
     use super::*;
+    use crate::dev::demo_trains;
+    use crate::persist::tests::TempDir;
     use crate::ui::flight_panel;
     use crate::state::{Startup, flight::SelectOptions, trains};
 
@@ -712,6 +757,20 @@ mod tests {
 
     fn state() -> AppState {
         AppState::new(Startup::default(), None, None, None, ViewState::INITIAL, [390.0, 844.0])
+    }
+
+    /// The demo's trains in focus, one of them at the end of its run.
+    fn with_trains(dir: &TempDir) -> AppState {
+        let mut trains = demo_trains(59.33, 18.07, T0 as i64);
+        trains[3].ended_unix = Some((T0 / 1000.0) as i64);
+        std::fs::write(dir.0.join(trains::FIXTURE_TRAINS), serde_json::to_vec(&trains).expect("JSON")).expect("written");
+        let mut s = AppState::new(Startup { fixture: Some(dir.0.clone()), ..Startup::default() }, None, None, None, ViewState::INITIAL, [390.0, 844.0]);
+        s.persisted.settings.mode = Mode::Trains;
+        for n in 0..3 {
+            s.poll(T0 + f64::from(n));
+        }
+        assert_eq!(s.trains.trains().len(), trains.len());
+        s
     }
 
     /// Sends a command as a platform does. Returns whether it was understood.
@@ -840,6 +899,55 @@ mod tests {
     }
 
     #[test]
+    fn only_what_is_shown_is_worked_out() {
+        let dir = TempDir::new("native-shown");
+        let (mut model, mut s) = (Model::default(), with_trains(&dir));
+        let document = model.document(&s, T0);
+        assert_eq!((&document["list"]["title"], &document["list"]["rows"], &document["quick"]), (&json!(train_list::TITLE), &json!([]), &json!([])));
+        assert!(tell(&mut model, &mut s, json!({ "do": "browse", "on": true })));
+        let list = model.document(&s, T0)["list"].clone();
+        assert_eq!((&list["total"], &list), (&json!(6), &list_of(&s, T0, &mut Order::default())));
+        // the theme with the quick filters
+        s.controller.set_size([1200.0, 750.0]);
+        assert!(tell(&mut model, &mut s, json!({ "do": "set", "id": "theme", "value": "workspace" })));
+        let quick = model.document(&s, T0)["quick"].clone();
+        assert_ne!(quick, json!([]));
+        assert_eq!(quick, json!(model.pages.quick(&s)));
+    }
+
+    #[test]
+    fn a_list_s_order_is_kept_and_stays_right() {
+        let dir = TempDir::new("native-order");
+        let mut s = with_trains(&dir);
+        let mut order = Order::default();
+        for (sort, _) in train_list::SORTS {
+            s.persisted.train_filters.sort = sort;
+            // a train leaves in between
+            for (now, total) in [(T0, 6), (T0 + 60_000.0, 5)] {
+                let list = list_of(&s, now, &mut order);
+                assert_eq!((&list["total"], &list), (&json!(total), &list_of(&s, now, &mut Order::default())));
+            }
+        }
+        assert_eq!(order.keep(order.of.clone(), s.trains.trains(), || panic!("worked out again")).len(), 5);
+    }
+
+    /// The row under the pointer is lit on the map: no new document for it.
+    #[test]
+    fn a_hovered_row_makes_no_document() {
+        extern "C" fn update(_: *const c_char) {}
+        let dir = TempDir::new("native-hover");
+        let mut s = with_trains(&dir);
+        let mut native = Native { update, model: Model::default(), last: String::new(), due_ms: 0.0, covered: false, retry_map: false, hover: String::new(), at: String::new() };
+        native.show(&s, T0, None, None, None);
+        send(cr#"{ "do": "hover", "id": "trafikverket:demo:1" }"#.as_ptr());
+        assert!(native.take_commands(&mut s, T0));
+        assert_eq!((s.hovered_train.as_deref(), native.due_ms), (Some("trafikverket:demo:1"), T0 + EVERY_MS));
+        send(cr#"{ "do": "browse", "on": true }"#.as_ptr());
+        assert!(native.take_commands(&mut s, T0));
+        assert_eq!(native.due_ms, 0.0);
+    }
+
+    #[test]
     fn a_train_shows_its_card() {
         let (mut model, mut s) = (Model::default(), state());
         s.trains = trains::Trains::demo();
@@ -965,6 +1073,9 @@ mod tests {
         let hint = LiveFlight { id: 7, callsign: "SAS1".into(), reg: "SE-ABC".into(), ..LiveFlight::default() };
         s.select_flight(Some(7), SelectOptions { hint: Some(hint), ..SelectOptions::default() }, T0);
         s.sync_flight(T0);
+        // the default theme has its chart in the whole details
+        assert_eq!(model.document(&s, T0)["detail"]["chart"], Value::Null);
+        assert!(tell(&mut model, &mut s, json!({ "do": "details", "on": true })));
         let detail = model.document(&s, T0)["detail"].clone();
         assert_eq!(detail["chart"]["points"], json!([]));
         assert!(detail["chart"]["empty"].is_string());

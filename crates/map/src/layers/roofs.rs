@@ -670,8 +670,7 @@ pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel, overture: Option<&
         decoded.roofs = roofs.vertices(tile);
         decoded.roof_anchors = roofs.anchors;
     }
-    // a corner no ring has for each tile of heights to come: a tile's shadows are kept by how many
-    // corners it has, and must be cast anew once it has all its heights
+    // (a corner no ring has per tile of heights to come: shadows are kept by how many there are)
     decoded.footprints.positions.extend([0.5; 2].repeat(missing));
     decoded.inside_first();
     Ok((!decoded.is_empty()).then_some(decoded))

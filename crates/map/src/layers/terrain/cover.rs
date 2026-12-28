@@ -94,7 +94,7 @@ use rustradar_scene::camera::{ViewState, WORLD_SIZE, lng_lat_to_world, mercator_
 use rustradar_scene::hillshade::HillshadeLayer;
 use rustradar_scene::look::display_rgb;
 pub use rustradar_scene::terrain::cover::{
-    BUDGET, CHUNK, Cover, CoverCache, MAX_COVER_SIZE, Part, TEXELS_PER_FRAME, Want, cover_bytes, cover_size, cover_zoom,
+    BUDGET, CHUNK, Cover, CoverCache, MAX_COVER_SIZE, MIN_COVER_SIZE, Part, TEXELS_PER_FRAME, Want, cover_bytes, cover_size, cover_zoom,
 };
 use rustradar_scene::tess::vector::true_aeroways;
 
@@ -453,6 +453,7 @@ enum Target {
 
 /// One pass to draw this frame, a [`Part`] of a cover, made by [`Covers::jobs`].
 pub struct CoverJob {
+    /// What it shows: the cover's tile, or a chunk's own part of it.
     pub tile: TileIndex,
     globals: wgpu::BindGroup,
     texels: u32,
@@ -542,8 +543,8 @@ pub struct Covers {
     /// Textures planned and not made yet: made before the covers' next passes ([`Self::jobs`]), so
     /// covers nobody draws hold none.
     planned: Vec<(TileIndex, u32)>,
-    /// A renderer draws these covers (it has asked for their passes): only then does a tile drawn
-    /// wait for its cover ([`Self::waiting`]).
+    /// A renderer draws these covers (it has said how they look): only then does a tile drawn wait
+    /// for its cover ([`Self::waiting`]).
     attached: bool,
 }
 
@@ -702,8 +703,10 @@ impl Covers {
         }
     }
 
-    /// What the cover layers draw everywhere this frame: a change puts every cover out of date.
+    /// What the cover layers draw everywhere this frame: a change puts every cover out of date. From
+    /// the first call on, drawn tiles wait for their covers.
     pub fn set_look(&mut self, look: CoverLook) {
+        self.attached = true;
         if self.look.as_ref().is_some_and(|l| *l != look) {
             self.cache.invalidate_all();
         }
@@ -725,9 +728,8 @@ impl Covers {
     }
 
     /// The passes to draw now (at most `texels` dots), with their globals for `view` written; the
-    /// textures planned are made first. From the first call on, drawn tiles wait for their covers.
+    /// textures planned are made first.
     pub fn jobs(&mut self, gpu: &Gpu, view: &ViewFrame, texels: u32) -> Vec<CoverJob> {
-        self.attached = true;
         self.allocate(gpu);
         let parts = self.cache.next(texels);
         if parts.is_empty() {
@@ -767,6 +769,7 @@ impl Covers {
             let (buffer, globals) = &self.globals[jobs.len()];
             gpu.queue.write_buffer(buffer, 0, bytemuck::bytes_of(&cover_globals(view, tile, n * texels, n, i, j)));
             self.drawn += 1;
+            let tile = TileIndex { x: tile.x * n + i, y: tile.y * n + j, z: tile.z + n.ilog2() };
             jobs.push(CoverJob { tile, globals: globals.clone(), texels, into, scratch: scratch.clone() });
         }
         jobs

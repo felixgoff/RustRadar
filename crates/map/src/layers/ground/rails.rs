@@ -665,9 +665,10 @@ impl Layer for GroundRails {
         match shown {
             Shown::Globe if !draped => {}
             Shown::Globe => {
-                // (GeoJSON on the globe: nothing raised, nothing clipped)
+                // (GeoJSON on the globe: nothing raised, nothing clipped: a line reaches a little way out of
+                // its tile, but the next tile holds it there too)
                 let p = LinePipelines { lines: &self.globe_lines, structures: &self.structures, width: RAILS_WIDTH };
-                for &(slot, tile) in &self.rails_drawn {
+                for &(slot, tile) in self.rails_drawn.iter().filter(|(_, t)| cx.meets(*t)) {
                     if let Some(m) = self.globe.get(tile) {
                         draw_passes(pass, cx, shader, slot, m, &p);
                     }
@@ -694,7 +695,7 @@ impl Layer for GroundRails {
                 }
                 // `ground-platforms`: its areas standing, then its lines, all in `solid`'s parameters
                 let p = LinePipelines { lines: &self.platform_lines, structures: &self.structures, width: PLATFORMS_WIDTH };
-                for &(slot, tile) in &self.platforms_drawn {
+                for &(slot, tile) in self.platforms_drawn.iter().filter(|(_, t)| cx.meets(*t)) {
                     let Some(m) = self.platforms.get(tile) else { continue };
                     // (standing on the terrain they are not clipped: the stencil's square lies at
                     // sea level; a platform over a tile's edge is in both tiles and drawn the same)

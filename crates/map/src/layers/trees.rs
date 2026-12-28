@@ -843,7 +843,7 @@ pub struct TreeUniform {
 const FAR_M: f64 = 800.0;
 /// Between these distances from the camera a far tree turns from its two cards into one, little by
 /// little: nothing jumps. (A cell is drawn one way as a whole, by its nearest point: the turning
-/// starts past the far corner of one that has just become far.)
+/// starts about where one that has just become far ends.)
 const TURN_M: [f64; 2] = [1200.0, 1500.0];
 
 /// How a cell's trees are drawn.
@@ -873,6 +873,9 @@ impl Way {
     }
 }
 
+/// Trees next to each other in their tile's buffer that are drawn the same way.
+type Run = (Way, Range<u32>);
+
 /// A tile's trees are drawn by the squares of this zoom that are in view: a tree costs the GPU the
 /// same whether it is on the screen or not.
 pub const CELL_ZOOM: u32 = 17;
@@ -900,8 +903,8 @@ fn by_cell(tile: TileIndex, instances: &[TreeInstance]) -> (Vec<TreeInstance>, V
 /// The trees of `tile` to draw, those of the cells in view (a shadow reaching `out` metres in) within
 /// `end` metres of the camera: runs of cells next to each other that are drawn the same way. `starts`
 /// as [`by_cell`] has them, `heights` those of the ground and the trees on it.
-fn runs(viewport: &Viewport, tile: TileIndex, starts: &[u32], heights: [f64; 2], out: f64, end: f64) -> Vec<(Way, Range<u32>)> {
-    let mut runs: Vec<(Way, Range<u32>)> = Vec::new();
+fn runs(viewport: &Viewport, tile: TileIndex, starts: &[u32], heights: [f64; 2], out: f64, end: f64) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
     for (cell, w) in cells(tile).zip(starts.windows(2)) {
         if w[0] == w[1] || !tile_in_view(viewport, cell, heights, out) {
             continue;
@@ -960,7 +963,7 @@ pub struct Trees {
     /// This frame's shadows' colour and step, none without them.
     shadow: Option<([u8; 4], [f64; 2])>,
     /// This frame's tiles in draw order, each with its frame and the trees of it in view.
-    drawn: Vec<(FrameSlot, TileIndex, Vec<(Way, Range<u32>)>)>,
+    drawn: Vec<(FrameSlot, TileIndex, Vec<Run>)>,
     /// The crossfade as tiles come in and the other level's go.
     fade: LodFade,
 }
@@ -1776,8 +1779,8 @@ mod tests {
     fn a_far_wood_looks_as_it_does_near() {
         let Some(gpu) = gpu() else { return };
         let mut park = Park::new(&gpu);
-        // (1 km from the camera in the middle of the picture; the turning starts above these rows)
-        let scene = trees_alone(ViewState { zoom: 15.4, ..HUMLEGARDEN });
+        // (the picture's lower half: 0.9 to 1.15 km from the camera)
+        let scene = trees_alone(ViewState { zoom: 15.2, ..HUMLEGARDEN });
         let shot = |park: &mut Park, trees: bool| {
             park.shown.set(trees);
             render_with(&gpu, &mut park.renderer, &scene, 1.0).expect("rendered")
@@ -1787,13 +1790,13 @@ mod tests {
         park.watch.borrow_mut().trees[1] = near;
         let near = shot(&mut park, true);
         let look = |image: &Image| {
-            let dots = (240..SIZE[1] as u32).flat_map(|y| (0..SIZE[0] as u32).map(move |x| (x, y)));
+            let dots = (SIZE[1] as u32 / 2..SIZE[1] as u32).flat_map(|y| (0..SIZE[0] as u32).map(move |x| (x, y)));
             let dots: Vec<[u8; 4]> = dots.filter(|&(x, y)| image.pixel(x, y) != bare.pixel(x, y)).map(|(x, y)| image.pixel(x, y)).collect();
             (dots.len() as f64, [0, 1, 2].map(|c| dots.iter().map(|p| f64::from(p[c])).sum::<f64>() / dots.len() as f64))
         };
         let ((far_dots, far), (near_dots, near)) = (look(&far), look(&near));
         assert!(near_dots > 10_000.0 && (far_dots / near_dots - 1.0).abs() < 0.03, "{near_dots} dots, {far_dots} far");
-        assert!(far.iter().zip(near).all(|(f, n)| (f - n).abs() < 4.0), "{near:?}, {far:?} far");
+        assert!(far.iter().zip(near).all(|(f, n)| (f - n).abs() < 1.5), "{near:?}, {far:?} far");
         assert_ne!(far, near, "the far light was drawn");
     }
 

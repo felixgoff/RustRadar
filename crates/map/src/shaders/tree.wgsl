@@ -16,8 +16,8 @@
 // - WGSL takes derivatives and implicit-LOD samples only in uniform control flow, and the GLSL
 //   discards the fragments outside the picture's shape before it samples the colour and the
 //   normals and takes the derivatives of the eye vector and the UV. So every sample and
-//   derivative is taken first, and the `discard` comes at the end, where the GLSL's would have
-//   left the fragment out: the same fragments, the same colour;
+//   derivative is taken first, then the fragment is left out: the same fragments, the same
+//   colour. (`discard` alone lets the shader run on, and most of a card is empty: `return` too);
 // - `retint ? a : b` is a `select` of both;
 // - `textureLod(rtree_color, vec3(0.5, 0.5, layer), 16.0)` (the picture's mean colour) is
 //   `textureSampleLevel` at level 16, clamped to the last level as there;
@@ -119,7 +119,7 @@ fn fs_tree(f: TreeOut) -> @location(0) vec4<f32> {
     let code = tree_code(color);
     let layer = tree_layer(code);
     let retint = code - 10.0 * floor(code / 10.0) > 2.5;
-    // every sample and derivative first (uniform control flow), the shape's cut last
+    // every sample and derivative first (uniform control flow), then the shape's cut
     let mask = textureSample(tree_mask, tree_sampler, f.uv, layer).r;
     let leaf = textureSample(tree_color, tree_sampler, f.uv, layer).rgb;
     let mean = textureSampleLevel(tree_color, tree_sampler, vec2<f32>(0.5), layer, 16.0).rgb;
@@ -129,6 +129,10 @@ fn fs_tree(f: TreeOut) -> @location(0) vec4<f32> {
     let dp2 = dpdy(-f.eye);
     let duv1 = dpdx(f.uv);
     let duv2 = dpdy(f.uv);
+    if (mask < 0.5 || lod_dissolved(f.clip.xy)) {
+        discard;
+        return vec4<f32>(0.0);
+    }
 
     var albedo = select(leaf * pow(color.r / 0.8627, 2.2), leaf * rl_linear(color.rgb) / max(mean, vec3<f32>(1e-3)), retint);
     // the leaves as they look from up high: greyer and a little deeper than the pictures' spring green
@@ -158,8 +162,5 @@ fn fs_tree(f: TreeOut) -> @location(0) vec4<f32> {
     var lit = rl_shade(rl, albedo, n, v, 0.9, 0.0, ao, sun, 1.0);
     // the sun through the leaves, seen from the shaded side
     lit += albedo * rl_sun_light(rl) * 0.3 * pow(max(dot(-v, rl_to_sun(rl)), 0.0), 3.0) * sun;
-    if (mask < 0.5 || lod_dissolved(f.clip.xy)) {
-        discard;
-    }
     return vec4<f32>(rl_display(rl_aerial(rl, lit)), 1.0);
 }

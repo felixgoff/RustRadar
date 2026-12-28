@@ -27,6 +27,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 
 use rustradar_backend::Dirs;
+pub use rustradar_backend::keys::keep;
 use rustradar_core::settings::{Persisted, load_persisted};
 
 /// The file's name in the config folder.
@@ -67,18 +68,6 @@ pub fn load(path: &Path) -> Loaded {
             Loaded { unusable: true, ..Loaded::default() }
         }
     }
-}
-
-/// Moves what is at `path` out of the way of the next [`write()`], beside it as
-/// `settings.unreadable-1.json` (or the first number that is free). Nothing there any more is fine.
-pub fn keep(path: &Path) -> io::Result<()> {
-    let kept = (1..).map(|n| path.with_extension(format!("unreadable-{n}.json"))).find(|p| !p.exists()).expect("a free number");
-    match fs::rename(path, &kept) {
-        Ok(()) => log::warn!("kept the settings that could not be used as {}", kept.display()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    Ok(())
 }
 
 /// Writes `text` as the settings file at `path`, atomically: into a temporary file beside it

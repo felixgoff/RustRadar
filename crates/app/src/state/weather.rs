@@ -34,9 +34,11 @@
 //! command, with its ten-minute cache per 0.1° cell), else none (no runtime: nothing is asked).
 //! [`Weather::with_feed`] sets one instead (tests, shots without a fixture folder).
 //!
-//! Deviations: none in what is asked and when. Today's plain-browser fallback (`fetchWeather`
-//! straight from MET Norway without the backend) is not needed: the app always has the backend's
-//! code.
+//! Deviations:
+//! - After a move of 15 km an ask waits until [`WEATHER_GAP_MS`] have passed since the last answer
+//!   and the camera has stopped, so a flight asks where it ends; the page asked every 15 km of it.
+//! - Today's plain-browser fallback (`fetchWeather` straight from MET Norway without the backend) is
+//!   not needed: the app always has the backend's code.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -57,8 +59,10 @@ use crate::requests::Requests;
 pub const WEATHER_REFRESH_MS: f64 = 10.0 * 60_000.0;
 /// After a failure, not before this long, ms (`WEATHER_RETRY_MS`, `+page:211`).
 pub const WEATHER_RETRY_MS: f64 = 2.0 * 60_000.0;
-/// Or after the view has moved this far from where it was asked, km (`WEATHER_MOVE_KM`).
+/// Or after the view has moved this far from where it was asked, km (`WEATHER_MOVE_KM`)...
 pub const WEATHER_MOVE_KM: f64 = 15.0;
+/// ... but not before this long after the last answer, ms.
+pub const WEATHER_GAP_MS: f64 = 10_000.0;
 /// The timer that looks again while the weather is live, ms (`setInterval(…, 60_000)`).
 pub const WEATHER_TICK_MS: f64 = 60_000.0;
 
@@ -137,6 +141,8 @@ pub struct Weather {
     live: Option<Forecast>,
     asked: Option<Asked>,
     out: Option<Out>,
+    /// The last look at the view was too early for an ask: look again, though it stands still.
+    again: bool,
     /// The camera at the last poll while live (`None`: not live), to see the view change.
     seen: Option<ViewState>,
     /// The live timer's next tick (local ms), while live.
@@ -182,6 +188,7 @@ impl Weather {
             live: None,
             asked: None,
             out: None,
+            again: false,
             seen: None,
             next_tick: None,
             pressures: false,
@@ -296,7 +303,7 @@ impl Weather {
         }
         let view = cx.controller.view();
         // the view's effect runs as the weather goes live and at each change of the view
-        let mut refresh = self.seen != Some(view);
+        let mut refresh = self.seen != Some(view) || self.again;
         self.seen = Some(view);
         match self.next_tick {
             // the timer starts with the effect
@@ -313,27 +320,39 @@ impl Weather {
             Some(_) => {}
         }
         if refresh {
-            self.refresh(view.latitude, view.longitude, now);
+            let moving = cx.controller.in_transition() || cx.controller.is_dragging();
+            self.refresh(view.latitude, view.longitude, moving, now);
         }
         if let Some(tick) = self.next_tick {
             cx.wants.wake_at(tick);
         }
+        // (the answer to an ask still out wakes the frame loop by itself)
+        if self.again
+            && self.out.is_none()
+            && let Some(last) = self.asked
+        {
+            cx.wants.wake_at(last.at + WEATHER_GAP_MS);
+        }
     }
 
     /// `refreshWeather(lat, lon)` at the local clock `now`: an ask unless one is out, or the last
-    /// is recent (ten minutes after a weather, two after a failure) and either failed or was asked
-    /// within 15 km of here.
-    fn refresh(&mut self, lat: f64, lon: f64, now: f64) {
+    /// is recent: ten minutes after a weather, two after a failure, and after a weather asked for
+    /// 15 km from here or more ten seconds, once the camera no longer moves.
+    fn refresh(&mut self, lat: f64, lon: f64, moving: bool, now: f64) {
         let Source::On(feed) = &mut self.source else { return };
-        if self.out.is_some() {
+        self.again = self.out.is_some();
+        if self.again {
             return;
         }
         if let Some(last) = self.asked {
             let age = now - last.at;
-            let moved = distance_km([last.lon, last.lat], [lon, lat]);
             let wait = if last.ok { WEATHER_REFRESH_MS } else { WEATHER_RETRY_MS };
-            if age < wait && (moved < WEATHER_MOVE_KM || !last.ok) {
-                return;
+            if age < wait {
+                self.again = last.ok && distance_km([last.lon, last.lat], [lon, lat]) >= WEATHER_MOVE_KM;
+                if !self.again || moving || age < WEATHER_GAP_MS {
+                    return;
+                }
+                self.again = false;
             }
         }
         self.out = Some(Out { lat, lon, answer: feed.weather_at(lat, lon) });
@@ -519,6 +538,36 @@ mod tests {
         // the ticks fall every 60 s from the first poll: 600 000 ms after the answer at +62 s is
         // +662 s, so the tick at +720 s asks
         assert_eq!(asked_at, Some(T0 + 720_000.0));
+    }
+
+    #[test]
+    fn after_a_move_it_waits_ten_seconds_and_for_the_camera_to_stop() {
+        let canned = Canned::default();
+        let mut s = app(&canned);
+        s.poll(T0);
+        canned.answer(Ok(clear()));
+        s.poll(T0 + 1_000.0);
+        // moved at once: asked ten seconds after that answer, though the view stands still by then
+        s.controller.set_view(east(view(59.33, 18.07), 40.0));
+        assert_eq!(s.poll(T0 + 2_000.0).wake_at, Some(T0 + 11_000.0));
+        s.poll(T0 + 10_999.0);
+        assert_eq!(canned.asks().len(), 1);
+        s.poll(T0 + 11_000.0);
+        assert_eq!(canned.asks().len(), 2);
+        canned.answer(Ok(rain()));
+        s.poll(T0 + 12_000.0);
+        // a flight later on: asked where it ends, not where it passes
+        s.controller.fly_to(2.35, 48.85, None, T0 + 30_000.0);
+        let mut t = T0 + 30_000.0;
+        while s.controller.in_transition() {
+            assert_eq!(canned.asks().len(), 2);
+            t += 100.0;
+            s.poll(t);
+            s.advance_camera(t);
+        }
+        s.poll(t + 100.0);
+        assert_eq!(canned.asks().len(), 3);
+        assert!((canned.asks()[2].0 - 48.85).abs() < 1e-9);
     }
 
     #[test]

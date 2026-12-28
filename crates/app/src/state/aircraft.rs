@@ -42,6 +42,7 @@
 //!   on every report of the view, even of the same values (a vehicle lock standing still).
 //! - `sessionInfo()` is read at once (it is a lock read in the backend), not on a later tick.
 //! - Top-flights answers that overlap are taken in the order they were asked, as they arrive.
+//! - The flights show part by part, as each strip of longitudes answers; the page waited for all.
 //! - A fixture's snapshot is not cut to the area or the categories asked for (the server did
 //!   that; a `LiveFlight` carries no category).
 //!
@@ -50,16 +51,16 @@
 //! `shown_kinds`), `unfollowFlight()` on mount (no stream outlives the native app), the 1 s clock
 //! tick of the sidebar's texts (the UI).
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver};
 
 use rustradar_backend::{Backend, convert};
 use rustradar_core::filters::{Filters, matcher, server_categories};
 use rustradar_core::freshness::{FeedClock, Freshness, Round, after_round, feed_freshness};
-use rustradar_core::geo::{self, Area, cos_angle, view_area};
+use rustradar_core::geo::{self, Area, cos_angle, view_area, visible_radius};
 use rustradar_core::model::{
     Airport, BoundingBox, LiveFlight, LiveSnapshot, ReferenceData, SessionInfo, TopFlight, is_rate_limited,
 };
@@ -87,8 +88,10 @@ pub const SOON_MS: f64 = 300.0;
 pub const VIEW_SETTLE_MS: f64 = 800.0;
 /// The view trigger: the view's centre this far (degrees of arc) from the fetched view's...
 pub const VIEW_MOVE_DEG: f64 = 3.0;
-/// ... or its zoom more than this far from the fetched view's.
+/// ... or its zoom more than this far from the fetched view's, or the screen past what was fetched.
 pub const VIEW_ZOOM_CHANGE: f64 = 1.5;
+/// How far the area fetched reaches past the screen ([`visible_radius`]'s margin).
+const FETCH_MARGIN: f64 = 1.3;
 
 /// The feed's error when the backend did not start and there is no fixture folder (the page's
 /// "needs its Rust backend" without Tauri).
@@ -166,7 +169,7 @@ impl LoadedReference {
 /// Where the feed's answers come from: the backend, the `--fixture` folder, or a test's.
 pub trait Feeds: Send {
     /// `liveFlights(area, serverCategories(filters))`: `None` is the whole world, or every
-    /// category.
+    /// category. Parts of the answer may come before it ([`more_to_come`]).
     fn live_flights(&mut self, area: Option<BoundingBox>, categories: Option<Vec<u8>>) -> Answer<Result<LiveSnapshot, String>>;
     /// `topFlights()`.
     fn top_flights(&mut self) -> Answer<Result<Vec<TopFlight>, String>>;
@@ -187,7 +190,17 @@ impl Feeds for BackendFeeds {
         let backend = self.backend.clone();
         let services = categories.map(|c| c.into_iter().map(i32::from).collect());
         let area = area.map(convert::fr24_bounding_box);
-        self.requests.request(async move { backend.live_flights(area, services).await }).into()
+        let (tx, rx) = mpsc::channel();
+        let wake = self.requests.wake();
+        self.requests.rt().spawn(async move {
+            let send = |answer| {
+                let _ = tx.send(answer);
+                wake();
+            };
+            let all = backend.live_flights(area, services, |part| send(Ok(part))).await;
+            send(all);
+        });
+        rx.into()
     }
 
     fn top_flights(&mut self) -> Answer<Result<Vec<TopFlight>, String>> {
@@ -263,11 +276,19 @@ enum Source {
     On(Box<dyn Feeds>),
 }
 
+/// Whether `next` is only a part of an answer, the rest still on its way: it misses an area, but
+/// nothing failed ([`Backend::live_flights`]).
+fn more_to_come(next: &LiveSnapshot) -> bool {
+    next.errors.is_empty() && !next.missing.is_empty()
+}
+
 /// The request out for the feed (`loading`), and the area it asked for.
 #[derive(Debug)]
 struct InFlight {
     answer: Answer<Result<LiveSnapshot, String>>,
     area: Option<Area>,
+    /// Whether a part of the answer has come.
+    begun: bool,
 }
 
 /// What the latest request asked for (`fetchedArea`): its area and the view it was made for.
@@ -481,7 +502,7 @@ impl Aircraft {
         if !self.started {
             self.start(cx, view, on, focus, now);
         } else {
-            self.view_changed(view, now);
+            self.view_changed(view, cx.controller.size(), now);
             self.aircraft_shown(on, now);
             // categories are filtered by the server: changing them needs a new snapshot
             if cx.persisted.filters.categories != self.fetched_categories {
@@ -577,7 +598,7 @@ impl Aircraft {
 
     /// The view trigger's effect (`+page:924-938`): after a large move, fetch the new area soon
     /// instead of waiting a full interval.
-    fn view_changed(&mut self, view: ViewState, now: f64) {
+    fn view_changed(&mut self, view: ViewState, [width, height]: [f64; 2], now: f64) {
         if self.last_view == Some(view) {
             return;
         }
@@ -587,10 +608,11 @@ impl Aircraft {
             return;
         }
         let before = fetched.view;
-        let moved =
-            cos_angle(view.longitude, view.latitude, before.longitude, before.latitude) < (VIEW_MOVE_DEG * PI / 180.0).cos();
+        let moved = cos_angle(view.longitude, view.latitude, before.longitude, before.latitude).min(1.0).acos().to_degrees();
         let zoomed = (view.zoom - before.zoom).abs() > VIEW_ZOOM_CHANGE;
-        if !moved && !zoomed {
+        let radius = |v: ViewState| visible_radius(v.zoom, v.pitch, width, height);
+        let left = fetched.area.is_some() && moved + radius(view) / FETCH_MARGIN > radius(before);
+        if moved <= VIEW_MOVE_DEG && !zoomed && !left {
             return;
         }
         self.view_due = Some(now + VIEW_SETTLE_MS);
@@ -654,11 +676,36 @@ impl Aircraft {
             Source::Off(why) => Answer::ready(Err((*why).to_owned())),
             Source::Auto => Answer::ready(Err(NO_BACKEND.to_owned())),
         };
-        self.request = Some(InFlight { answer, area });
+        self.request = Some(InFlight { answer, area, begun: false });
+    }
+
+    /// The first of an answer to arrive, a part or the whole of it.
+    fn begin(&mut self, first: &LiveSnapshot, area: Option<Area>, cx: &mut Cx<'_>, now: f64) {
+        // aircraft are drawn on the feed's clock, so a wrong system clock can't misplace them
+        cx.motion.sync_clock(first.server_time_ms as f64, now);
+        self.regional = area.is_some();
+        self.feed_error = None;
+    }
+
+    /// A part of the answer: its aircraft join those on show. None goes before the whole answer is
+    /// here: one no longer in this part may have flown into the next.
+    fn merge(&mut self, part: LiveSnapshot) {
+        let Some(shown) = &mut self.snapshot else { return self.set_snapshot(Some(part)) };
+        for f in part.flights {
+            match self.by_id.entry(f.id) {
+                Entry::Occupied(row) => shown.flights[*row.get()] = f,
+                Entry::Vacant(row) => {
+                    row.insert(shown.flights.len());
+                    shown.flights.push(f);
+                }
+            }
+        }
+        self.snapshot_generation += 1;
     }
 
     /// `refresh()`'s end, from its `await` to its `finally`.
-    fn settle(&mut self, answer: Result<LiveSnapshot, String>, area: Option<Area>, cx: &mut Cx<'_>, on: bool, now: f64) {
+    fn settle(&mut self, answer: Result<LiveSnapshot, String>, round: InFlight, cx: &mut Cx<'_>, on: bool, now: f64) {
+        let InFlight { area, begun, .. } = round;
         let mut limited = false;
         let mut arrived = false;
         match answer {
@@ -673,11 +720,10 @@ impl Aircraft {
                 {
                     self.session = Some(info);
                 }
-                // aircraft are drawn on the feed's clock, so a wrong system clock can't misplace them
-                cx.motion.sync_clock(next.server_time_ms as f64, now);
-                self.regional = area.is_some();
+                if !begun {
+                    self.begin(&next, area, cx, now);
+                }
                 arrived = true;
-                self.feed_error = None;
                 limited = next.errors.iter().any(|e| is_rate_limited(e));
                 next.flights.extend(self.still_there(&next));
                 self.set_snapshot(Some(next));
@@ -729,9 +775,22 @@ impl Aircraft {
     }
 
     fn take_answers(&mut self, cx: &mut Cx<'_>, on: bool, now: f64) {
-        if let Some(answer) = self.request.as_ref().and_then(|r| r.answer.poll()) {
-            let area = self.request.take().and_then(|r| r.area);
-            self.settle(answer, area, cx, on, now);
+        // (all the parts that are here: together they make one new scene)
+        while let Some(answer) = self.request.as_ref().and_then(|r| r.answer.poll()) {
+            let mut round = self.request.take().expect("a request is out");
+            match answer {
+                Ok(part) if more_to_come(&part) => {
+                    // (dropped while the aircraft are off the map)
+                    if on {
+                        if !std::mem::replace(&mut round.begun, true) {
+                            self.begin(&part, round.area, cx, now);
+                        }
+                        self.merge(part);
+                    }
+                    self.request = Some(round);
+                }
+                answer => self.settle(answer, round, cx, on, now),
+            }
         }
         let mut i = 0;
         while i < self.top_requests.len() {
@@ -1255,6 +1314,43 @@ mod tests {
     }
 
     #[test]
+    fn parts_show_as_they_come_and_no_aircraft_goes_before_the_round_ends() {
+        let canned = Canned::default();
+        let mut feed = canned.feed();
+        let mut world = World::at(V3);
+        let ids = |feed: &Aircraft| feed.flights().iter().map(|f| f.id).collect::<Vec<_>>();
+        let strip = |west, east| vec![BoundingBox { south: -90.0, north: 90.0, west, east }];
+        let brought = |at: f64, flights: &[(u32, f32)], errors: &[&str], missing| LiveSnapshot {
+            flights: flights.iter().map(|&(id, lon)| LiveFlight { lon, timestamp_ms: at as u64, ..flight(id, 30_000, false) }).collect(),
+            missing,
+            ..snapshot(at, errors)
+        };
+        world.poll(&mut feed, T0);
+        canned.answer(Ok(brought(T0, &[(1, 5.0), (2, 9.9)], &[], strip(0.0, 30.0))));
+        let wants = world.poll(&mut feed, T0 + 400.0);
+        assert!(wants.scene && feed.loading() && feed.regional(), "on the map, with the rest still out");
+        assert_eq!(ids(&feed), [1, 2]);
+        canned.answer(Ok(brought(T0, &[(1, 5.0), (2, 9.9), (3, 25.0)], &[], Vec::new())));
+        world.poll(&mut feed, T0 + 900.0);
+        assert!(!feed.loading());
+        assert_eq!(ids(&feed), [1, 2, 3]);
+        // 2 has flown out of the next round's first part, into one that is yet to come
+        let now = feed.next_refresh_at();
+        world.poll(&mut feed, now);
+        canned.answer(Ok(brought(now, &[(1, 5.1)], &[], strip(0.0, 30.0))));
+        world.poll(&mut feed, now + 400.0);
+        assert_eq!(ids(&feed), [1, 2, 3]);
+        assert_eq!(feed.flight(1).map(|f| f.lon), Some(5.1));
+        // the last part is given up: its aircraft stay, and the feed's clock does not fall behind
+        let clock = world.motion.now(now + 8_400.0);
+        canned.answer(Ok(brought(now, &[(1, 5.1), (2, 10.0)], &["20..30: no answer in 8 s"], strip(20.0, 30.0))));
+        world.poll(&mut feed, now + 8_400.0);
+        assert!(!feed.loading() && !feed.rate_limited());
+        assert_eq!(ids(&feed), [1, 2, 3]);
+        assert_eq!(world.motion.now(now + 8_400.0), clock);
+    }
+
+    #[test]
     fn only_a_successful_round_moves_the_freshness_clock() {
         let canned = Canned::default();
         let mut feed = canned.feed();
@@ -1354,8 +1450,8 @@ mod tests {
         world.poll(&mut feed, T0 + 300.0);
         let next = T0 + 8300.0;
         assert_eq!(feed.next_refresh_at(), next);
-        // 2° of arc and a zoom change of 1: too small
-        world.look_at((V3.0, V3.1 + 2.0 / V3.0.to_radians().cos(), V3.2 + 1.0));
+        // half a degree of arc and a zoom change of 1: too small
+        world.look_at((V3.0, V3.1 + 0.5 / V3.0.to_radians().cos(), V3.2 + 1.0));
         let wants = world.poll(&mut feed, T0 + 500.0);
         assert_eq!(wants.wake_at, Some(next), "no debounce for a small move");
         // 5° east: the debounce starts, and starts again while the view keeps moving
@@ -1404,6 +1500,24 @@ mod tests {
         assert_eq!(wants.wake_at, Some(next));
         world.poll(&mut feed, T0 + 18_000.0);
         assert_eq!(feed.next_refresh_at(), next);
+    }
+
+    #[test]
+    fn a_view_past_the_area_fetched_refreshes_as_after_a_large_move() {
+        // up close, a degree north or one zoom level out
+        for (north, zoom) in [(1.0, V3.2), (0.0, V3.2 - 1.0)] {
+            let canned = Canned::default();
+            let mut feed = canned.feed();
+            let mut world = World::at(V3);
+            world.poll(&mut feed, T0);
+            canned.answer(Ok(snapshot(T0, &[])));
+            world.poll(&mut feed, T0 + 300.0);
+            world.look_at((V3.0 + north, V3.1, zoom));
+            let wants = world.poll(&mut feed, T0 + 1000.0);
+            assert_eq!(wants.wake_at, Some(T0 + 1000.0 + VIEW_SETTLE_MS));
+            world.poll(&mut feed, T0 + 1000.0 + VIEW_SETTLE_MS);
+            assert_eq!(feed.next_refresh_at(), T0 + MIN_GAP_MS);
+        }
     }
 
     #[test]

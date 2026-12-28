@@ -176,10 +176,11 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
     let bare = max(1.0 - pixel.a / WATER_COVER, 0.0);
     let water = clamp((WATER_BELOW - pixel.a) / (WATER_BELOW - WATER_COVER), 0.0, 1.0) * (1.0 - bare);
     let built = max(1.0 - abs(pixel.a - BUILT_COVER) / (1.0 - BUILT_COVER), 0.0);
-    // (read where it shows alone: in the far lamps, and in how open the sea is)
+    // (read where it shows alone: in how open the sea is, and where the far lamps are lit in the
+    // built land and, from far out, in the towns' glow)
     let far = far_lamps(rl);
     var picture = vec4<f32>(0.0);
-    if (far > 0.0 || water > 0.0) {
+    if (water > 0.0 || (far > 0.0 && (built > 0.0 || length(rl.eye) > CITY_LIGHTS_GONE_M.x))) {
         picture = night_picture(earth_night, globe_sampler, in.place, dpdx_place, dpdy_place);
     }
     let cells = rl_cells(in.t);

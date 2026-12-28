@@ -686,7 +686,10 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     let far = far_lamps(rl);
     if (!draped && far > 0.0) {
         lamps += built_lights(built, night.rgb, g.e, dedx, dedy);
-        lamps += city_glow(rl, night_picture(earth_night, globe_sampler, g.e, dedx, dedy).rgb, g.e, dedx, dedy, select(0.0, 1.0, layer < 0.0)) * select(1.0, rlight.globe, line);
+        // (none closer by)
+        if (length(rl.eye) > CITY_LIGHTS_GONE_M.x) {
+            lamps += city_glow(rl, night_picture(earth_night, globe_sampler, g.e, dedx, dedy).rgb, g.e, dedx, dedy, select(0.0, 1.0, layer < 0.0)) * select(1.0, rlight.globe, line);
+        }
     }
     let alpha = select(1.0, mix(1.0, BUILT_COVER, built), draped);
     return vec4<f32>(seen_ground(rl, lit, lamps * far * lamps_through(rl, v), rlight.cover > 0.5), alpha);

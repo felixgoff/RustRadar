@@ -73,15 +73,18 @@ fn shader(samples: u32) -> Cow<'static, str> {
     if samples > 1 { SHADER.into() } else { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d").into() }
 }
 
+/// What is made for one size of the map: its generation, the two half-size textures and each pass's
+/// bind group.
+type Targets = (u64, [wgpu::TextureView; 2], [wgpu::BindGroup; 3]);
+
 /// The passes, made on the first frame that has any.
 pub struct Occlusion {
     layout: wgpu::BindGroupLayout,
     /// The occlusion, its blur, and its multiplying into the map.
     pipelines: [wgpu::RenderPipeline; 3],
     uniform: wgpu::Buffer,
-    /// For each of the map's two sizes ([`MapTarget::slot`]): its generation, the two half-size
-    /// textures and each pass's bind group.
-    pub(crate) targets: [Option<(u64, [wgpu::TextureView; 2], [wgpu::BindGroup; 3])>; 2],
+    /// For each of the map's two sizes ([`MapTarget::slot`]).
+    pub(crate) targets: [Option<Targets>; 2],
 }
 
 impl Occlusion {

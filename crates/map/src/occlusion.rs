@@ -3,7 +3,8 @@
 //! (`shaders/occlusion.wgsl`) and multiplied into the resolved map picture, before the bloom, the
 //! tilt-shift and the composite; labels and icons are left out by the map target's alpha
 //! ([`crate::state::OVERLAY_BLEND`]). None at night, whose light is its lamps', none on the globe
-//! (a street's corner is less than a pixel there) and none through OpenGL, whose older devices
+//! (a street's corner is less than a pixel there), none while the map moves (they would be about
+//! half of what such a picture moves through memory) and none through OpenGL, whose older devices
 //! cannot read a multisampled depth buffer.
 
 use std::borrow::Cow;
@@ -73,18 +74,14 @@ fn shader(samples: u32) -> Cow<'static, str> {
     if samples > 1 { SHADER.into() } else { SHADER.replace("texture_depth_multisampled_2d", "texture_depth_2d").into() }
 }
 
-/// What is made for one size of the map: its generation, the two half-size textures and each pass's
-/// bind group.
-type Targets = (u64, [wgpu::TextureView; 2], [wgpu::BindGroup; 3]);
-
 /// The passes, made on the first frame that has any.
 pub struct Occlusion {
     layout: wgpu::BindGroupLayout,
     /// The occlusion, its blur, and its multiplying into the map.
     pipelines: [wgpu::RenderPipeline; 3],
     uniform: wgpu::Buffer,
-    /// For each of the map's two sizes ([`MapTarget::slot`]).
-    pub(crate) targets: [Option<Targets>; 2],
+    /// The map target's generation, the two half-size textures and each pass's bind group.
+    pub(crate) targets: Option<(u64, [wgpu::TextureView; 2], [wgpu::BindGroup; 3])>,
 }
 
 impl Occlusion {
@@ -149,16 +146,14 @@ impl Occlusion {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Occlusion { layout, pipelines, uniform, targets: [None, None] }
+        Occlusion { layout, pipelines, uniform, targets: None }
     }
 
     /// Records the passes over `map`, whose pass has just kept its depth ([`MapTarget::begin_pass`]).
     pub fn draw(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, map: &MapTarget, value: &Uniform) {
         let Some(depth) = map.depth_to_read() else { return };
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(value));
-        map.prune(&mut self.targets);
-        let targets = &mut self.targets[map.slot()];
-        if targets.as_ref().is_none_or(|(key, ..)| *key != map.generation()) {
+        if self.targets.as_ref().is_none_or(|(key, ..)| *key != map.generation()) {
             let [width, height] = map.size().map(|s| s.div_ceil(2));
             let views = ["occlusion", "occlusion blurred"].map(|label| {
                 let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -184,9 +179,9 @@ impl Occlusion {
                     ],
                 })
             });
-            *targets = Some((map.generation(), views, groups));
+            self.targets = Some((map.generation(), views, groups));
         }
-        let (_, views, groups) = targets.as_ref().expect("made above");
+        let (_, views, groups) = self.targets.as_ref().expect("made above");
         for (i, view) in [&views[0], &views[1], map.view()].into_iter().enumerate() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("occlusion"),

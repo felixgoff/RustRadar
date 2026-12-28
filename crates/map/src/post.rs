@@ -627,19 +627,22 @@ impl Post {
     /// setting on), the rain from this frame's camera `view` and light at the local clock
     /// `now_ms` ([`rain_shown`]) when the scene has the overlay ([`Input::rain`]), and the drops'
     /// fall since the last frame; the bloom from the frame's `look` when the scene asks for it on
-    /// the realistic basemap ([`bloom_look`]: none by day).
-    pub fn prepare(&mut self, scene: &SceneInput, view: &ViewFrame, now_ms: f64, look: &Look) {
+    /// the realistic basemap ([`bloom_look`]: none by day); the corners' shade while the map is not
+    /// `moving`.
+    pub fn prepare(&mut self, scene: &SceneInput, view: &ViewFrame, now_ms: f64, look: &Look, moving: bool) {
         let realistic = scene.basemap == Basemap::Realistic;
         self.bloom_look = if realistic && scene.post.bloom { bloom_look(look.night, look.twilight) } else { None };
         if self.bloom_look.is_none() {
             // its textures go
             self.bloom.iter_mut().flatten().for_each(|bloom| bloom.set(None));
         }
-        self.occlusion_look = if realistic && scene.post.occlusion { occlusion::Uniform::new(view, look.shoulder) } else { None };
-        if let (None, Some(occlusion)) = (&self.occlusion_look, &mut self.occlusion) {
+        let occlusion_look = if realistic && scene.post.occlusion { occlusion::Uniform::new(view, look.shoulder) } else { None };
+        if let (None, Some(occlusion)) = (&occlusion_look, &mut self.occlusion) {
             // likewise (its bind groups would keep the map's as well)
-            occlusion.targets = [None, None];
+            occlusion.targets = None;
         }
+        // (while the map moves they stay, for when it stops)
+        self.occlusion_look = occlusion_look.filter(|_| !moving);
         self.tilt_shift = realistic && scene.post.tilt_shift;
         if !self.tilt_shift {
             // its two map-sized textures go with it
@@ -1131,9 +1134,10 @@ mod tests {
         assert!(luma(tilted.pixel(cx + 8, cy)) > luma(tilted_plain.pixel(cx + 8, cy)) + 1.0);
     }
 
-    /// The map is drawn less sharp while it moves. From the first drag on, one that starts or stops
-    /// makes no textures, by day (the corners' shade) or at night (the bloom), and the picture after
-    /// it is the one before. A window of another size makes its own, and the old ones go.
+    /// The map is drawn less sharp while it moves, and without the corners' shade. From the first
+    /// drag on, one that starts or stops makes no textures, by day (the shade) or at night (the
+    /// bloom), and the picture after it is the one before. A window of another size makes its own,
+    /// and the old ones go.
     #[test]
     fn a_drag_makes_no_textures() {
         let Some(gpu) = gpu() else { return };
@@ -1149,8 +1153,9 @@ mod tests {
                 let image = crate::headless::render_with(&gpu, &mut renderer, &scene, 2.0).expect("rendered");
                 let (map, post) = (renderer.target(), renderer.post());
                 let blurs = post.blurs[map.slot()].as_ref().expect("the tilt-shift's");
-                let shade = post.occlusion.as_ref().and_then(|o| o.targets[map.slot()].as_ref());
-                assert_eq!((shade.is_some(), post.bloom().is_some()), (now == MORNING, now == NIGHT));
+                assert_eq!((post.occlusion().is_some(), post.bloom().is_some()), (now == MORNING && !moving, now == NIGHT));
+                let shade = post.occlusion.as_ref().and_then(|o| o.targets.as_ref());
+                assert_eq!(shade.is_some(), now == MORNING, "kept while the map moves");
                 let mut views = vec![map.view().clone(), blurs.across_view.clone(), blurs.first_view.clone()];
                 views.extend(shade.into_iter().flat_map(|(_, views, _)| views.clone()));
                 (map.size(), views, blurs.key, image.rgba)
@@ -1163,7 +1168,7 @@ mod tests {
             assert_eq!(wider.0, [300, 150]);
             assert!(wider.1.iter().all(|v| !still.1.contains(v) && !moving.1.contains(v)));
             let (post, other) = (renderer.post(), 1 - renderer.target().slot());
-            assert!(post.blurs[other].is_none() && post.bloom[other].is_none() && post.occlusion.as_ref().is_none_or(|o| o.targets[other].is_none()));
+            assert!(post.blurs[other].is_none() && post.bloom[other].is_none());
         }
     }
 

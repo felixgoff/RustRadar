@@ -765,7 +765,7 @@ impl MapRenderer {
         self.ground = self.layers.iter().find_map(|l| l.ground()).unwrap_or_default();
         self.frames.upload(&gpu.device, &gpu.queue, &self.bindings.frame_layout);
         self.bindings.write_globals(&gpu.queue, &self.view.globals);
-        self.post.prepare(&self.scene, &self.view, local_now_ms, &self.look);
+        self.post.prepare(&self.scene, &self.view, local_now_ms, &self.look, self.moving);
         // (textures that arrived partway through: the layers before still draw their stand-ins)
         let arrived = stand_ins && self.textures.ready;
         self.draw_covers(gpu, &changed, &areas, arrived);

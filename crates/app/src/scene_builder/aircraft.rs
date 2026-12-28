@@ -186,7 +186,7 @@ mod tests {
     fn slow_or_far_out_traffic_asks_for_few_refreshes_and_a_fast_aircraft_for_every_frame() {
         // zoomed out, and at zoom 9, where an airliner needs a tenth of a second for half a pixel
         assert_eq!(refreshes_a_second(V1), [2, 0]);
-        assert_eq!(refreshes_a_second(V3), [4, 7]);
+        assert_eq!(refreshes_a_second(V3), [5, 5]);
         // over one that flies low
         let snapshot = fixtures::synthetic_snapshot(NOW_MS);
         let low = snapshot.flights[WORLD..].iter().filter(|f| !f.on_ground).min_by_key(|f| f.alt).unwrap();

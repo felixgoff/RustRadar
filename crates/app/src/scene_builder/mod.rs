@@ -99,15 +99,16 @@ impl Pacer {
 
     /// What to refresh in the frame at `now_ms` (`loop(t)`), if anything, and takes the refresh.
     pub fn due(&mut self, now_ms: f64, waits: Waits) -> Option<Refresh> {
-        if std::mem::take(&mut self.forced) || now_ms - self.whole_at >= waits.whole {
+        let [whole, step] = [self.whole_at + waits.whole, self.vehicles_at + waits.vehicles];
+        // (a step that the whole would follow before the next step is made whole)
+        if std::mem::take(&mut self.forced) || now_ms >= whole || (now_ms >= step && now_ms + waits.vehicles > whole) {
             (self.whole_at, self.vehicles_at) = (now_ms, now_ms);
             return Some(Refresh::Whole);
         }
-        if now_ms - self.vehicles_at < waits.vehicles {
-            return None;
-        }
-        self.vehicles_at = now_ms;
-        Some(Refresh::Vehicles)
+        (now_ms >= step).then(|| {
+            self.vehicles_at = now_ms;
+            Refresh::Vehicles
+        })
     }
 
     /// When the next refresh is due (local ms): the event loop sleeps until then when nothing else
@@ -362,18 +363,18 @@ mod tests {
         assert_eq!(p.due(1099.0, waits), None);
         assert_eq!(p.next_due_ms(waits), 1100.0);
         assert_eq!(p.due(1100.0, waits), Some(Refresh::Vehicles));
-        assert_eq!(p.due(1200.0, waits), Some(Refresh::Vehicles));
-        assert_eq!(p.next_due_ms(waits), 1250.0);
-        assert_eq!(p.due(1250.0, waits), Some(Refresh::Whole));
+        assert_eq!(p.due(1200.0, waits), Some(Refresh::Whole), "due before the next step");
+        assert_eq!(p.due(1201.0, Waits { vehicles: 250.0, ..waits }), None);
+        assert_eq!(p.due(1450.0, Waits { vehicles: 250.0, ..waits }), Some(Refresh::Whole));
         p.force();
         assert_eq!(p.next_due_ms(waits), f64::NEG_INFINITY);
-        assert_eq!(p.due(1251.0, waits), Some(Refresh::Whole), "forced");
-        assert_eq!(p.due(1252.0, waits), None, "once");
+        assert_eq!(p.due(1451.0, waits), Some(Refresh::Whole), "forced");
+        assert_eq!(p.due(1452.0, waits), None, "once");
         // a fast aircraft close in: every frame
         let fast = Waits { vehicles: 0.0, ..waits };
-        assert_eq!(p.due(1252.0, fast), Some(Refresh::Vehicles));
-        assert_eq!(p.due(1252.0, fast), Some(Refresh::Vehicles));
-        assert_eq!(p.next_due_ms(fast), 1252.0);
+        assert_eq!(p.due(1452.0, fast), Some(Refresh::Vehicles));
+        assert_eq!(p.due(1452.0, fast), Some(Refresh::Vehicles));
+        assert_eq!(p.next_due_ms(fast), 1452.0);
     }
 
     #[test]

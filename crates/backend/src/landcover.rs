@@ -28,9 +28,9 @@
 //! kept once here as today's one cache serves both). The app's fetcher hands those asks to
 //! [`tile`] (the network through [`global`]); the pictures are kept like every other tile in
 //! `backend::tiles`' disk cache (folders [`NMD`] and [`WORLDCOVER`]: fresh for the server's
-//! `max-age`, else 7 days; a stale copy beats none). A `--fixture` folder's pictures (its
-//! `tiles/nmd` and `tiles/worldcover`) are put together by the map itself, `map::io::DirTiles`,
-//! the same way.
+//! `max-age`, else 7 days; a stale copy is shown while a new one is fetched). A `--fixture`
+//! folder's pictures (its `tiles/nmd` and `tiles/worldcover`) are put together by the map itself,
+//! `map::io::DirTiles`, the same way.
 //!
 //! `scene::landcover` has the same tables and rules (ported with `landcover.ts` in stage 1); this
 //! module cannot see it (the backend depends on `core` only), so the two are kept equal by hand
@@ -49,7 +49,7 @@ use indexmap::IndexMap;
 use rustradar_core::num::to_fixed;
 
 use crate::CmdResult;
-use crate::tiles::{DEFAULT_FRESH, Tiles};
+use crate::tiles::{DEFAULT_FRESH, Downloaded, Tiles};
 
 /// The source of a tile's classes, as the map's land cover ground asks the app's tile fetcher
 /// for it (`map::layers::ground::landcover::LAND_COVER`).
@@ -371,14 +371,21 @@ impl LandCover {
 
     /// WorldCover's picture of tile `z/x/y` as the mosaic sends it, through `tiles` (folder
     /// [`WORLDCOVER`]): none under [`WORLD_COVER_MIN_ZOOM`] (nothing is asked), without a mosaic,
-    /// or where the server has nothing.
+    /// or where the server has nothing. Kept by the search and not the mosaic's URL, so that one on
+    /// disk does not wait for the mosaic.
     pub async fn world_cover_picture(&self, tiles: &Tiles, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
         if z < WORLD_COVER_MIN_ZOOM {
             return Ok(None);
         }
-        let Some(id) = self.mosaic().await?.filter(|id| !id.is_empty()) else { return Ok(None) };
-        let Some(url) = world_cover_url_at(&self.inner.endpoints.pc, &id, x, y, z) else { return Ok(None) };
-        tiles.get(&format!("{WORLDCOVER}/{z}/{x}/{y}"), &url, DEFAULT_FRESH).await
+        let (land, server) = (self.clone(), tiles.clone());
+        let ask = async move {
+            let id = land.mosaic().await?.filter(|id| !id.is_empty());
+            match id.and_then(|id| world_cover_url_at(&land.inner.endpoints.pc, &id, x, y, z)) {
+                Some(url) => server.download(url, DEFAULT_FRESH).await,
+                None => Ok(Downloaded { body: None, keep: None }),
+            }
+        };
+        tiles.kept_or(&format!("{WORLDCOVER}/{z}/{x}/{y}"), WORLD_COVER_SEARCH, false, ask).await
     }
 
     /// Tile `z/x/y`'s classes (`landCover`, see the module docs): [`SIZE`]² of them from its
@@ -848,6 +855,11 @@ mod tests {
         assert_eq!(land.world_cover_picture(&tiles, 14, 8801, 5374).await, Ok(Some(solid_png([10, 10, 10], 0))));
         assert_eq!(land.world_cover_picture(&tiles, 5, 17, 9).await, Ok(None));
         assert_eq!(land.nmd_picture(&tiles, 14, 8792, 5125).await, Ok(Some(solid_png([0x6E, 0x8C, 0x05], 100))));
+        // at the next start without the mosaic's server: what is on disk does not wait for it
+        let (endpoints, asked) = server(Answers { register: (500, "busy"), nmd: vec![], world: vec![] }).await;
+        let land = LandCover::new(client(), endpoints);
+        assert_eq!(land.tile(&root.tiles(), berlin.2, berlin.0, berlin.1).await, Ok(Some(abroad)));
+        assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
     }
 
     /// A tile whose asks failed is an error and forgotten, so it is asked again; so is a register

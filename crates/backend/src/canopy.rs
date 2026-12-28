@@ -17,6 +17,9 @@
 //! - the [`MAX_CACHED`] tiles asked last kept (a hit moves to the back). A file or a tile that failed
 //!   is not kept: the next ask reads it again.
 //!
+//! The ranges read are kept on disk for a month, as the server sent them, among the map's tiles
+//! (`backend::tiles`, folder [`NAME`]): a tile's is some 20 KB, its grid 256 KB.
+//!
 //! The map's trees (`map::layers::trees`) ask for a tile through the app's tile fetcher as the
 //! source [`NAME`]; the fetcher hands those asks to [`tile`] (the network through [`global`]), and
 //! the answer's bytes are the grid's heights, row by row (`size²` bytes, `size` their square root).
@@ -49,6 +52,7 @@ use indexmap::IndexMap;
 use tokio::sync::OnceCell;
 
 use crate::CmdResult;
+use crate::tiles::{Downloaded, MADE_FRESH, Tiles as Store};
 
 /// The source's name: the map's `layers::trees::CANOPY`, as the app's tile fetcher is asked it.
 pub const NAME: &str = "canopy";
@@ -362,8 +366,8 @@ pub fn assemble(image: &TiffImage, win: Window, tiles: &[(usize, usize, Vec<u8>)
 
 /// Where a canopy's files are read from.
 enum Source {
-    /// The network: `{base}{key}.tif` with range requests.
-    Http { http: reqwest::Client, base: String },
+    /// The network: `{base}{key}.tif` with range requests, what they brought kept in `store`.
+    Http { http: reqwest::Client, base: String, store: Store },
     /// A recording of the files' ranges (a `--fixture` folder's [`FIXTURE`] folder).
     Recorded { dir: PathBuf },
 }
@@ -373,25 +377,37 @@ impl Source {
     /// first, `None` where there is no such file.
     async fn read(&self, key: &str, start: u64, end: u64) -> CmdResult<Option<Vec<u8>>> {
         match self {
-            Source::Http { http, base } => {
+            Source::Http { http, base, store } => {
                 let url = format!("{base}{key}.tif");
-                let ask = http.get(&url).header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1)).send();
-                let response = tokio::time::timeout(TIMEOUT, ask).await.map_err(|_| format!("{url}: no answer"))?.map_err(|e| format!("{url}: {e}"))?;
-                let status = response.status();
-                if status == reqwest::StatusCode::NOT_FOUND {
-                    return Ok(None);
-                }
-                // (a server that ignores the range would send the whole file: geotiff.js's
-                // `allowFullFile: false` takes none of it)
-                if status != reqwest::StatusCode::PARTIAL_CONTENT {
-                    return Err(format!("{url}: {status} for a range"));
-                }
-                let body = tokio::time::timeout(TIMEOUT, response.bytes()).await.map_err(|_| format!("{url}: no answer"))?.map_err(|e| format!("{url}: {e}"))?;
-                Ok(Some(body.into_iter().take((end - start) as usize).collect()))
+                let ask = read_range(http.clone(), url.clone(), start, end);
+                let ask = async move {
+                    let body = ask.await?;
+                    // (a short answer is not kept)
+                    let whole = body.as_ref().is_none_or(|b| b.len() as u64 == end - start);
+                    Ok(Downloaded { body, keep: whole.then_some(MADE_FRESH) })
+                };
+                store.kept_or(&format!("{NAME}/{key}/{start}-{end}"), &url, false, ask).await
             }
             Source::Recorded { dir } => read_recorded(dir, key, start, end),
         }
     }
+}
+
+/// The bytes `[start, end)` of the file at `url` from the network, as [`Source::read`] gives them.
+async fn read_range(http: reqwest::Client, url: String, start: u64, end: u64) -> CmdResult<Option<Vec<u8>>> {
+    let ask = http.get(&url).header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1)).send();
+    let response = tokio::time::timeout(TIMEOUT, ask).await.map_err(|_| format!("{url}: no answer"))?.map_err(|e| format!("{url}: {e}"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    // (a server that ignores the range would send the whole file: geotiff.js's
+    // `allowFullFile: false` takes none of it)
+    if status != reqwest::StatusCode::PARTIAL_CONTENT {
+        return Err(format!("{url}: {status} for a range"));
+    }
+    let body = tokio::time::timeout(TIMEOUT, response.bytes()).await.map_err(|_| format!("{url}: no answer"))?.map_err(|e| format!("{url}: {e}"))?;
+    Ok(Some(body.into_iter().take((end - start) as usize).collect()))
 }
 
 /// The recording of file `key` in `dir` (`<key>.json`'s `ranges`, `[start, end)` each): the
@@ -442,9 +458,9 @@ impl Canopy {
         Canopy { source, files: Mutex::new(IndexMap::new()), tiles: Mutex::new(IndexMap::new()) }
     }
 
-    /// The files at `base` (`{base}{key}.tif`; [`CHM`]), asked with `http`.
-    pub fn network(http: reqwest::Client, base: &str) -> Self {
-        Self::new(Source::Http { http, base: base.to_owned() })
+    /// The files at `base` (`{base}{key}.tif`; [`CHM`]), asked with `http`, their ranges kept in `store`.
+    pub fn network(http: reqwest::Client, base: &str, store: &Store) -> Self {
+        Self::new(Source::Http { http, base: base.to_owned(), store: store.clone() })
     }
 
     /// The recording in the folder `dir` (`<key>.json`, `<key>/<start>-<end>.bin`).
@@ -566,8 +582,8 @@ impl Canopy {
 }
 
 /// The app's canopy: Source Cooperative's files ([`CHM`]) through the app's HTTP client
-/// (`fr24::client_builder()`, doc 07 §2.3), made at the first ask.
-pub fn global() -> Option<&'static Canopy> {
+/// (`fr24::client_builder()`, doc 07 §2.3), kept in `store`, made at the first ask.
+pub fn global(store: &Store) -> Option<&'static Canopy> {
     static CANOPY: OnceLock<Option<Canopy>> = OnceLock::new();
     CANOPY
         .get_or_init(|| {
@@ -576,7 +592,7 @@ pub fn global() -> Option<&'static Canopy> {
                 .timeout(TIMEOUT)
                 .build()
                 .ok()?;
-            Some(Canopy::network(http, CHM))
+            Some(Canopy::network(http, CHM, store))
         })
         .as_ref()
 }
@@ -589,11 +605,11 @@ pub async fn tile_of(canopy: &Canopy, z: u32, x: u32, y: u32) -> CmdResult<Optio
 
 /// Tile `z/x/y` of the app's canopy ([`global`]): `Ok(None)` at once under zoom [`FILE_ZOOM`]
 /// (nothing is asked).
-pub async fn tile(z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
+pub async fn tile(store: &Store, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
     if z < FILE_ZOOM {
         return Ok(None);
     }
-    let canopy = global().ok_or("no HTTP client for the canopy")?;
+    let canopy = global(store).ok_or("no HTTP client for the canopy")?;
     tile_of(canopy, z, x, y).await
 }
 
@@ -605,6 +621,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+    use crate::tiles::Config;
 
     /// The committed recording (plan, "Fixtures for stages 8-10"): file 1200312213, the head and
     /// the internal tiles under 25 zoom-16 tiles round V5, Humlegården and Stockholm C.
@@ -775,12 +792,15 @@ mod tests {
 
     /// Over HTTP with range requests, as today's `fromUrl(…).readRasters`: the same grids as the
     /// recording's, the file's images read once, a tile asked again kept; a file the server lacks
-    /// is none.
+    /// is none. At the next start they are read from the disk.
     #[tokio::test]
     async fn the_network_reads_the_same_grids_with_range_requests() {
         let (base, asked) = server().await;
         let http = fr24::client_builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
-        let network = Canopy::network(http, &base);
+        let root = std::env::temp_dir().join(format!("rustradar-canopy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let start = || Canopy::network(http.clone(), &base, &Store::with_config(Config::new(&root)).unwrap());
+        let network = start();
         let local = Canopy::recorded(recording());
         let tiles = recorded_tiles();
         for &(z, x, y) in &tiles[..6] {
@@ -791,6 +811,14 @@ mod tests {
         assert!(network.tile(x, y, z).await.is_some());
         assert_eq!(asked.load(Ordering::SeqCst), after, "a kept tile is not asked again");
         assert_eq!(network.tile(549 * 64, 320 * 64, 16).await, None);
+        let (after, again) = (asked.load(Ordering::SeqCst), start());
+        for &(z, x, y) in &tiles[..6] {
+            assert_eq!(again.tile(x, y, z).await, local.tile(x, y, z).await, "{z}/{x}/{y}");
+        }
+        assert_eq!(again.tile(549 * 64, 320 * 64, 16).await, None);
+        // (all but the head's second block: the recording cuts it short, and a short answer is not kept)
+        assert_eq!(asked.load(Ordering::SeqCst), after + 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A file that could not be read (here a recording cut short) is read again at the next ask.

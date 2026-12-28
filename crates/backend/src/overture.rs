@@ -14,7 +14,8 @@
 //! - The tiles themselves are decoded and kept by the map (`map::layers::roofs`: their buildings
 //!   with a height or floors, `scene::overture::TILES_CACHED` tiles, as `tileBuildings` keeps its
 //!   promises), which asks for them through the app's tile fetcher as the source [`NAME`]; the
-//!   app's network fetcher hands those asks to [`tile`] ([`global`]). A `--fixture` folder's
+//!   app's network fetcher hands those asks to [`tile`] ([`global`]) and keeps the answers on disk
+//!   for a month (`tiles::Tiles::made`). A `--fixture` folder's
 //!   [`FIXTURE`] is read by the map's own fixture reader (`map::io::DirTiles`, through
 //!   `map::layers::roofs::archive_tile`); the app's tests check that it hands out the very bytes
 //!   [`Archive::file`] reads.

@@ -2,9 +2,9 @@
 //! for the app.
 //!
 //! - [`BackendTiles`]: the network through `backend::tiles` (disk cache under `<cache>/tiles`,
-//!   freshness, stale fallback, per-host turns), on the backend's tokio runtime. A request returns
-//!   at once; its task sends the answer and wakes the event loop, and stops early (sending
-//!   nothing) once the tile runtime cancels it.
+//!   freshness, one download for all who wait, per-host turns), on the backend's tokio runtime. A
+//!   request returns at once; its task sends the answer and wakes the event loop, and stops early
+//!   (sending nothing) once the tile runtime cancels it.
 //! - [`TileSources`]: what each source name a layer asks for (`map::io::OPENFREEMAP`, `ESRI`, …)
 //!   means: a URL template, or a TileJSON read once (OpenFreeMap's, whose tile URL changes with each
 //!   planet build and is never written here, doc 01 §5.6). A source whose URL changes while the app
@@ -22,8 +22,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use rustradar_backend::Wake;
 use rustradar_backend::tiles::{self, Tiles};
+use rustradar_backend::{Wake, overture};
 use rustradar_map::MapRenderer;
 use rustradar_map::io::{self, DirTiles, FetchError, FetchRequest, FetchResult, TileFetcher};
 use rustradar_map::jobs::Cancel;
@@ -154,17 +154,18 @@ impl TileFetcher for BackendTiles {
                 if &*source == rustradar_map::layers::rail::RAIL_TILES {
                     return rustradar_backend::rail::tile(tile.z, tile.x, tile.y).await.map(|t| t.map(|b| b.to_vec()));
                 }
+                let kept_at = format!("{source}/{}/{}/{}", tile.z, tile.x, tile.y);
                 // Overture's buildings (R6): its PMTiles archive, read with range requests by
                 // `backend::overture` (`--fixture` folders: `DirTiles` reads theirs)
                 if &*source == rustradar_map::layers::roofs::OVERTURE {
-                    return rustradar_backend::overture::tile(tile.z, tile.x, tile.y).await;
+                    return tiles.made(&kept_at, overture::ARCHIVE, overture::tile(tile.z, tile.x, tile.y)).await;
                 }
                 if &*source == rustradar_map::layers::roofs::ESTIMATES {
-                    return rustradar_backend::overture::estimates_tile(tile.z, tile.x, tile.y).await;
+                    return tiles.made(&kept_at, overture::ESTIMATES, overture::estimates_tile(tile.z, tile.x, tile.y)).await;
                 }
                 // the landmarks (`layers::objects`): Overture's `base` theme, and what only Overpass has
                 if &*source == rustradar_map::layers::objects::OVERTURE_BASE {
-                    let answer = rustradar_backend::overture::base_tile(tile.z, tile.x, tile.y).await?;
+                    let answer = tiles.made(&kept_at, overture::BASE_ARCHIVE, overture::base_tile(tile.z, tile.x, tile.y)).await?;
                     return Ok(match obstacles_of(&tiles, tile).await {
                         Some(list) => obstacles::with_obstacles(tile, answer, &list),
                         // (nothing mapped there: a launch pad may still stand in it)
@@ -181,7 +182,7 @@ impl TileFetcher for BackendTiles {
                 // the trees' canopy heights (R7): `backend::canopy` reads the canopy height map's
                 // files with range requests (`--fixture` folders: `DirTiles` reads their recording)
                 if &*source == rustradar_map::layers::trees::CANOPY {
-                    return rustradar_backend::canopy::tile(tile.z, tile.x, tile.y).await;
+                    return rustradar_backend::canopy::tile(&tiles, tile.z, tile.x, tile.y).await;
                 }
                 // the land cover (R8): a tile's classes, NMD's and WorldCover's pictures put
                 // together by `backend::landcover` (`--fixture` folders: `DirTiles` puts theirs)
@@ -232,6 +233,10 @@ impl TileFetcher for BackendTiles {
                 if source.name == rustradar_backend::terrain::MAPTERHORN {
                     let mapzen = sources.resolve(&tiles, io::TERRARIUM).await?;
                     return rustradar_backend::terrain::tile(&tiles, &source, &mapzen, tile.z, tile.x, tile.y).await;
+                }
+                // a radar picture: never the frame before in place of this one
+                if source.name == io::RAINVIEWER {
+                    return tiles.get_current(&kept_at, &source.url(tile.z, tile.x, tile.y), source.fresh).await;
                 }
                 let answer = tiles.tile(&source, tile.z, tile.x, tile.y).await;
                 if source.name == io::OPENFREEMAP { with_fields(&tiles, tile, answer).await } else { answer }
@@ -526,6 +531,21 @@ mod tests {
         let paths = server.paths();
         assert_eq!(paths.iter().filter(|p| *p == "/planet").count(), 1, "{paths:?}");
         assert!(cache.0.join("tiles/openfreemap/tilejson.json").is_file());
+    }
+
+    /// A radar picture's next frame has another URL and the same place on disk: the frame before,
+    /// still kept there, does not answer for it.
+    #[test]
+    fn a_radar_picture_is_never_the_frame_before() {
+        let server = Server::start(|path| (200, path.as_bytes().to_vec(), Duration::ZERO));
+        let cache = TempCache::new("radar");
+        let sources = TileSources::default();
+        let (tiles, _) = fetcher(&cache, sources.clone());
+        for frame in ["/1000/3/4/5", "/1600/3/4/5"] {
+            sources.set_template(io::RAINVIEWER, &server.url(&frame.replace("3/4/5", "{z}/{x}/{y}")));
+            let mut picture = Fetch::start(&tiles, io::RAINVIEWER.into(), TileIndex::new(4, 5, 3));
+            assert_eq!(answer(&mut picture), Ok(Some(frame.as_bytes().to_vec())));
+        }
     }
 
     #[test]

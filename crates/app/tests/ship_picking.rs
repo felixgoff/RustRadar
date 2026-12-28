@@ -12,7 +12,7 @@
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one the
 //! tests print `skipped: …` and pass. Shots go to `target/shots/h4-*.png`.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

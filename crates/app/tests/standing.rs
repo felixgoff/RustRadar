@@ -11,7 +11,7 @@
 //! The GPU part needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without
 //! one it prints `skipped: …` and passes.
 
-mod common;
+use crate::common;
 
 use common::options;
 use common::shots::{gpu, save};

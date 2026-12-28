@@ -18,7 +18,7 @@
 //! `VK_ICD_FILENAMES`); without one the GPU tests print `skipped: …` and pass. Shots go to
 //! `target/shots/f3-*.png`.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

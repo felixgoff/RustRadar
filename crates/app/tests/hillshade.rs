@@ -20,7 +20,7 @@
 //! scene (`SceneBuilder`) drawn by the map with the surface left out: the relief drawn flat, as it
 //! is drawn into the covers. The draping itself is `layers::terrain::cover`'s tests.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

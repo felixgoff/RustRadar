@@ -1,6 +1,6 @@
 //! The files the app reads at run time (plan 1.6, risk K14), named in one place: the realistic
 //! map's textures, the aircraft and train models and atlases, the street trees, the rail
-//! overview, the fonts and the backend's rail data, 29.6 MB in all.
+//! overview, the fonts and the backend's rail data, 40 MB in all.
 //!
 //! Every crate reads them through the [`File`]s here, each known by its `key`: its path under
 //! its folder of the repository (`root`: `assets` or `crates/backend`), which is also its path in
@@ -8,6 +8,9 @@
 //!
 //! - **Desktop and iOS**: each [`File`] is the file's bytes, embedded with `include_bytes!` (plan
 //!   1.6, section 7's "Assets" line), as before.
+//! - **Debug builds on computers**: nothing is embedded, as the app and each test program would hold
+//!   a copy of it all. A [`File`] is read from the repository the program was built in, when it is
+//!   first asked for.
 //! - **Android** (this crate's feature `apk-assets`, which the app (`rustradar`) turns on for its Android
 //!   build only): nothing is embedded. The bytes were compiled into each of the APK's four
 //!   libraries (the release APK was 220 MB, over K14's 150 MB trigger), so the APK now carries the
@@ -33,16 +36,18 @@ pub struct File {
     /// Its path under [`Self::root`], and in the APK's `assets/`.
     pub key: &'static str,
     #[cfg(not(feature = "apk-assets"))]
-    bytes: &'static [u8],
+    bytes: Bytes,
     #[cfg(feature = "apk-assets")]
     bytes: OnceLock<&'static [u8]>,
 }
 
 impl File {
-    /// The file's bytes: embedded, or (Android) as [`install`] read them from the APK.
+    /// The file's bytes: embedded, from the repository (debug builds on computers), or (Android) as
+    /// [`install`] read them from the APK.
     ///
     /// # Panics
-    /// On Android, before [`install`] (the app installs the files first thing in `android_main`).
+    /// On Android, before [`install`] (the app installs the files first thing in `android_main`). In
+    /// a debug build on a computer, if the repository no longer holds the file.
     pub fn bytes(&self) -> &'static [u8] {
         #[cfg(not(feature = "apk-assets"))]
         {
@@ -105,9 +110,35 @@ impl Entry {
 }
 
 #[cfg(not(feature = "apk-assets"))]
+cfg_select! {
+    all(debug_assertions, not(any(target_os = "android", target_os = "ios"))) => {
+        type Bytes = &'static std::sync::LazyLock<Vec<u8>>;
+
+        macro_rules! asset_bytes {
+            ($path:expr) => {{
+                static BYTES: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+                    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/", $path);
+                    std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"))
+                });
+                &BYTES
+            }};
+        }
+    }
+    _ => {
+        type Bytes = &'static [u8];
+
+        macro_rules! asset_bytes {
+            ($path:expr) => {
+                include_bytes!($path)
+            };
+        }
+    }
+}
+
+#[cfg(not(feature = "apk-assets"))]
 macro_rules! asset_file {
     ($root:literal, $key:literal) => {
-        File { root: $root, key: $key, bytes: include_bytes!(concat!("../../../", $root, "/", $key)) }
+        File { root: $root, key: $key, bytes: asset_bytes!(concat!("../../../", $root, "/", $key)) }
     };
 }
 

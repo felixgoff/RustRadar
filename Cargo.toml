@@ -69,6 +69,10 @@ minisign-verify = "0.3"
 semver = "1"
 tar = "0.4"
 
+# Panics keep their file and line; full debug information more than doubled the build folder.
+[profile.dev]
+debug = "line-tables-only"
+
 # Image codecs are painfully slow unoptimised, and the weather radar decodes
 # a dozen 7000×3500 grids at a time: optimise them even in dev builds.
 [profile.dev.package.image]

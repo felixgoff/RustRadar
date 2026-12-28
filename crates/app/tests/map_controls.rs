@@ -11,7 +11,7 @@
 //! The GPU tests need a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without
 //! one they print `skipped: …` and pass.
 
-mod common;
+use crate::common;
 
 use common::shots::{Rect, bounds, gpu, pixel, save};
 use common::NOW_MS;

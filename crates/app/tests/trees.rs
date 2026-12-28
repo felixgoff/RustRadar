@@ -16,7 +16,7 @@
 //! Needs a wgpu adapter for the shot (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without
 //! one it prints `skipped: …` and passes. Shots go to `target/shots/r7-*.png`.
 
-mod common;
+use crate::common;
 
 use common::shots::{gpu, save};
 use common::{NOW_MS, options};

@@ -10,7 +10,7 @@
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. Shots go to `target/shots/a6-app-*.png`.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 

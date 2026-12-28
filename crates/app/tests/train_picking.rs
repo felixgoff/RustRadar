@@ -15,7 +15,7 @@
 //! Needs a wgpu adapter for the first three (SwiftShader or lavapipe through `VK_ICD_FILENAMES`);
 //! without one they print `skipped: …` and pass. Shots go to `target/shots/t8-*.png`.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

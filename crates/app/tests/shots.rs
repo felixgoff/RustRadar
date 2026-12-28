@@ -12,7 +12,7 @@
 //! through `VK_ICD_FILENAMES`. Without one every GPU test prints `skipped: …` and passes. Shots go
 //! to `target/shots/e18-*.png`; `SHOT_GOLDEN=1` compares them with a recorded set as well.
 
-mod common;
+use crate::common;
 
 use std::f64::consts::TAU;
 

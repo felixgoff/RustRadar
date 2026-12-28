@@ -6,37 +6,15 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::common::shots::gpu;
 use rustradar_app::headless::{self, Image};
 use rustradar_app::Options;
 use rustradar_core::geo::Basemap;
-use rustradar_map::{Gpu, GpuError};
 use rustradar_scene::camera::{GlobeViewport, ViewState};
 
 const LAND: [u8; 4] = [50, 50, 50, 255];
 const INK: [u8; 4] = [30, 30, 30, 255];
-
-/// One device for the whole file, used one test at a time: SwiftShader crashes when several open
-/// their own at once. `None` (after printing why) without an adapter.
-fn gpu() -> Option<MutexGuard<'static, Gpu>> {
-    static GPU: OnceLock<Option<Mutex<Gpu>>> = OnceLock::new();
-    let gpu = GPU.get_or_init(|| match Gpu::headless() {
-        Ok(gpu) => Some(Mutex::new(gpu)),
-        Err(GpuError::NoAdapter(e)) => {
-            eprintln!("skipped: {e}");
-            None
-        }
-        Err(e) => panic!("{e}"),
-    });
-    match gpu {
-        Some(gpu) => Some(gpu.lock().unwrap_or_else(|poisoned| poisoned.into_inner())),
-        None => {
-            eprintln!("skipped: no graphics adapter");
-            None
-        }
-    }
-}
 
 fn shots_dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");

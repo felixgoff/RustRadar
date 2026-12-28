@@ -22,7 +22,7 @@
 //! one they print `skipped: …` and pass. The aim and the ray cast against the finest tile run
 //! without one.
 
-mod common;
+use crate::common;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

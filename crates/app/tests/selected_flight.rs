@@ -20,7 +20,7 @@
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. The shot goes to `target/shots/a8-selected-flight.png`.
 
-mod common;
+use crate::common;
 
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Sender};

@@ -13,8 +13,13 @@ use prost::Message;
 use crate::error::{GrpcError, GrpcErrorKind};
 
 /// Messages in the `fr24.feed.api.v1` namespace, plus `common` (`_common`).
+// Generated from the `.proto` files with prost-build 0.14 and protox 0.9, which wrote `v1.rs` as `_.rs`:
+// `prost_build::compile_fds(protox::compile(["fr24/proto/v1.proto"], ["proto"])?)`
 pub mod v1 {
-    include!(concat!(env!("OUT_DIR"), "/_includes.rs"));
+    include!("proto/v1.rs");
+    pub mod common {
+        include!("proto/common.rs");
+    }
 }
 
 pub use v1::common;

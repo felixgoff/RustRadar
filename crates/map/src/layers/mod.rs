@@ -417,6 +417,9 @@ pub trait Layer {
     fn prepare(&mut self, cx: &mut PrepareCx<'_>);
     /// Record draw calls for one pass.
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>);
+    /// On the flat ground, before any layer draws: the depth alone of what is solid and hides much of
+    /// that ground, whose colour is dear. (The 3D terrain's comes out of its covers, for less than this.)
+    fn draw_depth(&self, _pass: &mut wgpu::RenderPass<'_>, _cx: &DrawCx<'_>) {}
     /// How it stands on 3D terrain (stage 9).
     fn drape(&self) -> Drape {
         Drape::None

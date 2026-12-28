@@ -848,6 +848,9 @@ impl MapRenderer {
             // while the 3D terrain is drawn the cover layers are drawn into its covers instead, and
             // flat under it where its squares are still to come (what they drape: `Pass::Cover`)
             let draping = self.scene.terrain.shown;
+            if !draping {
+                self.layers.iter().for_each(|l| l.draw_depth(&mut pass, &cx));
+            }
             for layer in self.layers.iter().filter(|l| !(draping && l.drape() == Drape::Cover)) {
                 if let Some([x, y, width, height]) = layer.gaps(&self.view) {
                     pass.set_scissor_rect(x, y, width, height);

@@ -26,11 +26,11 @@ use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 
-use super::{Desc, build};
+use super::{Desc, build_blended};
 use crate::frame::FrameSlot;
 use crate::layers::{DrawCx, Init};
 use crate::shaders;
-use crate::state::DrawState;
+use crate::state::{DrawState, color_target, no_color};
 
 /// `shaders/fill.wgsl`.
 pub const SHADER: &str = include_str!("../shaders/fill.wgsl");
@@ -193,10 +193,19 @@ pub struct Fill {
 impl Fill {
     /// The pipeline with `state` (for the map pass of `init`).
     pub fn new(init: &Init<'_>, label: &str, state: DrawState) -> Self {
+        Self::onto(init, label, state, color_target(init.color_format))
+    }
+
+    /// One that draws into the stencil alone: a tile's clip.
+    pub fn stencil(init: &Init<'_>, label: &str, state: DrawState) -> Self {
+        Self::onto(init, label, state, no_color(init.color_format))
+    }
+
+    fn onto(init: &Init<'_>, label: &str, state: DrawState, target: wgpu::ColorTargetState) -> Self {
         let device = &init.gpu.device;
         let style_layout = uniform_layout(device, "fill style", size_of::<StyleUniform>());
         let module = shaders::module(device, label, SHADER);
-        let pipeline = build(
+        let pipeline = build_blended(
             init,
             &Desc {
                 label,
@@ -208,6 +217,7 @@ impl Fill {
                 state,
                 groups: &[&style_layout],
             },
+            target,
         );
         Fill { pipeline, style_layout }
     }

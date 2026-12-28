@@ -40,8 +40,8 @@
 //!   `instancePositions`, so deck clips per fragment: a fragment whose common position lies
 //!   outside the square is discarded. Here the square is cut with the stencil buffer, which the
 //!   shared pipelines leave untouched until the shadows: per tile on the flat map, the tile's
-//!   square is drawn with alpha 0 and depth test `Always`, raising the stencil off 0 ([`CLIP_MARK`];
-//!   alpha 0 under deck's blending changes no colour), the tile's fills and lines are drawn where
+//!   square is drawn without a colour and with depth test `Always`, raising the stencil off 0
+//!   ([`CLIP_MARK`], [`Fill::stencil`]), the tile's fills and lines are drawn where
 //!   the stencil is not 0 ([`CLIPPED`]), and the square is drawn once more setting it back to 0
 //!   ([`CLIP_RESET`]). The stencil reference stays 0 throughout, and every pixel the next layer sees
 //!   holds 0 again, as the `SHADOW` preset needs. Deviation, invisible: deck's discard is per pixel
@@ -89,7 +89,7 @@ use crate::state::DrawState;
 pub const MAX_REQUESTS: usize = 6;
 
 /// The flat map's clip, step 1: the tile's square raises the stencil off 0 wherever it covers a
-/// sample, whatever the depth, and writes no colour (its vertices have alpha 0).
+/// sample, whatever the depth, and writes no colour ([`Fill::stencil`]).
 pub const CLIP_MARK: DrawState = DrawState {
     cull: None,
     depth_write: false,
@@ -273,8 +273,8 @@ impl VectorMap {
         );
         let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[u, v]| fill::Vertex { position: [u, v, 0.0], color: [0; 4] });
         let square = fill::Mesh::new(device, "vector map clip", &corners, &[0, 1, 2, 0, 2, 3]);
-        let mark = Fill::new(init, "vector map clip", CLIP_MARK);
-        let reset = Fill::new(init, "vector map clip reset", CLIP_RESET);
+        let mark = Fill::stencil(init, "vector map clip", CLIP_MARK);
+        let reset = Fill::stencil(init, "vector map clip reset", CLIP_RESET);
         let mark_style = mark.style(device, fill::OPAQUE);
         let reset_style = reset.style(device, fill::OPAQUE);
         VectorMap {

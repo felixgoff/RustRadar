@@ -171,6 +171,12 @@ pub fn color_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState { format, blend: Some(BLEND), write_mask: wgpu::ColorWrites::ALL }
 }
 
+/// The colour target of a pipeline that draws into the depth or the stencil alone. (Blending a colour,
+/// even an invisible one, would have a tiled GPU colour all that lies under it first.)
+pub fn no_color(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() }
+}
+
 /// The colour target of the overlays' pipelines: `format` with [`OVERLAY_BLEND`].
 pub fn overlay_target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState { format, blend: Some(OVERLAY_BLEND), write_mask: wgpu::ColorWrites::ALL }

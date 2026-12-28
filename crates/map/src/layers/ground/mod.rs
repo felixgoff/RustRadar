@@ -58,7 +58,7 @@ use crate::look::{LightUniform, Look};
 use crate::pipelines::path::{MAX_SAFE_INTEGER, Segment as PathSegment};
 use crate::pipelines::{Desc, build_blended};
 use crate::shaders;
-use crate::state::DrawState;
+use crate::state::{DrawState, no_color};
 use crate::textures::{Bytes, LoadOptions, Sampling};
 
 /// `shaders/ground.wgsl`.
@@ -395,7 +395,7 @@ impl GroundShader {
                 state,
                 groups: &[self.light.layout(), &self.layout],
             },
-            wgpu::ColorTargetState { format: init.color_format, blend: None, write_mask: wgpu::ColorWrites::empty() },
+            no_color(init.color_format),
         )
     }
 

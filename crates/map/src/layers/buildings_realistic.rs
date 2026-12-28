@@ -83,9 +83,9 @@ use crate::jobs::Cancel;
 use crate::layers::ground::load_textures;
 use crate::look::{LightUniform, Look};
 use crate::pipelines::fill;
-use crate::pipelines::{Desc, build};
+use crate::pipelines::{Desc, build_blended};
 use crate::shaders;
-use crate::state::DrawState;
+use crate::state::{DrawState, color_target, no_color};
 use crate::textures::Sampling;
 
 /// `shaders/building.wgsl`.
@@ -408,9 +408,11 @@ impl BuildingShader {
     }
 
     /// A pipeline of `vertex_entry` (`vs_building`, `vs_roof`) and `fragment_entry`
-    /// (`fs_building`, `fs_roof`, `fs_whole`) with `state`, for [`RealisticVertex`]'s buffer.
+    /// (`fs_building`, `fs_roof`, `fs_whole`; `fs_depth`, which writes no colour) with `state`, for
+    /// [`RealisticVertex`]'s buffer.
     pub fn pipeline(&self, init: &Init<'_>, label: &str, vertex_entry: &str, fragment_entry: &str, state: DrawState) -> wgpu::RenderPipeline {
-        build(
+        let target = if fragment_entry == "fs_depth" { no_color } else { color_target };
+        build_blended(
             init,
             &Desc {
                 label,
@@ -422,6 +424,7 @@ impl BuildingShader {
                 state,
                 groups: &[self.light.layout(), &self.layout],
             },
+            target(init.color_format),
         )
     }
 
@@ -483,8 +486,9 @@ pub struct BuildingsRealistic {
     shader: BuildingShader,
     /// Every tile: walls and roofs in the building shader.
     walls: wgpu::RenderPipeline,
-    /// ...and what of them nothing is left out of (`fs_whole`).
+    /// ...what of them nothing is left out of (`fs_whole`), and its depth (`fs_depth`).
     whole: wgpu::RenderPipeline,
+    depth: wgpu::RenderPipeline,
     /// Whether this frame draws, and whether the textures were still loading.
     shown: bool,
     textures_loading: bool,
@@ -528,7 +532,7 @@ impl BuildingsRealistic {
         );
         let shader = BuildingShader::with_replaced(init, "realistic buildings", replaced);
         let pipeline = |fragment_entry| shader.pipeline(init, "realistic buildings", "vs_building", fragment_entry, DrawState::NO_CULL);
-        let (walls, whole) = (pipeline("fs_building"), pipeline("fs_whole"));
+        let [walls, whole, depth] = ["fs_building", "fs_whole", "fs_depth"].map(pipeline);
         let shadows = BuildingShadows::new(init);
         let roofs = Roofs::new(init, &shader);
         BuildingsRealistic {
@@ -536,6 +540,7 @@ impl BuildingsRealistic {
             shader,
             walls,
             whole,
+            depth,
             shown: false,
             textures_loading: false,
             look: None,
@@ -652,6 +657,14 @@ impl Layer for BuildingsRealistic {
         for &((slot, whole), _, tile, _) in self.drawn.iter().filter(|&&(.., seen)| standing && seen) {
             if let Some(meshes) = self.tiles.get(tile) {
                 meshes.draw(pass, cx, &self.shader, &self.walls, slot, if whole { meshes.inside } else { 0 }..meshes.mesh.index_count());
+            }
+        }
+    }
+
+    fn draw_depth(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
+        for &((slot, whole), _, tile, seen) in self.drawn.iter().filter(|_| self.shown) {
+            if let Some(meshes) = self.tiles.get(tile).filter(|_| whole && seen) {
+                meshes.draw(pass, cx, &self.shader, &self.depth, slot, 0..meshes.inside);
             }
         }
     }

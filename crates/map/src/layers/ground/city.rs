@@ -241,9 +241,9 @@ impl Clip {
         let device = &init.gpu.device;
         let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[u, v]| fill::Vertex { position: [u, v, 0.0], color: [0; 4] });
         let square = fill::Mesh::new(device, "city ground clip", &corners, &[0, 1, 2, 0, 2, 3]);
-        let mark = Fill::new(init, "city ground clip", MARK);
-        let seal = Fill::new(init, "city ground clip seal", SEAL);
-        let reset = Fill::new(init, "city ground clip reset", CLIP_RESET);
+        let mark = Fill::stencil(init, "city ground clip", MARK);
+        let seal = Fill::stencil(init, "city ground clip seal", SEAL);
+        let reset = Fill::stencil(init, "city ground clip reset", CLIP_RESET);
         let mark_style = mark.style(device, fill::OPAQUE);
         let reset_style = reset.style(device, fill::OPAQUE);
         let seal_style = seal.style(device, fill::OPAQUE);

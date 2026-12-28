@@ -391,8 +391,8 @@ impl Clip {
         let device = &init.gpu.device;
         let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[u, v]| fill::Vertex { position: [u, v, 0.0], color: [0; 4] });
         let square = fill::Mesh::new(device, "ground rails clip", &corners, &[0, 1, 2, 0, 2, 3]);
-        let mark = fill::Fill::new(init, "ground rails clip", CLIP_MARK);
-        let reset = fill::Fill::new(init, "ground rails clip reset", CLIP_RESET);
+        let mark = fill::Fill::stencil(init, "ground rails clip", CLIP_MARK);
+        let reset = fill::Fill::stencil(init, "ground rails clip reset", CLIP_RESET);
         let mark_style = mark.style(device, fill::OPAQUE);
         let reset_style = reset.style(device, fill::OPAQUE);
         Clip { square, mark, mark_style, reset, reset_style }

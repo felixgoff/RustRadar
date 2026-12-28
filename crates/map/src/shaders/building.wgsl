@@ -214,7 +214,8 @@ struct BuildingIn {
 }
 
 struct BuildingOut {
-    @builtin(position) clip: vec4<f32>,
+    // (the same to the last bit in each pipeline: the colour is drawn on `fs_depth`'s depth)
+    @builtin(position) @invariant clip: vec4<f32>,
     // `rl_eye`, `rl_sun`, `rl_t`, `rl_c`
     @location(0) eye: vec3<f32>,
     @location(1) sun: vec3<f32>,
@@ -309,6 +310,12 @@ fn fs_roof(b: BuildingOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_whole(b: BuildingOut) -> @location(0) vec4<f32> {
     return building_colour(b);
+}
+
+// The same walls and roofs for their depth alone, before the ground (`Layer::draw_depth`).
+@fragment
+fn fs_depth() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
 }
 
 // Whether a fragment is dissolved (the level of detail's fade) or stands in an airport model.

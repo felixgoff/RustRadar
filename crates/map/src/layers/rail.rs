@@ -261,8 +261,8 @@ impl Rail {
         let overview_style = globe.style(device, &OVERVIEW_STYLE);
         let clipped_lines = clipped.style(device, &line_style(8.0));
         let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[u, v]| fill::Vertex { position: [u, v, 0.0], color: [0; 4] });
-        let mark = Fill::new(init, "rail map clip", CLIP_MARK);
-        let reset = Fill::new(init, "rail map clip reset", CLIP_RESET);
+        let mark = Fill::stencil(init, "rail map clip", CLIP_MARK);
+        let reset = Fill::stencil(init, "rail map clip reset", CLIP_RESET);
         let clip = Clip {
             square: fill::Mesh::new(device, "rail map clip", &corners, &[0, 1, 2, 0, 2, 3]),
             mark_style: mark.style(device, fill::OPAQUE),

@@ -106,7 +106,7 @@ use crate::pipelines::mesh::LightsUniform;
 use crate::pipelines::{Desc, build, build_blended};
 use crate::renderer::SceneInput;
 use crate::shaders;
-use crate::state::{DrawState, WATER_STENCIL};
+use crate::state::{DrawState, WATER_STENCIL, no_color};
 use crate::target::MAP_FORMAT;
 use crate::textures::Sampling;
 
@@ -927,10 +927,9 @@ impl TerrainPipeline {
             state,
             groups: &groups,
         };
-        let no_colour = wgpu::ColorTargetState { format: init.color_format, blend: None, write_mask: wgpu::ColorWrites::empty() };
         let plain = build(init, &desc("terrain", "fs", DrawState::NO_CULL));
         let air = build(init, &desc("terrain air", "fs_air", DrawState::NO_CULL));
-        let water = build_blended(init, &desc("terrain water", "fs_water", WATER_MARK), no_colour);
+        let water = build_blended(init, &desc("terrain water", "fs_water", WATER_MARK), no_color(init.color_format));
         let buffer = |label, contents: &[u8]| {
             wgpu::util::DeviceExt::create_buffer_init(
                 device,

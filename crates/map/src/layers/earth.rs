@@ -51,7 +51,7 @@ use super::{DrawCx, Init, Layer, Pass, PrepareCx};
 use crate::frame::{Frame, FrameSlot, ViewFrame};
 use crate::pipelines::fill::{self, Fill, Mesh, counter_clockwise_on_the_map};
 use crate::pipelines::mesh::{self, Instance, Instances, LightRig, Material, MeshPipeline, Shape, Style, StyleUniform};
-use crate::state::DrawState;
+use crate::state::{DrawState, no_color};
 
 /// The sphere's radius (`EARTH_MESH`, G:451).
 pub const EARTH_RADIUS_M: f64 = 6.3e6;
@@ -260,8 +260,7 @@ impl Earth {
         let device = &init.gpu.device;
         // (neither blends, so a tiled GPU colours no pixel of them that the ground covers)
         let pipeline = MeshPipeline::instanced_onto(init, "earth", DrawState::DEFAULT, init.color_format.into());
-        let depth_only = wgpu::ColorTargetState { write_mask: wgpu::ColorWrites::empty(), ..init.color_format.into() };
-        let horizon = MeshPipeline::instanced_onto(init, "horizon", DrawState::DEFAULT, depth_only);
+        let horizon = MeshPipeline::instanced_onto(init, "horizon", DrawState::DEFAULT, no_color(init.color_format));
         // `material: false`: luma's default Phong material, lit (module notes); deck's opacity 1
         let style = pipeline.style(device, &StyleUniform::new(&Material::DECK_DEFAULT, 1.0, [255; 4]));
         let (vertices, indices) = earth_vertices();

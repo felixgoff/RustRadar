@@ -541,6 +541,8 @@ pub struct Covers {
     camera: Option<ViewState>,
     /// Passes drawn since made (for tests and logs).
     drawn: usize,
+    /// This frame drew some ([`Self::next_at_once`]).
+    drawing: bool,
     /// Textures planned and not made yet: made before the covers' next passes ([`Self::jobs`]), so
     /// covers nobody draws hold none.
     planned: Vec<(TileIndex, u32)>,
@@ -598,6 +600,7 @@ impl Covers {
             look: None,
             camera: None,
             drawn: 0,
+            drawing: false,
             planned: Vec::new(),
             attached: false,
         }
@@ -639,6 +642,12 @@ impl Covers {
         if self.attached { self.cache.waiting() } else { 0 }
     }
 
+    /// Whether the next frame should come at once: this one drew some of the covers waiting, and not
+    /// all (none are drawn while the textures load).
+    pub fn next_at_once(&self) -> bool {
+        self.drawing && self.waiting() > 0
+    }
+
     /// Lets every cover go (the terrain turned off), and the passes' scratch.
     pub fn clear(&mut self) {
         self.cache.clear();
@@ -653,6 +662,7 @@ impl Covers {
     /// (the tile set says which of the others it still keeps).
     pub fn prepare(&mut self, cx: &PrepareCx<'_>, tiles: &TileSet<super::mesh::SurfaceMesh, SurfaceGpu>) {
         self.cache.moving = self.camera.replace(cx.view.view) != Some(cx.view.view);
+        self.drawing = false;
         let zoom = cx.view.view.zoom;
         let wants: Vec<Want> = tiles
             .visible()
@@ -733,6 +743,7 @@ impl Covers {
     pub fn jobs(&mut self, gpu: &Gpu, view: &ViewFrame, texels: u32) -> Vec<CoverJob> {
         self.allocate(gpu);
         let parts = self.cache.next(texels);
+        self.drawing = !parts.is_empty();
         if parts.is_empty() {
             return Vec::new();
         }
@@ -2033,8 +2044,12 @@ mod tests {
                     let was = renderer.terrain_covers().expect("covers").drawn();
                     renderer.prepare(&gpu, scene.local_now_ms);
                     gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("polled");
+                    let next = renderer.next_frame_ms(scene.local_now_ms);
                     let covers = renderer.terrain_covers().expect("covers");
                     most = most.max(covers.drawn() - was);
+                    if covers.drawn() > was && covers.waiting() > 0 {
+                        assert_eq!(next, Some(scene.local_now_ms), "more to draw: the next frame at once");
+                    }
                     // (a new scan is meshed on the worker pool first)
                     if covers.waiting() == 0 && covers.drawn() == was && !renderer.pending() {
                         break;

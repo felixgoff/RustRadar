@@ -18,6 +18,7 @@
 //! OpenRailwayMap asks for an identifying User-Agent and Referer and light
 //! use: tiles are kept on disk for two weeks and asked for a few at a time.
 
+use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -26,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rustradar_core::mvt;
 
 use crate::rail_motion::{ahead, course, distance};
+use crate::tiles::{BACKOFF, MAX_BACKOFF};
 
 #[path = "blocks.rs"]
 pub mod blocks;
@@ -87,7 +89,8 @@ const WRONG_WAY_COST: f64 = 4.0;
 const SPREAD_FLOW_M: f64 = 100.0;
 
 type Line = Vec<(f64, f64)>;
-type Key = (u32, u32);
+/// A tile's `(x, y)` at `ZOOM`.
+pub type Key = (u32, u32);
 /// A tile's bytes by `(z, x, y)`, with when they were last used.
 type Bytes = HashMap<(u32, u32, u32), (Instant, Arc<Vec<u8>>)>;
 
@@ -347,12 +350,24 @@ pub async fn tile_bytes(z: u32, x: u32, y: u32) -> Result<Arc<Vec<u8>>, String> 
     result
 }
 
+/// Until when OpenRailwayMap asked to be left alone (answering 429).
+static PAUSED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// How long a 429 asks to wait: its `Retry-After` in seconds, else as long as the map's other tile servers.
+fn wait_asked(headers: &reqwest::header::HeaderMap) -> Duration {
+    let seconds = headers.get(reqwest::header::RETRY_AFTER).and_then(|w| w.to_str().ok()?.trim().parse().ok());
+    seconds.map_or(BACKOFF, Duration::from_secs).clamp(Duration::from_secs(1), MAX_BACKOFF)
+}
+
 async fn fetch_bytes(z: u32, x: u32, y: u32) -> Result<Arc<Vec<u8>>, String> {
     let stale = match from_disk(z, x, y) {
         Some((bytes, true)) => return Ok(remember(z, x, y, bytes)),
         Some((bytes, false)) => Some(bytes),
         None => None,
     };
+    if PAUSED.lock().unwrap().is_some_and(|until| Instant::now() < until) {
+        return stale.map(|b| remember(z, x, y, b)).ok_or_else(|| "OpenRailwayMap asked to wait".to_owned());
+    }
     let url = format!("{}/{z}/{x}/{y}", if z == PLATFORM_ZOOM { PLATFORM_TILES } else { TILES });
     let call = crate::devlog::start("OpenRailwayMap", "GET", &url, None);
     let fetched = async {
@@ -360,7 +375,13 @@ async fn fetch_bytes(z: u32, x: u32, y: u32) -> Result<Arc<Vec<u8>>, String> {
         match response.status().as_u16() {
             204 | 404 => Ok(Vec::new()),
             s if (200..300).contains(&s) => Ok(response.bytes().await.map_err(|e| e.to_string())?.to_vec()),
-            s => Err(format!("OpenRailwayMap answered {s}")),
+            s => {
+                if s == 429 {
+                    let mut paused = PAUSED.lock().unwrap();
+                    *paused = (*paused).max(Some(Instant::now() + wait_asked(response.headers())));
+                }
+                Err(format!("OpenRailwayMap answered {s}"))
+            }
         }
     }
     .await;
@@ -434,6 +455,28 @@ async fn fetch(key: Key) {
     }
 }
 
+thread_local! {
+    /// The missing tiles last asked for on this thread, those that failed left out (`lacked`).
+    static LACKED: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether what was worked out on this thread since the last `lacked` missed track that is on its way here.
+pub fn lacks() -> bool {
+    LACKED.with_borrow(|l| !l.is_empty())
+}
+
+/// That track (the last of it asked for).
+pub fn lacked() -> Vec<Key> {
+    LACKED.take()
+}
+
+/// Whether some of these tiles are still on their way here (those not sent for yet are, as there is room).
+pub fn coming(keys: &[Key]) -> bool {
+    lacked();
+    tracks_of(keys);
+    !lacked().is_empty()
+}
+
 /// The tracks of these tiles if all are here; the missing ones are sent for.
 fn tracks_of(keys: &[Key]) -> Option<Vec<Arc<Vec<Track>>>> {
     let mut s = store().lock().unwrap();
@@ -452,13 +495,19 @@ fn tracks_of(keys: &[Key]) -> Option<Vec<Arc<Vec<Track>>>> {
     if crate::OFFLINE {
         return missing.is_empty().then_some(out);
     }
+    if missing.is_empty() {
+        return Some(out);
+    }
+    missing.retain(|key| s.failed.get(key).is_none_or(|at| at.elapsed() >= RETRY));
     for key in &missing {
-        let recently_failed = s.failed.get(key).is_some_and(|at| at.elapsed() < RETRY);
-        if s.loading.len() < MAX_LOADING && !recently_failed && s.loading.insert(*key) {
+        if s.loading.len() < MAX_LOADING && s.loading.insert(*key) {
             crate::rt().spawn(fetch(*key));
         }
     }
-    missing.is_empty().then_some(out)
+    if !missing.is_empty() {
+        LACKED.set(missing);
+    }
+    None
 }
 
 /// The graph of these tiles' tracks, if they are all here.
@@ -774,7 +823,9 @@ impl Graph {
             }
         }
 
-        // ends running into a track between its nodes
+        // ends running into a track between its nodes (only the cells round an end are looked in)
+        let ends: Vec<usize> = (0..self.nodes.len()).filter(|i| self.adj[*i].len() == 1).collect();
+        let by_ends: HashSet<(i64, i64)> = ends.iter().flat_map(|a| around(cell(self.nodes[*a]))).collect();
         let mut segments: HashMap<(i64, i64), Vec<(usize, usize)>> = HashMap::new();
         for a in 0..self.nodes.len() {
             for e in &self.adj[a] {
@@ -784,12 +835,13 @@ impl Graph {
                 let (c1, c2) = (cell(self.nodes[a]), cell(self.nodes[e.to]));
                 for x in c1.0.min(c2.0)..=c1.0.max(c2.0) {
                     for y in c1.1.min(c2.1)..=c1.1.max(c2.1) {
-                        segments.entry((x, y)).or_default().push((a, e.to));
+                        if by_ends.contains(&(x, y)) {
+                            segments.entry((x, y)).or_default().push((a, e.to));
+                        }
                     }
                 }
             }
         }
-        let ends: Vec<usize> = (0..self.nodes.len()).filter(|i| self.adj[*i].len() == 1).collect();
         for a in ends {
             if self.adj[a].len() != 1 {
                 continue;
@@ -827,14 +879,23 @@ impl Graph {
 
     /// Every track segment within `within` of `p`, nearest first: its ends,
     /// the nearest point on it, and how far off that is.
-    fn snaps(&self, p: (f64, f64), within: f64) -> Vec<(usize, usize, (f64, f64), f64)> {
+    fn snaps(&self, p: (f64, f64), within: f64) -> Vec<Snap> {
+        // a box round it first: nearly all of the track is nowhere near, and measuring is slow
+        // (a degree of latitude is 111 195 m here: the box is a little too large, never too small)
+        let dlat = within / 111_000.0;
+        let dlon = dlat / p.0.to_radians().cos();
+        let (south, west, north, east) = (p.0 - dlat, p.1 - dlon, p.0 + dlat, p.1 + dlon);
         let mut out = Vec::new();
         for a in 0..self.nodes.len() {
             for e in &self.adj[a] {
                 if e.to < a {
                     continue;
                 }
-                let (q, _) = project(p, self.nodes[a], self.nodes[e.to]);
+                let (u, v) = (self.nodes[a], self.nodes[e.to]);
+                if u.0.max(v.0) < south || u.0.min(v.0) > north || u.1.max(v.1) < west || u.1.min(v.1) > east {
+                    continue;
+                }
+                let (q, _) = project(p, u, v);
                 let d = distance(p, q);
                 if d <= within {
                     out.push((a, e.to, q, d));
@@ -845,7 +906,7 @@ impl Graph {
         out
     }
 
-    fn snap(&self, p: (f64, f64), within: f64) -> Option<(usize, usize, (f64, f64), f64)> {
+    fn snap(&self, p: (f64, f64), within: f64) -> Option<Snap> {
         self.snaps(p, within).into_iter().next()
     }
 
@@ -1012,12 +1073,12 @@ impl Builder<'_> {
     }
 }
 
-/// From `place` through the targets in order, then on for `onwards_m`;
-/// as far as the track goes.
+/// From `place` through the targets (where each is on the track) in order,
+/// then on for `onwards_m`; as far as the track goes.
 fn route_from<'a>(
     g: &Graph,
     place: Place,
-    targets: &[(f64, f64)],
+    targets: &[Snap],
     onwards_m: f64,
     class: Option<&'a crate::train_class::TrainClass>,
 ) -> Option<Builder<'a>> {
@@ -1028,8 +1089,7 @@ fn route_from<'a>(
         class,
     };
     let mut at = place;
-    for target in targets {
-        let Some((ta, tb, tq, _)) = g.snap(*target, STATION_SNAP_M) else { break };
+    for &(ta, tb, tq, _) in targets {
         let on_this = (at.behind, at.front) == (ta, tb) || (at.behind, at.front) == (tb, ta);
         if on_this && distance(g.nodes[at.behind], tq) >= distance(g.nodes[at.behind], at.on) - 0.01 {
             // further along the segment it is on
@@ -1133,6 +1193,8 @@ fn route_in_dir(
     } else {
         candidates
     };
+    // where each target is on the track, once for all of them (as far as they are on one)
+    let on_track: Vec<Snap> = targets.iter().map_while(|t| g.snap(*t, STATION_SNAP_M)).collect();
     let best = candidates
         .into_iter()
         .filter_map(|(place, off)| {
@@ -1144,7 +1206,7 @@ fn route_in_dir(
             let against_heading = heading.is_some_and(|h| turn(h, way) > 90.0);
             // reaching none of them: at least towards the first
             let away = targets.first().is_some_and(|t| turn(course(place.on, *t), way) > 90.0);
-            let b = route_from(g, place, targets, onwards_m, class)?;
+            let b = route_from(g, place, &on_track, onwards_m, class)?;
             let reached = b.route.reached.len();
             let score = b.cost
                 + off * 20.0

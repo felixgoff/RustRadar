@@ -6,6 +6,10 @@
 //! is fetched in the background; calls keep a gap between them and back off
 //! after failures or a 429. Between calls, the live streams patch the cached
 //! answer (`patch`).
+//!
+//! Only the trains near the view, and a followed one, have their way ahead
+//! along the track worked out: the rest stay where they were reported until
+//! the view comes near (`ways_ahead`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -13,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use tokio::task::AbortHandle;
 
-use crate::trafikverket::TrainEvent;
+use crate::trafikverket::{TrainEvent, Untraced};
 use crate::{CmdResult, Following, Wake, now_ms};
 
 pub(crate) const USER_AGENT: &str = concat!(
@@ -86,20 +90,29 @@ impl Area {
 
     /// Widened by `share` of its size on every side (for small pans).
     fn padded(&self, share: f64) -> Area {
-        let dlat = (self.north - self.south) * share;
-        let width = (self.east - self.west).rem_euclid(360.0);
-        if width + 2.0 * width * share >= 360.0 || (self.west == -180.0 && self.east == 180.0) {
-            return Area { south: (self.south - dlat).max(-90.0), north: (self.north + dlat).min(90.0), ..Area::WORLD };
-        }
-        let wrap = |x: f64| (x + 180.0).rem_euclid(360.0) - 180.0;
-        Area {
-            west: wrap(self.west - width * share),
-            south: (self.south - dlat).max(-90.0),
-            east: wrap(self.east + width * share),
-            north: (self.north + dlat).min(90.0),
-        }
+        self.widened((self.north - self.south) * share, (self.east - self.west).rem_euclid(360.0) * share)
     }
 
+    /// Widened by this many degrees on every side.
+    fn widened(&self, dlat: f64, dlon: f64) -> Area {
+        let (south, north) = ((self.south - dlat).max(-90.0), (self.north + dlat).min(90.0));
+        let width = (self.east - self.west).rem_euclid(360.0);
+        if width + 2.0 * dlon >= 360.0 || (self.west == -180.0 && self.east == 180.0) {
+            return Area { south, north, ..Area::WORLD };
+        }
+        let wrap = |x: f64| (x + 180.0).rem_euclid(360.0) - 180.0;
+        Area { west: wrap(self.west - dlon), south, east: wrap(self.east + dlon), north }
+    }
+}
+
+/// The view the map last asked for the trains in.
+static VIEW: Mutex<Option<Area>> = Mutex::new(None);
+
+/// Whether this place is within `km` of what that view's answer covers.
+pub fn near(lat: f64, lon: f64, km: f64) -> bool {
+    let dlat = km / 111.0;
+    let view = *VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    view.is_some_and(|v| v.padded(0.1).widened(dlat, dlat / lat.to_radians().cos()).contains(lat, lon))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -185,10 +198,25 @@ pub fn unix_ms(s: &str) -> Option<i64> {
 
 // ------------------------------------------------------------ fetching
 
+/// A train in the cached answer: shared, not copied, with whoever reads it.
+#[derive(Clone, Debug)]
+pub struct Kept {
+    pub train: Arc<Train>,
+    /// While it is only where its report put it: what its way ahead is to be worked out from.
+    pub untraced: Option<Arc<Untraced>>,
+}
+
+impl std::ops::Deref for Kept {
+    type Target = Train;
+    fn deref(&self) -> &Train {
+        &self.train
+    }
+}
+
 /// Cached answers and politeness bookkeeping, per source.
 #[derive(Default)]
 struct SourceState {
-    entries: HashMap<String, (Instant, Arc<Vec<Train>>)>,
+    entries: HashMap<String, (Instant, Arc<Vec<Kept>>)>,
     /// Keys with a background refresh under way.
     refreshing: HashSet<String>,
     next: Option<Instant>,
@@ -198,13 +226,13 @@ struct SourceState {
 
 impl SourceState {
     /// A cached answer no older than `STALE_MAX`, and whether it's fresh.
-    fn cached(&self, key: &str, ttl: Duration) -> Option<(bool, Arc<Vec<Train>>)> {
+    fn cached(&self, key: &str, ttl: Duration) -> Option<(bool, Arc<Vec<Kept>>)> {
         let (at, trains) = self.entries.get(key)?;
         let age = at.elapsed();
         (age < STALE_MAX).then(|| (age < ttl, trains.clone()))
     }
 
-    fn store(&mut self, key: String, trains: Arc<Vec<Train>>) {
+    fn store(&mut self, key: String, trains: Arc<Vec<Kept>>) {
         if self.entries.len() >= CACHE_LIMIT
             && !self.entries.contains_key(&key)
             && let Some(oldest) = self.entries.iter().min_by_key(|(_, (at, _))| *at).map(|(k, _)| k.clone())
@@ -273,7 +301,7 @@ pub(crate) fn client_waiting(timeout: Duration) -> Result<reqwest::Client, Strin
 type Failure = (String, Option<Duration>);
 
 /// One call to the source.
-pub async fn fetch(source: Source, _area: &Area) -> Result<Vec<Train>, Failure> {
+pub async fn fetch(source: Source, _area: &Area) -> Result<Vec<Kept>, Failure> {
     let http = client().map_err(|e| (e, None))?;
     match source {
         Source::Trafikverket => {
@@ -284,7 +312,7 @@ pub async fn fetch(source: Source, _area: &Area) -> Result<Vec<Train>, Failure> 
 }
 
 /// Fetches `key` within the source's politeness rules and caches it.
-async fn refresh(source: Source, key: String, area: Area) -> Result<Arc<Vec<Train>>, String> {
+async fn refresh(source: Source, key: String, area: Area) -> Result<Arc<Vec<Kept>>, String> {
     let _gate = gate(source).lock().await;
     let ready = with_state(source, |s| {
         if let Some((true, hit)) = s.cached(&key, source.ttl()) {
@@ -313,7 +341,7 @@ async fn refresh(source: Source, key: String, area: Area) -> Result<Arc<Vec<Trai
                 s.succeeded();
                 // a train the stream moved on since keeps its newer report
                 if let Some((_, had)) = s.entries.get(&key) {
-                    let newer: HashMap<&str, &Train> = had.iter().map(|t| (t.id.as_str(), t)).collect();
+                    let newer: HashMap<&str, &Kept> = had.iter().map(|t| (t.id.as_str(), t)).collect();
                     for t in &mut trains {
                         if let Some(n) = newer.get(t.id.as_str()).filter(|n| n.position_unix > t.position_unix) {
                             *t = (*n).clone();
@@ -346,24 +374,80 @@ async fn from_source(source: Source, view: Area) -> Result<Vec<Train>, String> {
         }
         hit
     });
-    let trains = match cached {
-        Some((_, trains)) => trains,
-        None => refresh(source, key, area).await?,
-    };
+    if cached.is_none() {
+        refresh(source, key.clone(), area).await?;
+    }
+    ways_ahead(source).await;
     let within = view.padded(0.1);
-    Ok(trains.iter().filter(|t| within.contains(t.lat, t.lon)).cloned().collect())
+    Ok(listed(source).iter().filter(|t| within.contains(t.lat, t.lon)).map(|t| Train::clone(t)).collect())
+}
+
+/// The source's cached answer as it is now.
+fn listed(source: Source) -> Arc<Vec<Kept>> {
+    let (key, _) = source.request(&Area::WORLD);
+    with_state(source, |s| s.entries.get(&key).map(|(_, trains)| trains.clone())).unwrap_or_default()
+}
+
+/// The trains whose ways ahead the map needs and that wait for them: those that can be in sight first,
+/// neighbours together.
+pub fn untraced(source: Source) -> Vec<Arc<Untraced>> {
+    let now = now_ms();
+    let mut waiting: Vec<_> = listed(source).iter().filter_map(|t| t.untraced.clone()).filter(|u| u.report.wanted(now)).collect();
+    waiting.sort_by_key(|u| (!u.report.near_view(0.0, now), u.report.place()));
+    waiting
+}
+
+/// Puts trains whose ways ahead are worked out in the places of those that waited for them, unless a
+/// newer report has taken the place meanwhile.
+pub fn traced(source: Source, mut trains: Vec<(Arc<Untraced>, Kept)>) {
+    let (key, _) = source.request(&Area::WORLD);
+    with_state(source, |s| {
+        let Some((_, list)) = s.entries.get_mut(&key) else { return };
+        for t in Arc::make_mut(list) {
+            let waited = |(u, _): &(Arc<Untraced>, Kept)| t.untraced.as_ref().is_some_and(|w| Arc::ptr_eq(w, u));
+            if let Some(i) = trains.iter().position(waited) {
+                *t = trains.swap_remove(i).1;
+            }
+        }
+    });
+}
+
+/// An answer waits this long at most for the ways ahead of the trains in it. After that they go out
+/// as reported, and the map is told when their ways are in.
+const WAYS_WAIT: Duration = Duration::from_millis(500);
+
+/// Has the ways ahead worked out that the map needs and that aren't yet, one after the other (the map
+/// needs the other cores), and waits a moment for those in sight: so a train is on its way along the
+/// track when it comes into view, not put there afterwards.
+async fn ways_ahead(source: Source) {
+    static TRACING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let until = Instant::now() + WAYS_WAIT;
+    loop {
+        let waiting = untraced(source);
+        let Some(first) = waiting.first() else { return };
+        if let Ok(turn) = TRACING.try_lock() {
+            crate::rt().spawn_blocking(move || {
+                let _turn = turn;
+                crate::trafikverket::trace_near();
+            });
+        }
+        if Instant::now() >= until || !first.report.near_view(0.0, now_ms()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Puts trains a live stream moved into the source's cached answer, in
 /// place of their older selves; trains not there yet are added. Whether
 /// anything changed. The cache's age is left alone: the regular refresh
 /// still comes, for the trains that stopped reporting.
-pub fn patch(source: Source, moved: Vec<Train>) -> bool {
+pub fn patch(source: Source, moved: Vec<Kept>) -> bool {
     let (key, _) = source.request(&Area::WORLD);
     with_state(source, |s| {
         let Some((at, had)) = s.entries.get(&key) else { return false };
         let at = *at;
-        let mut trains: Vec<Train> = had.as_ref().clone();
+        let mut trains: Vec<Kept> = had.as_ref().clone();
         let mut index: HashMap<String, usize> = trains.iter().enumerate().map(|(i, t)| (t.id.clone(), i)).collect();
         let mut changed = false;
         for t in moved {
@@ -403,9 +487,14 @@ pub fn sources_for(view: &Area, _zoom: f64) -> Vec<Source> {
     SOURCES.into_iter().filter(|s| keyed && s.covers(view)).collect()
 }
 
-fn followed() -> &'static Mutex<Option<AbortHandle>> {
-    static F: OnceLock<Mutex<Option<AbortHandle>>> = OnceLock::new();
+/// The followed train's id, and its stream.
+fn followed() -> &'static Mutex<Option<(String, AbortHandle)>> {
+    static F: OnceLock<Mutex<Option<(String, AbortHandle)>>> = OnceLock::new();
     F.get_or_init(Default::default)
+}
+
+pub fn followed_id() -> Option<String> {
+    followed().lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f.0.clone())
 }
 
 /// Streams live updates of a train (its position and its stops) until
@@ -415,14 +504,14 @@ fn followed() -> &'static Mutex<Option<AbortHandle>> {
 pub fn follow(id: String, wake: Wake) -> CmdResult<Following<TrainEvent>> {
     let key = crate::keys::current().trafikverket;
     let http = (id.starts_with("trafikverket:") && !key.is_empty()).then(client).transpose()?.cloned();
-    let streams = http.is_some();
+    let streamed = http.is_some().then(|| id.clone());
     let following = Following::spawn(wake, |tx| async move {
         if let Some(http) = http {
             crate::trafikverket::follow(http, key, id, tx).await;
         }
     });
-    let task = streams.then(|| following.abort_handle());
-    if let Some(previous) = std::mem::replace(&mut *followed().lock().unwrap_or_else(|e| e.into_inner()), task) {
+    let task = streamed.map(|id| (id, following.abort_handle()));
+    if let Some((_, previous)) = std::mem::replace(&mut *followed().lock().unwrap_or_else(|e| e.into_inner()), task) {
         previous.abort();
     }
     Ok(following)
@@ -437,7 +526,7 @@ pub fn redraw(id: &str) {
 }
 
 pub fn unfollow() {
-    if let Some(task) = followed().lock().unwrap_or_else(|e| e.into_inner()).take() {
+    if let Some((_, task)) = followed().lock().unwrap_or_else(|e| e.into_inner()).take() {
         task.abort();
     }
 }
@@ -499,6 +588,7 @@ pub async fn stops(id: &str) -> CmdResult<Vec<crate::trafikverket::Stop>> {
 /// that fails is left out (and logged); only when all fail is it an error.
 pub async fn in_view(west: f64, south: f64, east: f64, north: f64, zoom: f64) -> CmdResult<Vec<Train>> {
     let view = Area::view(west, south, east, north).ok_or("not an area")?;
+    *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
     let sources = sources_for(&view, if zoom.is_finite() { zoom } else { 0.0 });
     if sources.contains(&Source::Trafikverket) {
         TRAFIKVERKET_ASKED.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
@@ -515,18 +605,11 @@ pub async fn in_view(west: f64, south: f64, east: f64, north: f64, zoom: f64) ->
     if trains.is_empty() && !errors.is_empty() && errors.len() == sources.len() {
         return Err(errors.join("; "));
     }
-    // the rest glide on along the track ahead (or their heading) between reports
+    // those whose way ahead isn't in yet go straight on meanwhile: it finds them about where it takes over
     let now = now_ms();
-    let rail = crate::rail::Rail { class: None };
     for t in trains.iter_mut().filter(|t| t.frames.is_empty()) {
-        let report = crate::rail_motion::Fix {
-            lat: t.lat,
-            lon: t.lon,
-            t_ms: t.position_unix * 1000,
-            speed: t.speed_kmh.map(|s| f64::from(s) / 3.6),
-            heading: t.heading.map(f64::from),
-        };
-        t.frames = crate::rail_motion::simulate(None, &report, None, &[], now, Some(&rail), crate::rail_motion::Past::default()).frames;
+        let (speed, heading) = (t.speed_kmh.map(|s| f64::from(s) / 3.6), t.heading.map(f64::from));
+        t.frames = crate::rail_motion::frames(t.lat, t.lon, t.position_unix * 1000, speed, heading, now);
     }
     Ok(trains)
 }
@@ -591,6 +674,7 @@ mod tests {
             shape: None,
             model: None,
         };
+        let t = |id: &str, at| Kept { train: Arc::new(t(id, at)), untraced: None };
         let source = Source::Trafikverket;
         let (key, _) = source.request(&Area::WORLD);
         with_state(source, |s| s.entries.clear());

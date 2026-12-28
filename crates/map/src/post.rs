@@ -435,7 +435,10 @@ pub struct Post {
     last: wgpu::RenderPipeline,
     /// The first layer's blur, the second's at the map's size and onto the surface.
     uniforms: [wgpu::Buffer; 3],
-    blurs: Option<Blurs>,
+    /// Which of the map's two sizes this frame's is ([`MapTarget::slot`]), and the blur's textures
+    /// for each.
+    slot: usize,
+    blurs: [Option<Blurs>; 2],
     rain_pipeline: wgpu::RenderPipeline,
     rain_uniform: wgpu::Buffer,
     rain_group: wgpu::BindGroup,
@@ -443,9 +446,9 @@ pub struct Post {
     rain: Rain,
     /// The realistic map's bloom, before the tilt-shift or the composite: this frame's look, and
     /// its pipelines and textures, made on the first frame that blooms (dark and satellite
-    /// renderers never make them).
+    /// renderers never make them), one for each of the map's two sizes.
     bloom_look: Option<BloomLook>,
-    bloom: Option<Bloom>,
+    bloom: [Option<Bloom>; 2],
     /// The corners' shade, likewise.
     occlusion_look: Option<occlusion::Uniform>,
     occlusion: Option<Occlusion>,
@@ -599,14 +602,15 @@ impl Post {
             down,
             last,
             uniforms,
-            blurs: None,
+            slot: 0,
+            blurs: [None, None],
             rain_pipeline,
             rain_uniform,
             rain_group,
             rain_buffer: None,
             rain: Rain::new(),
             bloom_look: None,
-            bloom: None,
+            bloom: [None, None],
             occlusion_look: None,
             occlusion: None,
             tilt_shift: false,
@@ -627,15 +631,19 @@ impl Post {
     pub fn prepare(&mut self, scene: &SceneInput, view: &ViewFrame, now_ms: f64, look: &Look) {
         let realistic = scene.basemap == Basemap::Realistic;
         self.bloom_look = if realistic && scene.post.bloom { bloom_look(look.night, look.twilight) } else { None };
-        if let (None, Some(bloom)) = (self.bloom_look, self.bloom.as_mut()) {
+        if self.bloom_look.is_none() {
             // its textures go
-            bloom.set(None);
+            self.bloom.iter_mut().flatten().for_each(|bloom| bloom.set(None));
         }
         self.occlusion_look = if realistic && scene.post.occlusion { occlusion::Uniform::new(view, look.shoulder) } else { None };
+        if let (None, Some(occlusion)) = (&self.occlusion_look, &mut self.occlusion) {
+            // likewise (its bind groups would keep the map's as well)
+            occlusion.targets = [None, None];
+        }
         self.tilt_shift = realistic && scene.post.tilt_shift;
         if !self.tilt_shift {
             // its two map-sized textures go with it
-            self.blurs = None;
+            self.blurs = [None, None];
         }
         self.css_size = view.size;
         let shown = if scene.post.rain { rain_shown(scene.basemap, &scene.sky, &view.view, view.size, now_ms) } else { RainShown::NONE };
@@ -679,12 +687,15 @@ impl Post {
         surface: &wgpu::TextureView,
         surface_size: [u32; 2],
     ) {
+        self.slot = map.slot();
+        map.prune(&mut self.bloom);
+        map.prune(&mut self.blurs);
         if let Some(look) = &self.occlusion_look {
             self.occlusion.get_or_insert_with(|| Occlusion::new(&gpu.device, map.texture().format(), map.samples())).draw(gpu, encoder, map, look);
         }
         let format = self.format;
         let bloom = self.bloom_look.map(|look| {
-            let bloom = self.bloom.get_or_insert_with(|| Bloom::new(&gpu.device, format));
+            let bloom = self.bloom[self.slot].get_or_insert_with(|| Bloom::new(&gpu.device, format));
             bloom.set(Some(look));
             bloom.draw_levels(gpu, encoder, map.view(), map.size(), map.generation());
             &mut *bloom
@@ -707,7 +718,7 @@ impl Post {
 
     /// The working textures and bind groups for `picture`, made anew when it changed.
     fn blurs(&mut self, device: &wgpu::Device, picture: &Picture<'_>) {
-        if self.blurs.as_ref().is_some_and(|b| b.key == picture.key && b.size == picture.size) {
+        if self.blurs[self.slot].as_ref().is_some_and(|b| b.key == picture.key && b.size == picture.size) {
             return;
         }
         let texture = |label| {
@@ -745,7 +756,7 @@ impl Post {
             group(&first_view, &first_view, two),
             group(&across_view, &first_view, last),
         ];
-        self.blurs = Some(Blurs { key: picture.key, size: picture.size, groups, _across: across, across_view, _first: first, first_view });
+        self.blurs[self.slot] = Some(Blurs { key: picture.key, size: picture.size, groups, _across: across, across_view, _first: first, first_view });
     }
 
     /// The tilt-shift's four passes: the first layer across and down (into the first layer's
@@ -766,7 +777,7 @@ impl Post {
         for (buffer, value) in self.uniforms.iter().zip(&values) {
             gpu.queue.write_buffer(buffer, 0, bytemuck::bytes_of(value));
         }
-        let blurs = self.blurs.as_ref().expect("made above");
+        let blurs = self.blurs[self.slot].as_ref().expect("made above");
         let passes: [(&wgpu::RenderPipeline, &wgpu::TextureView, &wgpu::BindGroup); 4] = [
             (&self.across, &blurs.across_view, &blurs.groups[0]),
             (&self.down, &blurs.first_view, &blurs.groups[1]),
@@ -1118,6 +1129,42 @@ mod tests {
             }
         }
         assert!(luma(tilted.pixel(cx + 8, cy)) > luma(tilted_plain.pixel(cx + 8, cy)) + 1.0);
+    }
+
+    /// The map is drawn less sharp while it moves. From the first drag on, one that starts or stops
+    /// makes no textures, by day (the corners' shade) or at night (the bloom), and the picture after
+    /// it is the one before. A window of another size makes its own, and the old ones go.
+    #[test]
+    fn a_drag_makes_no_textures() {
+        let Some(gpu) = gpu() else { return };
+        for now in [MORNING, NIGHT] {
+            let mut renderer = MapRenderer::new(&gpu, crate::headless::FORMAT);
+            // the picture of a window, and what was made to draw it (the bloom's levels: by their key)
+            let mut shot = |size: [f64; 2], moving: bool| {
+                let mut scene = SceneInput::new(view(59.3293, 18.0686, 15.0, 45.0), size, 1.5, Basemap::Realistic);
+                scene.local_now_ms = now;
+                scene.sky = sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+                scene.post = Input { tilt_shift: true, bloom: true, occlusion: true, ..Input::default() };
+                renderer.set_moving(moving);
+                let image = crate::headless::render_with(&gpu, &mut renderer, &scene, 2.0).expect("rendered");
+                let (map, post) = (renderer.target(), renderer.post());
+                let blurs = post.blurs[map.slot()].as_ref().expect("the tilt-shift's");
+                let shade = post.occlusion.as_ref().and_then(|o| o.targets[map.slot()].as_ref());
+                assert_eq!((shade.is_some(), post.bloom().is_some()), (now == MORNING, now == NIGHT));
+                let mut views = vec![map.view().clone(), blurs.across_view.clone(), blurs.first_view.clone()];
+                views.extend(shade.into_iter().flat_map(|(_, views, _)| views.clone()));
+                (map.size(), views, blurs.key, image.rgba)
+            };
+            let (still, moving) = (shot([160.0, 100.0], false), shot([160.0, 100.0], true));
+            assert_eq!([still.0, moving.0], [[240, 150], [168, 105]]);
+            assert!(shot([160.0, 100.0], false) == still, "as before the drag");
+            assert!(shot([160.0, 100.0], true) == moving, "as in the drag before");
+            let wider = shot([200.0, 100.0], false);
+            assert_eq!(wider.0, [300, 150]);
+            assert!(wider.1.iter().all(|v| !still.1.contains(v) && !moving.1.contains(v)));
+            let (post, other) = (renderer.post(), 1 - renderer.target().slot());
+            assert!(post.blurs[other].is_none() && post.bloom[other].is_none() && post.occlusion.as_ref().is_none_or(|o| o.targets[other].is_none()));
+        }
     }
 
     /// A test picture: 3-pixel checks in red and green against each other, blue a ramp.

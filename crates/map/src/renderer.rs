@@ -698,14 +698,15 @@ impl MapRenderer {
         }
         let epoch = *self.epoch_ms.get_or_insert(local_now_ms);
         let time_s = ((local_now_ms - epoch) / 1000.0) as f32;
-        let scale = if self.moving { moving_scale(self.scene.basemap, self.scene.map_scale) } else { self.scene.map_scale };
+        let (still, moving) = (self.scene.map_scale, moving_scale(self.scene.basemap, self.scene.map_scale));
+        let (scale, other) = if self.moving { (moving, still) } else { (still, moving) };
         let size = self.camera_size;
         self.view = ViewFrame::following(&self.camera, size, scale, time_s, &self.scene_view);
         if self.target.texture().format() != MAP_FORMAT {
             self.view.globals.mercator[2] = self.headroom - 1.0;
         }
-        let map_size = [(size[0] * scale).round().max(1.0) as u32, (size[1] * scale).round().max(1.0) as u32];
-        self.target.ensure_size(&gpu.device, map_size);
+        let [map_size, other_size] = [scale, other].map(|scale| size.map(|s| (s * scale).round().max(1.0) as u32));
+        self.target.ensure_size(&gpu.device, map_size, other_size);
         self.frames.clear();
         // (a fresh copy each frame: nothing is taken from the stored one)
         let mut budget = UploadBudget::per_frame();

@@ -453,7 +453,13 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     let dedy = dpdy(g.e);
     let lying = textureSample(snow_map, globe_sampler, vec2<f32>(g.e.x, 2.0 * g.e.y)).rg;
     let plants = textureSample(plant_map, globe_sampler, g.e).rg;
-    let night = textureSampleBias(earth_night, globe_sampler, g.e, -1.0);
+    // (a terrain cover outlasts the view it was drawn in: it is lit as seen from straight above)
+    let draped = globals.mercator.y > 0.5;
+    // (read where it shows alone: in the zoomed-out ground's lamps, and a cover's built land)
+    var night = vec4<f32>(0.0);
+    if (ground.line.x > 0.0 && (draped || rlight.night > 0.0)) {
+        night = textureSampleBias(earth_night, globe_sampler, g.e, -1.0);
+    }
 
     let id = g.paint.w;
     if (id >= SURFACE_COUNT) {
@@ -465,8 +471,6 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     let paint = vec3<f32>(g.paint.xyz) / 255.0;
     var tint = rl_linear(paint);
     var layer = row.x;
-    // (a terrain cover outlasts the view it was drawn in: it is lit as seen from straight above)
-    let draped = globals.mercator.y > 0.5;
     let v = select(normalize(rl.eye), UP, draped);
     var n = UP;
     var albedo: vec3<f32>;
@@ -492,7 +496,10 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
         let water = vec3<f32>(0.014, 0.026, 0.03) * tint * 2.0;
         // frozen: snowy ice, no waves and no mirror
         let ice = smoothstep(0.3, 0.7, lying.g);
-        let frozen = rl_shade(rl, ICE_COLOUR, UP, v, 0.7, 0.0, 1.0, rl_sun_visible(rl), LAND_GLINT);
+        var frozen = vec3<f32>(0.0);
+        if (ice > 0.0) {
+            frozen = rl_shade(rl, ICE_COLOUR, UP, v, 0.7, 0.0, 1.0, rl_sun_visible(rl), LAND_GLINT);
+        }
         if (draped && ice > 0.5) {
             return vec4<f32>(seen_ground(rl, frozen, vec3<f32>(0.0), rlight.cover > 0.5), 1.0);
         }
@@ -676,12 +683,13 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
     }
     // on lines only from far out, where they have no glow of their own (and not in a cover: the
     // surface adds it)
-    if (!draped) {
+    let far = far_lamps(rl);
+    if (!draped && far > 0.0) {
         lamps += built_lights(built, night.rgb, g.e, dedx, dedy);
         lamps += city_glow(rl, night_picture(earth_night, globe_sampler, g.e, dedx, dedy).rgb, g.e, dedx, dedy, select(0.0, 1.0, layer < 0.0)) * select(1.0, rlight.globe, line);
     }
     let alpha = select(1.0, mix(1.0, BUILT_COVER, built), draped);
-    return vec4<f32>(seen_ground(rl, lit, lamps * far_lamps(rl) * lamps_through(rl, v), rlight.cover > 0.5), alpha);
+    return vec4<f32>(seen_ground(rl, lit, lamps * far * lamps_through(rl, v), rlight.cover > 0.5), alpha);
 }
 
 @fragment

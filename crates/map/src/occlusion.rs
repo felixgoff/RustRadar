@@ -79,8 +79,9 @@ pub struct Occlusion {
     /// The occlusion, its blur, and its multiplying into the map.
     pipelines: [wgpu::RenderPipeline; 3],
     uniform: wgpu::Buffer,
-    /// The map target's generation, the two half-size textures and each pass's bind group.
-    targets: Option<(u64, [wgpu::TextureView; 2], [wgpu::BindGroup; 3])>,
+    /// For each of the map's two sizes ([`MapTarget::slot`]): its generation, the two half-size
+    /// textures and each pass's bind group.
+    pub(crate) targets: [Option<(u64, [wgpu::TextureView; 2], [wgpu::BindGroup; 3])>; 2],
 }
 
 impl Occlusion {
@@ -145,14 +146,16 @@ impl Occlusion {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Occlusion { layout, pipelines, uniform, targets: None }
+        Occlusion { layout, pipelines, uniform, targets: [None, None] }
     }
 
     /// Records the passes over `map`, whose pass has just kept its depth ([`MapTarget::begin_pass`]).
     pub fn draw(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, map: &MapTarget, value: &Uniform) {
         let Some(depth) = map.depth_to_read() else { return };
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(value));
-        if self.targets.as_ref().is_none_or(|(key, ..)| *key != map.generation()) {
+        map.prune(&mut self.targets);
+        let targets = &mut self.targets[map.slot()];
+        if targets.as_ref().is_none_or(|(key, ..)| *key != map.generation()) {
             let [width, height] = map.size().map(|s| s.div_ceil(2));
             let views = ["occlusion", "occlusion blurred"].map(|label| {
                 let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -178,9 +181,9 @@ impl Occlusion {
                     ],
                 })
             });
-            self.targets = Some((map.generation(), views, groups));
+            *targets = Some((map.generation(), views, groups));
         }
-        let (_, views, groups) = self.targets.as_ref().expect("made above");
+        let (_, views, groups) = targets.as_ref().expect("made above");
         for (i, view) in [&views[0], &views[1], map.view()].into_iter().enumerate() {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("occlusion"),

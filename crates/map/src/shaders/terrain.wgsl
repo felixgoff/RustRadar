@@ -166,8 +166,6 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
     let pixel = textureSample(cover, cover_sampler, in.uv);
     let dpdx_place = dpdx(in.place);
     let dpdy_place = dpdy(in.place);
-    let picture = night_picture(earth_night, globe_sampler, in.place, dpdx_place, dpdy_place);
-    let night = picture.rgb;
     let dtdx = dpdx(in.t);
     let dtdy = dpdy(in.t);
     let dpdx_uv = dpdx(in.uv);
@@ -178,6 +176,12 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
     let bare = max(1.0 - pixel.a / WATER_COVER, 0.0);
     let water = clamp((WATER_BELOW - pixel.a) / (WATER_BELOW - WATER_COVER), 0.0, 1.0) * (1.0 - bare);
     let built = max(1.0 - abs(pixel.a - BUILT_COVER) / (1.0 - BUILT_COVER), 0.0);
+    // (read where it shows alone: in the far lamps, and in how open the sea is)
+    let far = far_lamps(rl);
+    var picture = vec4<f32>(0.0);
+    if (far > 0.0 || water > 0.0) {
+        picture = night_picture(earth_night, globe_sampler, in.place, dpdx_place, dpdy_place);
+    }
     let cells = rl_cells(in.t);
     let metres = cells * rlight.period_metres;
     let per_metre = length(dpdx_uv) / max(length(dtdx) * rlight.period_metres, 1e-12);
@@ -194,11 +198,12 @@ fn fs_air(in: Varyings) -> @location(0) vec4<f32> {
         let own = clamp(rl_linear(shown) / max(rlight.exposure * dot(rl_irradiance(rl, vec3<f32>(0.0, 0.0, 1.0)), vec3<f32>(0.3333)), 1e-4), vec3<f32>(0.0), vec3<f32>(0.6));
         lit += rl_flash(rl, own * (1.0 - water), vec3<f32>(0.0, 0.0, 1.0), v, 0.9);
     }
-    let far = far_lamps(rl);
-    // (none worked out close by, where they are not lit)
-    let towns = city_glow(rl, night, in.place, dpdx_place, dpdy_place, water)
-        + built_lights(select(0.0, built, far > 0.0), night, in.place, dpdx_place, dpdy_place);
-    let lamps = towns * far * lamps_through(rl, v);
+    var lamps = vec3<f32>(0.0);
+    if (far > 0.0) {
+        let towns = city_glow(rl, picture.rgb, in.place, dpdx_place, dpdy_place, water)
+            + built_lights(built, picture.rgb, in.place, dpdx_place, dpdy_place);
+        lamps = towns * far * lamps_through(rl, v);
+    }
     return vec4<f32>(seen_ground(rl, lit, lamps, true), 1.0);
 }
 

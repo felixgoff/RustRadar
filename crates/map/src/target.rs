@@ -46,6 +46,10 @@ pub struct MapTarget {
     resolved_view: wgpu::TextureView,
     /// Unique to these textures, so bind groups made on them know when to follow.
     generation: u64,
+    /// The attachments of the other size the map is drawn at ([`Self::ensure_size`]), and which of
+    /// the two these are ([`Self::slot`]).
+    other: Option<Box<MapTarget>>,
+    slot: usize,
 }
 
 impl MapTarget {
@@ -82,14 +86,38 @@ impl MapTarget {
         let resolved_view = resolved.create_view(&Default::default());
         static GENERATIONS: AtomicU64 = AtomicU64::new(1);
         let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
-        MapTarget { size, samples, msaa, depth, depth_to_read, resolved, resolved_view, generation }
+        MapTarget { size, samples, msaa, depth, depth_to_read, resolved, resolved_view, generation, other: None, slot: 0 }
     }
 
-    /// Remakes the attachments if `size` changed.
-    pub fn ensure_size(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+    /// Attachments of `size` for this frame. The map is drawn less sharp while it moves: those it
+    /// goes back to, of size `other`, are kept, so a drag that starts or stops makes none. (Not one
+    /// large set drawn into in part: a pass clears and stores all of its textures.)
+    pub fn ensure_size(&mut self, device: &wgpu::Device, size: [u32; 2], other: [u32; 2]) {
         let size = [size[0].max(1), size[1].max(1)];
         if size != self.size {
-            *self = Self::new(device, self.resolved.format(), size, self.samples, self.depth_to_read.is_some());
+            let next = match self.other.take() {
+                Some(kept) if kept.size == size => *kept,
+                _ => MapTarget {
+                    slot: if self.size == other { 1 - self.slot } else { self.slot },
+                    ..Self::new(device, self.resolved.format(), size, self.samples, self.depth_to_read.is_some())
+                },
+            };
+            self.other = Some(Box::new(std::mem::replace(self, next)));
+        }
+        if self.other.as_ref().is_some_and(|t| t.size != other) {
+            self.other = None;
+        }
+    }
+
+    /// Which of the map's two sizes these are, 0 or 1: what else is made for each is kept by it.
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// Lets go of what was `made` for the other size once its attachments are gone.
+    pub fn prune<T>(&self, made: &mut [Option<T>; 2]) {
+        if self.other.is_none() {
+            made[1 - self.slot] = None;
         }
     }
 

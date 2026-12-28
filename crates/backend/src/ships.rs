@@ -268,6 +268,8 @@ struct Cache {
     /// No requests before this: the last ones failed or were refused.
     blocked_until: Option<Instant>,
     failures: u32,
+    /// How many views were asked for ([`in_view`]).
+    views: u64,
 }
 
 struct Fetched {
@@ -313,6 +315,19 @@ impl Cache {
         let at = self.next.filter(|t| *t > now).unwrap_or(now);
         self.next = Some(at + GAP);
         at - now
+    }
+
+    /// Takes the next request slot for the `view`th view asked for if it is due; returns how long
+    /// to wait if not. A view gives its turn up to a newer one: nobody waits for its ships any more.
+    fn turn(&mut self, view: u64) -> Result<Duration, String> {
+        if view != self.views {
+            return Err("a newer view was asked for".into());
+        }
+        let wait = self.next.map_or(Duration::ZERO, |t| t.saturating_duration_since(Instant::now()));
+        if wait.is_zero() {
+            self.reserve();
+        }
+        Ok(wait)
     }
 }
 
@@ -475,6 +490,11 @@ fn track(ships: &mut [Ship], now: i64) {
 pub async fn in_view(west: f64, south: f64, east: f64, north: f64, zoom: f64) -> CmdResult<Vec<Ship>> {
     let (zoom, [west, south, east, north]) = fit_view(west, south, east, north, feed_zoom(zoom));
     let areas = areas(west, south, east, north, zoom)?;
+    let view = {
+        let mut cache = state().lock().await;
+        cache.views += 1;
+        cache.views
+    };
     let _gate = in_flight().lock().await;
     let mut ships: Vec<Ship> = Vec::new();
     {
@@ -490,8 +510,11 @@ pub async fn in_view(west: f64, south: f64, east: f64, north: f64, zoom: f64) ->
         }
     }
     for area in &areas {
-        let wait = state().lock().await.reserve();
-        if !wait.is_zero() {
+        loop {
+            let wait = state().lock().await.turn(view)?;
+            if wait.is_zero() {
+                break;
+            }
             tokio::time::sleep(wait).await;
         }
         match request(&url(area, zoom, nonce())).await {
@@ -806,6 +829,19 @@ mod tests {
         assert!(cache.blocked_until.unwrap() <= Instant::now() + BACKOFF_MAX);
         cache.succeeded();
         assert!(cache.blocked_until.is_none());
+    }
+
+    #[test]
+    fn the_newest_view_goes_first() {
+        let mut cache = Cache { views: 1, ..Default::default() };
+        assert!(cache.turn(1).unwrap().is_zero());
+        cache.views = 2;
+        assert!(cache.turn(2).unwrap() > Duration::ZERO, "one request at a time, two seconds apart");
+        // a third one comes while the second waits, and gets its turn when it is due
+        cache.views = 3;
+        cache.next = Some(Instant::now());
+        assert!(cache.turn(2).is_err());
+        assert!(cache.turn(3).unwrap().is_zero());
     }
 
     const COSCO: &str = r#"{"mmsi":477135600,"ss":4.7,"country":"Singapore","imo":9472189,"al":366,"pic":"9472189-477135600-299be9811ce3bed383f282988903c896","dest":"UKSOU","type":"Container Ship","m9":0,"gt":141823,"a2":"sg","r":2,"cu":88.5,"dw":140146,".ns":0,"etaTS":1793300400,"draught":93,"aw":48,"slp":false,"name":"COSCO EXCELLENCE","y":2012,"sl":false,"drm":"15.5","scn":0,"ts":1791837457}"#;

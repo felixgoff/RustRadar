@@ -25,8 +25,10 @@ pub mod json;
 pub mod proto;
 pub mod static_data;
 
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
+use futures_util::stream::FuturesUnordered;
 use futures_util::{Stream, StreamExt};
 use reqwest::header::HeaderMap;
 
@@ -45,6 +47,8 @@ use proto::v1::{
 
 /// Maximum number of times a saturated slice is halved by [`Fr24::live_feed_world`].
 pub const MAX_WORLD_SPLITS: usize = 3;
+/// A slice that has not answered by then has failed.
+const SLICE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// The result of [`Fr24::live_feed_world`].
 #[derive(Debug, Default)]
@@ -171,62 +175,31 @@ impl Fr24 {
         template: &LiveFeedParams,
         concurrency: usize,
     ) -> WorldFeed {
-        self.live_feed_area(template, bbox::WORLD, concurrency)
+        self.live_feed_area(template, bbox::WORLD, concurrency, |_, _| {})
             .await
     }
 
     /// Like [`Fr24::live_feed_world`], but only for the slices overlapping
-    /// `area` (see [`bbox::area_at`]).
+    /// `area` (see [`bbox::area_at`]). `part` is called whenever a slice has
+    /// brought flights and others are still to come, with the feed so far and
+    /// how many flights it had before.
     pub async fn live_feed_area(
         &self,
         template: &LiveFeedParams,
         area: BoundingBox,
         concurrency: usize,
+        part: impl FnMut(&WorldFeed, usize),
     ) -> WorldFeed {
-        let mut world = WorldFeed::default();
-        let mut seen = std::collections::HashSet::new();
-        let mut pending = bbox::area_at(area, headers::now_s());
-
-        for depth in 0..=MAX_WORLD_SPLITS {
-            let results: Vec<_> = futures_util::stream::iter(std::mem::take(&mut pending))
-                .map(|bounding_box| async move {
-                    let params = LiveFeedParams {
-                        bounding_box,
-                        ..template.clone()
-                    };
-                    (bounding_box, self.live_feed(&params).await)
-                })
-                .buffer_unordered(concurrency.max(1))
-                .collect()
-                .await;
-            world.requests += results.len();
-
-            for (bbox, result) in results {
-                match result {
-                    Ok(r)
-                        if r.flights_list.len() >= template.limit as usize
-                            && depth < MAX_WORLD_SPLITS =>
-                    {
-                        let mid = (bbox.west + bbox.east) / 2.0;
-                        pending.push(BoundingBox { east: mid, ..bbox });
-                        pending.push(BoundingBox { west: mid, ..bbox });
-                    }
-                    Ok(r) => {
-                        world.server_time_ms = world.server_time_ms.max(r.server_time_ms);
-                        world.flights.extend(
-                            r.flights_list
-                                .into_iter()
-                                .filter(|f| seen.insert(f.flightid)),
-                        );
-                    }
-                    Err(e) => world.errors.push((bbox, e)),
-                }
-            }
-            if pending.is_empty() {
-                break;
-            }
-        }
-        world
+        let slices = bbox::area_at(area, headers::now_s());
+        let ask = |bounding_box| async move {
+            let params = LiveFeedParams {
+                bounding_box,
+                ..template.clone()
+            };
+            self.live_feed(&params).await
+        };
+        let limit = template.limit as usize;
+        by_slice(slices, limit, concurrency, SLICE_TIMEOUT, ask, part).await
     }
 
     pub async fn nearest_flights(
@@ -363,5 +336,95 @@ impl Fr24 {
         }
         let bytes = response.bytes().await?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+}
+
+/// [`Fr24::live_feed_area`] for `slices`, each asked for with `ask`.
+async fn by_slice<F: Future<Output = Result<LiveFeedResponse>>>(
+    slices: Vec<BoundingBox>,
+    limit: usize,
+    concurrency: usize,
+    timeout: Duration,
+    ask: impl Fn(BoundingBox) -> F,
+    mut part: impl FnMut(&WorldFeed, usize),
+) -> WorldFeed {
+    let mut world = WorldFeed::default();
+    let mut seen = HashSet::new();
+    // each with how often it was halved
+    let mut pending: VecDeque<_> = slices.into_iter().map(|bbox| (bbox, 0)).collect();
+    let mut out = FuturesUnordered::new();
+    loop {
+        while out.len() < concurrency.max(1)
+            && let Some((bbox, splits)) = pending.pop_front()
+        {
+            let answer = tokio::time::timeout(timeout, ask(bbox));
+            out.push(async move { (bbox, splits, answer.await) });
+            world.requests += 1;
+        }
+        let Some((bbox, splits, answer)) = out.next().await else {
+            return world;
+        };
+        match answer {
+            Ok(Ok(r)) if r.flights_list.len() >= limit && splits < MAX_WORLD_SPLITS => {
+                let mid = (bbox.west + bbox.east) / 2.0;
+                pending.push_back((BoundingBox { east: mid, ..bbox }, splits + 1));
+                pending.push_back((BoundingBox { west: mid, ..bbox }, splits + 1));
+            }
+            Ok(Ok(r)) => {
+                let before = world.flights.len();
+                world.server_time_ms = world.server_time_ms.max(r.server_time_ms);
+                world.flights.extend(
+                    r.flights_list
+                        .into_iter()
+                        .filter(|f| seen.insert(f.flightid)),
+                );
+                let more = !(pending.is_empty() && out.is_empty());
+                if more && world.flights.len() > before {
+                    part(&world, before);
+                }
+            }
+            Ok(Err(e)) => world.errors.push((bbox, e)),
+            Err(_) => {
+                let e = GrpcError {
+                    // deadline exceeded
+                    status: Some(4),
+                    message: Some(format!("no answer in {} s", timeout.as_secs())),
+                    ..GrpcError::new(GrpcErrorKind::Status)
+                };
+                world.errors.push((bbox, e.into()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_slow_slice_holds_back_no_other_and_is_given_up() {
+        let slice = |west: f32, east| BoundingBox { west, east, ..bbox::WORLD };
+        let slices = vec![slice(0.0, 10.0), slice(10.0, 20.0), slice(20.0, 30.0)];
+        // the first never answers; the second is full, so its halves are asked for
+        let ask = |b: BoundingBox| async move {
+            let count = match (b.west as i32, b.east as i32) {
+                (0, _) => std::future::pending().await,
+                (10, 20) => 2,
+                _ => 1,
+            };
+            let flight = |i| proto::common::Flight { flightid: b.west as i32 + i, ..Default::default() };
+            Ok(LiveFeedResponse { flights_list: (0..count).map(flight).collect(), ..Default::default() })
+        };
+        let mut came = Vec::new();
+        let world = by_slice(slices, 2, 2, Duration::from_millis(200), ask, |feed, before| {
+            came.push(feed.flights[before..].iter().map(|f| f.flightid).collect::<Vec<_>>());
+        })
+        .await;
+        // (only told of while the first is still out)
+        assert_eq!(came, [[20], [10], [15]]);
+        assert_eq!((world.flights.len(), world.requests), (3, 5));
+        let [(missing, e)] = &world.errors[..] else { panic!("{:?}", world.errors) };
+        assert_eq!(*missing, slice(0.0, 10.0));
+        assert!(e.to_string().contains("no answer"), "{e}");
     }
 }

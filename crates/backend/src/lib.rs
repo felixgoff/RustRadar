@@ -60,6 +60,7 @@ pub mod xplane;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -339,6 +340,8 @@ struct Inner {
     colors: tokio::sync::Mutex<Option<liveries::ColorCache>>,
     /// The newest volume from each 3D radar source, keyed by its name.
     radar: tokio::sync::Mutex<HashMap<&'static str, Arc<radar::Volume>>>,
+    /// When the volume fetched last gets too old to show, Unix seconds.
+    radar_until: AtomicI64,
     /// Sources with a fetch under way, so overlapping calls don't duplicate it.
     radar_fetching: Mutex<HashSet<&'static str>>,
     /// OpenSky tracks per aircraft, and whether it told us to back off.
@@ -530,6 +533,7 @@ impl Backend {
                 nasr_landed: tokio::sync::watch::Sender::new(0),
                 colors: tokio::sync::Mutex::new(None),
                 radar: tokio::sync::Mutex::new(HashMap::new()),
+                radar_until: AtomicI64::new(i64::MAX),
                 radar_fetching: Mutex::new(HashSet::new()),
                 opensky: tokio::sync::Mutex::new(opensky::Cache::default()),
                 dirs,
@@ -604,8 +608,16 @@ impl Backend {
     // ------------------------------------------------------------ Flightradar24
 
     /// Live flights within `area` (or the whole world), optionally only the
-    /// given categories (`fr24::proto::common::Service` values).
-    pub async fn live_flights(&self, area: Option<BoundingBox>, services: Option<Vec<i32>>) -> CmdResult<LiveSnapshot> {
+    /// given categories (`fr24::proto::common::Service` values). They are asked
+    /// for in parts: `part` gets each one's flights as they come while others are
+    /// still out, which shows by an area `missing` without `errors`. The answer
+    /// has them all.
+    pub async fn live_flights(
+        &self,
+        area: Option<BoundingBox>,
+        services: Option<Vec<i32>>,
+        mut part: impl FnMut(LiveSnapshot),
+    ) -> CmdResult<LiveSnapshot> {
         let fr24 = self.client();
         let start = Instant::now();
         let area = area.unwrap_or(fr24::bbox::WORLD);
@@ -621,8 +633,25 @@ impl Backend {
         if signed_in {
             template.fields.push(fr24::grpc::LiveFeedField::Vspeed);
         }
+        let flight = |f: fr24::proto::common::Flight| {
+            let vspeed = f.extra_info.as_ref().map(|e| e.vspeed);
+            LiveFlight {
+                vspeed: if signed_in { vspeed } else { None },
+                ..live_flight(f)
+            }
+        };
         let world = fr24
-            .live_feed_area(&template, area, WORLD_CONCURRENCY)
+            .live_feed_area(&template, area, WORLD_CONCURRENCY, |feed, before| {
+                part(LiveSnapshot {
+                    flights: feed.flights[before..].iter().cloned().map(flight).collect(),
+                    server_time_ms: feed.server_time_ms,
+                    requests: feed.requests,
+                    errors: Vec::new(),
+                    missing: vec![convert::bounding_box(area)],
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    authenticated: signed_in,
+                });
+            })
             .await;
         if world.flights.is_empty()
             && let Some((_, e)) = world.errors.first()
@@ -638,19 +667,9 @@ impl Backend {
                 .map(|(b, e)| format!("{:.0}..{:.0}: {e}", b.west, b.east))
                 .collect(),
             missing: world.errors.iter().map(|(b, _)| convert::bounding_box(*b)).collect(),
-            flights: world
-                .flights
-                .into_iter()
-                .map(|f| {
-                    let vspeed = f.extra_info.as_ref().map(|e| e.vspeed);
-                    LiveFlight {
-                        vspeed: if signed_in { vspeed } else { None },
-                        ..live_flight(f)
-                    }
-                })
-                .collect(),
+            flights: world.flights.into_iter().map(flight).collect(),
             elapsed_ms: start.elapsed().as_millis() as u64,
-            authenticated: fr24.auth().is_some(),
+            authenticated: signed_in,
         })
     }
 
@@ -954,8 +973,8 @@ impl Backend {
     /// The newest 3D radar volumes for the sources visible in `area` (or
     /// everywhere, when it is `None`): NOAA MRMS over North America, fetched at
     /// most every few minutes. Anything already
-    /// cached is returned either way. The images themselves are then read with
-    /// [`Backend::radar_image`].
+    /// cached is returned either way, unless it is over an hour old. The images
+    /// themselves are then read with [`Backend::radar_image`].
     pub async fn radar_frame(&self, area: Option<BoundingBox>) -> CmdResult<Vec<radar::VolumeInfo>> {
         let state = &self.inner;
         let http = state.client().http().clone();
@@ -984,9 +1003,7 @@ impl Backend {
         if !claimed.is_empty() {
             // (the only source)
             match mrms::fetch(&http).await {
-                Ok(volume) => {
-                    state.radar.lock().await.insert("mrms", Arc::new(volume));
-                }
+                Ok(volume) => self.hold_rain(volume).await,
                 // keep showing the previous volume if a refresh fails
                 Err(e) => eprintln!("mrms radar unavailable: {e}"),
             }
@@ -1001,7 +1018,17 @@ impl Backend {
         if held.is_empty() && !claimed.is_empty() {
             return Err("no radar volume could be loaded".into());
         }
+        // rain kept while its source is late or out of reach would pass for new
+        if mrms::time_now() > state.radar_until.load(Ordering::Relaxed) {
+            return Ok(Vec::new());
+        }
         Ok(held.values().map(|v| v.info()).collect())
+    }
+
+    async fn hold_rain(&self, volume: radar::Volume) {
+        let mut held = self.inner.radar.lock().await;
+        self.inner.radar_until.store(volume.time + mrms::MAX_AGE_S, Ordering::Relaxed);
+        held.insert("mrms", Arc::new(volume));
     }
 
     /// One layer of a source's current volume: `ground` or a height in km such as
@@ -1032,7 +1059,7 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
     fn counter() -> (Arc<AtomicUsize>, Wake) {
@@ -1283,6 +1310,27 @@ mod tests {
         // a view nothing covers fetches nothing, and that is no failure
         let pacific = bbox(-40.0, -10.0, -150.0, -120.0);
         assert!(backend.radar_frame(Some(pacific)).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rain_over_an_hour_old_is_not_answered() {
+        let temp = TempDirs::new("rain");
+        let (backend, _events) = quiet_backend(temp.0.clone(), Handle::current());
+        for (age, shown) in [(59 * 60, 1), (61 * 60, 0)] {
+            // (just fetched, so nothing is asked for)
+            let volume = radar::Volume {
+                source: "mrms",
+                time: mrms::time_now() - age,
+                fetched: Instant::now(),
+                bounds: mrms::BOUNDS,
+                ground: Vec::new(),
+                levels: Vec::new(),
+                coverage: Vec::new(),
+                coverage_size: (0, 0),
+            };
+            backend.hold_rain(volume).await;
+            assert_eq!(backend.radar_volumes(None).await.unwrap().len(), shown, "{age} s old");
+        }
     }
 
     /// A US airport's runways come at once, without the FAA's lights while they load (here from

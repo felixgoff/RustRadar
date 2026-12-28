@@ -167,12 +167,10 @@ pub struct Engine {
     arrived_ms: f64,
 }
 
-/// The map takes in only so many tiles a picture: this long after some arrived it is drawn in every
-/// one while more are on their way, ms.
+/// Every picture this long after tiles came while more are due (one takes in only a few), ms.
 const ARRIVING_MS: f64 = 250.0;
 
-/// How fast the realistic map's swell runs, metres of the Mercator map a second: the fastest of what
-/// drifts by the picture's clock alone (its waves, the shadows of its clouds; `lib/seen_ground.wgsl`).
+/// How fast the realistic water's swell runs (`lib/seen_ground.wgsl`), Mercator metres a second.
 const SWELL_M_S: f64 = 16.4;
 
 /// The map sharpens again this long after the camera stops, ms.
@@ -280,9 +278,7 @@ impl Engine {
     /// egui wants the pointer. Returns whether to draw a frame.
     pub fn window_event(&mut self, event: &WindowEvent, scale_factor: f64, local_ms: f64) -> bool {
         let Some(event) = input::map_event(event, scale_factor) else { return false };
-        // egui's if it is over one of egui's areas (or egui is dragging something already), by where
-        // the mouse is or the finger comes down: egui's own verdict is from where it last heard of
-        // one, and it does not hear of all ([`Self::frame`]).
+        // by where the pointer is now: egui's own verdict is from where it last heard of it
         let at = match event {
             input::MapEvent::Touch { phase: input::Phase::Started, at, .. } => Some(at),
             _ => self.input.pointer(),
@@ -416,8 +412,7 @@ impl Engine {
                 pending: self.map.pending_layers(),
             };
         }
-        // egui asks for two more pictures after any input, so of the mouse alone it hears only where
-        // something of its own is or was under it
+        // egui draws twice more after any input: of the mouse alone it hears only over its own areas
         if let Some(at) = self.input.pointer()
             && raw_input.events.iter().all(|e| matches!(e, egui::Event::PointerMoved(_)))
         {
@@ -538,8 +533,7 @@ impl Engine {
         if self.state.basemap() == Basemap::Realistic {
             at_ms = at_ms.min(local_ms + (500.0 * meters_per_pixel(view.zoom, 0.0) / SWELL_M_S).max(50.0));
         }
-        // while the rain over the realistic map falls, every frame (R11); and while the camera moves by
-        // itself (onto the ground under it, a step a frame)
+        // every frame while the rain falls (R11) or the camera moves by itself (onto the ground under it)
         if self.map.animating() || gliding || self.camera.1 == local_ms || (self.state.dev.every_frame && self.state.shortcuts.dev_open()) {
             at_ms = local_ms;
         }
@@ -1023,8 +1017,7 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(view) = &mut self.view else { return };
         // egui sees every event first
         let response = view.egui_input.on_window_event(&view.window, &event);
-        // (it asks for a picture after each picture too, without end, and after each move of the mouse,
-        // where the engine knows better)
+        // (it asks for one after every picture too, without end, and after every move of the mouse)
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }) {
             view.window.request_redraw();
         }

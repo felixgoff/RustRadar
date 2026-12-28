@@ -184,8 +184,7 @@ mod tests {
 
     #[test]
     fn slow_or_far_out_traffic_asks_for_few_refreshes_and_a_fast_aircraft_for_every_frame() {
-        // zoomed out, and at zoom 9 over Stockholm, where an airliner needs a tenth of a second for half
-        // a pixel (20 whole ones each, before)
+        // zoomed out, and at zoom 9, where an airliner needs a tenth of a second for half a pixel
         assert_eq!(refreshes_a_second(V1), [2, 0]);
         assert_eq!(refreshes_a_second(V3), [4, 7]);
         // over one that flies low

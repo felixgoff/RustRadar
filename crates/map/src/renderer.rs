@@ -776,7 +776,7 @@ impl MapRenderer {
     /// [`cover::TEXELS_PER_FRAME`] dots drawn (the cover layers in order, each pass with the cover's
     /// globals and the map pass's stencil reference), submitted now.
     fn draw_covers(&mut self, gpu: &Gpu, changed: &[TileIndex], areas: &[cover::DrawnArea], arrived: bool) {
-        let look = cover::cover_look(&self.scene, &self.view, &self.look, !self.textures.ready);
+        let look = cover::cover_look(&self.scene, &self.view, &self.look, !self.textures.ready, self.street_lamps > 0.0);
         // (only the realistic map loads textures, and only it finishes loading them)
         let loading = self.scene.basemap == Basemap::Realistic && self.textures.pending();
         let Some(covers) = self.layers.iter_mut().find_map(|l| l.covers()) else { return };

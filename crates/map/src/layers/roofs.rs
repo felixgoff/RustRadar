@@ -7,12 +7,11 @@
 //! ([`decode`]) and whose draw loop draws each tile's roofs after its buildings ([`Roofs`]).
 //!
 //! What today's app does, and so this module:
-//! - **Overture's heights** (`sglBuildingFetch`): a Streets GL tile is not handed to the layer
-//!   until Overture has answered for it. Its buildings with neither `height` nor `levels` (as
-//!   loaders.gl's binary tiles read them: a numeric property a building lacks is 0, and 0 is
-//!   none) are looked up by the middle of their vertices (every ring of every polygon of the
-//!   feature, each ring's closing point included) in the zoom-14 tiles of Overture's buildings
-//!   archive ([`OVERTURE`], `backend::overture` through the app's tile fetcher): the tallest
+//! - **Overture's heights** (`sglBuildingFetch`): a Streets GL tile's buildings with neither
+//!   `height` nor `levels` (as loaders.gl's binary tiles read them: a numeric property a building
+//!   lacks is 0, and 0 is none) are looked up by the middle of their vertices (every ring of every
+//!   polygon of the feature, each ring's closing point included) in the zoom-14 tiles of Overture's
+//!   buildings archive ([`OVERTURE`], `backend::overture` through the app's tile fetcher): the tallest
 //!   Overture building or part whose outline holds the point gives its height, else its floors
 //!   as `levels` ([`Overture::heights_at`], `heightsAt`). Overture's tiles are kept as
 //!   `tileBuildings` keeps them: the last [`overture::TILES_CACHED`] asked for, first in first
@@ -42,26 +41,22 @@
 //!   at the foot) and `NO_CULL`, not clipped to the tile (the roofs' SimpleMeshLayer has no
 //!   `ClipExtension`): a building over a tile's edge has its whole roof from each tile it is in.
 //!
-//! Where the work is done: [`decode`] runs on the worker pool as the tile's decode step, so a
-//! Streets GL tile stays loading (its coarser stand-in drawn) until Overture's tiles it needs are
-//! in, as today; the job waits for them (a fetch through the tile runtime's fetcher, shared by the
-//! jobs that need the same tile), and gives up when the tile is cancelled. Headless, the fixture
-//! folder's archive answers at once ([`archive_tile`], read by `io::DirTiles`).
+//! Where the work is done: [`decode`] runs on the worker pool as the tile's decode step, with the
+//! heights that are in by then. It asks for those that are not and never waits for them (a few jobs
+//! that did held up the ground, the roads and the trees): such a tile stands as its own data has it,
+//! and is loaded again once they have come ([`Overture::arrived`], which the layer asks each frame).
+//! Headless, the fixture folder's archive answers at once ([`archive_tile`], read by `io::DirTiles`).
 //!
 //! Deviations, invisible: a roof's heights are in the tile frame's metres, as its walls' (deck's
 //! `METER_OFFSETS` reads them at the tile's corner: within 0.1 % of the walls' metres); an
 //! Overture tile whose request the fetcher dropped is asked again by the next tile that needs it
-//! (today's failed promise stays cached as no buildings); a job waiting for an Overture tile
-//! holds a worker of the pool (today's tile fetch waits off the main thread without one), so on
-//! the network the first tiles of an area decode a little later than today.
+//! (today's failed promise stays cached as no buildings).
 
 use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::io::Read;
 use std::path::Path;
-use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use rustradar_core::mvt::{self, GeomType};
 use rustradar_scene::overture::{self, Building, Feature, Geometry, Height, Polygons, Span};
@@ -76,7 +71,7 @@ use serde_json::Value;
 use super::buildings_realistic::BuildingShader;
 use super::{DrawCx, Init};
 use crate::frame::FrameSlot;
-use crate::io::{FetchError, FetchRequest, FetchResult};
+use crate::io::{Fetch, FetchError, FetchResult, TileFetcher};
 use crate::jobs::Cancel;
 use crate::pipelines::fill;
 use crate::state::DrawState;
@@ -105,72 +100,80 @@ const EARTH_CIRCUMFERENCE: f64 = 2.0 * PI * 6_378_137.0;
 /// TypeScript's to the last bit).
 const DEG: f64 = PI / 180.0;
 
-/// How often a job waiting for an Overture tile looks whether it was cancelled.
-const WAIT_STEP: Duration = Duration::from_millis(50);
-
 // --- Overture's heights ----------------------------------------------------------------------------
 
-/// A zoom-14 Overture tile as the map keeps it: its buildings with a height or floors.
+/// A zoom-14 tile of heights: its source ([`OVERTURE`] or [`ESTIMATES`]), `x` and `y`.
+type Key = (&'static str, u32, u32);
+
+/// A tile's buildings with a height or floors, read from its bytes by the first worker to need them.
+type Buildings = LazyLock<Vec<Building>, Box<dyn FnOnce() -> Vec<Building> + Send>>;
+
+/// A tile of heights as the map keeps it.
 enum Kept {
-    /// A job is fetching it.
-    Loading,
-    Ready(Arc<Vec<Building>>),
+    Loading(Fetch),
+    /// `None`: there is no tile there.
+    Ready(Option<Arc<Buildings>>),
 }
 
-/// What [`Overture`] keeps: the tiles by `(x, y)`, in the order first asked for.
+impl Kept {
+    /// The tile `key` as `answer` has it; `None` where it could not be had.
+    fn answered((source, x, y): Key, answer: FetchResult) -> Option<Self> {
+        let read = if source == OVERTURE { tall_buildings_of } else { overture::estimates_of };
+        Some(Kept::Ready(answer.ok()?.map(|bytes| Arc::new(Buildings::new(Box::new(move || read(&bytes, x, y)))))))
+    }
+}
+
+/// What [`Overture`] keeps: the tiles of heights, in the order first asked for.
 struct Store {
     /// The tile runtime's generation the tiles came through (a new fetcher drops them, as it does
     /// every tile set's tiles).
     generation: u64,
-    tiles: HashMap<(u32, u32), Kept>,
-    order: VecDeque<(u32, u32)>,
+    tiles: HashMap<Key, Kept>,
+    order: VecDeque<Key>,
+    /// The map's tiles decoded without some of their heights, and which those are.
+    waiting: HashMap<TileIndex, Vec<Key>>,
 }
 
 impl Store {
-    /// `tiles.set(key, …)`, then `while (tiles.size > 48) tiles.delete(oldest)`.
-    fn insert_loading(&mut self, key: (u32, u32)) {
-        self.tiles.insert(key, Kept::Loading);
-        self.order.push_back(key);
-        while self.tiles.len() > overture::TILES_CACHED {
-            let Some(oldest) = self.order.pop_front() else { break };
-            self.tiles.remove(&oldest);
-        }
+    fn new(generation: u64) -> Self {
+        Store { generation, tiles: HashMap::new(), order: VecDeque::new(), waiting: HashMap::new() }
     }
 
-    fn remove(&mut self, key: (u32, u32)) {
-        self.tiles.remove(&key);
-        self.order.retain(|&k| k != key);
+    /// The tile `key`, asked of `fetcher` where it is not kept; `None` where it can't be had.
+    fn tile(&mut self, key: Key, fetcher: &dyn TileFetcher) -> Option<&Kept> {
+        if !self.tiles.contains_key(&key) {
+            let (source, x, y) = key;
+            let mut fetch = Fetch::start(fetcher, source.into(), TileIndex::new(x, y, overture::ZOOM));
+            // (a fixture folder has answered by now)
+            let kept = match fetch.poll() {
+                Some(answer) => Kept::answered(key, answer)?,
+                None => Kept::Loading(fetch),
+            };
+            // the oldest go, but those a tile of the map still waits for
+            while self.tiles.len() >= 2 * overture::TILES_CACHED
+                && let Some(i) = self.order.iter().position(|k| !self.waiting.values().flatten().any(|w| w == k))
+                && let Some(oldest) = self.order.remove(i)
+            {
+                self.tiles.remove(&oldest);
+            }
+            self.order.push_back(key);
+            self.tiles.insert(key, kept);
+        }
+        self.tiles.get(&key)
     }
 }
 
-/// Overture's tiles for the map's Streets GL buildings (`tileBuildings`'s cache, `heightsAt`),
-/// fetched through the tile runtime's fetcher as the source [`OVERTURE`]. Cheap to clone; every
-/// clone shares the tiles. Used from the worker pool: [`Self::heights_at`] waits for the tiles it
-/// needs.
+/// Overture's tiles for the map's Streets GL buildings (`tileBuildings`'s cache, `heightsAt`) and
+/// EUBUCCO's estimates beside them, fetched through the tile runtime's fetcher as the sources
+/// [`OVERTURE`] and [`ESTIMATES`]. Cheap to clone; every clone shares the tiles. The worker pool
+/// takes the heights that are in ([`Self::heights_at`]), and nothing waits for the others: the
+/// layer looks for them each frame ([`Self::arrived`]).
 #[derive(Clone)]
-pub struct Overture(Arc<(Mutex<Store>, Condvar, TileRuntime, Option<Overture>)>);
+pub struct Overture(Arc<(Mutex<Store>, TileRuntime)>);
 
 impl std::fmt::Debug for Overture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Overture").field("tiles", &self.lock().tiles.len()).finish_non_exhaustive()
-    }
-}
-
-/// Forgets an Overture tile still loading when dropped, and wakes whoever waits for it.
-struct ForgetLoading<'a> {
-    overture: &'a Overture,
-    key: (u32, u32),
-    generation: u64,
-}
-
-impl Drop for ForgetLoading<'_> {
-    fn drop(&mut self) {
-        let mut store = self.overture.lock();
-        if store.generation == self.generation && matches!(store.tiles.get(&self.key), Some(Kept::Loading)) {
-            store.remove(self.key);
-        }
-        drop(store);
-        self.overture.0.1.notify_all();
+        f.debug_struct("Overture").field("tiles", &self.len()).finish_non_exhaustive()
     }
 }
 
@@ -179,28 +182,20 @@ impl Drop for ForgetLoading<'_> {
 pub struct Cancelled;
 
 impl Overture {
-    /// Overture's tiles through `runtime`'s fetcher, and beside them, kept the same way,
-    /// EUBUCCO's estimates.
     pub fn new(runtime: &TileRuntime) -> Self {
-        Self::with(runtime, Some(Self::with(runtime, None)))
-    }
-
-    /// Overture's tiles with their `estimates`; the estimates' own without.
-    fn with(runtime: &TileRuntime, estimates: Option<Overture>) -> Self {
-        let store = Store { generation: runtime.generation(), tiles: HashMap::new(), order: VecDeque::new() };
-        Overture(Arc::new((Mutex::new(store), Condvar::new(), runtime.clone(), estimates)))
+        Overture(Arc::new((Mutex::new(Store::new(runtime.generation())), runtime.clone())))
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {
         let mut store = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let generation = self.0.2.generation();
+        let generation = self.0.1.generation();
         if store.generation != generation {
-            *store = Store { generation, tiles: HashMap::new(), order: VecDeque::new() };
+            *store = Store::new(generation);
         }
         store
     }
 
-    /// How many tiles it keeps (loaded or loading).
+    /// How many tiles of heights it keeps (loaded or loading).
     pub fn len(&self) -> usize {
         self.lock().tiles.len()
     }
@@ -209,88 +204,70 @@ impl Overture {
         self.len() == 0
     }
 
-    /// The zoom-14 tile `x`/`y`'s buildings with a height or floors (`tileBuildings`): kept, being
-    /// fetched by another job (waited for), or fetched now. None where it can't be had.
-    pub fn tile(&self, x: u32, y: u32, cancel: &Cancel) -> Result<Arc<Vec<Building>>, Cancelled> {
-        let key = (x, y);
-        let mut store = self.lock();
-        loop {
-            match store.tiles.get(&key) {
-                Some(Kept::Ready(buildings)) => return Ok(Arc::clone(buildings)),
-                Some(Kept::Loading) => {
-                    if cancel.is_cancelled() {
-                        return Err(Cancelled);
-                    }
-                    store = self.0.1.wait_timeout(store, WAIT_STEP).unwrap_or_else(PoisonError::into_inner).0;
-                    // (a new fetcher meanwhile drops what was kept)
-                    drop(store);
-                    store = self.lock();
-                }
-                None => break,
-            }
-        }
-        store.insert_loading(key);
-        let generation = store.generation;
-        drop(store);
-        // from here on, however this ends (a panic included), a tile left loading is forgotten and
-        // the jobs waiting for it woken: the next to need it asks again
-        let _forget = ForgetLoading { overture: self, key, generation };
-        match self.fetch(x, y, cancel) {
-            None => Err(Cancelled),
-            Some(Ok(bytes)) => {
-                let read = if self.0.3.is_some() { tall_buildings_of } else { overture::estimates_of };
-                let buildings = Arc::new(bytes.map_or_else(Vec::new, |bytes| read(&bytes, x, y)));
-                let mut store = self.lock();
-                if store.generation == generation && matches!(store.tiles.get(&key), Some(Kept::Loading)) {
-                    store.tiles.insert(key, Kept::Ready(Arc::clone(&buildings)));
-                }
-                Ok(buildings)
-            }
-            // `.catch(() => [])`: no buildings for this tile, but not kept
-            Some(Err(_)) => Ok(Arc::new(Vec::new())),
-        }
-    }
-
-    /// Asks the fetcher for tile `x`/`y` and waits for the answer; `None` once `cancel` is set.
-    fn fetch(&self, x: u32, y: u32, cancel: &Cancel) -> Option<FetchResult> {
-        let asked = Cancel::new();
-        let source = if self.0.3.is_some() { OVERTURE } else { ESTIMATES };
-        let request = FetchRequest { source: Arc::from(source), tile: TileIndex::new(x, y, overture::ZOOM), cancel: asked.clone() };
-        let answer = self.0.2.fetcher().fetch(request);
-        loop {
-            match answer.recv_timeout(WAIT_STEP) {
-                Ok(result) => return Some(result),
-                Err(RecvTimeoutError::Disconnected) => return Some(Err(FetchError::Cancelled)),
-                Err(RecvTimeoutError::Timeout) if cancel.is_cancelled() => {
-                    asked.cancel();
-                    return None;
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-        }
-    }
-
-    /// What is known of each building's height: the tallest Overture building (or part) at its
-    /// middle (`heightsAt`), and EUBUCCO's estimate where that is better.
-    pub fn heights_at(&self, spans: &[Span], cancel: &Cancel) -> Result<Vec<Option<Height>>, Cancelled> {
+    /// What is known by now of the heights of the buildings `spans` of the map's tile `tile`: the
+    /// tallest Overture building (or part) at each one's middle (`heightsAt`), and EUBUCCO's
+    /// estimate where that is better. With how many tiles of heights are still to come: they are
+    /// asked for, and `tile` waits for them ([`Self::arrived`]).
+    pub fn heights_at(&self, tile: TileIndex, spans: &[Span]) -> (Vec<Option<Height>>, usize) {
         let points: Vec<[f64; 2]> = spans.iter().map(|s| s.at).collect();
-        let found = overture::heights_at(&points, &self.load(&points, cancel)?);
-        let Some(estimates) = &self.0.3 else { return Ok(found) };
         let middles: Vec<[f64; 2]> = spans.iter().map(|s| s.middle).collect();
-        let estimates = estimates.load(&middles, cancel)?;
-        Ok(spans.iter().zip(found).map(|(span, found)| overture::with_estimate(found, overture::estimate_at(span, &estimates))).collect())
+        let fetcher = self.0.1.fetcher();
+        let mut store = self.lock();
+        store.waiting.remove(&tile);
+        let mut held = |source, places: &[[f64; 2]]| {
+            let n = 1i64 << overture::ZOOM;
+            let mut held = HashMap::new();
+            // (a tile off the world has none)
+            for (x, y) in overture::tiles_of(places).into_iter().filter(|(x, y)| (0..n).contains(x) && (0..n).contains(y)) {
+                let key = (source, x as u32, y as u32);
+                match store.tile(key, &*fetcher) {
+                    Some(Kept::Ready(Some(buildings))) => _ = held.insert((x, y), Arc::clone(buildings)),
+                    Some(Kept::Loading(_)) => store.waiting.entry(tile).or_default().push(key),
+                    Some(Kept::Ready(None)) | None => {}
+                }
+            }
+            held
+        };
+        let (tall, estimates) = (held(OVERTURE, &points), held(ESTIMATES, &middles));
+        let missing = store.waiting.get(&tile).map_or(0, Vec::len);
+        drop(store);
+        let read = |held: HashMap<(i64, i64), Arc<Buildings>>| held.into_iter().map(|(at, buildings)| (at, Vec::clone(&buildings))).collect::<HashMap<_, _>>();
+        let (tall, estimates) = (read(tall), read(estimates));
+        let found = overture::heights_at(&points, &tall);
+        (spans.iter().zip(found).map(|(span, found)| overture::with_estimate(found, overture::estimate_at(span, &estimates))).collect(), missing)
     }
 
-    /// The zoom-14 tiles the points are in, each loaded once ([`Self::tile`]).
-    fn load(&self, points: &[[f64; 2]], cancel: &Cancel) -> Result<HashMap<(i64, i64), Vec<Building>>, Cancelled> {
-        let n = 1i64 << overture::ZOOM;
-        let mut loaded: HashMap<(i64, i64), Vec<Building>> = HashMap::new();
-        for (x, y) in overture::tiles_of(points) {
-            // (a tile off the world has none: `getZxy` of it fails, and the failure is no buildings)
-            let buildings = if (0..n).contains(&x) && (0..n).contains(&y) { self.tile(x as u32, y as u32, cancel)?.as_ref().clone() } else { Vec::new() };
-            loaded.insert((x, y), buildings);
-        }
-        Ok(loaded)
+    /// The map's tiles to load again, now that heights they were decoded without are in (looked
+    /// for, never waited for): once nothing a tile waits for is still on its way, and only if some
+    /// of it came. One whose heights all failed stays as it is: the next tile to need them asks
+    /// again. What no tile the map still holds (`held`) waits for is not fetched on.
+    pub fn arrived(&self, held: impl Fn(TileIndex) -> bool) -> Vec<TileIndex> {
+        let mut store = self.lock();
+        let Store { tiles, order, waiting, .. } = &mut *store;
+        waiting.retain(|&tile, _| held(tile));
+        tiles.retain(|key, kept| {
+            let Kept::Loading(fetch) = kept else { return true };
+            if !waiting.values().flatten().any(|k| k == key) {
+                return false;
+            }
+            let Some(answer) = fetch.poll() else { return true };
+            Kept::answered(*key, answer).map(|ready| *kept = ready).is_some()
+        });
+        order.retain(|key| tiles.contains_key(key));
+        let mut again = Vec::new();
+        waiting.retain(|&tile, keys| {
+            let loading = keys.iter().any(|key| matches!(tiles.get(key), Some(Kept::Loading(_))));
+            if !loading && keys.iter().any(|key| matches!(tiles.get(key), Some(Kept::Ready(Some(_))))) {
+                again.push(tile);
+            }
+            loading
+        });
+        again
+    }
+
+    /// Whether a tile of the map that is `shown` waits for heights.
+    pub fn awaited_by(&self, shown: impl Fn(TileIndex) -> bool) -> bool {
+        self.lock().waiting.keys().any(|&tile| shown(tile))
     }
 }
 
@@ -433,12 +410,8 @@ impl Given {
 /// Overture's heights for the buildings of Streets GL's tile `tile` (`bytes`, as served):
 /// `withOvertureHeights` with `heights_at` answering for the buildings' middles. Nothing is asked
 /// where every building has a height or levels.
-pub fn overture_heights(
-    tile: TileIndex,
-    bytes: &[u8],
-    heights_at: impl FnOnce(&[Span]) -> Result<Vec<Option<Height>>, Cancelled>,
-) -> Result<Given, Cancelled> {
-    let Some(layer) = mvt::layers_named(bytes, &[SGL_SOURCE_LAYER]).into_iter().next() else { return Ok(Given::default()) };
+pub fn overture_heights(tile: TileIndex, bytes: &[u8], heights_at: impl FnOnce(&[Span]) -> Vec<Option<Height>>) -> Given {
+    let Some(layer) = mvt::layers_named(bytes, &[SGL_SOURCE_LAYER]).into_iter().next() else { return Given::default() };
     let numeric = [numeric_column(&layer, "height"), numeric_column(&layer, "levels")];
     // the tile's polygons as loaders.gl's binary tile holds them: each vertex its feature
     let mut polygons = Polygons { size: 2, ..Polygons::default() };
@@ -469,16 +442,16 @@ pub fn overture_heights(
     }
     let spans = overture::unheighted(&polygons, tile.x, tile.y, tile.z);
     if spans.is_empty() {
-        return Ok(Given::default());
+        return Given::default();
     }
-    let found = heights_at(&spans)?;
+    let found = heights_at(&spans);
     let mut given = Given { found: found.iter().any(Option::is_some), numeric, heights: HashMap::new() };
     for (span, height) in spans.iter().zip(found) {
         if let Some(height) = height {
             given.heights.insert(polygons.feature_ids[span.start] as usize, height);
         }
     }
-    Ok(given)
+    given
 }
 
 // --- the roofs ---------------------------------------------------------------------------------------
@@ -671,14 +644,19 @@ pub fn tile_roofs(tile: TileIndex, bytes: &[u8], adjust: &dyn Fn(usize, &mut Pro
 }
 
 /// A realistic tile's decode step (the buildings layer's, on the worker pool): Streets GL's tiles
-/// with Overture's heights (when `overture` is given; none without) and their pitched roofs, then
-/// `tess::tessellate_realistic_with`; OpenFreeMap's as R4 decodes them. `None` for a tile with no
-/// buildings.
+/// with the heights `overture` has by now (when it is given; none without) and their pitched roofs,
+/// then `tess::tessellate_realistic_with`; OpenFreeMap's as R4 decodes them. `None` for a tile with
+/// no buildings.
 pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel, overture: Option<&Overture>) -> Result<Option<RealisticTile>, String> {
     let cancelled = || cancel.is_cancelled();
     let sgl = tile.z >= rustradar_scene::streets_gl::SGL_ZOOM;
+    let mut missing = 0;
     let given = match overture {
-        Some(overture) if sgl => overture_heights(tile, bytes, |points| overture.heights_at(points, cancel)).map_err(|Cancelled| "cancelled".to_owned())?,
+        Some(overture) if sgl => overture_heights(tile, bytes, |spans| {
+            let (heights, to_come) = overture.heights_at(tile, spans);
+            missing = to_come;
+            heights
+        }),
         _ => Given::default(),
     };
     let adjust = |index: usize, p: &mut Properties| given.apply(index, p);
@@ -692,6 +670,9 @@ pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel, overture: Option<&
         decoded.roofs = roofs.vertices(tile);
         decoded.roof_anchors = roofs.anchors;
     }
+    // a corner no ring has for each tile of heights to come: a tile's shadows are kept by how many
+    // corners it has, and must be cast anew once it has all its heights
+    decoded.footprints.positions.extend([0.5; 2].repeat(missing));
     decoded.inside_first();
     Ok((!decoded.is_empty()).then_some(decoded))
 }
@@ -771,8 +752,9 @@ impl Roofs {
     }
 
     /// Draws `mesh` in the tile frame `slot`, with `shader`'s light and textures (prepared this
-    /// frame by the buildings), standing on the ground `standing` says is under its vertices (Z3),
-    /// each with its building's anchor in `anchors`; `whole`: nothing of it is left out.
+    /// frame by the buildings), standing on the ground `standing` says is under its vertices (Z3; its
+    /// own from the `first` on), each with its building's anchor in `anchors`; `whole`: nothing of it
+    /// is left out.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -781,12 +763,12 @@ impl Roofs {
         shader: &BuildingShader,
         (slot, whole): (FrameSlot, bool),
         mesh: &fill::Mesh<RealisticVertex>,
-        standing: &crate::layers::terrain::ground::Standing,
+        (standing, first): (&crate::layers::terrain::ground::Standing, u32),
         anchors: &wgpu::Buffer,
     ) {
         shader.begin(pass, if whole { &self.whole } else { &self.pipeline });
         cx.bind_frame(pass, slot);
-        standing.bind(pass, 1);
+        standing.bind_from(pass, 1, first);
         pass.set_vertex_buffer(2, anchors.slice(..));
         mesh.draw(pass);
     }
@@ -936,9 +918,12 @@ pub fn archive_tile(path: &Path, tile: TileIndex) -> FetchResult {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::mpsc::Receiver;
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::time::{Duration, Instant};
 
     use rustradar_core::geo::Basemap;
     use rustradar_core::weather::PRESETS;
@@ -950,7 +935,9 @@ mod tests {
     use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
     use crate::headless::{FORMAT, Image, render_with};
-    use crate::io::{self, DirTiles, FnFetcher, TileFetcher};
+    use crate::io::{self, DirTiles, FetchRequest, FnFetcher};
+    use crate::layers::buildings::tests::Watch;
+    use crate::layers::buildings_realistic::BuildingsRealistic;
     use crate::layers::{buildings, earth, ground, sky};
     use crate::renderer::{MapRenderer, SceneInput};
 
@@ -985,6 +972,42 @@ mod tests {
                 self.overture.fetch_add(1, Ordering::SeqCst);
             }
             self.tiles.fetch(request)
+        }
+    }
+
+    /// The fixture tiles, but the buildings' heights only once told to answer; every request noted.
+    struct HeightsLater {
+        tiles: DirTiles,
+        asked: Mutex<Vec<TileIndex>>,
+        heights: Mutex<Vec<(FetchRequest, Sender<FetchResult>)>>,
+    }
+
+    impl HeightsLater {
+        fn new() -> Arc<Self> {
+            Arc::new(HeightsLater { tiles: DirTiles::fixtures(), asked: Mutex::default(), heights: Mutex::default() })
+        }
+
+        /// Answers every request for heights so far: the fixtures' tile, or a failure.
+        fn answer(&self, fail: bool) {
+            for (request, answer) in self.heights.lock().unwrap().drain(..) {
+                let _ = answer.send(if fail { Err(FetchError::Failed("timed out".into())) } else { self.tiles.read(&request.source, request.tile) });
+            }
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.lock().unwrap().len()
+        }
+    }
+
+    impl TileFetcher for HeightsLater {
+        fn fetch(&self, request: FetchRequest) -> Receiver<FetchResult> {
+            self.asked.lock().unwrap().push(request.tile);
+            if ![OVERTURE, ESTIMATES].contains(&&*request.source) {
+                return self.tiles.fetch(request);
+            }
+            let (answer, later) = std::sync::mpsc::channel();
+            self.heights.lock().unwrap().push((request, answer));
+            later
         }
     }
 
@@ -1083,13 +1106,14 @@ mod tests {
         let bytes = sgl_fixture(tile);
         let runtime = TileRuntime::new(Arc::new(DirTiles::fixtures()), Arc::new(crate::jobs::Pool::new(1)));
         let overture = Overture::new(&runtime);
-        let given = overture_heights(tile, &bytes, |points| overture.heights_at(points, &Cancel::new())).expect("not cancelled");
+        let given = overture_heights(tile, &bytes, |spans| overture.heights_at(tile, spans).0);
         let layer = mvt::layers_named(&bytes, &[SGL_SOURCE_LAYER]).into_iter().next().expect("the buildings");
         let unheighted =
             layer.features().filter(|f| f.kind == GeomType::Polygon && f.num_or_zero("height").is_none() && f.num_or_zero("levels").is_none()).count();
         eprintln!("{} of {} buildings without a height or levels took Overture's", given.len(), unheighted);
         assert!(given.found && given.len() * 2 > unheighted && given.len() <= unheighted, "{} of {unheighted}", given.len());
-        assert_eq!(overture.len(), 1);
+        // (Overture's tile and the estimates' beside it)
+        assert_eq!(overture.len(), 2);
         // given: a height (else levels) where there was none; the others the same, but as f32
         let (mut taller, mut kept) = (0, 0);
         for (index, feature) in layer.features().enumerate() {
@@ -1120,7 +1144,7 @@ mod tests {
         // an archive that has nothing asks once and changes nothing
         let empty = TileRuntime::offline(1);
         let none = Overture::new(&empty);
-        let nothing = overture_heights(tile, &bytes, |points| none.heights_at(points, &Cancel::new())).expect("not cancelled");
+        let nothing = overture_heights(tile, &bytes, |spans| none.heights_at(tile, spans).0);
         assert!(!nothing.found && nothing.is_empty());
         let mut p = layer.feature(0).expect("a building").json_properties();
         let before = p.clone();
@@ -1128,50 +1152,33 @@ mod tests {
         assert_eq!(p, before);
     }
 
+    /// A building in the middle of the zoom-14 tile `x`/`y`, and a tile of the map it is in.
+    fn building_in(x: u32, y: u32) -> (TileIndex, [Span; 1]) {
+        let at = osm_tile_to_lng_lat(f64::from(x) + 0.5, f64::from(y) + 0.5, overture::ZOOM);
+        (TileIndex::new(4 * x + 2, 4 * y + 2, SGL_ZOOM), [Span { start: 0, end: 0, at, middle: at, reach: 0.0 }])
+    }
+
     /// The store keeps each tile once for every tile that asks (one fetch), at most
-    /// `TILES_CACHED` of them, the first asked for going first; a new fetcher drops them; a job
-    /// cancelled while waiting stops.
+    /// `TILES_CACHED` of each source, the first asked for going first; a new fetcher drops them.
     #[test]
     fn overture_s_tiles_are_kept_and_asked_once() {
         let counted = Arc::new(Counted { tiles: DirTiles::fixtures(), overture: AtomicUsize::new(0) });
         let runtime = TileRuntime::new(counted.clone(), Arc::new(crate::jobs::Pool::new(1)));
         let overture = Overture::new(&runtime);
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let overture = overture.clone();
-                std::thread::spawn(move || overture.tile(9014, 4818, &Cancel::new()).expect("not cancelled").len())
-            })
-            .collect();
-        let counts: Vec<usize> = threads.into_iter().map(|t| t.join().expect("joined")).collect();
-        assert!(counts[0] > 500 && counts.iter().all(|&c| c == counts[0]), "{counts:?}");
+        let ask = |x: u32, y: u32| {
+            let (tile, spans) = building_in(x, y);
+            overture.heights_at(tile, &spans)
+        };
+        std::thread::scope(|s| (0..4).for_each(|_| _ = s.spawn(|| assert_eq!(ask(9014, 4818).1, 0))));
         assert_eq!(counted.overture.load(Ordering::SeqCst), 1);
         for i in 0..overture::TILES_CACHED as u32 + 2 {
-            overture.tile(i, 0, &Cancel::new()).expect("not cancelled");
+            ask(i, 0);
         }
-        assert_eq!(overture.len(), overture::TILES_CACHED);
+        assert_eq!(overture.len(), 2 * overture::TILES_CACHED);
         // the first went first
-        overture.tile(9014, 4818, &Cancel::new()).expect("not cancelled");
+        ask(9014, 4818);
         assert_eq!(counted.overture.load(Ordering::SeqCst), 2 + overture::TILES_CACHED + 2);
         runtime.set_fetcher(counted.clone());
-        assert!(overture.is_empty());
-        // a fetcher that never answers: the waiting job stops once cancelled
-        struct Silent(Mutex<Vec<std::sync::mpsc::Sender<FetchResult>>>);
-        impl TileFetcher for Silent {
-            fn fetch(&self, _: FetchRequest) -> Receiver<FetchResult> {
-                let (tx, rx) = std::sync::mpsc::channel();
-                self.0.lock().unwrap().push(tx);
-                rx
-            }
-        }
-        runtime.set_fetcher(Arc::new(Silent(Mutex::new(Vec::new()))));
-        let cancel = Cancel::new();
-        let waiting = {
-            let (overture, cancel) = (overture.clone(), cancel.clone());
-            std::thread::spawn(move || overture.tile(1, 1, &cancel))
-        };
-        std::thread::sleep(Duration::from_millis(120));
-        cancel.cancel();
-        assert_eq!(waiting.join().expect("joined").map(|b| b.len()), Err(Cancelled));
         assert!(overture.is_empty());
     }
 
@@ -1191,11 +1198,14 @@ mod tests {
         };
         let runtime = TileRuntime::new(Arc::new(fetcher), Arc::new(crate::jobs::Pool::new(1)));
         let overture = Overture::new(&runtime);
-        assert!(overture.tile(9014, 4818, &Cancel::new()).expect("not cancelled").is_empty());
-        assert!(overture.is_empty());
+        let tile = TileIndex::new(36057, 19273, 16);
+        let bytes = sgl_fixture(tile);
+        let given = || overture_heights(tile, &bytes, |spans| overture.heights_at(tile, spans).0);
+        assert!(given().is_empty() && overture.is_empty() && !overture.awaited_by(|_| true));
         failing.store(false, Ordering::SeqCst);
-        assert!(overture.tile(9014, 4818, &Cancel::new()).expect("not cancelled").len() > 500);
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert!(!given().is_empty());
+        // (Overture's tile and the estimates', twice)
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
     }
 
     /// A job that panics while it fetches a tile leaves nothing loading for the others to wait on.
@@ -1205,11 +1215,49 @@ mod tests {
         let runtime = TileRuntime::new(Arc::new(fetcher), Arc::new(crate::jobs::Pool::new(1)));
         let overture = Overture::new(&runtime);
         let panicked = {
-            let overture = overture.clone();
-            std::thread::spawn(move || overture.tile(1, 1, &Cancel::new()))
+            let (overture, (tile, spans)) = (overture.clone(), building_in(1, 1));
+            std::thread::spawn(move || overture.heights_at(tile, &spans))
         };
         assert!(panicked.join().is_err());
-        assert!(overture.is_empty());
+        assert!(overture.is_empty() && !overture.awaited_by(|_| true));
+    }
+
+    /// A tile decoded before its heights are in does not wait for them: it is as its own data has
+    /// it. Once they have come it is to be loaded again, once, and is then the very tile it is with
+    /// the heights there from the start. Where they fail nothing is loaded again (the next decode
+    /// asks anew), and a tile the map has let go waits no more, its heights' requests dropped.
+    #[test]
+    fn heights_that_come_late_give_the_same_tile() {
+        let tile = TileIndex::new(36057, 19273, 16);
+        let bytes = sgl_fixture(tile);
+        let bare = decode(tile, &bytes, &Cancel::new(), None).expect("decoded").expect("buildings");
+        let from_the_start = decode_from_fixtures(tile, &bytes, &Cancel::new()).expect("decoded").expect("buildings");
+        assert_ne!(bare.vertices, from_the_start.vertices);
+        let later = HeightsLater::new();
+        let overture = Overture::new(&TileRuntime::new(later.clone(), Arc::new(crate::jobs::Pool::new(1))));
+        let decoded = || decode(tile, &bytes, &Cancel::new(), Some(&overture)).expect("decoded").expect("buildings");
+        let settled = || overture.arrived(|_| true).is_empty() && !overture.awaited_by(|_| true);
+
+        let early = decoded();
+        assert_eq!((&early.vertices, &early.indices, &early.roofs), (&bare.vertices, &bare.indices, &bare.roofs));
+        // (its shadows, kept by its footprints' corners, are not taken for the tile's with its heights)
+        assert_ne!(early.footprints.positions.len(), from_the_start.footprints.positions.len());
+        assert!(overture.arrived(|_| true).is_empty() && overture.awaited_by(|t| t == tile));
+        later.answer(true);
+        assert!(settled() && overture.is_empty());
+
+        assert_eq!(decoded(), early);
+        later.answer(false);
+        assert_eq!(overture.arrived(|_| true), [tile]);
+        assert!(settled());
+        assert_eq!(decoded(), from_the_start);
+        assert!(settled());
+        assert_eq!(later.asked(), 4);
+
+        let (elsewhere, spans) = building_in(1, 1);
+        assert_eq!(overture.heights_at(elsewhere, &spans), (vec![None], 2));
+        assert!(overture.arrived(|t| t != elsewhere).is_empty() && settled());
+        assert!(later.heights.lock().unwrap().iter().all(|(request, _)| request.cancel.is_cancelled()));
     }
 
     /// The pitched roofs of Streets GL's fixture tiles in Gamla stan: triangles of roof faces
@@ -1314,7 +1362,7 @@ mod tests {
             assert_eq!(plain.len(), corners, "{tile:?}");
             assert_eq!(got[..15], first, "{tile:?}");
             assert_eq!(fnv(&got), plain_digest, "{tile:?}");
-            let given = overture_heights(tile, &bytes, |points| overture.heights_at(points, &Cancel::new())).expect("not cancelled");
+            let given = overture_heights(tile, &bytes, |spans| overture.heights_at(tile, spans).0);
             let with = tile_roofs(tile, &bytes, &|i, p| given.apply(i, p), &|| false).expect("not cancelled");
             assert_eq!(fnv(&rows(&with)), overture_digest, "{tile:?}");
             // every building's height and levels as the layer reads them, by its place among the
@@ -1337,8 +1385,8 @@ mod tests {
             assert_eq!(heights.len() / 3, features, "{tile:?}");
             assert_eq!(fnv(&heights), heights_digest, "{tile:?}: {:?}", &heights[..12]);
         }
-        // (the one zoom-14 tile all five lie in, asked once)
-        assert_eq!(overture.len(), 1);
+        // (the one zoom-14 tile all five lie in, asked once of each source)
+        assert_eq!(overture.len(), 2);
     }
 
     /// 2026-06-21 06:00 UTC: a summer morning in Stockholm, the sun low in the east (the faces
@@ -1381,7 +1429,7 @@ mod tests {
         let decoded = decode_from_fixtures(tile, &bytes, &Cancel::new()).ok()??;
         let runtime = TileRuntime::new(Arc::new(DirTiles::fixtures()), Arc::new(crate::jobs::Pool::new(1)));
         let overture = Overture::new(&runtime);
-        let given = overture_heights(tile, &bytes, |points| overture.heights_at(points, &Cancel::new())).ok()?;
+        let given = overture_heights(tile, &bytes, |spans| overture.heights_at(tile, spans).0);
         let roofs = tile_roofs(tile, &bytes, &|i, p| given.apply(i, p), &|| false).ok()?;
         assert_eq!(decoded.roofs, roofs.vertices(tile));
         Some((roofs, decoded.roofs))
@@ -1548,5 +1596,87 @@ mod tests {
         let close = |p: [u8; 4], q: [u8; 4], d: u8| (0..3).all(|i| p[i].abs_diff(q[i]) <= d);
         assert!(close(a, b, 24), "{a:?} against {b:?}");
         assert!(!close(a, c, 12), "{a:?} against the ground's {c:?}");
+    }
+
+    /// Gamla stan's south end, a cluster of buildings with Overture's heights, in a small window
+    /// with a watched buildings' layer.
+    struct OldTown<'a> {
+        gpu: &'a crate::gpu::Gpu,
+        renderer: MapRenderer,
+        watch: Rc<RefCell<BuildingsRealistic>>,
+        scene: SceneInput,
+    }
+
+    impl<'a> OldTown<'a> {
+        fn new(gpu: &'a crate::gpu::Gpu, tiles: Arc<dyn TileFetcher>) -> Self {
+            let mut renderer = MapRenderer::new(gpu, FORMAT);
+            renderer.set_tiles(tiles, None);
+            renderer.remove_layer("buildings-realistic");
+            let watch = Rc::new(RefCell::new(BuildingsRealistic::new(&renderer.init(gpu))));
+            renderer.add_layer(Box::new(Watch(Rc::clone(&watch))));
+            let mut scene = realistic(ViewState { latitude: 59.3227, longitude: 18.0722, ..OLD_TOWN }, MORNING);
+            scene.size = [320.0, 200.0];
+            renderer.update(scene.clone());
+            OldTown { gpu, renderer, watch, scene }
+        }
+
+        /// Prepares frames until every layer but the buildings' has all it waits for, and the
+        /// buildings' has its tiles.
+        fn load(&mut self) {
+            let since = Instant::now();
+            loop {
+                self.renderer.prepare(self.gpu, MORNING);
+                self.gpu.queue.submit([]);
+                let waiting = self.renderer.pending_layers();
+                if waiting.iter().all(|&l| l == "watch") && self.watch.borrow().tiles().is_loaded() {
+                    break;
+                }
+                assert!(since.elapsed() < crate::headless::max_wait(), "still waiting: {waiting:?}, {:?}", self.watch.borrow().tiles());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(self.watch.borrow().tiles().visible().count() > 0);
+        }
+
+        fn shot(&mut self) -> Image {
+            let image = render_with(self.gpu, &mut self.renderer, &self.scene, 1.0).expect("rendered");
+            assert!(!self.renderer.pending(), "{:?}", self.renderer.pending_layers());
+            image
+        }
+    }
+
+    /// With heights that never come the ground and the buildings come in all the same, and only
+    /// the buildings wait on. Heights that fail in the end have nothing loaded again.
+    #[test]
+    fn heights_that_never_come_hold_up_nothing() {
+        let Some(gpu) = gpu() else { return };
+        let later = HeightsLater::new();
+        let mut town = OldTown::new(&gpu, later.clone());
+        town.load();
+        assert_eq!(town.renderer.pending_layers(), ["watch"]);
+        let asked = later.asked();
+        later.answer(true);
+        town.shot();
+        (0..20).for_each(|_| town.renderer.prepare(&gpu, MORNING));
+        assert_eq!(later.asked(), asked);
+        assert!(!town.renderer.pending());
+    }
+
+    /// Heights that come late have their tiles loaded once more, and the picture is then, dot for
+    /// dot (the shadows too), the one with the heights there from the start.
+    #[test]
+    fn heights_that_come_late_give_the_same_picture() {
+        let Some(gpu) = gpu() else { return };
+        let from_the_start = OldTown::new(&gpu, Arc::new(DirTiles::fixtures())).shot();
+        let later = HeightsLater::new();
+        let mut town = OldTown::new(&gpu, later.clone());
+        town.load();
+        let early = crate::headless::render_waiting(&gpu, &mut town.renderer, &town.scene, 1.0, Duration::from_secs(1)).expect("rendered");
+        let (asked, tiles) = (later.asked(), town.watch.borrow().tiles().selected().len());
+        later.answer(false);
+        let late = town.shot();
+        assert!((1..=tiles).contains(&(later.asked() - asked)), "{} asked again of {tiles}", later.asked() - asked);
+        let differ = |a: &Image, b: &Image| a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        assert!(differ(&early, &from_the_start) > 100, "the heights show nowhere: {}", differ(&early, &from_the_start));
+        assert_eq!(differ(&late, &from_the_start), 0);
     }
 }

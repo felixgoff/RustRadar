@@ -56,8 +56,9 @@
 //! - **On the 3D terrain** (item Z3, `terrain::ground`; deck's `TerrainExtension`): a near tile's
 //!   buildings stand on the ground vertex by vertex (an extruded layer is *offset*: each vertex is
 //!   raised by the ground under it), through a vertex buffer of the ground's heights under them
-//!   ([`Standing`]) raised again where the terrain tiles under the tile change, within
-//!   `STAND_BUDGET_MS` a frame; the shadows are draped into the terrain's covers.
+//!   ([`Standing`]). The worker that decodes a tile stands it too ([`stood`]), so it comes in
+//!   standing; where the terrain tiles under it change, a worker works its heights out again and it
+//!   stands as it stood until they are in. The shadows are draped into the terrain's covers.
 //!
 //! How it is checked: V4 draws its buildings; V5 for the lit faces and the shadows (each darkens
 //! the land or the water exactly once); the far tiles at zoom 12.1; the cut at a tile's square;
@@ -69,6 +70,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use bytemuck::Zeroable;
@@ -81,8 +83,9 @@ use rustradar_scene::lod::Selection;
 
 use super::{ByteSize, DrawCx, Init, Layer, LodSelect, Pass, PrepareCx, Refinement, Select, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::{FrameSlot, ViewFrame};
+use crate::gpu::Gpu;
 use crate::io;
-use crate::layers::terrain::ground::{Ground, StandBudget, Standing};
+use crate::layers::terrain::ground::{Ground, Standing};
 use crate::jobs::Cancel;
 use crate::pipelines::fill::{self, Fill};
 use crate::pipelines::mesh::{self, LightRig, LightsUniform, Material, StyleUniform};
@@ -183,6 +186,22 @@ impl ByteSize for BuildingTile {
     }
 }
 
+/// A decoded tile, standing.
+impl<D: ByteSize> ByteSize for (D, Standing) {
+    fn byte_size(&self) -> usize {
+        self.0.byte_size()
+    }
+}
+
+/// The vertices at `places` (`(u, v, metres)`) in `tile` standing on `ground`, its layer's of this
+/// frame: worked out where the tile is decoded, on the worker pool.
+pub fn stood(gpu: &Gpu, ground: &Mutex<Ground>, tile: TileIndex, places: impl Iterator<Item = [f32; 3]>) -> Standing {
+    let ground = ground.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let mut standing = Standing::new(&gpu.device, &places.collect::<Vec<_>>(), |&at| at);
+    standing.stand(&gpu.queue, tile, &ground);
+    standing
+}
+
 /// A tile on the GPU: its buildings, and its footprints (for its shadows, recast on the CPU as the
 /// sun moves).
 pub struct TileMeshes {
@@ -200,16 +219,12 @@ pub struct TileMeshes {
 }
 
 /// The upload step, on the main thread.
-pub fn upload(device: &wgpu::Device, tile: TileIndex, decoded: BuildingTile, serial: u64) -> TileMeshes {
+pub fn upload(device: &wgpu::Device, tile: TileIndex, (decoded, standing): (BuildingTile, Standing), serial: u64) -> TileMeshes {
     TileMeshes {
         extent: extent(tile, decoded.vertices.iter().map(|v| v.position)),
         extruded: decoded.extruded,
         mesh: fill::Mesh::new(device, "buildings", &decoded.vertices, &decoded.indices),
-        standing: if decoded.extruded {
-            Standing::new(device, &decoded.vertices, |v| v.position)
-        } else {
-            Standing::at_sea(device, decoded.vertices.len())
-        },
+        standing,
         footprints: decoded.footprints,
         serial,
     }
@@ -472,7 +487,9 @@ impl BuildingPipeline {
 
 /// Row 7: `buildings-city` (dark and satellite).
 pub struct Buildings {
-    tiles: TileSet<BuildingTile, TileMeshes>,
+    tiles: TileSet<(BuildingTile, Standing), TileMeshes>,
+    /// This frame's ground, for the workers ([`stood`]).
+    ground: Arc<Mutex<Ground>>,
     pipeline: BuildingPipeline,
     /// Every tile: lit in `BUILDING_COLOR` with [`MATERIAL`].
     lit: Style,
@@ -487,7 +504,7 @@ pub struct Buildings {
     shown: bool,
     /// Tiles on screen left with shadows of an older sun this frame.
     stale: usize,
-    /// Tiles on screen left standing on an older ground this frame (Z3).
+    /// Tiles on screen standing on an older ground until a worker has their heights on this one (Z3).
     unstood: usize,
     /// This frame's tiles in draw order, each with its frame
     /// (and whether its buildings are in view: its shadows are draped whatever the view).
@@ -499,6 +516,8 @@ pub struct Buildings {
 impl Buildings {
     pub fn new(init: &Init<'_>) -> Self {
         let device = &init.gpu.device;
+        let ground = Arc::<Mutex<Ground>>::default();
+        let (gpu, under) = (init.gpu.clone(), Arc::clone(&ground));
         let tiles = init.tile_set(
             vec![Source::at(io::OPENFREEMAP, tess::SOURCE_ZOOMS.to_vec())],
             BuildingSelect::new(tess::plain_lod()),
@@ -508,13 +527,23 @@ impl Buildings {
                 refinement: Refinement::KeepCoarserUntilIn,
                 ..Default::default()
             },
-            |tile, bytes, cancel| decode(tile, &bytes, cancel),
+            move |tile, bytes, cancel| {
+                Ok(decode(tile, &bytes, cancel)?.map(|decoded| {
+                    let standing = if decoded.extruded {
+                        stood(&gpu, &under, tile, decoded.vertices.iter().map(|v| v.position))
+                    } else {
+                        Standing::at_sea(&gpu.device, decoded.vertices.len())
+                    };
+                    (decoded, standing)
+                }))
+            },
         );
         let pipeline = BuildingPipeline::new(init, "buildings", DrawState::NO_CULL);
         let lit = pipeline.style(device, &MATERIAL, COLOR);
         let shadows = shadow::fill(init, "building shadows");
         Buildings {
             tiles,
+            ground,
             pipeline,
             lit,
             shadows,
@@ -530,7 +559,7 @@ impl Buildings {
     }
 
     /// The tile set (for tests).
-    pub fn tiles(&self) -> &TileSet<BuildingTile, TileMeshes> {
+    pub fn tiles(&self) -> &TileSet<(BuildingTile, Standing), TileMeshes> {
         &self.tiles
     }
 
@@ -591,6 +620,7 @@ impl Layer for Buildings {
             self.stale = 0;
             return;
         }
+        *self.ground.lock().unwrap_or_else(PoisonError::into_inner) = cx.scene.stands_on.clone();
         let serial = &mut self.serial;
         cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| {
             *serial += 1;
@@ -599,18 +629,15 @@ impl Layer for Buildings {
         let sun = self.sun.at(cx.scene.feed_now_ms);
         self.cast(&cx.gpu.device, &cx.gpu.queue, &cx.view.viewport, sun);
         // standing on the 3D terrain where it is drawn (Z3)
-        let mut budget = StandBudget::default();
         let visible: Vec<TileIndex> = self.tiles.visible().map(|(t, _)| t).collect();
+        self.unstood = 0;
         for &tile in &visible {
             if let Some(m) = self.tiles.get_mut(tile)
                 && m.extruded
-                && m.standing.stale(tile, &cx.scene.stands_on)
-                && budget.take()
             {
-                m.standing.stand(&cx.gpu.queue, tile, &cx.scene.stands_on);
+                self.unstood += usize::from(m.standing.stand_on(&cx.gpu.queue, &cx.tiles.pool, tile, &cx.scene.stands_on));
             }
         }
-        self.unstood = budget.left;
         self.pipeline.set_lights(&cx.gpu.queue, cx.lights(), cx.view);
         let tiles = &self.tiles;
         for (tile, band) in self.fade.update(Instant::now(), &visible, |t| tiles.get(t).is_some()) {
@@ -651,11 +678,10 @@ impl Layer for Buildings {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::RefCell;
     use std::path::{Path as FilePath, PathBuf};
-    use std::sync::Arc;
-
-    use std::sync::Mutex;
+    use std::rc::Rc;
     use std::sync::mpsc::Receiver;
 
     use rustradar_scene::camera::{ViewState, viewport_for};
@@ -665,7 +691,7 @@ mod tests {
     use crate::gpu::testing::gpu;
     use crate::headless::{FORMAT, Image, render_with};
     use crate::io::{DirTiles, FetchRequest, FetchResult, TileFetcher};
-    use crate::layers::{earth, vector_map};
+    use crate::layers::{Drape, earth, vector_map};
     use crate::renderer::{MapRenderer, SceneInput};
     use crate::shaders;
 
@@ -1041,5 +1067,82 @@ mod tests {
         eprintln!("one tile [{west:.1}, {north:.1}]–[{east:.1}, {south:.1}]: {inside} building pixels inside, {outside} outside");
         assert!(inside > 1_000, "{inside}");
         assert_eq!(outside, 0);
+    }
+
+    /// A layer to be looked into while a renderer draws it.
+    pub(crate) struct Watch<L>(pub Rc<RefCell<L>>);
+
+    impl<L: Layer> Layer for Watch<L> {
+        fn name(&self) -> &'static str {
+            "watch"
+        }
+
+        fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
+            self.0.borrow_mut().prepare(cx);
+        }
+
+        fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
+            self.0.borrow().draw(pass, cx);
+        }
+
+        fn drape(&self) -> Drape {
+            self.0.borrow().drape()
+        }
+
+        fn pending(&self) -> bool {
+            self.0.borrow().pending()
+        }
+    }
+
+    /// On the 3D terrain (Zermatt's) the tiles come in standing, their heights worked out by the
+    /// workers that decoded them. Once the ground under them changes (here the terrain goes) they
+    /// stand as they stood, the layer pending, until the workers have the new ones.
+    #[test]
+    fn workers_stand_the_buildings_on_the_ground() {
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        renderer.set_tiles(Arc::new(DirTiles::fixtures()), None);
+        renderer.remove_layer("buildings");
+        let watch = Rc::new(RefCell::new(Buildings::new(&renderer.init(&gpu))));
+        renderer.add_layer(Box::new(Watch(Rc::clone(&watch))));
+        let mut scene = dark(view(46.02, 7.75, 14.5, 45.0, 0.0), [320.0, 200.0]);
+        // a frame: how many tiles are drawn, how many of them on an older ground, how many a worker
+        // is raising, and whether anything is still to come
+        let mut frame = |terrain: bool, buildings: bool| {
+            scene.terrain.shown = terrain;
+            scene.buildings.shown = buildings;
+            renderer.update(scene.clone());
+            renderer.prepare(&gpu, NOW);
+            gpu.queue.submit([]);
+            std::thread::sleep(Duration::from_millis(5));
+            let buildings = watch.borrow();
+            let old = buildings.tiles.visible().filter(|(tile, m)| m.standing.stale(*tile, renderer.ground())).count();
+            (buildings.tiles.visible().count(), old, buildings.unstood, renderer.pending())
+        };
+        let until = Instant::now() + crate::headless::max_wait();
+        while frame(true, false).3 {
+            assert!(Instant::now() < until, "the terrain is still loading");
+        }
+        let tiles = loop {
+            let (tiles, old, rising, pending) = frame(true, true);
+            assert_eq!((old, rising), (0, 0));
+            assert!(Instant::now() < until, "the buildings are still loading");
+            if !pending {
+                break tiles;
+            }
+        };
+        assert!(tiles > 0);
+        let changed = loop {
+            let now = frame(false, true);
+            if now.2 > 0 {
+                break now;
+            }
+            assert!(Instant::now() < until, "the terrain is still there");
+        };
+        assert_eq!(changed, (tiles, tiles, tiles, true));
+        while frame(false, true).3 {
+            assert!(Instant::now() < until, "the buildings are still rising");
+        }
+        assert_eq!(frame(false, true), (tiles, 0, 0, false));
     }
 }

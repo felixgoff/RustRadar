@@ -4,7 +4,9 @@
 //! The user's own themes are files in the config folder's `themes`, read at the start; one that no
 //! longer reads well is left out, and the default stands in for it.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::{fs, io};
 
 use rustradar_core::theme::{Case, DEFAULT, Free, Look, Layout, MAX_BYTES, THEMES, Theme, built_in};
@@ -70,6 +72,18 @@ pub struct Themes {
     pub said: Option<(String, bool)>,
     /// The file dialog that is open.
     file: Option<Pending<Chosen>>,
+    drawn: RefCell<Option<Drawn>>,
+}
+
+/// The look and the layout last worked out, and for what: every frame asks for them, and each time
+/// the whole theme would be read.
+#[derive(Debug)]
+struct Drawn {
+    theme: String,
+    case: Case,
+    dev: [f64; 2],
+    look: Look,
+    layout: Arc<Layout>,
 }
 
 impl Themes {
@@ -118,6 +132,8 @@ impl Themes {
         self.own.retain(|t| t.id != id);
         self.own.push(theme);
         self.own.sort_by(|a, b| a.name.cmp(&b.name));
+        // the same id may look different now
+        *self.drawn.get_mut() = None;
         Ok(id)
     }
 
@@ -283,12 +299,21 @@ impl AppState {
     }
 
     pub fn look(&self) -> Look {
-        self.theme().look(&self.case())
+        self.drawn().0
     }
 
-    pub fn layout(&self) -> Layout {
-        let mut layout = self.theme().layout(&self.case());
-        let [right, bottom] = self.dev_inset();
+    pub fn layout(&self) -> Arc<Layout> {
+        self.drawn().1
+    }
+
+    fn drawn(&self) -> (Look, Arc<Layout>) {
+        let (theme, case, dev) = (self.theme(), self.case(), self.dev_inset());
+        let mut last = self.themes.drawn.borrow_mut();
+        if let Some(d) = last.as_ref().filter(|d| d.theme == theme.id && d.case == case && d.dev == dev) {
+            return (d.look.clone(), Arc::clone(&d.layout));
+        }
+        let mut layout = theme.layout(&case);
+        let [right, bottom] = dev;
         if right + bottom > 0.0 {
             // the panel is under the interface: nothing of it may stand there
             layout.window = None;
@@ -298,7 +323,9 @@ impl AppState {
             layout.panels.clear();
             layout.map = Free { bottom: bottom as f32, ..Free::default() };
         }
-        layout
+        let (look, layout) = (theme.look(&case), Arc::new(layout));
+        *last = Some(Drawn { theme: theme.id.clone(), case, dev, look: look.clone(), layout: Arc::clone(&layout) });
+        (look, layout)
     }
 
     /// Where the map's centre goes: the middle of what the panels leave open, CSS pixels from the
@@ -357,6 +384,15 @@ mod tests {
         let mine = built_in("journey").copy("mine", "Mine");
         assert_eq!(choose(&mut s, &mine), ("mine".into(), false));
         assert_eq!(choose(&mut s, "{ \"schema\": 1 }"), ("mine".into(), true), "the theme in use stays");
+        // worked out once, and anew for another window or as its file is edited and chosen again
+        let (look, layout) = (s.look(), s.layout());
+        assert!(Arc::ptr_eq(&layout, &s.layout()));
+        s.controller.set_size([390.0, 844.0]);
+        assert_eq!((s.look(), &*s.layout()), (s.theme().look(&s.case()), &s.theme().layout(&s.case())));
+        s.controller.set_size([1200.0, 750.0]);
+        assert_eq!((&s.look(), &s.layout()), (&look, &layout));
+        assert_eq!(choose(&mut s, &mine.replace("#1f6fd6", "#ff0000").replace("\"width\": 404", "\"width\": 300")), ("mine".into(), false));
+        assert!(s.look() != look && s.layout() != layout);
         assert!(s.theme_file(File::Remove));
         assert_eq!((s.theme().id.as_str(), s.themes.all().count(), &s.themes.said), (DEFAULT, 5, &None));
     }

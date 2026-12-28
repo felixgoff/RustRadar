@@ -191,7 +191,8 @@ impl Details {
             "link": { "title": "Flightradar24", "url": view.fr24_url() },
             "tab": self.tab,
             "tabs": if whole { flight_panel::TABS.iter().zip(["", "route", "aircraft", "history"]).map(|(t, id)| json!({ "id": id, "title": t.label })).collect::<Vec<_>>() } else { vec![] },
-            "chart": if self.tab.is_empty() { self.chart(view) } else { Value::Null },
+            // (the whole details have its table and its export)
+            "chart": if overview && (layout.has(&[Kind::Chart]) || whole && layout.has(&[Kind::Sections])) { self.chart(view) } else { Value::Null },
             "sections": sections,
         })
     }

@@ -81,8 +81,9 @@ use rustradar_scene::tiles::osm_tile_to_lng_lat;
 
 use super::airport_models::ModelCasters;
 use super::buildings_realistic::{Replaced, ReplacedMasks, TileMeshes};
-use super::{DrawCx, Init, PrepareCx, TileIndex, TileSet};
-use crate::frame::FrameSlot;
+use super::terrain::cover::DrawnArea;
+use super::{DrawCx, Init, PrepareCx, TileIndex, TileSet, note_drawn_area};
+use crate::frame::{FrameSlot, tile_extent};
 use crate::look::{LightUniform, Look, from_local, scene_sun};
 use crate::pipelines::fill::{self, uniform_group, uniform_layout};
 use crate::pipelines::{Desc, build, path};
@@ -257,6 +258,17 @@ impl Shade {
         });
         Shade { key: key_of(footprints), masks, dropped, kept, foot, foot_count: segments.len() as u32, foot_area: bounds(&footprints.positions, reach as f32), cast: None }
     }
+
+    /// The 3D terrain's covers that show it are out of date (`tile`: the one it is in; an airport's
+    /// reaches past it).
+    fn note_covers(&self, tile: TileIndex) {
+        let e = tile_extent(tile.z);
+        let at = |u: f32, v: f32| [(f64::from(tile.x) + f64::from(u)) * e, WORLD_SIZE - (f64::from(tile.y) + f64::from(v)) * e];
+        let shadows = self.cast.as_ref().and_then(|c| c.shadows.as_ref());
+        for [west, north, east, south] in shadows.map(|s| s.area).into_iter().chain([self.foot_area]) {
+            note_drawn_area(DrawnArea::world(at(west, south), at(east, north), 0.0));
+        }
+    }
 }
 
 /// The least `[west, north, east, south]` round the points of `positions` (`u, v` after `u, v`), grown
@@ -400,18 +412,15 @@ impl BuildingShadows {
             }
         }
         // the airport models' own
-        match &self.masks.casters {
-            Some(casters) => {
-                if !self.models.as_ref().is_some_and(|(c, _)| Arc::ptr_eq(c, casters)) {
-                    self.models = Some((casters.clone(), Shade::new(device, casters.tile, &casters.foot, version, Vec::new())));
-                }
-                if let Some((casters, shade)) = &mut self.models
-                    && !shade.cast.as_ref().is_some_and(|c| c.sun == sun)
-                {
-                    recast(shade, casters.tile, &casters.cast, self.strength, &self.shadow_layout);
-                }
-            }
-            None => self.models = None,
+        if self.models.as_ref().map(|(c, _)| Arc::as_ptr(c)) != self.masks.casters.as_ref().map(Arc::as_ptr) {
+            self.models.iter().for_each(|(casters, shade)| shade.note_covers(casters.tile));
+            self.models = self.masks.casters.as_ref().map(|c| (c.clone(), Shade::new(device, c.tile, &c.foot, version, Vec::new())));
+        }
+        if let Some((casters, shade)) = &mut self.models
+            && !shade.cast.as_ref().is_some_and(|c| c.sun == sun)
+        {
+            recast(shade, casters.tile, &casters.cast, self.strength, &self.shadow_layout);
+            shade.note_covers(casters.tile);
         }
         // the weather's say, this frame
         for shade in self.tiles.values_mut().chain(self.models.as_mut().map(|(_, s)| s)) {

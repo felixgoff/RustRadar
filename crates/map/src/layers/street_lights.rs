@@ -422,7 +422,8 @@ impl Layer for StreetLights {
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-        if !self.on || !cx.pass.draws(self.drape()) || self.lights.gain() <= 0.0 {
+        // (a terrain cover has their pools from the start: nothing draws it again when the lamps come in)
+        if !self.on || !cx.pass.draws(self.drape()) || cx.pass == super::Pass::Map && self.lights.gain() <= 0.0 {
             return;
         }
         // the pools: flat on the ground (into the covers on the 3D terrain)

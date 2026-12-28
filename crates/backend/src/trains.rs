@@ -605,7 +605,7 @@ pub async fn in_view(west: f64, south: f64, east: f64, north: f64, zoom: f64) ->
     if trains.is_empty() && !errors.is_empty() && errors.len() == sources.len() {
         return Err(errors.join("; "));
     }
-    // those whose way ahead isn't in yet go straight on meanwhile: it finds them about where it takes over
+    // the others go straight on until their way along the track is in, which then finds them close by
     let now = now_ms();
     for t in trains.iter_mut().filter(|t| t.frames.is_empty()) {
         let (speed, heading) = (t.speed_kmh.map(|s| f64::from(s) / 3.6), t.heading.map(f64::from));
@@ -617,6 +617,82 @@ pub async fn in_view(west: f64, south: f64, east: f64, north: f64, zoom: f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rail_motion::{ahead, distance};
+    use crate::trafikverket::{Report, make_trains, trace_near, train};
+
+    /// Held by the tests that fill the cached answer.
+    static LIST: Mutex<()> = Mutex::new(());
+
+    #[tokio::test]
+    async fn only_trains_near_the_view_are_traced_the_others_once_it_comes_near() {
+        let _list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+        let (source, now, none) = (Source::Trafikverket, now_ms(), HashMap::new());
+        let (here, there) = ((66.0, 21.0), (67.0, 22.0));
+        // 1 km along the track there, 3 m beside it
+        let report = |number: &str, at: (f64, f64)| Report {
+            advertised: None,
+            operational: Some(number.into()),
+            date: None,
+            lat: at.0 + 3.0 / 111_000.0,
+            lon: at.1 + 1.0 / (111.0 * at.0.to_radians().cos()),
+            bearing: Some(90.0),
+            speed: Some(120.0),
+            at_ms: now - 5_000,
+        };
+        let (near, far) = (report("near", here), report("far", there));
+        let look = |at: (f64, f64)| *VIEW.lock().unwrap() = Area::view(at.1, at.0 - 0.02, at.1 + 0.1, at.0 + 0.02);
+        let runs_along = |track: (f64, f64), t: &Train| {
+            let off = |f: &(f64, f64, i64)| distance((f.0, f.1), ahead(track, 90.0, distance(track, (f.0, f.1))));
+            t.frames.len() > 2 && t.frames.iter().all(|f| off(f) < 1.0)
+        };
+        look(here);
+        crate::rail::lay_track_for_tests(here);
+
+        crate::rail::lacked();
+        let trains = make_trains(&[near.clone(), far.clone()], &none, now, |r| r.wanted(now));
+        assert_eq!(*trains[0].train, train(&near, None, &none, &HashMap::new(), &HashMap::new(), now, true));
+        assert!(trains[0].untraced.is_none() && runs_along(here, &trains[0]), "{:?}", trains[0].frames);
+        // the far one is where it was reported, and nobody asked for the track there
+        assert_eq!((trains[1].lat, trains[1].lon), (far.lat, far.lon));
+        assert!(trains[1].untraced.is_some() && trains[1].frames.is_empty());
+        assert_eq!(crate::rail::lacked(), []);
+
+        with_state(source, |s| s.store(source.request(&Area::WORLD).0, Arc::new(trains)));
+        assert!(untraced(source).is_empty());
+        look(there);
+        // it waits for its track, then is on its way along it
+        let tracing = std::thread::spawn(trace_near);
+        crate::rail::lay_track_for_tests(there);
+        tracing.join().unwrap();
+        let far = listed(source)[1].clone();
+        with_state(source, |s| s.entries.clear());
+        assert!(far.untraced.is_none() && runs_along(there, &far), "{:?}", far.frames);
+    }
+
+    #[tokio::test]
+    async fn a_train_is_wanted_near_the_view_where_it_can_have_come_since_and_when_followed() {
+        let _list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_ms();
+        *VIEW.lock().unwrap() = Area::view(21.0, 68.0, 21.1, 68.04);
+        // 0.1 of a degree north of it: 11 km
+        let report = |age_s: i64| Report {
+            advertised: None,
+            operational: Some("apart".into()),
+            date: None,
+            lat: 68.14,
+            lon: 21.05,
+            bearing: None,
+            speed: None,
+            at_ms: now - age_s * 1000,
+        };
+        assert!(!report(10).wanted(now));
+        assert!(report(180).wanted(now), "drawn on into the view since, it stays there");
+        let task = tokio::spawn(async {}).abort_handle();
+        *followed().lock().unwrap() = Some(("trafikverket:2026-10-14:~apart".into(), task));
+        assert!(report(10).wanted(now));
+        unfollow();
+        assert!(!report(10).wanted(now));
+    }
 
     #[test]
     fn parses_times() {
@@ -675,6 +751,7 @@ mod tests {
             model: None,
         };
         let t = |id: &str, at| Kept { train: Arc::new(t(id, at)), untraced: None };
+        let _list = LIST.lock().unwrap_or_else(|e| e.into_inner());
         let source = Source::Trafikverket;
         let (key, _) = source.request(&Area::WORLD);
         with_state(source, |s| s.entries.clear());

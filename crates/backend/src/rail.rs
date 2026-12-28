@@ -12,14 +12,14 @@
 //!
 //! Tiles are fetched in the background and kept, in memory and on disk; a
 //! route is only made from tiles already here, so asking never waits on the
-//! network. A train whose tiles haven't arrived yet goes straight until the
-//! next refresh.
+//! network. A train whose tiles haven't arrived yet goes straight until they
+//! have.
 //!
 //! OpenRailwayMap asks for an identifying User-Agent and Referer and light
 //! use: tiles are kept on disk for two weeks and asked for a few at a time.
 
 use std::cell::RefCell;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -456,25 +456,24 @@ async fn fetch(key: Key) {
 }
 
 thread_local! {
-    /// The missing tiles last asked for on this thread, those that failed left out (`lacked`).
-    static LACKED: RefCell<Vec<Key>> = const { RefCell::new(Vec::new()) };
+    static LACKED: RefCell<BTreeSet<Key>> = const { RefCell::new(BTreeSet::new()) };
 }
 
-/// Whether what was worked out on this thread since the last `lacked` missed track that is on its way here.
-pub fn lacks() -> bool {
-    LACKED.with_borrow(|l| !l.is_empty())
-}
-
-/// That track (the last of it asked for).
+/// The tiles gone without on this thread since this was last asked, while they are on their way here.
 pub fn lacked() -> Vec<Key> {
-    LACKED.take()
+    LACKED.take().into_iter().collect()
 }
 
-/// Whether some of these tiles are still on their way here (those not sent for yet are, as there is room).
+/// Whether some of these tiles are still on their way here (they are sent for as there is room).
 pub fn coming(keys: &[Key]) -> bool {
     lacked();
     tracks_of(keys);
     !lacked().is_empty()
+}
+
+/// Whether any track is on its way here.
+pub fn loading() -> bool {
+    !store().lock().unwrap().loading.is_empty()
 }
 
 /// The tracks of these tiles if all are here; the missing ones are sent for.
@@ -492,22 +491,16 @@ fn tracks_of(keys: &[Key]) -> Option<Vec<Arc<Vec<Track>>>> {
         }
     }
     // tests never go to the network
-    if crate::OFFLINE {
-        return missing.is_empty().then_some(out);
-    }
-    if missing.is_empty() {
-        return Some(out);
-    }
-    missing.retain(|key| s.failed.get(key).is_none_or(|at| at.elapsed() >= RETRY));
     for key in &missing {
-        if s.loading.len() < MAX_LOADING && s.loading.insert(*key) {
+        if s.failed.get(key).is_some_and(|at| at.elapsed() < RETRY) {
+            continue;
+        }
+        LACKED.with_borrow_mut(|l| l.insert(*key));
+        if !crate::OFFLINE && s.loading.len() < MAX_LOADING && s.loading.insert(*key) {
             crate::rt().spawn(fetch(*key));
         }
     }
-    if !missing.is_empty() {
-        LACKED.set(missing);
-    }
-    None
+    missing.is_empty().then_some(out)
 }
 
 /// The graph of these tiles' tracks, if they are all here.
@@ -1286,6 +1279,19 @@ pub fn load_tiles_for_tests(dir: &str) {
     }
 }
 
+/// Tests: a track from `a` east for 8 km, the only one around, as if fetched.
+#[cfg(test)]
+pub fn lay_track_for_tests(a: (f64, f64)) {
+    let points: Line = (0..=80).map(|i| ahead(a, 90.0, 100.0 * f64::from(i))).collect();
+    let mut st = store().lock().unwrap();
+    for key in tiles_for(&[a, ahead(a, 90.0, 8_000.0)], 0.05) {
+        // each tile its part of it, to where the next one's starts
+        let part = |w: &&[(f64, f64)]| tile_of(w[0].0, w[0].1) == key;
+        let tracks = points.windows(2).filter(part).map(|w| Track { points: w.to_vec(), ..Default::default() }).collect();
+        st.tracks.insert(key, (Instant::now(), Arc::new(tracks)));
+    }
+}
+
 /// The track from `start` going `heading` (degrees) for `metres`, straight on
 /// at switches whichever way traffic usually runs there: what lies behind a
 /// train, given the way back. None while the track isn't loaded, or `start`
@@ -2028,6 +2034,44 @@ mod tests {
         assert_eq!(r.speeds.len(), r.points.len() - 1);
         assert!((r.speeds[0].unwrap() - 160.0 / 3.6).abs() < 0.01);
         assert!((r.speeds.last().unwrap().unwrap() - 80.0 / 3.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_track_near_a_place_is_found_as_by_measuring_to_all_of_it() {
+        let a = (65.0, 20.0);
+        let way = |i: f64| track(line(ahead(a, 37.0 * i, 90.0 * i), 31.0 * i, 3.0));
+        let g = Graph::build(&[Arc::new((0..12).map(|i| way(f64::from(i))).collect())]);
+        let mut found = 0;
+        for i in 0..150 {
+            let p = ahead(a, f64::from(i * 53 % 360), f64::from(i * 23));
+            for within in [SNAP_SPREAD_M, SNAP_M, STATION_SNAP_M] {
+                let mut all: Vec<Snap> = Vec::new();
+                for (u, v) in (0..g.nodes.len()).flat_map(|u| g.adj[u].iter().map(move |e| (u, e.to))).filter(|(u, v)| v >= u) {
+                    let q = project(p, g.nodes[u], g.nodes[v]).0;
+                    all.push((u, v, q, distance(p, q)));
+                }
+                all.retain(|s| s.3 <= within);
+                all.sort_by(|x, y| x.3.total_cmp(&y.3));
+                found += all.len();
+                assert_eq!(g.snaps(p, within), all, "{p:?} within {within} m");
+            }
+        }
+        assert!(found > 1_000, "{found}");
+    }
+
+    #[tokio::test]
+    async fn openrailwaymap_is_left_alone_as_long_as_it_asks() {
+        let asked = |wait: &str| wait_asked(&[(reqwest::header::RETRY_AFTER, wait.parse().unwrap())].into_iter().collect());
+        assert_eq!(asked("30"), Duration::from_secs(30));
+        assert_eq!(asked("0"), Duration::from_secs(1));
+        assert_eq!(asked("86400"), MAX_BACKOFF);
+        assert_eq!(asked("Wed, 21 Oct 2026 07:28:00 GMT"), BACKOFF, "its date form is not read");
+        assert_eq!(wait_asked(&Default::default()), BACKOFF);
+        // meanwhile nothing is asked for
+        *PAUSED.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        let answer = fetch_bytes(ZOOM, 0, 0).await;
+        *PAUSED.lock().unwrap() = None;
+        assert_eq!(answer.unwrap_err(), "OpenRailwayMap asked to wait");
     }
 
     #[test]

@@ -654,7 +654,7 @@ impl Report {
         self.operational.as_deref().or(self.advertised.as_deref()).unwrap_or_default()
     }
 
-    /// Orders reports so that neighbours, who share track, come one after the other.
+    /// Orders reports so that neighbours, whose ways are found on the same track, come after each other.
     pub fn place(&self) -> (i64, i64) {
         ((self.lon * 10.0) as i64, (self.lat * 100.0) as i64)
     }
@@ -673,7 +673,7 @@ impl Report {
     }
 }
 
-/// The newest report of each active train.
+/// The newest report of each active train, neighbours after each other (`Report::place`).
 pub fn parse_positions(body: &str) -> Result<Vec<Report>, String> {
     let results = results(body)?;
     let mut newest: HashMap<String, Report> = HashMap::new();
@@ -712,7 +712,9 @@ pub fn parse_positions(body: &str) -> Result<Vec<Report>, String> {
             newest.insert(key, report);
         }
     }
-    Ok(newest.into_values().collect())
+    let mut reports: Vec<Report> = newest.into_values().collect();
+    reports.sort_by_key(Report::place);
+    Ok(reports)
 }
 
 /// A train from its report, named and described from its timetable when known. `trace`: on its way
@@ -928,8 +930,8 @@ fn through_platform(placed: &[Placed], i: usize) -> Option<(f64, f64)> {
         let way = crate::rail::way(&places, None);
         way.spots.get(1).copied().flatten().filter(|_| way.complete)
     })();
-    // (the track on its way here: the next one to ask may find it)
-    if found.is_none() && crate::rail::lacks() {
+    // (with track still on its way here, the next to ask may find it)
+    if found.is_none() && crate::rail::loading() {
         return None;
     }
     let mut chosen = chosen.lock().unwrap();
@@ -1246,7 +1248,7 @@ pub async fn trains(http: &reqwest::Client, key: &str, now_ms: i64) -> Result<Ve
         eprintln!("trafikverket: delays: {e}");
     }
     let trace = move |r: &Report| r.wanted(now_ms) && is_drawn(r.lookup(), now_ms);
-    let made = crate::rt().spawn_blocking(move || make_trains(reports, &services, now_ms, trace)).await;
+    let made = crate::rt().spawn_blocking(move || (make_trains(&reports, &services, now_ms, trace), reports)).await;
     let (trains, reports) = made.map_err(|e| e.to_string())?;
     remember(&trains, &reports, now_ms, true);
     Ok(trains)
@@ -1256,40 +1258,40 @@ pub async fn trains(http: &reqwest::Client, key: &str, now_ms: i64) -> Result<Ve
 #[derive(Debug)]
 pub struct Untraced {
     pub report: Report,
-    /// The track it lacked when that was tried, on its way here then.
+    /// The track it went without when that was last tried, on its way here then.
     lacks: Vec<crate::rail::Key>,
 }
 
-/// The trains of these reports (which come back in the trains' order): those `trace` picks on their
-/// way along the track, the others where they were reported.
-fn make_trains(
-    mut reports: Vec<Report>,
+/// The trains of these reports: those `trace` picks on their way along the track, the others where they were reported.
+pub fn make_trains(
+    reports: &[Report],
     services: &HashMap<String, Vec<Service>>,
     now_ms: i64,
     trace: impl Fn(&Report) -> bool,
-) -> (Vec<Kept>, Vec<Report>) {
-    reports.sort_by_key(Report::place);
+) -> Vec<Kept> {
     let stations = station_cache().lock().unwrap().clone().map(|(_, _, s)| s).unwrap_or_default();
     let delays = delay_cache().lock().unwrap().clone().map(|(_, _, d)| d).unwrap_or_default();
     let make = |r: &Report| {
         let prev = previous(r);
         let train = |trace| Arc::new(train(r, prev.as_ref(), services, &delays, &stations, now_ms, trace));
-        let mut lacks = Vec::new();
+        let (mut lacks, mut so_far) = (Vec::new(), None);
         if trace(r) {
             let drawn = is_drawn(r.lookup(), now_ms);
             crate::rail::lacked();
             let train = train(true);
             lacks = crate::rail::lacked();
-            // (one not drawn yet would stand there until its next report: it waits for its track)
             if drawn || lacks.is_empty() {
                 return Kept { train, untraced: None };
             }
+            // (without the track there it stands where it was reported)
+            so_far = Some(train).filter(|t| (t.lat, t.lon) != (r.lat, r.lon));
         }
-        // once it is traced, it starts anew from where it is then
+        // worked out from the start when its way is wanted and the track for it is here
         plans().lock().unwrap().remove(r.lookup());
-        Kept { train: train(false), untraced: Some(Arc::new(Untraced { report: r.clone(), lacks })) }
+        let train = so_far.unwrap_or_else(|| train(false));
+        Kept { train, untraced: Some(Arc::new(Untraced { report: r.clone(), lacks })) }
     };
-    (reports.iter().map(make).collect(), reports)
+    reports.iter().map(make).collect()
 }
 
 /// Tells the map of trains that changed with nobody asking.
@@ -1312,14 +1314,11 @@ pub fn trace_near() {
             std::thread::sleep(Duration::from_millis(25));
             continue;
         }
+        let reports: Vec<Report> = next.iter().map(|u| u.report.clone()).collect();
         let services = known_services(&crate::keys::current().trafikverket);
-        let trace = |u: Arc<Untraced>| {
-            let (mut trains, _) = make_trains(vec![u.report.clone()], &services, crate::now_ms(), |_| true);
-            (u, trains.remove(0))
-        };
-        let trains: Vec<_> = next.into_iter().map(trace).collect();
-        let seen = trains.iter().any(|(_, t)| t.untraced.is_none() && crate::trains::near(t.lat, t.lon, 0.0));
-        crate::trains::traced(source, trains);
+        let trains = make_trains(&reports, &services, crate::now_ms(), |_| true);
+        let seen = trains.iter().any(|t| !t.frames.is_empty() && crate::trains::near(t.lat, t.lon, 0.0));
+        crate::trains::traced(source, next.into_iter().zip(trains).collect());
         if seen && let Some(map) = &*MAP.lock().unwrap() {
             map.notify(BackendEvent::TrainsChanged);
         }
@@ -1713,7 +1712,9 @@ async fn move_trains(notifier: &Notifier, http: &reqwest::Client, key: &str, rep
     let numbers = reports.iter().map(|r| r.lookup().to_owned()).collect();
     let services = learn_services(http, key, numbers).await;
     // the way along the track is worked out off the async threads
-    let worked = crate::rt().spawn_blocking(move || make_trains(reports, &services, now_ms, |r| r.wanted(now_ms))).await;
+    let worked = crate::rt()
+        .spawn_blocking(move || (make_trains(&reports, &services, now_ms, |r| r.wanted(now_ms)), reports))
+        .await;
     let Ok((trains, reports)) = worked else { return };
     remember(&trains, &reports, now_ms, false);
     let near = reports.iter().any(|r| r.wanted(now_ms));

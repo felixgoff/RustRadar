@@ -37,7 +37,8 @@
 //! [`Aircraft::reference`].
 //!
 //! Deviations from the page, all within a frame or invisible but the first two:
-//! - The flights show part by part, as each strip of longitudes answers; the page waited for all.
+//! - At the start, and once the view has left what was fetched, the flights show part by part, as
+//!   each strip of longitudes answers; the page waited for all.
 //! - The view trigger fires as well once the screen shows what was not fetched.
 //! - The UI's asks ([`Aircraft::retry`], [`Aircraft::refresh_soon`], [`Aircraft::retry_top`])
 //!   take effect at the next poll, the next frame, not inside the click.
@@ -289,7 +290,10 @@ fn more_to_come(next: &LiveSnapshot) -> bool {
 struct InFlight {
     answer: Answer<Result<LiveSnapshot, String>>,
     area: Option<Area>,
-    /// Whether a part of the answer has come.
+    /// Whether its parts show as they come: not for a place on show already, as each makes the whole
+    /// scene anew.
+    in_parts: bool,
+    /// Whether a part has shown.
     begun: bool,
 }
 
@@ -298,6 +302,19 @@ struct InFlight {
 pub struct FetchedArea {
     pub area: Option<Area>,
     pub view: ViewState,
+}
+
+impl FetchedArea {
+    /// Whether `view`, `[width, height]` CSS pixels large, is a large move from here, or shows what was
+    /// not fetched.
+    fn left_for(&self, view: ViewState, [width, height]: [f64; 2]) -> bool {
+        let before = self.view;
+        let moved = cos_angle(view.longitude, view.latitude, before.longitude, before.latitude).min(1.0).acos().to_degrees();
+        let radius = |v: ViewState| visible_radius(v.zoom, v.pitch, width, height);
+        moved > VIEW_MOVE_DEG
+            || (view.zoom - before.zoom).abs() > VIEW_ZOOM_CHANGE
+            || self.area.is_some() && moved + radius(view) / FETCH_MARGIN > radius(before)
+    }
 }
 
 /// What the globe draws ([`Aircraft::shown`]): the filtered flights in the feed's order, with
@@ -600,7 +617,7 @@ impl Aircraft {
 
     /// The view trigger's effect (`+page:924-938`): after a large move, fetch the new area soon
     /// instead of waiting a full interval.
-    fn view_changed(&mut self, view: ViewState, [width, height]: [f64; 2], now: f64) {
+    fn view_changed(&mut self, view: ViewState, size: [f64; 2], now: f64) {
         if self.last_view == Some(view) {
             return;
         }
@@ -609,15 +626,9 @@ impl Aircraft {
         if self.backoff > 1 {
             return;
         }
-        let before = fetched.view;
-        let moved = cos_angle(view.longitude, view.latitude, before.longitude, before.latitude).min(1.0).acos().to_degrees();
-        let zoomed = (view.zoom - before.zoom).abs() > VIEW_ZOOM_CHANGE;
-        let radius = |v: ViewState| visible_radius(v.zoom, v.pitch, width, height);
-        let left = fetched.area.is_some() && moved + radius(view) / FETCH_MARGIN > radius(before);
-        if moved <= VIEW_MOVE_DEG && !zoomed && !left {
-            return;
+        if fetched.left_for(view, size) {
+            self.view_due = Some(now + VIEW_SETTLE_MS);
         }
-        self.view_due = Some(now + VIEW_SETTLE_MS);
     }
 
     /// The aircraft on or off the map (`+page:944-962`). Off: the feed stops and what it brought
@@ -670,6 +681,7 @@ impl Aircraft {
             width,
             height,
         );
+        let in_parts = self.snapshot.is_none() || self.fetched_area.is_none_or(|f| f.left_for(view, [width, height]));
         self.fetched_area = Some(FetchedArea { area, view });
         self.last_request_at = now;
         let categories = server_categories(&cx.persisted.filters);
@@ -678,7 +690,7 @@ impl Aircraft {
             Source::Off(why) => Answer::ready(Err((*why).to_owned())),
             Source::Auto => Answer::ready(Err(NO_BACKEND.to_owned())),
         };
-        self.request = Some(InFlight { answer, area, begun: false });
+        self.request = Some(InFlight { answer, area, in_parts, begun: false });
     }
 
     /// The first of an answer to arrive, a part or the whole of it.
@@ -784,7 +796,7 @@ impl Aircraft {
             match answer {
                 Ok(part) if more_to_come(&part) => {
                     // (dropped while the aircraft are off the map)
-                    if on {
+                    if on && round.in_parts {
                         if !std::mem::replace(&mut round.begun, true) {
                             self.begin(&part, round.area, cx, now);
                         }
@@ -1338,8 +1350,17 @@ mod tests {
         world.poll(&mut feed, T0 + 900.0);
         assert!(!feed.loading());
         assert_eq!(ids(&feed), [1, 2, 3]);
-        // 2 has flown out of the next round's first part, into one that is yet to come
+        // the same place again shows once, as the round ends
         let now = feed.next_refresh_at();
+        world.poll(&mut feed, now);
+        canned.answer(Ok(brought(now, &[(1, 5.05)], &[], strip(0.0, 30.0))));
+        assert!(!world.poll(&mut feed, now + 400.0).scene);
+        canned.answer(Ok(brought(now, &[(1, 5.05), (2, 9.9), (3, 25.0)], &[], Vec::new())));
+        world.poll(&mut feed, now + 900.0);
+        assert_eq!(feed.flight(1).map(|f| f.lon), Some(5.05));
+        // elsewhere: 2 has flown out of the next round's first part, into one that is yet to come
+        let now = feed.next_refresh_at();
+        world.look_at((V3.0 + 1.0, V3.1, V3.2));
         world.poll(&mut feed, now);
         canned.answer(Ok(brought(now, &[(1, 5.1)], &[], strip(0.0, 30.0))));
         world.poll(&mut feed, now + 400.0);

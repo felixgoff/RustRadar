@@ -37,6 +37,8 @@ const RADIUS_M: f64 = 4_000.0;
 const MAX_AGE_S: i64 = 30 * 86_400;
 /// After a failure, don't ask again for the same airport for this long.
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+/// The cache folder's subfolder: `taxiways/{ICAO}.json`.
+pub const CACHE_DIR: &str = "taxiways";
 
 // One OSM way's centreline and what it is, as `taxiways/{ICAO}.json` holds them:
 // `rustradar_core::model`.
@@ -199,12 +201,9 @@ async fn load(lat: f64, lon: f64, cache_file: Option<&Path>) -> Result<Vec<Line>
     match fetch(lat, lon).await {
         Ok(lines) => {
             if let Some(file) = cache_file {
-                if let Some(dir) = file.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
                 let data = Cached { fetched_at: now_s(), lines };
                 if let Ok(bytes) = serde_json::to_vec(&data) {
-                    let _ = std::fs::write(file, bytes);
+                    let _ = crate::tiles::write_file(file, &bytes);
                 }
                 return Ok(data.lines);
             }
@@ -239,7 +238,7 @@ pub async fn airport(icao: &str, lat: f64, lon: f64, cache_dir: &Path) -> CmdRes
             return Ok(Default::default());
         }
     }
-    let file = cache_dir.join("taxiways").join(format!("{code}.json"));
+    let file = cache_dir.join(CACHE_DIR).join(format!("{code}.json"));
     let loaded = load(lat, lon, Some(&file)).await;
     let mut cache = state().lock().await;
     match loaded {

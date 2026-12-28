@@ -69,8 +69,7 @@ pub async fn tile(tiles: &Path, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<
     }
     match fetch(x, y).await {
         Ok(answer) => {
-            let _ = std::fs::create_dir_all(tiles.join(FOLDER));
-            let _ = std::fs::write(&file, &answer);
+            let _ = crate::tiles::write_file(&file, &answer);
             Ok(Some(answer))
         }
         Err(e) => kept.map(Some).ok_or(e),

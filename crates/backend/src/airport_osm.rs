@@ -135,12 +135,9 @@ async fn load(lat: f64, lon: f64, cache_file: &Path) -> Result<Vec<Feature>, Str
     }
     match fetch(lat, lon).await {
         Ok(features) => {
-            if let Some(dir) = cache_file.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
             let data = Cached { fetched_at: now_s(), asked: ASKED, features };
             if let Ok(bytes) = serde_json::to_vec(&data) {
-                let _ = std::fs::write(cache_file, bytes);
+                let _ = crate::tiles::write_file(cache_file, &bytes);
             }
             Ok(data.features)
         }

@@ -53,10 +53,8 @@ pub async fn airport(code: &str, cache_dir: &Path) -> Result<Vec<Feature>, Strin
 
 /// Writes `code`'s copy.
 pub(crate) fn keep(cache_dir: &Path, code: &str, features: Vec<Feature>) {
-    let dir = cache_dir.join(CACHE_DIR);
-    let _ = std::fs::create_dir_all(&dir);
     if let Ok(bytes) = serde_json::to_vec(&Cached { fetched_at: now_s(), asked: ASKED, features }) {
-        let _ = std::fs::write(dir.join(format!("{code}.json")), bytes);
+        let _ = crate::tiles::write_file(&cache_dir.join(CACHE_DIR).join(format!("{code}.json")), &bytes);
     }
 }
 

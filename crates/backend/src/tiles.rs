@@ -7,16 +7,22 @@
 //!   asked, and what it sends is kept for its `Cache-Control: max-age` (less its `Age`), else for the
 //!   source's default, [`DEFAULT_FRESH`] (7 days). `no-cache` is kept but stale at once; `no-store`
 //!   is not kept.
-//! - A stale file is used when the download fails: no connection, a timeout, any status but 2xx and
-//!   404. A file kept for another URL is stale too: OpenFreeMap's tile URLs change with each planet
-//!   build (its tiles say `max-age` ten years, its TileJSON an hour), and a new build is fetched
-//!   again, as the browser did, but the old tile beats none.
+//! - A file on its way is downloaded once, for everyone who asks for it meanwhile; the download stops
+//!   when none of them waits any more.
+//! - A stale file answers at once and is fetched anew behind, one such file at a time: the next ask
+//!   gets the new one. A file kept for another URL is stale too: OpenFreeMap's tile URLs change with
+//!   each planet build (its tiles say `max-age` ten years, its TileJSON an hour).
+//! - Where an old answer would be wrong (a TileJSON, a radar picture: [`Tiles::get_current`]) the
+//!   server is asked first, and the stale file used when that fails: no connection, a timeout, any
+//!   status but 2xx and 404.
+//! - What the app puts together from other requests (a tile out of an archive, a range of a file) is
+//!   kept the same way, for [`MADE_FRESH`] ([`Tiles::made`]).
 //! - 404 (and 204) is `Ok(None)`: nothing there. It is kept like a tile, so it is not asked again
 //!   while fresh.
 //! - At most [`PER_HOST`] requests to one host at once ([`Tiles::set_host_limit`] changes it). A
 //!   host answering 429, or 503 with a `Retry-After`, is left alone for as long as it asks
-//!   ([`BACKOFF`] without a number, at most [`MAX_BACKOFF`]); meanwhile its requests fail at once and
-//!   take the stale file where there is one.
+//!   ([`BACKOFF`] without a number, at most [`MAX_BACKOFF`]), and one that leaves [`DEAD_AFTER`]
+//!   requests in a row without an answer for [`DEAD_PAUSE`]; meanwhile its requests fail at once.
 //! - All the files together are kept under a cap ([`CAP_BYTES`]: 512 MB on desktop, 128 MB on
 //!   phones). Past it, the least recently used go first, down to nine tenths of the cap. A file's
 //!   modification time is when it was last used.
@@ -27,13 +33,15 @@
 //! expiry in Unix ms, a hash of the URL) and then the body as received (reqwest has already undone
 //! any `Content-Encoding`; a body that is itself gzip is kept as it is).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, WeakShared};
 use reqwest::header::{AGE, CACHE_CONTROL, HeaderMap, RETRY_AFTER};
 use tokio::sync::Semaphore;
 
@@ -47,6 +55,9 @@ pub const DEFAULT_FRESH: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How long a TileJSON without `max-age` is fresh: the planet build changes, a day is soon enough
 /// to notice.
 pub const TILEJSON_FRESH: Duration = Duration::from_secs(24 * 3600);
+/// How long an answer the app put together itself is fresh ([`Tiles::made`]): a month, as often as
+/// Overture has a new release.
+pub const MADE_FRESH: Duration = Duration::from_secs(30 * 24 * 3600);
 /// The most the files on disk may take together.
 pub const CAP_BYTES: u64 = if cfg!(any(target_os = "android", target_os = "ios")) { 128 << 20 } else { 512 << 20 };
 /// Requests to one host at once. As many as the busiest tile layer asked for (the imagery's
@@ -58,6 +69,10 @@ pub const PER_HOST: usize = 12;
 pub const BACKOFF: Duration = Duration::from_secs(60);
 /// The longest a host is left alone, whatever it asks.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
+/// After this many requests in a row without an answer a host is left alone...
+pub const DEAD_AFTER: u32 = 3;
+/// ...for this long.
+pub const DEAD_PAUSE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -134,6 +149,11 @@ struct Inner {
     per_host: usize,
     http: reqwest::Client,
     hosts: Mutex<HashMap<String, Arc<Host>>>,
+    /// The files on their way, by where each is kept and its URL's hash: held by those who wait.
+    downloads: Mutex<HashMap<(PathBuf, u64), WeakShared<Download>>>,
+    /// The stale files to be fetched anew, and the turn they take at it.
+    renewing: Mutex<HashSet<PathBuf>>,
+    renew_turn: tokio::sync::Mutex<()>,
     /// Bytes on disk, as last counted and kept up since; None until the first count.
     total: Mutex<Option<u64>>,
     /// One trim at a time; and whether one is already on its way.
@@ -141,15 +161,19 @@ struct Inner {
     trim_queued: AtomicBool,
 }
 
-/// One host's turns and its pause.
+/// A file on its way.
+type Download = BoxFuture<'static, Result<Option<Vec<u8>>, String>>;
+
+/// One host's turns, its pause, and how many requests in a row it left without an answer.
 struct Host {
     turns: Semaphore,
     paused_until: Mutex<Option<Instant>>,
+    unanswered: AtomicU32,
 }
 
 impl Host {
     fn new(max: usize, paused_until: Option<Instant>) -> Self {
-        Self { turns: Semaphore::new(max.max(1)), paused_until: Mutex::new(paused_until) }
+        Self { turns: Semaphore::new(max.max(1)), paused_until: Mutex::new(paused_until), unanswered: AtomicU32::new(0) }
     }
 
     /// An error while the host has asked to be left alone.
@@ -165,13 +189,23 @@ impl Host {
         let mut paused = self.paused_until.lock().unwrap();
         *paused = Some(paused.map_or(until, |p| p.max(until)));
     }
+
+    /// Counts the requests in a row without an answer (any status is one); too many pause the host.
+    fn note(&self, name: &str, answered: bool) {
+        if answered {
+            self.unanswered.store(0, Ordering::Relaxed);
+        } else if self.unanswered.fetch_add(1, Ordering::Relaxed) + 1 >= DEAD_AFTER && self.check(name).is_ok() {
+            // (those still out when the pause begins do not lengthen it)
+            self.pause(DEAD_PAUSE);
+        }
+    }
 }
 
 /// What came back from the server: the body (None: not found) and how long to keep it (None:
 /// not at all).
-struct Downloaded {
-    body: Option<Vec<u8>>,
-    keep: Option<Duration>,
+pub(crate) struct Downloaded {
+    pub body: Option<Vec<u8>>,
+    pub keep: Option<Duration>,
 }
 
 /// A file read back: the body (None: not found), until when it is fresh, and its URL's hash.
@@ -182,9 +216,20 @@ struct Entry {
     url_hash: u64,
 }
 
+impl Entry {
+    /// Whether it still answers for the URL with this hash.
+    fn fresh(&self, url_hash: u64) -> bool {
+        self.url_hash == url_hash && crate::now_ms() < self.expires_ms
+    }
+}
+
 impl Tiles {
-    /// The app's tile cache in `<cache_dir>/tiles`.
+    /// The app's tile cache in `<cache_dir>/tiles`. Trims the airports' caches beside it too: it is
+    /// made once, at start.
     pub fn new(cache_dir: &Path) -> Result<Self, String> {
+        for folder in [crate::airport_osm::CACHE_DIR, crate::taxiways::CACHE_DIR, crate::xplane::CACHE_DIR] {
+            trim_at_start(cache_dir.join(folder));
+        }
         Self::with_config(Config::new(cache_dir))
     }
 
@@ -205,6 +250,9 @@ impl Tiles {
                 per_host: config.per_host,
                 http,
                 hosts: Mutex::new(HashMap::new()),
+                downloads: Mutex::new(HashMap::new()),
+                renewing: Mutex::new(HashSet::new()),
+                renew_turn: tokio::sync::Mutex::new(()),
                 total: Mutex::new(None),
                 trimming: tokio::sync::Mutex::new(()),
                 trim_queued: AtomicBool::new(false),
@@ -232,60 +280,122 @@ impl Tiles {
 
     /// The cached GET: `url`, kept at `path` under the root (`/`-separated parts of letters,
     /// digits, `-`, `_` and `.`, none starting with a dot). `fresh` is how long the answer is fresh
-    /// when the server does not say. None where the server answers 404 (or 204).
+    /// when the server does not say. None where the server answers 404 (or 204). An old copy answers
+    /// at once, and the new one is there for the next ask.
     pub async fn get(&self, path: &str, url: &str, fresh: Duration) -> Result<Option<Vec<u8>>, String> {
+        self.kept_or(path, url, false, self.clone().download(url.to_owned(), fresh)).await
+    }
+
+    /// [`Self::get`] of what would be wrong when old: a stale copy answers only when the server fails.
+    pub async fn get_current(&self, path: &str, url: &str, fresh: Duration) -> Result<Option<Vec<u8>>, String> {
+        self.kept_or(path, url, true, self.clone().download(url.to_owned(), fresh)).await
+    }
+
+    /// What `work` brings from requests of its own, kept at `path` for [`MADE_FRESH`]; `of` stands for the URL.
+    pub async fn made(
+        &self,
+        path: &str,
+        of: &str,
+        work: impl Future<Output = Result<Option<Vec<u8>>, String>> + Send + 'static,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.kept_or(path, of, false, async { Ok(Downloaded { body: work.await?, keep: Some(MADE_FRESH) }) }).await
+    }
+
+    /// The file kept at `path` for `url` if it is fresh, else what `work` brings, kept there. A stale
+    /// file answers before `work` does, or with `current` only when that fails.
+    pub(crate) async fn kept_or(
+        &self,
+        path: &str,
+        url: &str,
+        current: bool,
+        work: impl Future<Output = Result<Downloaded, String>> + Send + 'static,
+    ) -> Result<Option<Vec<u8>>, String> {
         let file = self.file(path)?;
         let hash = fnv1a(url.as_bytes());
-        let stale = match fs::read(&file).ok().and_then(decode) {
-            Some(entry) if entry.url_hash == hash && crate::now_ms() < entry.expires_ms => {
+        let stale = match read(&file) {
+            Some(entry) => {
                 touch(&file);
-                return Ok(entry.body);
+                if entry.fresh(hash) {
+                    return Ok(entry.body);
+                }
+                if !current {
+                    self.renew(file, hash, work);
+                    return Ok(entry.body);
+                }
+                Some(entry.body)
             }
-            Some(entry) => Some(entry.body),
             None => None,
         };
-        match self.download(url, fresh).await {
-            Ok(Downloaded { body, keep }) => {
-                if let Some(keep) = keep {
-                    let keep_ms = i64::try_from(keep.as_millis()).unwrap_or(i64::MAX);
-                    let bytes = encode(body.as_deref(), crate::now_ms().saturating_add(keep_ms), hash);
-                    if self.keep(&file, &bytes) && !self.inner.trim_queued.swap(true, Ordering::AcqRel) {
-                        let tiles = self.clone();
-                        tokio::spawn(async move {
-                            tiles.inner.trim_queued.store(false, Ordering::Release);
-                            tiles.trim().await;
-                        });
-                    }
-                }
-                Ok(body)
-            }
-            // an old tile beats none
-            Err(e) => match stale {
-                Some(body) => {
-                    touch(&file);
-                    Ok(body)
-                }
-                None => Err(e),
-            },
+        // (an old tile beats none)
+        self.fetch(file, hash, work).await.or_else(|e| stale.ok_or(e))
+    }
+
+    /// Fetches the stale `file` anew, after those before it: what somebody waits for comes first.
+    fn renew(&self, file: PathBuf, hash: u64, work: impl Future<Output = Result<Downloaded, String>> + Send + 'static) {
+        if !self.inner.renewing.lock().unwrap().insert(file.clone()) {
+            return;
         }
+        let tiles = self.clone();
+        tokio::spawn(async move {
+            let turn = tiles.inner.renew_turn.lock().await;
+            if let Err(e) = tiles.fetch(file.clone(), hash, work).await {
+                log::debug!("{} stays as it is: {e}", file.display());
+            }
+            drop(turn);
+            tiles.inner.renewing.lock().unwrap().remove(&file);
+        });
+    }
+
+    /// What `work` brings, kept in `file`; an ask for a file on its way waits for the same one.
+    async fn fetch(
+        &self,
+        file: PathBuf,
+        hash: u64,
+        work: impl Future<Output = Result<Downloaded, String>> + Send + 'static,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let key = (file.clone(), hash);
+        let download = {
+            let mut downloads = self.inner.downloads.lock().unwrap();
+            downloads.retain(|_, d| d.upgrade().is_some());
+            downloads.get(&key).and_then(WeakShared::upgrade).unwrap_or_else(|| {
+                let tiles = self.clone();
+                let download = async move {
+                    // (it may have come since this ask looked)
+                    if let Some(entry) = read(&file).filter(|e| e.fresh(hash)) {
+                        return Ok(entry.body);
+                    }
+                    let Downloaded { body, keep } = work.await?;
+                    if let Some(keep) = keep {
+                        tiles.keep(&file, body.as_deref(), keep, hash);
+                    }
+                    Ok(body)
+                };
+                let download = download.boxed().shared();
+                if let Some(held) = download.downgrade() {
+                    downloads.insert(key, held);
+                }
+                download
+            })
+        };
+        download.await
     }
 
     /// [`Self::get`] of a file that never changes (its URL names a commit): once kept, the server is
     /// not asked again, however short a time it says the answer is good for.
     pub async fn get_fixed(&self, path: &str, url: &str) -> Result<Option<Vec<u8>>, String> {
         let file = self.file(path)?;
-        if let Some(Entry { body: Some(body), url_hash, .. }) = fs::read(&file).ok().and_then(decode)
+        if let Some(Entry { body: Some(body), url_hash, .. }) = read(&file)
             && url_hash == fnv1a(url.as_bytes())
         {
             touch(&file);
             return Ok(Some(body));
         }
-        self.get(path, url, DEFAULT_FRESH).await
+        self.get_current(path, url, DEFAULT_FRESH).await
     }
 
     /// The TileJSON at `url`, kept in `<name>/tilejson.json`.
     pub async fn tilejson(&self, name: &str, url: &str) -> Result<TileJson, String> {
-        let body = self.get(&format!("{name}/tilejson.json"), url, TILEJSON_FRESH).await?;
+        let body = self.get_current(&format!("{name}/tilejson.json"), url, TILEJSON_FRESH).await?;
         TileJson::parse(&body.ok_or_else(|| format!("{url}: no TileJSON there"))?).map_err(|e| format!("{url}: {e}"))
     }
 
@@ -335,23 +445,26 @@ impl Tiles {
     }
 
     /// Asks the server, in one of its host's turns.
-    async fn download(&self, url: &str, fresh: Duration) -> Result<Downloaded, String> {
-        let parsed = reqwest::Url::parse(url).map_err(|e| format!("{url}: {e}"))?;
+    pub(crate) async fn download(self, url: String, fresh: Duration) -> Result<Downloaded, String> {
+        let parsed = reqwest::Url::parse(&url).map_err(|e| format!("{url}: {e}"))?;
         let name = parsed.host_str().unwrap_or_default().to_owned();
         let host = self.host(&name);
         host.check(&name)?;
         let _turn = host.turns.acquire().await.map_err(|e| e.to_string())?;
         host.check(&name)?;
-        let response = self.inner.http.get(parsed).send().await.map_err(|e| format!("{name}: {e}"))?;
-        let status = response.status().as_u16();
-        let headers = response.headers();
-        let keep = keep_for(&joined(headers, CACHE_CONTROL), headers.get(AGE).and_then(|a| a.to_str().ok()), fresh);
+        let asked = async {
+            let response = self.inner.http.get(parsed).send().await?;
+            let (status, headers) = (response.status().as_u16(), response.headers().clone());
+            let body = if (200..=299).contains(&status) { response.bytes().await?.to_vec() } else { Vec::new() };
+            Ok::<_, reqwest::Error>((status, headers, body))
+        };
+        let answer = asked.await;
+        host.note(&name, answer.is_ok());
+        let (status, headers, body) = answer.map_err(|e| format!("{name}: {e}"))?;
+        let keep = keep_for(&joined(&headers, CACHE_CONTROL), headers.get(AGE).and_then(|a| a.to_str().ok()), fresh);
         match status {
             204 | 404 => Ok(Downloaded { body: None, keep }),
-            200..=299 => {
-                let body = response.bytes().await.map_err(|e| format!("{name}: {e}"))?;
-                Ok(Downloaded { body: Some(body.to_vec()), keep })
-            }
+            200..=299 => Ok(Downloaded { body: Some(body), keep }),
             429 | 503 => {
                 let wait = headers.get(RETRY_AFTER).and_then(|w| w.to_str().ok()).and_then(retry_after);
                 if status == 429 || wait.is_some() {
@@ -363,16 +476,25 @@ impl Tiles {
         }
     }
 
-    /// Writes a file through a temporary one beside it, so a reader never sees half of one. Whether
-    /// the cache should be trimmed now: it grew past the cap, or has not been counted yet.
-    fn keep(&self, file: &Path, bytes: &[u8]) -> bool {
-        let Ok(grew) = write_file(file, bytes) else { return false };
-        match self.inner.total.lock().unwrap().as_mut() {
+    /// Writes a file through a temporary one beside it, so a reader never sees half of one, fresh for
+    /// `keep`; then has the cache trimmed if it grew past the cap, or has not been counted yet.
+    fn keep(&self, file: &Path, body: Option<&[u8]>, keep: Duration, hash: u64) {
+        let keep_ms = i64::try_from(keep.as_millis()).unwrap_or(i64::MAX);
+        let bytes = encode(body, crate::now_ms().saturating_add(keep_ms), hash);
+        let Ok(grew) = write_file(file, &bytes) else { return };
+        let full = match self.inner.total.lock().unwrap().as_mut() {
             Some(total) => {
                 *total = total.saturating_add_signed(grew);
                 *total > self.inner.cap
             }
             None => true,
+        };
+        if full && !self.inner.trim_queued.swap(true, Ordering::AcqRel) {
+            let tiles = self.clone();
+            tokio::spawn(async move {
+                tiles.inner.trim_queued.store(false, Ordering::Release);
+                tiles.trim().await;
+            });
         }
     }
 }
@@ -423,6 +545,11 @@ fn encode(body: Option<&[u8]>, expires_ms: i64, url_hash: u64) -> Vec<u8> {
     out
 }
 
+/// The file kept at `file`, if there is one.
+fn read(file: &Path) -> Option<Entry> {
+    fs::read(file).ok().and_then(decode)
+}
+
 /// A file's contents back; None for anything this module did not write.
 fn decode(mut bytes: Vec<u8>) -> Option<Entry> {
     if bytes.len() < HEADER || bytes[..4] != MAGIC[..] {
@@ -465,7 +592,7 @@ fn touch(file: &Path) {
     let _ = fs::File::options().append(true).open(file).and_then(|f| f.set_modified(SystemTime::now()));
 }
 
-/// Keeps one of the other caches (rail tiles, signals, building grids, platforms) under a quarter
+/// Keeps one of the other caches (rail tiles, signals, platforms, airports) under a quarter
 /// of [`CAP_BYTES`]: trimmed once at start, on a thread of its own (they write little in a run).
 pub(crate) fn trim_at_start(dir: PathBuf) {
     std::thread::spawn(move || trim_dir(&dir, CAP_BYTES / 4));
@@ -511,7 +638,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    /// What the test server answers.
+    /// What the test server answers; status 0 hangs up without an answer.
     #[derive(Clone)]
     struct Reply {
         status: u16,
@@ -574,6 +701,9 @@ mod tests {
                         let reply = handler(&path);
                         tokio::time::sleep(reply.delay).await;
                         busy.fetch_sub(1, Ordering::SeqCst);
+                        if reply.status == 0 {
+                            return;
+                        }
                         let mut out = format!(
                             "HTTP/1.1 {} Test\r\nContent-Length: {}\r\nConnection: close\r\n",
                             reply.status,
@@ -638,7 +768,26 @@ mod tests {
     }
 
     fn entry(file: &Path) -> Entry {
-        decode(fs::read(file).unwrap()).unwrap()
+        read(file).unwrap()
+    }
+
+    /// An ask of its own for tile `z/x/0`, as each of the map's.
+    fn ask(tiles: &Tiles, src: &Source, z: u32, x: u32) -> tokio::task::JoinHandle<Result<Option<Vec<u8>>, String>> {
+        let (tiles, src) = (tiles.clone(), src.clone());
+        tokio::spawn(async move { tiles.tile(&src, z, x, 0).await })
+    }
+
+    async fn until(done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(10), "waited in vain");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// Waits until every stale file asked for has been fetched anew, or could not be.
+    async fn renewed(tiles: &Tiles) {
+        until(|| tiles.inner.renewing.lock().unwrap().is_empty()).await;
     }
 
     #[tokio::test]
@@ -671,46 +820,96 @@ mod tests {
         server.stop().await;
     }
 
+    /// Where an old one would be wrong: the server first, the stale file only when that fails.
     #[tokio::test]
     async fn a_stale_file_is_used_when_the_server_fails() {
         let root = TempRoot::new("stale");
-        let failing = Arc::new(AtomicBool::new(false));
-        let f = failing.clone();
-        let server = Server::start(move |_| {
-            if f.load(Ordering::SeqCst) { Reply::status(500) } else { Reply::ok(b"old").header("Cache-Control", "max-age=0") }
+        let status = Arc::new(AtomicU16::new(200));
+        let s = status.clone();
+        let server = Server::start(move |_| match s.load(Ordering::SeqCst) {
+            200 => Reply::ok(b"old").header("Cache-Control", "max-age=0"),
+            201 => Reply::ok(b"new").header("Cache-Control", "max-age=0"),
+            failed => Reply::status(failed),
         })
         .await;
-        let (tiles, src) = (root.tiles(), source(&server));
-        assert_eq!(tiles.tile(&src, 1, 0, 0).await.unwrap().as_deref(), Some(&b"old"[..]));
-        // stale at once, so the server is asked again; it fails, the old tile is used
-        failing.store(true, Ordering::SeqCst);
-        assert_eq!(tiles.tile(&src, 1, 0, 0).await.unwrap().as_deref(), Some(&b"old"[..]));
-        assert_eq!(server.hits(), 2);
+        let (tiles, url) = (root.tiles(), server.url("/frame"));
+        let ask = |path| tiles.get_current(path, &url, DEFAULT_FRESH);
+        assert_eq!(ask("test/1").await.unwrap().as_deref(), Some(&b"old"[..]));
+        // stale at once, so the server is asked again
+        status.store(201, Ordering::SeqCst);
+        assert_eq!(ask("test/1").await.unwrap().as_deref(), Some(&b"new"[..]));
+        // it fails, the old file is used
+        status.store(500, Ordering::SeqCst);
+        assert_eq!(ask("test/1").await.unwrap().as_deref(), Some(&b"new"[..]));
+        assert_eq!(server.hits(), 3);
         // without one, the failure is an error
-        assert_eq!(tiles.tile(&src, 1, 1, 0).await, Err("127.0.0.1 answered 500".to_owned()));
+        assert_eq!(ask("test/2").await, Err("127.0.0.1 answered 500".to_owned()));
         // no server at all: the same
-        let url = src.url(1, 0, 0);
         server.stop().await;
-        assert_eq!(tiles.tile(&src, 1, 0, 0).await.unwrap().as_deref(), Some(&b"old"[..]));
-        assert!(tiles.get("test/9/9/9", &url, DEFAULT_FRESH).await.is_err());
+        assert_eq!(ask("test/1").await.unwrap().as_deref(), Some(&b"new"[..]));
+        assert!(ask("test/2").await.is_err());
     }
 
     #[tokio::test]
-    async fn a_stale_file_is_replaced_when_the_server_answers() {
+    async fn a_stale_file_answers_at_once_and_the_new_one_at_the_next_ask() {
+        const DELAY: Duration = Duration::from_secs(1);
         let root = TempRoot::new("replaced");
         let version = Arc::new(AtomicU16::new(1));
         let v = version.clone();
-        let server = Server::start(move |_| {
-            let v = v.load(Ordering::SeqCst);
-            Reply::ok(format!("v{v}").as_bytes()).header("Cache-Control", if v == 1 { "no-cache" } else { "max-age=600" })
+        let server = Server::start(move |_| match v.load(Ordering::SeqCst) {
+            1 => Reply::ok(b"v1").header("Cache-Control", "no-cache"),
+            _ => Reply::ok(b"v2").header("Cache-Control", "max-age=600").after(DELAY),
         })
         .await;
         let (tiles, src) = (root.tiles(), source(&server));
         assert_eq!(tiles.tile(&src, 2, 1, 1).await.unwrap().as_deref(), Some(&b"v1"[..]));
         version.store(2, Ordering::SeqCst);
+        let asked = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(tiles.tile(&src, 2, 1, 1).await.unwrap().as_deref(), Some(&b"v1"[..]));
+        }
+        assert!(asked.elapsed() < DELAY, "waited for the server: {:?}", asked.elapsed());
+        renewed(&tiles).await;
         assert_eq!(tiles.tile(&src, 2, 1, 1).await.unwrap().as_deref(), Some(&b"v2"[..]));
-        assert_eq!(tiles.tile(&src, 2, 1, 1).await.unwrap().as_deref(), Some(&b"v2"[..]));
+        // fetched anew once, however often it was asked for meanwhile
         assert_eq!(server.hits(), 2);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_file_is_downloaded_once_for_all_who_wait_for_it() {
+        let root = TempRoot::new("shared");
+        let server = Server::start(|path| Reply::ok(path.as_bytes()).after(Duration::from_millis(300))).await;
+        let (tiles, src) = (root.tiles(), source(&server));
+        let mut askers: Vec<_> = (0..5).map(|_| ask(&tiles, &src, 7, 1)).collect();
+        until(|| server.hits() > 0).await;
+        // the first, which began it, gives up
+        let first = askers.remove(0);
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        for asker in askers {
+            assert_eq!(asker.await.unwrap(), Ok(Some(b"/7/1/0.pbf".to_vec())));
+        }
+        assert_eq!(server.hits(), 1);
+        assert!(tiles.inner.downloads.lock().unwrap().values().all(|d| d.upgrade().is_none()), "still held");
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_download_nobody_waits_for_any_more_stops() {
+        let root = TempRoot::new("given-up");
+        let server = Server::start(|path| Reply::ok(b"tile").after(Duration::from_secs(if path.starts_with("/1/") { 60 } else { 0 }))).await;
+        let (tiles, src) = (root.tiles(), source(&server));
+        tiles.set_host_limit("127.0.0.1", 1);
+        let askers = [ask(&tiles, &src, 1, 0), ask(&tiles, &src, 1, 0)];
+        until(|| server.hits() > 0).await;
+        // it holds the host's only turn until both have left
+        let mut next = ask(&tiles, &src, 2, 0);
+        for asker in askers {
+            assert!(tokio::time::timeout(Duration::from_millis(100), &mut next).await.is_err(), "no turn to be had yet");
+            asker.abort();
+        }
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), next).await.expect("the turn is free").unwrap(), Ok(Some(b"tile".to_vec())));
         server.stop().await;
     }
 
@@ -778,21 +977,34 @@ mod tests {
     async fn a_changed_url_counts_as_stale() {
         let root = TempRoot::new("changed-url");
         let server = Server::start(|path| {
-            if path.starts_with("/b2/") { Reply::status(502) } else { Reply::ok(path.as_bytes()).header("Cache-Control", "max-age=86400") }
+            let reply = if path.starts_with("/b2/") { Reply::status(502) } else { Reply::ok(path.as_bytes()).header("Cache-Control", "max-age=86400") };
+            reply.after(Duration::from_millis(20))
         })
         .await;
         let tiles = root.tiles();
         let build1 = Source::new("planet", server.url("/b1/{z}/{x}/{y}"));
         let build3 = Source::new("planet", server.url("/b3/{z}/{x}/{y}"));
         let build2 = Source::new("planet", server.url("/b2/{z}/{x}/{y}"));
-        assert_eq!(tiles.tile(&build1, 5, 6, 7).await.unwrap().as_deref(), Some(&b"/b1/5/6/7"[..]));
-        // a new build is fetched again, though the old one is still fresh
-        assert_eq!(tiles.tile(&build3, 5, 6, 7).await.unwrap().as_deref(), Some(&b"/b3/5/6/7"[..]));
-        assert_eq!(tiles.tile(&build3, 5, 6, 7).await.unwrap().as_deref(), Some(&b"/b3/5/6/7"[..]));
-        assert_eq!(server.hits(), 2);
-        // one that fails gets the tile of the build before
-        assert_eq!(tiles.tile(&build2, 5, 6, 7).await.unwrap().as_deref(), Some(&b"/b3/5/6/7"[..]));
-        assert_eq!(server.hits(), 3);
+        for x in 0..3 {
+            assert_eq!(tiles.tile(&build1, 5, x, 7).await, Ok(Some(format!("/b1/5/{x}/7").into_bytes())));
+        }
+        // a new build is fetched again, though the old one is still fresh and answers meanwhile
+        for x in 0..3 {
+            assert_eq!(tiles.tile(&build3, 5, x, 7).await, Ok(Some(format!("/b1/5/{x}/7").into_bytes())));
+        }
+        renewed(&tiles).await;
+        for x in 0..3 {
+            assert_eq!(tiles.tile(&build3, 5, x, 7).await, Ok(Some(format!("/b3/5/{x}/7").into_bytes())));
+        }
+        assert_eq!(server.hits(), 6);
+        // one that fails leaves the tile of the build before
+        for _ in 0..2 {
+            assert_eq!(tiles.tile(&build2, 5, 0, 7).await.unwrap().as_deref(), Some(&b"/b3/5/0/7"[..]));
+            renewed(&tiles).await;
+        }
+        assert_eq!(server.hits(), 8);
+        // one behind another
+        assert_eq!(server.most.load(Ordering::SeqCst), 1);
         server.stop().await;
     }
 
@@ -849,6 +1061,65 @@ mod tests {
         assert_eq!(tiles.get("x/b", &server.url("/b"), DEFAULT_FRESH).await, Ok(Some(b"b".to_vec())));
         assert_eq!(server.hits(), 2);
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_dead_server_is_left_alone_and_tried_again_later() {
+        let root = TempRoot::new("dead");
+        let dead = Arc::new(AtomicBool::new(true));
+        let d = dead.clone();
+        let server = Server::start(move |_| if d.load(Ordering::SeqCst) { Reply::status(0) } else { Reply::ok(b"tile") }).await;
+        let (tiles, src) = (root.tiles(), source(&server));
+        for x in 0..DEAD_AFTER {
+            assert!(tiles.tile(&src, 5, x, 0).await.is_err());
+        }
+        assert_eq!(server.hits(), 3);
+        assert_eq!(tiles.tile(&src, 5, 3, 0).await, Err("127.0.0.1 asked to wait".to_owned()));
+        assert_eq!(server.hits(), 3, "left alone");
+        // the pause over: one failure is enough to leave it alone again
+        let host = tiles.host("127.0.0.1");
+        let over = || {
+            let until = host.paused_until.lock().unwrap().replace(Instant::now()).unwrap();
+            assert!(until > Instant::now() && until <= Instant::now() + DEAD_PAUSE);
+        };
+        over();
+        assert!(tiles.tile(&src, 5, 3, 0).await.is_err());
+        assert_eq!(server.hits(), 4);
+        // back again: it is asked as before, and two failures are no reason to stop
+        over();
+        dead.store(false, Ordering::SeqCst);
+        assert_eq!(tiles.tile(&src, 5, 3, 0).await, Ok(Some(b"tile".to_vec())));
+        dead.store(true, Ordering::SeqCst);
+        for x in 4..6 {
+            assert!(tiles.tile(&src, 5, x, 0).await.is_err());
+        }
+        dead.store(false, Ordering::SeqCst);
+        assert_eq!(tiles.tile(&src, 5, 4, 0).await, Ok(Some(b"tile".to_vec())));
+        assert_eq!(server.hits(), 8);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn what_the_app_made_itself_is_kept_too() {
+        let root = TempRoot::new("made");
+        let runs = Arc::new(AtomicUsize::new(0));
+        let make = async |answer: Result<Option<Vec<u8>>, String>| {
+            let runs = runs.clone();
+            let work = async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                answer
+            };
+            // (a new cache on the same folder each time: nothing is held in memory)
+            root.tiles().made("made/14/1/2", "the archive", work).await
+        };
+        // a failure is not kept
+        assert_eq!(make(Err("no answer".into())).await, Err("no answer".to_owned()));
+        assert_eq!(make(Ok(Some(b"tile".to_vec()))).await, Ok(Some(b"tile".to_vec())));
+        assert_eq!(make(Err("offline".into())).await, Ok(Some(b"tile".to_vec())));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        // among the files the limit is for
+        assert_eq!(root.tiles_capped(10).trim().await, 0);
+        assert!(!root.0.join("made/14/1/2").exists());
     }
 
     #[tokio::test]

@@ -7,10 +7,11 @@
 //! tiles towards a tilted view's horizon, which the server does not have) and resolves `null`, a
 //! tile with nothing in it; [`tile`] does the same before the network is asked. The tiles are
 //! kept like every other in `backend::tiles`' disk cache (folder [`NAME`]: fresh for the
-//! server's `max-age`, else 7 days; a stale copy beats none when the server fails; at most
-//! `tiles::PER_HOST` requests to the host at once, and left alone when it asks to be: one
-//! person's server, plan K12). The bytes are the MVT as sent, the HTTP compression undone; the
-//! map's worker pool decodes them (`scene::tess::ground` with `SGL_GROUND_LAYERS`).
+//! server's `max-age`, else 7 days; a stale copy is shown while a new one is fetched; a tile is
+//! downloaded once, however many layers ask for it; at most `tiles::PER_HOST` requests to the host
+//! at once, and left alone when it asks to be: one person's server, plan K12). The bytes are the
+//! MVT as sent, the HTTP compression undone; the map's worker pool decodes them
+//! (`scene::tess::ground` with `SGL_GROUND_LAYERS`).
 //!
 //! The app's tile fetcher hands every request for the source [`NAME`] (the map's
 //! `io::STREETS_GL`) to [`tile`] with the template it resolved for it ([`TILES`] in the app).

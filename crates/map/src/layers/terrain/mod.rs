@@ -19,8 +19,8 @@
 //!   deck's own `onViewportLoad` widens the same way once every tile in view is in, which adds
 //!   nothing to it. The layer leaving the list (the terrain off) forgets the range with its tiles.
 //! - **Meshes** ([`mesh::decode`] on the worker pool): loaders.gl's `TerrainLoader` through
-//!   `scene::terrain::martini`: the RTIN at `meshMaxError` 2 m on the back-filled `513²` (or
-//!   `257²`) grid, the 4 m skirt, a pixel of overlap.
+//!   `scene::terrain::martini`: the RTIN at `meshMaxError` 2 m (more far out) on the back-filled
+//!   `513²` (or `257²`) grid, the 4 m skirt, a pixel of overlap.
 //! - **Drawing** ([`cover::TerrainPipeline`], `terrain.wgsl`; Z1 drew the bare mesh with
 //!   [`mesh::SurfacePipeline`]): each tile's cover (what is draped over it, [`cover`], Z2) over
 //!   `MESH_COLOR` `[34, 39, 48]`, lit by the scene's rig (luma's default Phong material, which deck

@@ -437,6 +437,8 @@ pub struct MapRenderer {
     water: bool,
     /// How much of the street lamps shows (`PrepareCx::street_lamps`), for the next frame's ground.
     street_lamps: f32,
+    /// More was ready for the GPU than this frame's upload budget let through.
+    uploads_wait: bool,
     /// The camera is on the move ([`Self::set_moving`]).
     moving: bool,
     /// The screen's brightest over its white ([`Self::set_headroom`]).
@@ -463,6 +465,7 @@ impl MapRenderer {
             flashes: Default::default(),
             water: false,
             street_lamps: 0.0,
+            uploads_wait: false,
             view: scene_view.clone(),
             scene_view,
             scene,
@@ -756,6 +759,7 @@ impl MapRenderer {
         }
         self.water = cx.water;
         self.street_lamps = cx.street_lamps;
+        self.uploads_wait = budget.refused();
         // what the next frames stand on (Z3)
         self.ground = self.layers.iter().find_map(|l| l.ground()).unwrap_or_default();
         self.frames.upload(&gpu.device, &gpu.queue, &self.bindings.frame_layout);
@@ -810,13 +814,14 @@ impl MapRenderer {
     }
 
     /// When a layer's picture next changes by itself after `now_ms` on the local clock (its lights
-    /// flash, [`Layer::next_frame_ms`]): the window should draw a frame by then. `None` while
-    /// nothing moves (or the map is stopped by an error).
+    /// flash, [`Layer::next_frame_ms`]): the window should draw a frame by then, at once while tiles
+    /// wait for their upload. `None` while nothing moves (or the map is stopped by an error).
     pub fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
         if self.errors.stopped() {
             return None;
         }
-        self.layers.iter().filter_map(|l| l.next_frame_ms(now_ms)).chain(self.flashes.next_frame_ms(now_ms)).reduce(f64::min)
+        let uploads = self.uploads_wait.then_some(now_ms);
+        self.layers.iter().filter_map(|l| l.next_frame_ms(now_ms)).chain(self.flashes.next_frame_ms(now_ms)).chain(uploads).reduce(f64::min)
     }
 
     /// Records the map pass and the composite pass onto `surface` (`surface_size` pixels). While
@@ -952,6 +957,28 @@ mod tests {
     fn differing_pixels(a: &crate::headless::Image, b: &crate::headless::Image) -> usize {
         assert_eq!((a.width, a.height), (b.width, b.height));
         a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).filter(|(a, b)| a != b).count()
+    }
+
+    /// While more is ready than a frame uploads, the next frame is due at once; then none is.
+    #[test]
+    fn tiles_waiting_for_their_upload_ask_for_the_next_frame_at_once() {
+        struct Waiting(usize);
+        impl Layer for Waiting {
+            fn name(&self) -> &'static str {
+                "waiting"
+            }
+            fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
+                while self.0 > 0 && cx.budget.take(1000) {
+                    self.0 -= 1;
+                }
+            }
+            fn draw(&self, _: &mut wgpu::RenderPass<'_>, _: &DrawCx<'_>) {}
+        }
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = MapRenderer::new(&gpu, crate::headless::FORMAT);
+        renderer.add_layer(Box::new(Waiting(20)));
+        let next: Vec<Option<f64>> = [100.0, 116.0].map(|now| { renderer.prepare(&gpu, now); renderer.next_frame_ms(now) }).into();
+        assert_eq!(next, [Some(100.0), None]);
     }
 
     /// B9's acceptance (plan 2.2): the device is lost under a map drawn from tiles (the dark map at

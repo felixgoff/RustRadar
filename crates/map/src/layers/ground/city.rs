@@ -13,8 +13,9 @@
 //!   the look-ahead while zooming (§13.3: the view a level further on, at most 32 tiles, after
 //!   every tile in view). Refined `best-available`: a loaded coarser tile (or finer ones) stands
 //!   in for a tile still to come, clipped to what is left of it (below), so no place is drawn twice
-//!   and none is left bare while its tiles load. [`MAX_REQUESTS`] requests at a time, a cache of
-//!   `DEFAULT_CACHE_SCALE` times the selection.
+//!   and none is left bare while its tiles load; in the window OpenMapTiles' zoom 14 over Streets
+//!   GL's tiles still to come is loaded first for that ([`TileSetOptions::rough_zoom`]).
+//!   [`MAX_REQUESTS`] requests at a time, a cache of `DEFAULT_CACHE_SCALE` times the selection.
 //! - **Two sources** (`cityGroundSources`, §13.5): zooms 9–14 from OpenMapTiles (OpenFreeMap,
 //!   `io::OPENFREEMAP`) reading [`GROUND_LAYERS`], zoom 16 from Streets GL (`io::STREETS_GL`,
 //!   `backend::streets_gl`: its only zoom; `sglFetch` asks for no other) reading
@@ -274,6 +275,8 @@ pub struct GroundCity {
     rising: bool,
     /// This frame's tiles in draw order, each with its frame.
     drawn: Vec<(FrameSlot, TileIndex)>,
+    /// Those of them whose bridges are drawn.
+    bridged: Vec<(FrameSlot, TileIndex)>,
 }
 
 impl GroundCity {
@@ -286,7 +289,7 @@ impl GroundCity {
         let tiles = init.tile_set(
             sources(),
             LodSelect::new(ground_lod(), TILE_SIZE),
-            TileSetOptions { max_requests: MAX_REQUESTS, ..Default::default() },
+            TileSetOptions { max_requests: MAX_REQUESTS, rough_zoom: OMT_ZOOMS.last().copied(), ..Default::default() },
             move |tile, bytes, cancel| decode_surveyed(tile, &bytes, &survey, &states, cancel),
         );
         GroundCity {
@@ -303,6 +306,7 @@ impl GroundCity {
             slopes: 0,
             rising: false,
             drawn: Vec::new(),
+            bridged: Vec::new(),
         }
     }
 
@@ -332,6 +336,7 @@ impl GroundCity {
     /// map), else none (and the cache dropped, as deck drops the layer).
     pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, shown: bool) {
         self.drawn.clear();
+        let mut bridged = std::mem::take(&mut self.bridged);
         self.shown = shown;
         self.rising = false;
         if !shown {
@@ -350,6 +355,19 @@ impl GroundCity {
         self.structures.prepare(cx);
         for (tile, _) in self.tiles.visible() {
             self.drawn.push((cx.tile_frame(tile, 0.0), tile));
+        }
+        // (no stencil clips the bridges, and a coarser tile standing in has the same ones as the finer
+        // in it: while some are still to come, whichever drew them last frame goes on)
+        bridged.retain(|b| self.drawn.iter().any(|d| d.1 == b.1));
+        let loading = !self.tiles.is_loaded();
+        for &(slot, tile) in &self.drawn {
+            let mut others = bridged.iter().filter(|b| b.1.z > tile.z).chain(&self.bridged);
+            if loading && others.any(|b| tile.contains(b.1) || b.1.contains(tile)) {
+                continue;
+            }
+            if self.tiles.get(tile).is_some_and(|m| m.structures.is_some() || m.standing.is_some()) {
+                self.bridged.push((slot, tile));
+            }
         }
         for &(_, tile) in &self.drawn {
             let Some(m) = self.tiles.get_mut(tile) else { continue };
@@ -414,7 +432,7 @@ impl GroundCity {
         }
         pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);
         if !cx.scene.terrain.shown {
-            for &(slot, tile) in &self.drawn {
+            for &(slot, tile) in &self.bridged {
                 let Some(m) = self.tiles.get(tile) else { continue };
                 self.structures.draw_flat(pass, cx, shader, slot, m.structures.as_ref(), [&m.bridge_edges, &m.bridge_lines], line_width(tile));
             }
@@ -423,7 +441,7 @@ impl GroundCity {
 
     /// The bridges standing on the 3D terrain (the map pass).
     pub fn draw_standing(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader) {
-        for &(slot, tile) in &self.drawn {
+        for &(slot, tile) in &self.bridged {
             if let Some(standing) = self.tiles.get(tile).and_then(|m| m.standing.as_ref()) {
                 self.structures.draw_standing(pass, cx, shader, slot, standing, line_width(tile));
             }
@@ -584,6 +602,8 @@ mod tests {
     #[derive(Debug, Default, Clone)]
     struct Seen {
         drawn: Vec<TileIndex>,
+        /// Those of them whose bridges are drawn.
+        bridged: Vec<TileIndex>,
         selected: Vec<TileIndex>,
         /// Selected tiles still on their way.
         loading: Vec<TileIndex>,
@@ -622,7 +642,8 @@ mod tests {
             let loading = selected.iter().copied().filter(|&t| matches!(tiles.state(t), Some(s) if !matches!(s, crate::tiles::TileState::Loaded | crate::tiles::TileState::Empty | crate::tiles::TileState::Failed))).collect();
             let cached = tiles.len();
             let ahead = tiles.cached().filter(|&t| tiles.is_ahead(t)).count();
-            *self.seen.lock().unwrap() = Seen { drawn: self.city.drawn().collect(), selected, loading, cached, ahead };
+            let bridged = self.city.bridged.iter().map(|b| b.1).collect();
+            *self.seen.lock().unwrap() = Seen { drawn: self.city.drawn().collect(), bridged, selected, loading, cached, ahead };
         }
 
         fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -709,6 +730,13 @@ mod tests {
 
         fn hold(&self) {
             self.held.lock().unwrap().get_or_insert_with(Vec::new);
+        }
+
+        /// Answers every Streets GL request held, and goes on holding.
+        fn answer(&self) {
+            for tx in self.held.lock().unwrap().iter_mut().flat_map(|held| held.drain(..)) {
+                let _ = tx.send(Ok(Some(self.sgl.clone())));
+            }
         }
 
         /// Answers every Streets GL request held, and holds no more.
@@ -921,6 +949,59 @@ mod tests {
         assert!(after.drawn.iter().all(|t| t.z == SGL_ZOOM), "{:?}", by_zoom(&after.drawn));
         partition(&after.drawn, &after.selected).expect("covered once");
         assert_eq!(after.drawn.len(), after.selected.len());
+    }
+
+    /// Where somebody watches, OpenMapTiles' zoom 14 stands in at once for Streets GL's tiles still to
+    /// come: no gap and no bridge twice while they come in, none that was there gone on the way, and
+    /// nothing of it in the finished picture.
+    #[test]
+    fn the_rough_ground_shows_at_once_and_is_gone_once_the_detail_is_in() {
+        let Some(gpu) = gpu() else { return };
+        let fetcher = Everywhere::new(true);
+        let (mut renderer, seen) = overlay_renderer(&gpu, fetcher.clone());
+        renderer.set_tiles(fetcher.clone(), Some(Arc::new(|| ())));
+        let wait = |renderer: &mut MapRenderer, done: &dyn Fn(&Seen) -> bool| {
+            for _ in 0..1000 {
+                renderer.prepare(&gpu, MIDSUMMER);
+                let now = seen.lock().unwrap().clone();
+                partition(&now.bridged, &[]).expect("each bridge once");
+                if done(&now) {
+                    return now;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("not in 1000 frames: {:?}", seen.lock().unwrap());
+        };
+        let scene = |view| SceneInput { ground: ground::Input::SHOWN, ..bare(view) };
+        let fine = |tiles: &[TileIndex]| tiles.iter().filter(|t| t.z == SGL_ZOOM).count();
+        renderer.update(scene(V5));
+        let rough = wait(&mut renderer, &|s| !s.drawn.is_empty() && gaps(&s.drawn, &s.selected).is_ok());
+        assert!(rough.drawn.iter().all(|t| t.z == 14) && rough.bridged == rough.drawn && rough.loading == rough.selected && renderer.pending());
+        // some of the detail in: the rough ground still over the rest, its bridges too
+        fetcher.answer();
+        let some = wait(&mut renderer, &|s| fine(&s.drawn) > 0);
+        assert!(gaps(&some.drawn, &some.selected).is_ok() && fine(&some.bridged) == 0 && renderer.pending());
+        fetcher.release();
+        let all = wait(&mut renderer, &|s| s.loading.is_empty());
+        assert_eq!(all.drawn.len(), all.selected.len());
+        // moved on, the detail drawn already keeps its bridges
+        fetcher.hold();
+        let moved = ViewState { longitude: V5.longitude + 0.01, ..V5 };
+        renderer.update(scene(moved));
+        let now = wait(&mut renderer, &|s| gaps(&s.drawn, &s.selected).is_ok());
+        assert!(!now.loading.is_empty() && fine(&now.bridged) > 0 && all.bridged.iter().filter(|t| now.drawn.contains(t)).all(|t| now.bridged.contains(t)), "{now:?}");
+        fetcher.release();
+        // finished, as where nobody watches
+        let image = render_with(&gpu, &mut renderer, &scene(moved), 1.0).expect("rendered");
+        let (mut plain, unwatched) = overlay_renderer(&gpu, fetcher);
+        assert!(image == render_with(&gpu, &mut plain, &scene(moved), 1.0).expect("rendered"), "the rough ground shows in the finished picture");
+        let tiles = |s: &Mutex<Seen>| {
+            let Seen { mut drawn, mut bridged, .. } = s.lock().unwrap().clone();
+            drawn.sort_by_key(|t| t.id());
+            bridged.sort_by_key(|t| t.id());
+            (drawn, bridged)
+        };
+        assert_eq!(tiles(&seen), tiles(&unwatched));
     }
 
     /// Zooming in, each zoom-16 tile shows as soon as it is in, without waiting for its neighbours:

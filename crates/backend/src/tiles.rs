@@ -31,10 +31,12 @@
 //!
 //! On disk, `<cache>/tiles/<source>/<z>/<x>/<y>`: a 24-byte header (magic `RRT1`, the kind, the
 //! expiry in Unix ms, a hash of the URL) and then the body as received (reqwest has already undone
-//! any `Content-Encoding`; a body that is itself gzip is kept as it is).
+//! any `Content-Encoding`; a body that is itself gzip is kept as it is), a large one deflated
+//! ([`PACK_FROM`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -80,6 +82,11 @@ const MAGIC: &[u8; 4] = b"RRT1";
 const HEADER: usize = 24;
 const FOUND: u8 = 1;
 const NOT_FOUND: u8 = 2;
+/// [`FOUND`], the body deflated.
+const PACKED: u8 = 3;
+/// A body this large is kept deflated where that takes a quarter off it: a city's vector tiles
+/// (Overture's a megabyte each, a fifth of that packed), not the pictures.
+const PACK_FROM: usize = 128 << 10;
 
 /// Where a kind of tile comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -535,7 +542,15 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 fn encode(body: Option<&[u8]>, expires_ms: i64, url_hash: u64) -> Vec<u8> {
-    let body = body.map_or((NOT_FOUND, &[][..]), |b| (FOUND, b));
+    let packed = body.filter(|b| b.len() >= PACK_FROM).and_then(|b| {
+        let mut out = Vec::new();
+        flate2::read::DeflateEncoder::new(b, flate2::Compression::fast()).read_to_end(&mut out).ok()?;
+        (out.len() < b.len() / 4 * 3).then_some(out)
+    });
+    let body = match &packed {
+        Some(packed) => (PACKED, &packed[..]),
+        None => body.map_or((NOT_FOUND, &[][..]), |b| (FOUND, b)),
+    };
     let mut out = Vec::with_capacity(HEADER + body.1.len());
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&[body.0, 0, 0, 0]);
@@ -561,6 +576,11 @@ fn decode(mut bytes: Vec<u8>) -> Option<Entry> {
         FOUND => {
             bytes.drain(..HEADER);
             Some(bytes)
+        }
+        PACKED => {
+            let mut body = Vec::new();
+            flate2::read::DeflateDecoder::new(&bytes[HEADER..]).read_to_end(&mut body).ok()?;
+            Some(body)
         }
         NOT_FOUND => None,
         _ => return None,
@@ -1260,6 +1280,19 @@ mod tests {
         // FNV-1a's published values
         assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn a_large_tile_is_kept_packed_and_a_picture_as_it_is() {
+        let tile = b"building height ".repeat(PACK_FROM / 16);
+        let mut file = encode(Some(&tile), 5, 6);
+        assert!(file.len() < tile.len() / 10, "{}", file.len());
+        assert_eq!(decode(file.clone()), Some(Entry { body: Some(tile), expires_ms: 5, url_hash: 6 }));
+        // (a cut file is none: its tile is asked for again)
+        file.truncate(file.len() / 2);
+        assert_eq!(decode(file), None);
+        let picture: Vec<u8> = (0..PACK_FROM as u64).map(|i| fnv1a(&i.to_le_bytes()) as u8).collect();
+        assert_eq!(encode(Some(&picture), 5, 6).len(), HEADER + picture.len());
     }
 
     /// The real TileJSON, for a person to run: `cargo test -p rustradar-backend tiles::live -- --ignored`.

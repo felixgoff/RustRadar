@@ -239,7 +239,7 @@ fn vs_tree_far(card: CardIn, tree: TreeIn) -> FarOut {
     let high = 0.5 - card.uv.y;
     let run = across / max(length(across), 1e-6);
     let face = vec2<f32>(run.y, -run.x) * select(-1.0, 1.0, dot(vec2<f32>(run.y, -run.x), to_camera.xy) > 0.0);
-    let level = (run * 1.3 * (card.uv.x - 0.5) * least / wide + face * (0.72 - 0.85 * high)) * mix(1.0, 0.8, turn) + tree.c0.xy / wide * 0.35 * turn;
+    let level = (run * 1.3 * (card.uv.x - 0.5) * least / wide + face * (0.72 - 0.85 * high)) * mix(0.9, 0.8, turn) + tree.c0.xy / wide * 0.35 * turn;
     let n = vec3<f32>(level, (0.54 + 1.3 * high) * steep) * inverseSqrt(0.5 + 0.5 * steep * steep);
     // the light in the middle of the crown
     let rl = rl_vertex(ground.rel + vec3<f32>(0.0, 0.0, 0.5 * tall * size), rl_mercator(local_offset(tree.place)));
@@ -272,7 +272,7 @@ fn fs_tree_far(f: FarOut) -> @location(0) vec4<f32> {
     albedo = mix(albedo, vec3<f32>(0.75), rlight.snow * smoothstep(0.2, 0.7, f.faces.y) * 0.8);
     let ao = mix(0.6, 1.0, 1.0 - smoothstep(0.35, 0.95, f.uv.y));
     // (some of the leaves face the sun where the crown just does not)
-    let n_dot_l = 0.5 * (f.faces.x + sqrt(f.faces.x * f.faces.x + 0.0225));
+    let n_dot_l = 0.5 * (f.faces.x + sqrt(f.faces.x * f.faces.x + 0.0144));
     let lit = f.sun.rgb * (albedo * (n_dot_l + f.sun.w) + f.sky.w * n_dot_l) + f.sky.rgb * albedo * (0.8 + 0.2 * f.faces.y) * ao;
     return vec4<f32>(rl_display(mix(lit, vec3<f32>(dot(lit, luma)), RL_AERIAL_GREY * (1.0 - f.air.w)) * f.air.w + f.air.rgb), 1.0);
 }

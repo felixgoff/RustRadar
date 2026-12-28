@@ -310,13 +310,14 @@ pub const CARD_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLay
     attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
 };
 
-/// A planted tile: how many conifers and broadleaves, and their instances (the conifers first,
-/// as the two layers are drawn).
+/// A planted tile: how many conifers and broadleaves, their instances in the order of its [`cells`],
+/// and where each cell's begin ([`by_cell`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Planted {
     pub conifers: usize,
     pub broadleaves: usize,
     pub instances: Vec<TreeInstance>,
+    starts: Vec<u32>,
 }
 
 impl Planted {
@@ -341,7 +342,8 @@ impl Planted {
                 });
             }
         }
-        Planted { conifers: trees.conifers.len(), broadleaves: trees.broadleaves.len(), instances }
+        let starts = by_cell(tile, &mut instances);
+        Planted { conifers: trees.conifers.len(), broadleaves: trees.broadleaves.len(), instances, starts }
     }
 
     pub fn len(&self) -> usize {
@@ -892,18 +894,16 @@ fn cells(tile: TileIndex) -> impl Iterator<Item = TileIndex> {
     (0..n * n).map(move |i| TileIndex::new(tile.x * n + i % n, tile.y * n + i / n, CELL_ZOOM))
 }
 
-/// `instances` of `tile` in the order of its [`cells`], and where each one's begin (and the last's end).
-fn by_cell(tile: TileIndex, instances: &[TreeInstance]) -> (Vec<TreeInstance>, Vec<u32>) {
+/// Puts `instances` of `tile` in the order of its [`cells`]: where each one's begin (and the last's end).
+fn by_cell(tile: TileIndex, instances: &mut [TreeInstance]) -> Vec<u32> {
     let n = 1u32 << (CELL_ZOOM - tile.z);
     // (a tree on the tile's edge may lie a hair outside it)
     let cell = |t: &TreeInstance| {
         let [x, y] = t.place.map(|v| ((v * n as f32) as u32).min(n - 1));
         y * n + x
     };
-    let mut sorted = instances.to_vec();
-    sorted.sort_by_key(cell);
-    let starts = (0..=n * n).map(|c| sorted.partition_point(|t| cell(t) < c) as u32).collect();
-    (sorted, starts)
+    instances.sort_by_key(cell);
+    (0..=n * n).map(|c| instances.partition_point(|t| cell(t) < c) as u32).collect()
 }
 
 /// The trees of `tile` to draw, those of the cells in view (a shadow reaching `out` metres in) within
@@ -931,8 +931,6 @@ fn runs(viewport: &Viewport, tile: TileIndex, starts: &[u32], heights: [f64; 2],
 /// A planted tile's instances on the GPU.
 struct TileBuffer {
     planted: Arc<Planted>,
-    /// Where each cell's trees begin ([`by_cell`]).
-    starts: Vec<u32>,
     buffer: wgpu::Buffer,
     /// The 3D terrain's height under each tree (Z3).
     standing: Standing,
@@ -1197,14 +1195,13 @@ impl Layer for Trees {
                 self.waiting = true;
                 continue;
             }
-            let (instances, starts) = by_cell(*tile, &planted.instances);
             let buffer = cx.gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("trees"),
-                contents: bytemuck::cast_slice(&instances),
+                contents: bytemuck::cast_slice(&planted.instances),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-            let standing = Standing::new(&cx.gpu.device, &instances, |t| [t.place[0], t.place[1], 0.0]);
-            self.rising.insert(*tile, TileBuffer { planted: Arc::clone(planted), starts, buffer, standing });
+            let standing = Standing::new(&cx.gpu.device, &planted.instances, |t| [t.place[0], t.place[1], 0.0]);
+            self.rising.insert(*tile, TileBuffer { planted: Arc::clone(planted), buffer, standing });
         }
         // each tree stands on the 3D terrain, by the ground under it (Z3), which a worker works out: a tile
         // just planted is not there until its first heights are (it has left the sea)
@@ -1229,7 +1226,7 @@ impl Layer for Trees {
                 let mut frame = cx.view.tile(tile, 0.0);
                 frame.pad = band;
                 let [low, high] = cx.ground_under(tile);
-                let runs = runs(viewport, tile, &held.starts, [low, high + TALLEST_M], out, end);
+                let runs = runs(viewport, tile, &held.planted.starts, [low, high + TALLEST_M], out, end);
                 self.drawn.push((cx.frames.push(&frame), tile, runs));
             }
         }
@@ -1309,7 +1306,8 @@ mod tests {
         let trees: Vec<TreeInstance> = (0..500)
             .map(|i| TreeInstance { place: [(i * 37 % 500) as f32 / 499.0, (i * 91 % 500) as f32 / 499.0], colour: [i as u8, (i >> 8) as u8, 0, 0], ..Zeroable::zeroed() })
             .collect();
-        let (sorted, starts) = by_cell(tile, &trees);
+        let mut sorted = trees.clone();
+        let starts = by_cell(tile, &mut sorted);
         let n = 1 << (CELL_ZOOM - tile.z);
         assert_eq!((starts.len(), starts[0], starts[starts.len() - 1]), (n * n + 1, 0, 500));
         let mut colours: Vec<[u8; 4]> = sorted.iter().map(|t| t.colour).collect();
@@ -1459,7 +1457,8 @@ mod tests {
             for TileAround { tile, .. } in tiles_for(&viewport, &Extent::SEA).concat() {
                 // a tree every 64th of the tile
                 let place = |i: u32| [i % 64, i / 64].map(|v| (v as f32 + 0.5) / 64.0);
-                let (trees, starts) = by_cell(tile, &(0..64 * 64).map(|i| TreeInstance { place: place(i), ..Zeroable::zeroed() }).collect::<Vec<_>>());
+                let mut trees: Vec<TreeInstance> = (0..64 * 64).map(|i| TreeInstance { place: place(i), ..Zeroable::zeroed() }).collect();
+                let starts = by_cell(tile, &mut trees);
                 let mut ways = vec![None; trees.len()];
                 for (way, run) in runs(&viewport, tile, &starts, [0.0, TALLEST_M], 0.0, reach(&viewport)) {
                     seen.push(way);

@@ -36,6 +36,15 @@ pub fn f32_as_js(value: f32) -> f64 {
     if !value.is_finite() {
         return value as f64;
     }
+    // most without the text: `decimals` decimals always read back as `value`, and if one fewer does it is the shortest (but a power of two's neighbours lie unevenly)
+    let (exponent, fraction) = ((value.to_bits() >> 23 & 0xff) as i32 - 127, value.to_bits() & 0x7f_ffff);
+    if (-13..23).contains(&exponent) && fraction != 0 {
+        let decimals = (f64::from(23 - exponent) * std::f64::consts::LOG10_2).ceil() as usize;
+        // (the product is exact, so only `/` rounds, as reading the text does)
+        let read = |tens: f64| (f64::from(value) * tens).round() / tens;
+        let shorter = read(TENS[decimals - 1]);
+        return if shorter as f32 == value { shorter } else { read(TENS[decimals]) };
+    }
     // `Display` writes the shortest decimal that reads back as the same `f32`, as serde_json does;
     // written on the stack (the scene builders ask this for every aircraft every frame, P1): the
     // longest, a subnormal's `-0.000…1`, is 48 bytes
@@ -45,6 +54,8 @@ pub fn f32_as_js(value: f32) -> f64 {
         Err(_) => value.to_string().parse().unwrap_or(value as f64),
     }
 }
+
+const TENS: [f64; 12] = [1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11];
 
 /// A short text written on the stack ([`f32_as_js`]); writing past its end fails.
 struct StackText {
@@ -72,6 +83,8 @@ mod tests {
         let heap = |v: f32| -> f64 { if v.is_finite() { v.to_string().parse().unwrap() } else { v as f64 } };
         let mut values = vec![0.0, -0.0, f32::MIN_POSITIVE, -f32::MIN_POSITIVE, f32::MAX, f32::MIN, f32::EPSILON, 1e-45, -1e-45, 1.0e38, 59.6519, 17.9186, -179.99];
         values.extend((0..200_000u32).map(|i| f32::from_bits(i.wrapping_mul(0x9E37_79B9) ^ (i << 7))));
+        // the powers of two from under to over those read without text, with their neighbours
+        values.extend((-15..=25).flat_map(|e| [-1, 0, 1].map(|by| f32::from_bits((2f32.powi(e).to_bits() as i32 + by) as u32))));
         for v in values {
             let (ours, theirs) = (f32_as_js(v), heap(v));
             assert!(ours.to_bits() == theirs.to_bits() || (ours.is_nan() && theirs.is_nan()), "{v:e}: {ours} against {theirs}");

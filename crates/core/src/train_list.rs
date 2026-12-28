@@ -14,7 +14,7 @@ use serde_json::Value;
 use crate::geo::cos_angle;
 use crate::model::{Train, TrainKind};
 use crate::num::{js_round, js_string};
-use crate::text::{group_thousands, locale_cmp, natural_cmp};
+use crate::text::{group_thousands, locale_cmp, natural_key};
 use crate::num::{js_max, js_min};
 use crate::trains::{LatLon, is_js_space, train_kind_named};
 
@@ -145,23 +145,17 @@ fn nulls_last(a: Option<f64>, b: Option<f64>, descending: bool) -> Ordering {
 /// The list in the chosen order (references into it; the list is left as it was); ties fall
 /// back to the name, then the id.
 pub fn sort_trains<'a>(list: impl IntoIterator<Item = &'a Train>, sort: TrainSort, centre: LatLon) -> Vec<&'a Train> {
-    let name = |a: &Train, b: &Train| natural_cmp(&a.name, &b.name).then_with(|| locale_cmp(&a.id, &b.id));
-    if sort == TrainSort::Distance {
-        // nearest first: the larger the cosine of the angle, the closer
-        let mut keyed: Vec<(&Train, f64)> =
-            list.into_iter().map(|t| (t, cos_angle(t.lon, t.lat, centre.lon, centre.lat))).collect();
-        keyed.sort_by(|a, b| (b.1 - a.1).partial_cmp(&0.0).unwrap_or(Ordering::Equal).then_with(|| name(a.0, b.0)));
-        return keyed.into_iter().map(|(t, _)| t).collect();
-    }
     // speeds are compared, never shown: `f64::from` keeps the order of the doubles JavaScript read
-    let compare = |a: &Train, b: &Train| match sort {
-        TrainSort::Delay => nulls_last(a.delay_minutes.map(f64::from), b.delay_minutes.map(f64::from), true),
-        TrainSort::Speed => nulls_last(a.speed_kmh.map(f64::from), b.speed_kmh.map(f64::from), true),
-        _ => Ordering::Equal,
+    // (nearest first: the larger the cosine of the angle, the closer)
+    let by = |t: &Train| match sort {
+        TrainSort::Delay => t.delay_minutes.map(f64::from),
+        TrainSort::Speed => t.speed_kmh.map(f64::from),
+        TrainSort::Distance => Some(cos_angle(t.lon, t.lat, centre.lon, centre.lat)),
+        _ => None,
     };
-    let mut out: Vec<&Train> = list.into_iter().collect();
-    out.sort_by(|a, b| compare(a, b).then_with(|| name(a, b)));
-    out
+    let mut keyed: Vec<_> = list.into_iter().map(|t| (t, by(t), natural_key(&t.name))).collect();
+    keyed.sort_by(|a, b| nulls_last(a.1, b.1, true).then_with(|| a.2.cmp(&b.2)).then_with(|| locale_cmp(&a.0.id, &b.0.id)));
+    keyed.into_iter().map(|(t, ..)| t).collect()
 }
 
 /// Distance along the ground in kilometres, for a row when sorted by distance.

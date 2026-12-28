@@ -1,7 +1,7 @@
 //! Port of `ship-list.ts` (S1.13, doc 05 §12.2): which loaded ships match the search and
 //! filters, and in what order. Pure, so the map and the list agree.
 //!
-//! Names fold with `train_list`'s [`fold`] and sort with [`natural_cmp`] (the stand-in for
+//! Names fold with `train_list`'s [`fold`] and sort with [`natural_key`] (the stand-in for
 //! `Intl.Collator(undefined, { numeric: true, sensitivity: "base" })`), as the trains list does.
 
 use std::cmp::Ordering;
@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::geo::cos_angle;
 use crate::model::Ship;
 use crate::ships::{SHIP_COLOR_KEYS, ship_kind_key, ship_kind_label};
-use crate::text::natural_cmp;
+use crate::text::natural_key;
 use crate::train_list::fold;
 use crate::trains::{LatLon, is_js_space};
 
@@ -200,34 +200,23 @@ pub fn ship_length(s: &Ship) -> Option<u32> {
 /// size class first, then the measured length within it (known lengths before unknown), largest
 /// first. Unnamed ships sort after named ones by name; ties fall back to the id.
 pub fn sort_ships<'a>(list: impl IntoIterator<Item = &'a Ship>, sort: ShipSort, centre: LatLon) -> Vec<&'a Ship> {
-    let name = |a: &Ship, b: &Ship| {
-        let (na, nb) = (a.name.as_str(), b.name.as_str());
-        // `Number(!na) - Number(!nb) || byName.compare(na, nb) || a.id - b.id`
-        na.is_empty().cmp(&nb.is_empty()).then_with(|| natural_cmp(na, nb)).then(a.id.cmp(&b.id))
-    };
-    if sort == ShipSort::Distance {
-        // nearest first: the larger the cosine of the angle, the closer
-        let mut keyed: Vec<(&Ship, f64)> =
-            list.into_iter().map(|s| (s, cos_angle(s.lon, s.lat, centre.lon, centre.lat))).collect();
-        keyed.sort_by(|a, b| (b.1 - a.1).partial_cmp(&0.0).unwrap_or(Ordering::Equal).then_with(|| name(a.0, b.0)));
-        return keyed.into_iter().map(|(s, _)| s).collect();
-    }
-    let mut out: Vec<&Ship> = list.into_iter().collect();
-    if sort == ShipSort::Name {
-        out.sort_by(|a, b| name(a, b));
-        return out;
-    }
-    out.sort_by(|a, b| {
-        if a.size != b.size {
-            return b.size.cmp(&a.size);
-        }
-        match (ship_length(a), ship_length(b)) {
-            (Some(la), Some(lb)) => lb.cmp(&la).then_with(|| name(a, b)),
-            // `Number(la === null) - Number(lb === null) || name(a, b)`
-            (la, lb) => la.is_none().cmp(&lb.is_none()).then_with(|| name(a, b)),
-        }
+    // `Number(!na) - Number(!nb) || byName.compare(na, nb) || a.id - b.id`
+    let name = |s: &Ship| (s.name.is_empty(), natural_key(&s.name), s.id);
+    let mut keyed: Vec<_> = list.into_iter().map(|s| (s, cos_angle(s.lon, s.lat, centre.lon, centre.lat), name(s))).collect();
+    keyed.sort_by(|a, b| {
+        let first = match sort {
+            // nearest first: the larger the cosine of the angle, the closer
+            ShipSort::Distance => (b.1 - a.1).partial_cmp(&0.0).unwrap_or(Ordering::Equal),
+            ShipSort::Name => Ordering::Equal,
+            ShipSort::Size => b.0.size.cmp(&a.0.size).then_with(|| match (ship_length(a.0), ship_length(b.0)) {
+                (Some(la), Some(lb)) => lb.cmp(&la),
+                // `Number(la === null) - Number(lb === null)`
+                (la, lb) => la.is_none().cmp(&lb.is_none()),
+            }),
+        };
+        first.then_with(|| a.2.cmp(&b.2))
     });
-    out
+    keyed.into_iter().map(|(s, ..)| s).collect()
 }
 
 #[cfg(test)]

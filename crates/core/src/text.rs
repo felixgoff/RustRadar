@@ -151,7 +151,12 @@ fn collation_key(s: &str, numeric: bool) -> Vec<Element> {
 /// `"a"`), a space before punctuation before digits before letters. `Equal` means "the same at
 /// base strength", not "the same string": callers fall back to an id, as the TypeScript does.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    collation_key(a, true).cmp(&collation_key(b, true))
+    natural_key(a).cmp(&natural_key(b))
+}
+
+/// What [`natural_cmp`] compares of a text: made once for each, a long list sorts many times faster.
+pub fn natural_key(s: &str) -> impl Ord + use<> {
+    collation_key(s, true)
 }
 
 /// `a.localeCompare(b)` without a locale: letters first (digits one by one: `"a10"` before

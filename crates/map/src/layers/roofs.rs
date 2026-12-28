@@ -14,8 +14,8 @@
 //!   buildings archive ([`OVERTURE`], `backend::overture` through the app's tile fetcher): the tallest
 //!   Overture building or part whose outline holds the point gives its height, else its floors
 //!   as `levels` ([`Overture::heights_at`], `heightsAt`). Overture's tiles are kept as
-//!   `tileBuildings` keeps them: the last [`overture::TILES_CACHED`] asked for, first in first
-//!   out. A tile that could not be had has no buildings for the tile that asked, but is not kept
+//!   `tileBuildings` keeps them: the last [`overture::TILES_CACHED`] asked for (as many again of the
+//!   estimates), first in first out. A tile that could not be had has no buildings for the tile that asked, but is not kept
 //!   (`tileBuildings` keeps it so): a network drop must not flatten a city for good. Once any building has been given
 //!   a height, every building's `height` and `levels` read as the `Float32Array`s
 //!   `withOvertureHeights` writes them into (`f32`; 0 where the column was not numeric).
@@ -1159,7 +1159,8 @@ mod tests {
     }
 
     /// The store keeps each tile once for every tile that asks (one fetch), at most
-    /// `TILES_CACHED` of each source, the first asked for going first; a new fetcher drops them.
+    /// `TILES_CACHED` for each of the two sources, the first asked for going first; a new fetcher
+    /// drops them.
     #[test]
     fn overture_s_tiles_are_kept_and_asked_once() {
         let counted = Arc::new(Counted { tiles: DirTiles::fixtures(), overture: AtomicUsize::new(0) });

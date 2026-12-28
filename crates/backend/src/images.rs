@@ -6,7 +6,7 @@
 //! - **The cached GET** ([`Images::bytes`]) is [`crate::tiles::Tiles`]' (`Tiles::get`) on a cache
 //!   of its own in `<cache>/images`, capped at [`CAP_BYTES`] (64 MB), least recently used first
 //!   past it: a file answers while it is fresh (`Cache-Control: max-age`, else
-//!   [`crate::tiles::DEFAULT_FRESH`]); a stale one answers when the download fails; a host that
+//!   [`crate::tiles::DEFAULT_FRESH`]); a stale one answers at once, and is fetched anew behind; a host that
 //!   answers 429 is left alone for as long as it asks. At most [`PER_HOST`] requests to one host
 //!   at once (a browser's six). Only `http:` and `https:` URLs are asked; redirects are followed
 //!   (Wikimedia's `Special:FilePath` answers with one). A 404 or 204 is a failure here (`<img>`'s

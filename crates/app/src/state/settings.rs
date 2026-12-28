@@ -47,8 +47,9 @@
 //!   trains on the map, and a fixture folder without trains answers "no key", which turns a saved
 //!   trains mode off; neither is the viewer's choice.
 //! - The Tauri build's localStorage is not read: the first native launch starts from the defaults
-//!   (plan section 6, item 8). A corrupt file is replaced by the defaults at the first save, as
-//!   today's storage was.
+//!   (plan section 6, item 8).
+//! - A file that is there but cannot be read or used is kept beside the new one at the first save
+//!   ([`persist::keep`]), where today's storage was replaced by the defaults.
 //!
 //! Left to the items that own them: the mode bar (U7) and the keys (U6) send the two actions; the
 //! lists (U14, U15) drop their hover when the focus changes (`hoveredTrainId`,
@@ -75,6 +76,8 @@ pub struct Store {
     read_only: bool,
     /// The file's text as read or last written; `None`: no file, or one that could not be read.
     saved: Option<String>,
+    /// What is at `path` gave no settings ([`persist::Loaded::unusable`]): not to be written over.
+    unusable: bool,
     /// The settings and filters as the last poll saw them.
     seen: Persisted,
     /// `--basemap`: the basemap shown over the saved one, and the saved one, written in its place
@@ -106,6 +109,7 @@ impl Store {
             path,
             read_only: startup.fixture.is_some() || startup.demo,
             saved: loaded.text,
+            unusable: loaded.unusable,
             seen: persisted.clone(),
             shown_over,
             ..Store::default()
@@ -194,6 +198,12 @@ impl Store {
         if self.saved.as_ref() == Some(&text) {
             return;
         }
+        if self.unusable && let Err(e) = persist::keep(path) {
+            // (tried again at the next change, and when the app ends)
+            log::warn!("not saving the settings over {}, which couldn't be moved: {e}", path.display());
+            return;
+        }
+        self.unusable = false;
         self.writer.get_or_insert_with(|| Writer::new(path.clone())).save(text.clone());
         self.saved = Some(text);
     }
@@ -444,31 +454,52 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_gives_the_defaults_and_is_replaced_at_the_first_save() {
-        for text in ["", "{\"settings\": {\"labels\": fal", "[]", "null", "{\"settings\": 7, \"filters\": \"x\"}"] {
+    fn a_file_that_cannot_be_read_or_used_is_kept_beside_the_new_one() {
+        // text that is no settings, and bytes that cannot be read as text
+        for old in [&b""[..], b"{\"settings\": {\"labels\": fal", b"[]", b"null", &[0xc3, 0x28, 0xa0]] {
             let dir = TempDir::new("settings-corrupt");
             fs::create_dir_all(dir.0.join("config")).unwrap();
-            fs::write(file(&dir), text).unwrap();
+            fs::write(file(&dir), old).unwrap();
             let (mut store, mut p) = Store::open(Some(&dirs(&dir)), &Startup::default());
-            assert_eq!(p, Persisted::default(), "{text:?}");
+            assert_eq!(p, Persisted::default(), "{old:?}");
             step(&mut store, &mut p, T0);
+            assert_eq!(fs::read(file(&dir)).unwrap(), old, "untouched until the first save");
             step(&mut store, &mut p, T0 + 500.0);
-            assert_eq!(on_disk(&store, &dir), Some(persisted_json(&Persisted::default())), "{text:?}");
+            assert_eq!(on_disk(&store, &dir), Some(persisted_json(&Persisted::default())), "{old:?}");
+            let kept = file(&dir).with_extension("unreadable-1.json");
+            assert_eq!(fs::read(&kept).unwrap(), old);
+            // only once: later saves replace what was written
+            p.settings.labels = false;
+            store.flush(&p);
+            assert_eq!(on_disk(&store, &dir), Some(persisted_json(&p)));
+            assert_eq!(fs::read_dir(dir.0.join("config")).unwrap().count(), 2);
         }
-        // a file that cannot be read as text, and a folder in its place
-        let dir = TempDir::new("settings-unreadable");
+        // an object whose parts are unusable is today's rules' business (doc 06 §23)
+        let dir = TempDir::new("settings-parts");
         fs::create_dir_all(dir.0.join("config")).unwrap();
-        fs::write(file(&dir), [0xc3, 0x28, 0xa0]).unwrap();
-        assert_eq!(Store::open(Some(&dirs(&dir)), &Startup::default()).1, Persisted::default());
-        fs::remove_file(file(&dir)).unwrap();
-        fs::create_dir(file(&dir)).unwrap();
+        fs::write(file(&dir), "{\"settings\": 7, \"filters\": \"x\"}").unwrap();
+        let (mut store, p) = Store::open(Some(&dirs(&dir)), &Startup::default());
+        assert_eq!(p, Persisted::default());
+        store.flush(&p);
+        assert_eq!(on_disk(&store, &dir), Some(persisted_json(&Persisted::default())));
+        assert_eq!(fs::read_dir(dir.0.join("config")).unwrap().count(), 1);
+    }
+
+    /// (a file where the config folder should be: nothing can be read, moved or written there)
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_nor_moved_is_not_written_over() {
+        let dir = TempDir::new("settings-stuck");
+        fs::write(dir.0.join("config"), "").unwrap();
         let (mut store, mut p) = Store::open(Some(&dirs(&dir)), &Startup::default());
         assert_eq!(p, Persisted::default());
-        // its write fails (logged) and the app carries on
         step(&mut store, &mut p, T0);
         step(&mut store, &mut p, T0 + 500.0);
-        assert_eq!(on_disk(&store, &dir), None);
-        assert!(file(&dir).is_dir());
+        assert!(store.writer.is_none(), "nothing is sent to be written");
+        // it can be moved now: the app's last flush stores the settings
+        fs::remove_file(dir.0.join("config")).unwrap();
+        store.flush(&p);
+        assert_eq!(on_disk(&store, &dir), Some(persisted_json(&Persisted::default())));
     }
 
     #[test]

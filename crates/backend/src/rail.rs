@@ -459,7 +459,7 @@ thread_local! {
     static LACKED: RefCell<BTreeSet<Key>> = const { RefCell::new(BTreeSet::new()) };
 }
 
-/// The tiles gone without on this thread since this was last asked, while they are on their way here.
+/// The tiles looked for on this thread since the last call that aren't here yet, but on their way.
 pub fn lacked() -> Vec<Key> {
     LACKED.take().into_iter().collect()
 }
@@ -1261,7 +1261,13 @@ pub fn route_for(
     }
     let g = match graph {
         Some(g) => g,
-        None => graph_for(near)?,
+        None => {
+            // without the track it is on, that is what a train waits for first (`lacked`)
+            let others = LACKED.take();
+            let g = graph_for(near)?;
+            LACKED.set(others);
+            g
+        }
     };
     route_in_dir(&g, start, heading, &targets, onwards_m, SNAP_SPREAD_M, class, only_onwards)
 }

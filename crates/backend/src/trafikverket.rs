@@ -2404,6 +2404,40 @@ mod tests {
     }
 
     #[test]
+    fn a_new_train_is_on_the_track_under_it_before_the_track_to_its_station_is_here() {
+        let (now, here) = (crate::now_ms(), (65.5, 19.0));
+        let (far, at) = (motion::ahead(here, 90.0, 60_000.0), motion::ahead(here, 90.0, 1_000.0));
+        let station = Station { name: "Far".into(), lat: Some(far.0), lon: Some(far.1) };
+        *station_cache().lock().unwrap() = Some((Instant::now(), String::new(), Arc::new([("Far".into(), station)].into())));
+        let call = Call { station: "Far".into(), arrive: Some(now + 1_800_000), stops: true, ..Default::default() };
+        let run = Service { ident: "bound far".into(), calls: vec![call], ..Default::default() };
+        let services = [("bound far".to_owned(), vec![run])].into();
+        let report = Report {
+            advertised: None,
+            operational: Some("bound far".into()),
+            date: None,
+            lat: at.0 + 3.0 / 111_000.0,
+            lon: at.1,
+            bearing: Some(90.0),
+            speed: Some(120.0),
+            at_ms: now - 5_000,
+        };
+        let make = || make_trains(std::slice::from_ref(&report), &services, now, |_| true).remove(0);
+        let waits_for = |t: &Kept| t.untraced.as_ref().unwrap().lacks.clone();
+
+        // no track here: where it was reported, and the track under it is what it waits for first
+        let first = make();
+        assert!(first.frames.is_empty() && (first.lat, first.lon) == (report.lat, report.lon));
+        assert!(crate::rail::coming(&waits_for(&first)));
+        crate::rail::lay_track_for_tests(here);
+        assert!(!crate::rail::coming(&waits_for(&first)));
+        // then on its way along that, and the rest is waited for
+        let second = make();
+        assert!(second.frames.len() > 2 && motion::distance((second.lat, second.lon), (report.lat, report.lon)) > 100.0);
+        assert!(crate::rail::coming(&waits_for(&second)));
+    }
+
+    #[test]
     fn each_operator_is_streamed_apart_but_not_those_left_out() {
         let train = |id: &str, op: Option<&str>| Train {
             id: id.into(),

@@ -393,7 +393,7 @@ fn listed(source: Source) -> Arc<Vec<Kept>> {
 pub fn untraced(source: Source) -> Vec<Arc<Untraced>> {
     let now = now_ms();
     let mut waiting: Vec<_> = listed(source).iter().filter_map(|t| t.untraced.clone()).filter(|u| u.report.wanted(now)).collect();
-    waiting.sort_by_key(|u| (!u.report.near_view(0.0, now), u.report.place()));
+    waiting.sort_by_cached_key(|u| (!u.report.near_view(0.0, now), u.report.place()));
     waiting
 }
 

@@ -32,6 +32,9 @@ pub struct CoverArea {
 
 /// Areas smaller than this many of the grid's cells are left out.
 const MIN_CELLS: f64 = 6.0;
+/// How far the outlines drawn may lie off those traced, cells (10 to 20 cm at zoom 14): most of a traced
+/// one's points lie on straight runs.
+const OFF_TRACED: f64 = 0.02;
 
 /// The layer's tiles: this zoom to [`MAX_ZOOM`] (finer than 14 is finer than the land cover
 /// itself: those tiles stretched).
@@ -145,6 +148,26 @@ fn contour(values: &[f32], dx: usize, dy: usize, value: f64) -> Vec<Vec<Ring>> {
     polygons
 }
 
+/// The closed `ring` without the points that lie within `by` of the line between those that stay
+/// (Douglas and Peucker's way).
+fn simplified(ring: &[[f64; 2]], by: f64) -> Ring {
+    let off = |[px, py]: [f64; 2], [ax, ay]: [f64; 2], [bx, by]: [f64; 2]| {
+        let (dx, dy) = (bx - ax, by - ay);
+        let along = if dx == 0.0 && dy == 0.0 { 0.0 } else { (((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0) };
+        (px - ax - along * dx).hypot(py - ay - along * dy)
+    };
+    let mut stays = vec![false; ring.len()];
+    let mut spans = vec![(0, ring.len() - 1)];
+    while let Some((a, b)) = spans.pop() {
+        (stays[a], stays[b]) = (true, true);
+        let farthest = (a + 1..b).map(|i| (off(ring[i], ring[a], ring[b]), i)).max_by(|p, q| p.0.total_cmp(&q.0));
+        if let Some((_, i)) = farthest.filter(|f| f.0 > by) {
+            spans.extend([(a, i), (i, b)]);
+        }
+    }
+    ring.iter().zip(stays).filter_map(|(&point, stays)| stays.then_some(point)).collect()
+}
+
 /// A tile's land cover as outlines of each kind of ground it paints, in the grid's own cells (0
 /// to `size`, y down). Classes sharing a paint are traced as one, in the order their first
 /// class first appears in the grid; towns and water (no paint) are left out.
@@ -190,7 +213,7 @@ pub fn cover_outlines(grid: &LandGrid) -> Vec<CoverArea> {
     out
 }
 
-/// A tile's outlines ([`cover_outlines`] of its grid) in longitude and latitude.
+/// A tile's outlines ([`cover_outlines`] of its grid, [`simplified`]) in longitude and latitude.
 pub fn placed(t: TileIndex, grid: &LandGrid) -> Vec<CoverArea> {
     let n = 2f64.powi(t.z as i32);
     let s = grid.size as f64;
@@ -199,7 +222,13 @@ pub fn placed(t: TileIndex, grid: &LandGrid) -> Vec<CoverArea> {
     cover_outlines(grid)
         .into_iter()
         .map(|CoverArea { polygon, paint }| CoverArea {
-            polygon: polygon.into_iter().map(|ring| ring.into_iter().map(|[x, y]| [lon_of(x), lat_of(y)]).collect()).collect(),
+            polygon: polygon
+                .iter()
+                .map(|ring| simplified(ring, OFF_TRACED))
+                // (a hole no wider than that; an outer ring has its MIN_CELLS)
+                .filter(|ring| ring.len() > 3)
+                .map(|ring| ring.into_iter().map(|[x, y]| [lon_of(x), lat_of(y)]).collect())
+                .collect(),
             paint,
         })
         .collect()
@@ -392,6 +421,28 @@ mod tests {
     }
 
     #[test]
+    fn a_drawn_outline_has_fewer_points_and_lies_on_the_traced_one() {
+        for grid in [three_bands(), nested(), speckled()] {
+            for ring in cover_outlines(&grid).iter().flat_map(|area| &area.polygon) {
+                let drawn = simplified(ring, OFF_TRACED);
+                assert_eq!((drawn[0], drawn[drawn.len() - 1]), (ring[0], ring[0]), "closed");
+                assert!(drawn.len() <= ring.len());
+                assert!((ring_area(&drawn) - ring_area(ring)).abs() < OFF_TRACED * ring.len() as f64);
+                // (a point's own way to the nearest piece of the drawn ring)
+                let off = |p: [f64; 2]| js_min_of(drawn.windows(2).map(|w| {
+                    let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                    let along = (((p[0] - w[0][0]) * dx + (p[1] - w[0][1]) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    (p[0] - w[0][0] - along * dx).hypot(p[1] - w[0][1] - along * dy)
+                }));
+                assert!(ring.iter().all(|&p| off(p) <= OFF_TRACED));
+            }
+        }
+        // a band's straight sides keep only their ends
+        let wood = &cover_outlines(&three_bands())[0].polygon[0];
+        assert!(simplified(wood, OFF_TRACED).len() * 4 < wood.len(), "{} of {}", simplified(wood, OFF_TRACED).len(), wood.len());
+    }
+
+    #[test]
     fn the_paints_group_the_classes_as_the_typescripts_objects_do() {
         // (the TypeScript groups by the paint's object; here by its value, which is the same
         // only while no two of the paints are equal)
@@ -448,6 +499,7 @@ mod tests {
         for (a, b) in cells.iter().zip(&placed) {
             assert_eq!(a.paint, b.paint);
             for (ra, rb) in a.polygon.iter().zip(&b.polygon) {
+                let ra = simplified(ra, OFF_TRACED);
                 assert_eq!(ra.len(), rb.len());
                 for (&[x, y], &[lon, lat]) in ra.iter().zip(rb) {
                     assert_eq!(lon, ((549.0 + x / 32.0) / n) * 360.0 - 180.0);

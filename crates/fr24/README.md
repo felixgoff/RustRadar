@@ -3,9 +3,8 @@
 A Rust port of [abc8747/fr24](https://github.com/abc8747/fr24) (v0.4.0), a client
 for Flightradar24's unofficial gRPC-web and JSON APIs.
 
-Protobuf definitions are copied verbatim from upstream (`proto/fr24/proto`) and
-compiled at build time with [`protox`](https://crates.io/crates/protox), so no
-`protoc` install is needed.
+Protobuf definitions are copied verbatim from upstream (`proto/fr24/proto`); the code
+generated from them is committed (`src/proto`, made as `src/proto.rs` says).
 
 ## Coverage
 

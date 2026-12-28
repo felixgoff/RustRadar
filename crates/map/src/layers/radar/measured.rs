@@ -952,10 +952,14 @@ mod tests {
         let a = tower("mrms", 100, [-96.0, 38.0], 0.5, &[1.0, 2.0, 4.0]);
         let b = tower("dwd", 200, [10.0, 50.0], 0.5, &[1.5, 3.0]);
         let key = |v: &Arc<Volume>| v.key();
+        // the first frame has the whole old set, or (a worker done before the frame asks) the whole new one
+        let whole = |first: &Seen, old: &[VolumeKey], last: &Seen| {
+            assert!(if first.pending { first.drawn == old && first.coverages.len() == old.len() } else { first == last }, "{first:?}");
+        };
 
         scene.radar.measured = Input { volumes: vec![Arc::clone(&a)], exaggeration: 10.0 };
         let (first, last) = settle(&gpu, &mut renderer, &seen, &scene);
-        assert!(first.pending && first.drawn.is_empty() && first.coverages.is_empty(), "{first:?}");
+        whole(&first, &[], &last);
         assert_eq!(last.drawn, [key(&a)]);
         assert!(!last.pending && last.coverages.len() == 1 && last.coverages[0].starts_with("mrms:-97,37,-94.5,39.5:2x2:"), "{last:?}");
         // pitched 45°: the ground, then 2 and 4 km, slices and walls
@@ -963,8 +967,7 @@ mod tests {
 
         scene.radar.measured.volumes.push(Arc::clone(&b));
         let (first, last) = settle(&gpu, &mut renderer, &seen, &scene);
-        assert_eq!(first.drawn, [key(&a)], "the old set is drawn while the new one meshes");
-        assert!(first.pending);
+        whole(&first, &[key(&a)], &last);
         assert_eq!(last.drawn, [key(&a), key(&b)]);
         assert_eq!(last.coverages.len(), 2);
         assert_eq!(last.draws, 5 + 5);
@@ -977,7 +980,7 @@ mod tests {
         scene.radar.measured.volumes[0] = Arc::clone(&newer);
         scene.view.pitch = 0.0;
         let (first, last) = settle(&gpu, &mut renderer, &seen, &scene);
-        assert_eq!(first.drawn, [key(&a), key(&b)]);
+        whole(&first, &[key(&a), key(&b)], &last);
         assert_eq!(last.drawn, [key(&newer), key(&b)]);
         assert_eq!(last.draws, 2);
 

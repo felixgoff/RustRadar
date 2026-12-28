@@ -39,7 +39,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustradar_scene::terrain::heights::{HeightGrid, Heights};
 
-use crate::frame::tile_extent;
 use crate::jobs::{Job, JobPoll, Pool};
 use crate::layers::TileIndex;
 use crate::renderer::SceneInput;
@@ -132,17 +131,21 @@ impl Footing {
     /// for a building over its edge), metres: from the deepest of its tiles holding the place, else
     /// the ground's at the nearest of them (a place past them all), 0 with none.
     pub fn at(&self, tile: TileIndex, u: f64, v: f64) -> f64 {
-        let extent = tile_extent(tile.z);
-        let x = (f64::from(tile.x) + u) * extent;
-        let down = (f64::from(tile.y) + v) * extent;
-        let mut nearest: Option<(f64, f64)> = None;
+        // (every step exact: powers of two)
+        let across = |z: u32| (1u64 << z) as f64;
+        let (x, down) = ((f64::from(tile.x) + u) / across(tile.z), (f64::from(tile.y) + v) / across(tile.z));
+        let place = |t: TileIndex| (x * across(t.z) - f64::from(t.x), down * across(t.z) - f64::from(t.y));
+        // (a far tile stands on dozens, one of which holds the place)
         for (t, grid) in &self.0 {
-            let e = tile_extent(t.z);
-            let (fu, fv) = (x / e - f64::from(t.x), down / e - f64::from(t.y));
+            let (fu, fv) = place(*t);
             if (0.0..=1.0).contains(&fu) && (0.0..=1.0).contains(&fv) {
                 return grid.at(fu, fv);
             }
-            let off = (fu - fu.clamp(0.0, 1.0)).abs().max((fv - fv.clamp(0.0, 1.0)).abs()) * e;
+        }
+        let mut nearest: Option<(f64, f64)> = None;
+        for (t, grid) in &self.0 {
+            let (fu, fv) = place(*t);
+            let off = (fu - fu.clamp(0.0, 1.0)).abs().max((fv - fv.clamp(0.0, 1.0)).abs()) / across(t.z);
             if nearest.is_none_or(|(d, _)| off < d) {
                 nearest = Some((off, grid.at(fu, fv)));
             }

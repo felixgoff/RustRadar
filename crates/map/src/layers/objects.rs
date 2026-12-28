@@ -12,10 +12,13 @@
 //! uploaded within the frame's budget.
 //!
 //! **When**: on the realistic basemap with its buildings shown, on the flat map. Everything stands on
-//! the 3D terrain (`Drape::Offset`), again when the ground under its tile changes.
+//! the 3D terrain (`Drape::Offset`), put there by a worker ([`Stood`]), and again when the ground under
+//! its tile changes.
 //!
 //! shortcut: they cast no shadows (the shadow maps are the buildings' and trees'); hand them their
 //! footprints as the airport models do if they look afloat.
+
+use std::sync::Arc;
 
 use rustradar_core::geo::Basemap;
 use rustradar_scene::airport_models::FLOODLIT;
@@ -25,13 +28,14 @@ use rustradar_scene::objects::{self, LANDMARKS_ZOOM, Light, MARKS_ZOOM, Objects,
 use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::trains::DrawnCar;
 
-use super::airport_models::{LIGHT_PIXELS, ModelShader};
-use super::terrain::ground::Footing;
+use super::airport_models::{LIGHT_PIXELS, ModelShader, OnGround};
+use super::terrain::ground::{Footing, Ground};
 use super::traffic::tile_pixels_a_metre;
 use super::{DrawCx, Drape, Init, Layer, LodSelect, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::FrameSlot;
 use crate::gpu::Gpu;
 use crate::io;
+use crate::jobs::Pool;
 use crate::look::LightUniform;
 use crate::pipelines::fill::Mesh;
 use crate::pipelines::glow::{self, Glow, GlowStyle, Instance, Params, Sprites};
@@ -152,7 +156,18 @@ const STRUT_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout
     attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Unorm8x4],
 };
 
-fn instance(s: &Strut, ground: impl Fn([f32; 2]) -> f32) -> StrutInstance {
+/// The ground under places of `tile` on `footing`, metres (many in a row are the same one).
+fn ground_of(footing: &Footing, tile: TileIndex) -> impl FnMut([f32; 2]) -> f32 {
+    let mut last = ([f32::NAN; 2], 0.0);
+    move |at| {
+        if last.0 != at {
+            last = (at, footing.at(tile, f64::from(at[0]), f64::from(at[1])) as f32);
+        }
+        last.1
+    }
+}
+
+fn instance(s: &Strut, ground: impl FnMut([f32; 2]) -> f32) -> StrutInstance {
     let under = s.feet.map(ground);
     let up = |[u, v, h]: [f32; 3], t: f32| [u, v, h + under[0] + (under[1] - under[0]) * t];
     let [r, g, b] = s.colour;
@@ -164,9 +179,44 @@ fn scene_tile(t: TileIndex) -> objects::TileIndex {
     objects::TileIndex { x: t.x, y: t.y, z: t.z }
 }
 
+/// What of a tile's models hangs on the ground under it: the ground (and light) of each vertex, the
+/// struts, the lights by night and those by day.
+struct Stood {
+    on: Footing,
+    under: Vec<[f32; 4]>,
+    struts: Vec<StrutInstance>,
+    lights: [Vec<Instance>; 2],
+}
+
+impl Stood {
+    fn new(of: &Objects, tile: TileIndex, on: Footing) -> Self {
+        let mut ground = ground_of(&on, tile);
+        let under = of.feet.iter().zip(&of.vertices).map(|(f, v)| {
+            let [r, g, b] = if v.material[2] & FLOODLIT != 0 { PAD_LIGHT } else { [0.0; 3] };
+            [ground(*f), r, g, b]
+        }).collect();
+        let struts = of.struts.iter().map(|s| instance(s, &mut ground)).collect();
+        let lights = [false, true].map(|day| {
+            of.lights
+                .iter()
+                .filter(|l| shows(l, day))
+                .map(|l| {
+                    let i = Instance::new([l.at[0], l.at[1], l.height_m + ground(l.at)], l.colour, l.size_m.into(), 1.0).pixels(LIGHT_PIXELS[0], LIGHT_PIXELS[1]);
+                    if l.steady {
+                        return i;
+                    }
+                    i.flashing(FLASH_S, f64::from((l.at[0] * 911.0 + l.at[1] * 577.0) as i32 % 3) / 3.0, 1.0 / 3.0)
+                })
+                .collect()
+        });
+        drop(ground);
+        Stood { on, under, struts, lights }
+    }
+}
+
 /// A tile's models on the GPU, on the ground of their footing.
 struct TileObjects {
-    of: Objects,
+    of: Arc<Objects>,
     mesh: Option<Mesh<rustradar_scene::airport_models::ModelVertex>>,
     ground: Option<wgpu::Buffer>,
     struts: Option<wgpu::Buffer>,
@@ -184,15 +234,13 @@ struct TileObjects {
     heads: Option<[wgpu::Buffer; 3]>,
     posed: Option<([f64; 2], f64)>,
     counts: [u32; 3],
-    stood_on: Footing,
+    /// The ground they stand on, once a worker has put them there; until then they are not drawn.
+    stood_on: Option<Footing>,
+    rising: OnGround<Stood>,
 }
 
 impl TileObjects {
-    fn bytes(&self) -> usize {
-        16 * self.of.vertices.len() + size_of::<StrutInstance>() * self.of.struts.len()
-    }
-
-    fn new(gpu: &Gpu, tile: TileIndex, mut of: Objects, footing: Footing) -> Self {
+    fn new(gpu: &Gpu, tile: TileIndex, mut of: Objects) -> Self {
         let buffer = |label, size: usize| {
             (size > 0).then(|| {
                 gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -217,7 +265,9 @@ impl TileObjects {
         });
         let lit = [false, true].map(|day| of.lights.iter().filter(|l| shows(l, day)).count());
         let counts = [moving.len(), of.crossings.iter().flat_map(Crossing::lamps).count(), still.indices.len()];
-        let mut t = TileObjects {
+        // (only their feet are needed again)
+        of.indices = Vec::new();
+        TileObjects {
             arms: buffer("crossings: arms", size_of::<StrutInstance>() * counts[0]),
             lamps: buffer("crossings: lamps", size_of::<Instance>() * counts[1]),
             closings: vec![Closing::default(); of.crossings.len()],
@@ -230,58 +280,23 @@ impl TileObjects {
             lights: lit.map(|n| buffer("objects: lights", size_of::<Instance>() * n)),
             lit: lit.map(|n| n as u32),
             flashes: [false, true].map(|day| of.lights.iter().any(|l| shows(l, day) && !l.steady)),
-            stood_on: footing.clone(),
-            of: Objects::default(),
-        };
-        // (only their feet are needed again)
-        of.indices = Vec::new();
-        t.of = of;
-        t.stand(gpu, tile, footing);
-        t
+            stood_on: None,
+            rising: OnGround::new([tile]),
+            of: Arc::new(of),
+        }
     }
 
-    fn stand(&mut self, gpu: &Gpu, tile: TileIndex, footing: Footing) {
-        // (a thing's many vertices share its foot)
-        let mut last = ([f32::NAN; 2], 0.0);
-        let mut ground = |at: [f32; 2]| {
-            if footing.is_empty() {
-                return 0.0;
-            }
-            if last.0 != at {
-                last = (at, footing.at(tile, f64::from(at[0]), f64::from(at[1])) as f32);
-            }
-            last.1
-        };
-        if let Some(b) = &self.ground {
-            let under: Vec<[f32; 4]> = self.of.feet.iter().zip(&self.of.vertices).map(|(f, v)| {
-                let [r, g, b] = if v.material[2] & FLOODLIT != 0 { PAD_LIGHT } else { [0.0; 3] };
-                [ground(*f), r, g, b]
-            }).collect();
-            gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&under));
-        }
-        let ground = |at: [f32; 2]| if footing.is_empty() { 0.0 } else { footing.at(tile, f64::from(at[0]), f64::from(at[1])) as f32 };
-        if let Some(b) = &self.struts {
-            let struts: Vec<StrutInstance> = self.of.struts.iter().map(|s| instance(s, ground)).collect();
-            gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&struts));
-        }
-        for (day, b) in [false, true].into_iter().zip(&self.lights) {
-            let Some(b) = b else { continue };
-            let lights: Vec<Instance> = self
-                .of
-                .lights
-                .iter()
-                .filter(|l| shows(l, day))
-                .map(|l| {
-                    let i = Instance::new([l.at[0], l.at[1], l.height_m + ground(l.at)], l.colour, l.size_m.into(), 1.0).pixels(LIGHT_PIXELS[0], LIGHT_PIXELS[1]);
-                    if l.steady {
-                        return i;
-                    }
-                    i.flashing(FLASH_S, f64::from((l.at[0] * 911.0 + l.at[1] * 577.0) as i32 % 3) / 3.0, 1.0 / 3.0)
-                })
-                .collect();
-            gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&lights));
-        }
-        self.stood_on = footing;
+    /// On the ground a worker put them on, and has one do it again where it is another now.
+    fn stand(&mut self, gpu: &Gpu, pool: &Pool, tile: TileIndex, ground: &Ground) {
+        let of = Arc::clone(&self.of);
+        let Some(stood) = self.rising.stand(pool, ground, move |ground| Stood::new(&of, tile, ground.footing(tile))) else { return };
+        let [night, day] = &stood.lights;
+        let write = |b: &Option<wgpu::Buffer>, bytes: &[u8]| b.iter().for_each(|b| gpu.queue.write_buffer(b, 0, bytes));
+        write(&self.ground, bytemuck::cast_slice(&stood.under));
+        write(&self.struts, bytemuck::cast_slice(&stood.struts));
+        write(&self.lights[0], bytemuck::cast_slice(night));
+        write(&self.lights[1], bytemuck::cast_slice(day));
+        self.stood_on = Some(stood.on);
         self.posed = None;
         self.stand_arms(gpu, tile, None);
     }
@@ -302,14 +317,14 @@ impl TileObjects {
 
     /// The turbines' heads in `wind`, their blades' tips `gone` metres round.
     fn turn(&mut self, gpu: &Gpu, tile: TileIndex, wind: [f64; 2], gone: f64) {
-        let Some([vertices, _, under]) = &self.heads else { return };
+        let (Some([vertices, _, under]), Some(on)) = (&self.heads, &self.stood_on) else { return };
         if self.posed == Some((wind, gone)) {
             return;
         }
         let heads = objects::turned(scene_tile(tile), &self.of.turbines, wind, gone);
         gpu.queue.write_buffer(vertices, 0, bytemuck::cast_slice(&heads.vertices));
         if self.posed.is_none() {
-            let ground = |at: [f32; 2]| if self.stood_on.is_empty() { 0.0 } else { self.stood_on.at(tile, f64::from(at[0]), f64::from(at[1])) as f32 };
+            let mut ground = ground_of(on, tile);
             let feet: Vec<[f32; 4]> = heads.feet.iter().map(|f| [ground(*f), 0.0, 0.0, 0.0]).collect();
             gpu.queue.write_buffer(under, 0, bytemuck::cast_slice(&feet));
         }
@@ -317,8 +332,8 @@ impl TileObjects {
     }
 
     fn stand_arms(&self, gpu: &Gpu, tile: TileIndex, now_ms: Option<f64>) {
-        let (Some(arms), Some(lamps)) = (&self.arms, &self.lamps) else { return };
-        let ground = |at: [f32; 2]| if self.stood_on.is_empty() { 0.0 } else { self.stood_on.at(tile, f64::from(at[0]), f64::from(at[1])) as f32 };
+        let (Some(arms), Some(lamps), Some(on)) = (&self.arms, &self.lamps, &self.stood_on) else { return };
+        let mut ground = ground_of(on, tile);
         let (mut struts, mut lights) = (Vec::new(), Vec::new());
         let second = now_ms.is_some_and(second_lit);
         for (closing, crossing) in self.closings.iter().zip(&self.of.crossings) {
@@ -328,7 +343,7 @@ impl TileObjects {
                 Instance::new([l.at[0], l.at[1], l.height_m + ground(l.at)], [255, 40, 28], 1.2, f64::from(u8::from(on)))
             }));
         }
-        let struts: Vec<StrutInstance> = struts.iter().map(|s| instance(s, ground)).collect();
+        let struts: Vec<StrutInstance> = struts.iter().map(|s| instance(s, &mut ground)).collect();
         gpu.queue.write_buffer(arms, 0, bytemuck::cast_slice(&struts));
         gpu.queue.write_buffer(lamps, 0, bytemuck::cast_slice(&lights));
     }
@@ -345,8 +360,7 @@ pub struct MapObjects {
     by_day: Sprites,
     /// This frame's tiles: their set, their frame.
     drawn: Vec<(usize, FrameSlot, TileIndex)>,
-    /// The ground they were last checked against, and whether some still stand on an older one.
-    checked: Option<u64>,
+    /// Whether some still stand on an older ground, or on none.
     behind: bool,
     /// How far round the turbines' tips have gone, metres, and the clock then; how long until they are
     /// to be drawn again, ms (none: none is seen to turn).
@@ -398,7 +412,6 @@ impl MapObjects {
             by_day: Sprites::new(device, &glow, "objects' lights by day"),
             glow,
             drawn: Vec::new(),
-            checked: None,
             behind: false,
             gone: 0.0,
             turned_ms: 0.0,
@@ -425,21 +438,17 @@ impl Layer for MapObjects {
             self.sets.iter_mut().filter(|s| !s.is_empty()).for_each(TileSet::clear);
             return;
         }
-        let ground = scene.stands_on.clone();
-        let mut changed = false;
         let tiles = cx.tiles;
         let slopes = tiles.slopes();
         for set in &mut self.sets {
-            changed |= cx.update_tiles(set, |gpu, tile, made| {
+            cx.update_tiles(set, |gpu, tile, made| {
                 if made.pistes {
                     tiles.slopes_came(tile);
                 }
-                TileObjects::new(gpu, tile, made, ground.footing(tile))
+                TileObjects::new(gpu, tile, made)
             });
         }
         self.slopes_came = tiles.slopes() != slopes;
-        let check = changed || self.behind || self.checked != Some(ground.version());
-        self.checked = Some(ground.version());
         self.behind = false;
         let wind = cx.look.wind;
         let tip_mps = objects::tip_mps(wind[0].hypot(wind[1]));
@@ -449,26 +458,16 @@ impl Layer for MapObjects {
         for (k, set) in self.sets.iter_mut().enumerate() {
             let visible: Vec<TileIndex> = set.visible().map(|(t, _)| t).collect();
             for tile in visible {
-                if check {
-                    let footing = ground.footing(tile);
-                    if let Some(t) = set.get_mut(tile)
-                        && t.stood_on != footing
-                    {
-                        if cx.budget.take(t.bytes()) {
-                            t.stand(cx.gpu, tile, footing);
-                        } else {
-                            self.behind = true;
-                        }
-                    }
+                let Some(t) = set.get_mut(tile) else { continue };
+                t.stand(cx.gpu, &tiles.pool, tile, &scene.stands_on);
+                self.behind |= t.rising.pending();
+                if t.stood_on.is_none() {
+                    continue;
                 }
-                if let Some(t) = set.get_mut(tile)
-                    && !t.closings.is_empty()
-                {
+                if !t.closings.is_empty() {
                     t.step(cx.gpu, tile, &scene.trains.scene.car_layers.cars, cx.local_now_ms);
                 }
-                if let Some(t) = set.get_mut(tile)
-                    && let Some(rotor) = t.of.turbines.iter().map(|t| t.rotor).reduce(f64::max)
-                {
+                if let Some(rotor) = t.of.turbines.iter().map(|t| t.rotor).reduce(f64::max) {
                     let px = tile_pixels_a_metre(&cx.view.viewport, tile, cx.ground_under(tile));
                     let seen = tip_mps > 0.0 && rotor * px >= TURNS_PX;
                     if seen {

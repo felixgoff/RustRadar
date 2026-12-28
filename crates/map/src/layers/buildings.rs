@@ -19,7 +19,7 @@
 //!   [`tess::SOURCE_ZOOMS`]; the old app also asked for a zoom 16 these maps have no source for,
 //!   and drew nothing close in) with the look-ahead while zooming, 8 requests at once, refined by `keepCoarserUntilIn`
 //!   ([`Refinement::KeepCoarserUntilIn`]: a coarser tile is drawn in place of finer ones until they
-//!   are all in, never with them, and stays for a finer one that came back empty). Tiles are
+//!   are all in, never with them, and stays for a finer one that isn't there). Tiles are
 //!   decoded on the worker pool and drawn in deck's order, coarse to fine ([`TileSet::visible`]).
 //! - **Each tile**, far (zoom 13) or near (zoom 14) alike, so a switch of level changes only the
 //!   footprints' detail (the old app laid its far tiles flat and unlit): first its shadows on the ground (`-shadow`, a

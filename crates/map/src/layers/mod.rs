@@ -267,7 +267,7 @@ pub struct PrepareCx<'a> {
     pub local_now_ms: f64,
     /// The renderer's tile runtime (as [`Init::tiles`]).
     pub tiles: &'a TileRuntime,
-    /// What may still be uploaded this frame, shared by every layer in draw order (plan 1.4.4: 4
+    /// What may still be uploaded this frame, shared by every layer in draw order (plan 1.4.4: 16
     /// tiles or 8 MB a frame in the window; no limit headless).
     pub budget: &'a mut UploadBudget,
     /// The realistic map's textures, shared by its layers (doc 04 §5): the stand-ins until a layer

@@ -553,6 +553,8 @@ struct Tile<D, T> {
     is_visible: bool,
     /// It has come once, if with nothing to draw: no rough tile stands in for it any more.
     answered: bool,
+    /// It was read, and has nothing to draw.
+    is_bare: bool,
     /// Loaded only to stand in ([`TileSetOptions::rough_zoom`]), never selected itself.
     is_rough: bool,
     /// The update it was last selected, visible or ahead in.
@@ -563,6 +565,8 @@ struct Tile<D, T> {
 enum Outcome<D> {
     Bytes(Vec<u8>),
     Decoded(D),
+    /// Read, with nothing in it to draw.
+    Bare,
     Settled(Option<String>),
 }
 
@@ -951,6 +955,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
                     is_selected: false,
                     is_visible: false,
                     answered: false,
+                    is_bare: false,
                     is_rough: false,
                     last_used: self.clock,
                 });
@@ -990,6 +995,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         tile.bytes = bytes;
         tile.failed_at = error.is_some().then(Instant::now);
         tile.answered |= error.is_none();
+        tile.is_bare = false;
         tile.error = error;
         tile.settled = true;
         tile.load = Load::Idle;
@@ -1046,7 +1052,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
                 Load::Decoding(job) => match job.poll() {
                     JobPoll::Pending => continue,
                     JobPoll::Done(Ok(Some(decoded))) => Outcome::Decoded(decoded),
-                    JobPoll::Done(Ok(None)) => Outcome::Settled(None),
+                    JobPoll::Done(Ok(None)) => Outcome::Bare,
                     JobPoll::Done(Err(why)) => Outcome::Settled(Some(why)),
                     JobPoll::Cancelled | JobPoll::Lost => Outcome::Settled(Some("decoding the tile panicked".into())),
                 },
@@ -1060,6 +1066,10 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
                     self.tiles[i].load = Load::Decoding(job);
                 }
                 Outcome::Decoded(decoded) => self.tiles[i].load = Load::Decoded(decoded),
+                Outcome::Bare => {
+                    self.settle(i, None, 0, None);
+                    self.tiles[i].is_bare = true;
+                }
                 Outcome::Settled(error) => self.settle(i, None, 0, error),
             }
         }
@@ -1099,6 +1109,9 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
                 self.tiles[i].is_visible = true;
             }
         }
+        // (where a coarser tile is never drawn with finer ones, it would hide a bare one's neighbours
+        // for good: a shore's houses for a tile of sea)
+        let bare_is_in = matches!(self.options.refinement, Refinement::KeepCoarserUntilIn);
         let mut refine: Vec<RefineTile> = self
             .tiles
             .iter()
@@ -1107,7 +1120,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
                 is_visible: t.is_visible,
                 zoom: t.index.z,
                 // (a rough tile only until the last tile under it is in: a finished view is without)
-                ready: t.content.is_some() && (!t.is_rough || self.rough.contains(&t.index)),
+                ready: t.content.is_some() && (!t.is_rough || self.rough.contains(&t.index)) || bare_is_in && t.is_bare && t.is_selected,
                 ..RefineTile::default()
             })
             .collect();
@@ -1619,6 +1632,32 @@ mod tests {
         assert_eq!(h.set.state(children[2]), Some(TileState::Failed));
         assert_eq!(h.set.error(children[2]), Some("not a tile"));
         assert_eq!(h.visible(), [parent, children[3]]);
+    }
+
+    #[test]
+    fn a_tile_of_sea_does_not_keep_the_coarser_one_over_the_shore_s_houses() {
+        let mut h = harness(TileSetOptions { refinement: Refinement::KeepCoarserUntilIn, ..Default::default() });
+        let parent = tile_at(10.0, 52.0, 5);
+        h.choose(&[parent]);
+        h.load_all();
+        let children = parent.children();
+        h.choose(&children);
+        h.update();
+        h.fake.answer_text(children[0], "nothing");
+        h.fake.answer_text(children[1], "ok");
+        h.fake.answer_text(children[2], "ok");
+        h.settle();
+        assert_eq!(h.visible(), [parent], "one to come");
+        h.fake.answer_text(children[3], "ok");
+        h.settle();
+        assert_eq!(h.visible(), children[1..]);
+        // coarser again: what is under it stands in until it is in, then hides
+        h.choose(&[parent.parent().unwrap()]);
+        h.update();
+        assert_eq!(h.visible(), [parent]);
+        h.fake.answer_text(parent.parent().unwrap(), "nothing");
+        h.settle();
+        assert_eq!(h.visible(), []);
     }
 
     #[test]

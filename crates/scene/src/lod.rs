@@ -879,8 +879,8 @@ const VISITED: u8 = 1;
 const VISIBLE: u8 = 2;
 
 /// deck.gl's 'no-overlap' refinement (a coarser tile is drawn in place of finer ones until they
-/// are all in, never with them: 3D buildings would stand twice), but a tile that came back empty
-/// or failed keeps the one over it. Sets each tile's `is_visible`.
+/// are all in, never with them: 3D buildings would stand twice), but a tile that isn't there or
+/// failed keeps the one over it. Sets each tile's `is_visible`.
 pub fn keep_coarser_until_in(tiles: &mut [RefineTile]) {
     for tile in tiles.iter_mut() {
         tile.state = 0;

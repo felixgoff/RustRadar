@@ -28,9 +28,9 @@ use rustradar_scene::look::{NightSky, SkyGradient, night_sky, sky_gradient, sky_
 
 use super::{DrawCx, Init, Layer, Pass, PrepareCx};
 use crate::look;
-use crate::pipelines::{Desc, build};
+use crate::pipelines::{Desc, build_blended};
 use crate::shaders;
-use crate::state::DrawState;
+use crate::state::{DrawState, color_target};
 use crate::textures::Sampling;
 
 /// `shaders/sky.wgsl`.
@@ -372,15 +372,16 @@ pub struct Sky {
 
 impl Sky {
     pub fn new(init: &Init<'_>) -> Self {
-        Self::drawing(init, "sky", "fs")
+        // (opaque: a tiled GPU colours no pixel of it that the ground covers)
+        Self::drawing(init, "sky", "fs", init.color_format.into())
     }
 
     /// The Earth's atmosphere as space sees it, over the ground and round the globe's edge.
     pub fn air(init: &Init<'_>) -> Self {
-        Self::drawing(init, "air", "fs_air")
+        Self::drawing(init, "air", "fs_air", color_target(init.color_format))
     }
 
-    fn drawing(init: &Init<'_>, name: &'static str, fragment_entry: &'static str) -> Self {
+    fn drawing(init: &Init<'_>, name: &'static str, fragment_entry: &'static str, target: wgpu::ColorTargetState) -> Self {
         let device = &init.gpu.device;
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("sky"),
@@ -432,7 +433,7 @@ impl Sky {
             },
         );
         let module = shaders::module(device, "sky", SHADER);
-        let pipeline = build(
+        let pipeline = build_blended(
             init,
             &Desc {
                 label: name,
@@ -445,6 +446,7 @@ impl Sky {
                 state: DrawState::LABEL,
                 groups: &[&layout],
             },
+            target,
         );
         Sky { name, pipeline, layout, buffer, sampler: Sampling::Globe.sampler(device), group: None, bound: None, visible: false }
     }

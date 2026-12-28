@@ -48,7 +48,7 @@ const MAX_TILES: usize = 3000;
 /// Tiles' bytes kept in memory for the map.
 const MAX_BYTES: usize = 400;
 /// Graphs kept built, by the tiles they cover (each train's motion and its way ahead use several).
-const MAX_GRAPHS: usize = 32;
+const MAX_GRAPHS: usize = 128;
 /// A tile on disk is used without asking again for this long.
 const DISK_FRESH: Duration = Duration::from_secs(14 * 24 * 3600);
 /// A route near a train needing more tiles than this is too long to make here.

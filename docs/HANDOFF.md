@@ -104,6 +104,9 @@ filled-in GitHub issue. A new way of ending the app on purpose must call `crash:
 
 - Several shaders have a CPU twin that tests compare against (`scene/night_windows.rs`,
   `scene/traffic.rs`, the `twin` in `pipelines/glow.rs`, `layers/sky.rs`). Change both together.
+  The same goes for the trees' two lights in `tree.wgsl`: the far one is fitted to the near one.
+- A shader reads its tables where they are (`CROPS[i]`, a `const`). Copied into a `var` or a
+  `var<private>`, a table costs a Mac's GPU time at every dot the shader draws, even where nothing reads it.
 - The device asks only for WebGL2-level limits (`map/src/gpu.rs`): no storage buffers, at most four
   bind groups, few values passed between shader stages. On OpenGL a texture array needs at least
   two layers.

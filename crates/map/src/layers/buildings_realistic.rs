@@ -38,13 +38,14 @@
 //! the same shader; both go in [`Layer::draw`]'s loop below, tile by tile, in that order
 //! (`renderSubLayers`: `[...ground, buildings, ...over]`). R6 also decodes the tiles
 //! ([`super::roofs::decode`]): Streets GL's with Overture's heights where they have none
-//! (`sglBuildingFetch`) and their roofs.
+//! (`sglBuildingFetch`) and their roofs. A tile whose heights are not in yet stands as its own data
+//! has it until they are, and is then loaded again; the layer is pending meanwhile.
 //!
 //! - **On the 3D terrain** (item Z3, `terrain::ground`; deck's `TerrainExtension`): a near tile's
 //!   buildings and pitched roofs stand on the ground vertex by vertex (an extruded layer is *offset*: each vertex is
 //!   raised by the ground under it; the walls' foot shading keeps its own height), through a vertex buffer of the ground's heights under them
-//!   ([`Standing`]) raised again where the terrain tiles under the tile change, within
-//!   `STAND_BUDGET_MS` a frame; the foot shade and shadows are draped into the terrain's covers.
+//!   ([`Standing`]), worked out on the worker pool as the plain buildings' is
+//!   ([`super::buildings`]); the foot shade and shadows are draped into the terrain's covers.
 //!
 //! How it is checked (the tests below): V5 from the fixtures at noon, each of the nearest walls
 //! facing the camera sampled along its top storey on the screen: its brightness repeats once a bay
@@ -68,17 +69,17 @@ use rustradar_scene::airport_models::ReplaceMask;
 use rustradar_scene::tess::buildings::{self as tess, Footprints, RealisticTile, RealisticVertex};
 use rustradar_scene::tiles::osm_tile_to_lng_lat;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use super::airport_models::ModelCasters;
 use super::building_shadows::BuildingShadows;
-use super::buildings::{BuildingSelect, LodFade, extent, faded_frame, shadow_frame};
+use super::buildings::{BuildingSelect, LodFade, extent, faded_frame, shadow_frame, stood};
 use super::roofs::{self, Overture, Roofs};
 use super::{ByteSize, DrawCx, Init, Layer, Pass, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
 use crate::frame::FrameSlot;
 use crate::io;
-use crate::layers::terrain::ground::{StandBudget, Standing};
+use crate::layers::terrain::ground::{Ground, Standing};
 use crate::jobs::Cancel;
 use crate::layers::ground::load_textures;
 use crate::look::{LightUniform, Look};
@@ -148,10 +149,10 @@ pub struct TileMeshes {
     pub footprints: Footprints,
     /// Its pitched roofs (R6), drawn after its buildings.
     pub roofs: Option<fill::Mesh<RealisticVertex>>,
-    /// The 3D terrain's height under each vertex of its buildings and of its roofs (item Z3; a
-    /// far tile's stays at the sea: it is draped).
+    /// The 3D terrain's height under each vertex of its buildings, then of its roofs, from
+    /// `first_roof` on (item Z3; a far tile's stays at the sea: it is draped).
     pub standing: Standing,
-    pub roofs_standing: Standing,
+    pub first_roof: u32,
     /// Each vertex's building's anchor (its buildings', its roofs'), and each footprint's
     /// (`tess::Anchors::at`: the shadows of a building an airport model stands in for are left out
     /// with it).
@@ -186,10 +187,7 @@ fn anchor_buffer(device: &wgpu::Device, anchors: &tess::Anchors, vertices: usize
 }
 
 /// The upload step, on the main thread.
-pub fn upload(device: &wgpu::Device, tile: TileIndex, decoded: RealisticTile) -> TileMeshes {
-    let stands = |vertices: &[RealisticVertex]| {
-        if decoded.extruded { Standing::new(device, vertices, |v| v.position) } else { Standing::at_sea(device, vertices.len()) }
-    };
+pub fn upload(device: &wgpu::Device, tile: TileIndex, (decoded, standing): (RealisticTile, Standing)) -> TileMeshes {
     TileMeshes {
         extent: extent(tile, decoded.vertices.iter().chain(&decoded.roofs).map(|v| v.position)),
         extruded: decoded.extruded,
@@ -197,8 +195,8 @@ pub fn upload(device: &wgpu::Device, tile: TileIndex, decoded: RealisticTile) ->
         mesh: fill::Mesh::new(device, "realistic buildings", &decoded.vertices, &decoded.indices),
         inside: decoded.inside,
         roofs: roofs::upload(device, &decoded.roofs),
-        standing: stands(&decoded.vertices),
-        roofs_standing: stands(&decoded.roofs),
+        standing,
+        first_roof: decoded.vertices.len() as u32,
         anchors: anchor_buffer(device, &decoded.anchors, decoded.vertices.len()),
         roof_anchors: anchor_buffer(device, &decoded.roof_anchors, decoded.roofs.len()),
         anchor_at: decoded.anchors.at,
@@ -482,7 +480,11 @@ impl BuildingShader {
 
 /// Row 9 of doc 04 §1: `buildings-city-realistic`.
 pub struct BuildingsRealistic {
-    tiles: TileSet<RealisticTile, TileMeshes>,
+    tiles: TileSet<(RealisticTile, Standing), TileMeshes>,
+    /// The heights its Streets GL tiles lack (R6).
+    overture: Overture,
+    /// This frame's ground, for the workers ([`stood`]).
+    ground: Arc<Mutex<Ground>>,
     shader: BuildingShader,
     /// Every tile: walls and roofs in the building shader.
     walls: wgpu::RenderPipeline,
@@ -504,7 +506,7 @@ pub struct BuildingsRealistic {
     shadows: BuildingShadows,
     /// Streets GL's tiles' pitched roofs (R6).
     roofs: Roofs,
-    /// Tiles on screen left standing on an older ground this frame (Z3).
+    /// Tiles on screen standing on an older ground until a worker has their heights on this one (Z3).
     unstood: usize,
     /// The crossfade as tiles refine.
     fade: LodFade,
@@ -519,6 +521,8 @@ impl BuildingsRealistic {
     pub fn with_replaced(init: &Init<'_>, replaced: Replaced) -> Self {
         // (Streets GL's tiles with Overture's heights where they have none: R6)
         let overture = Overture::new(init.tiles);
+        let ground = Arc::<Mutex<Ground>>::default();
+        let (heights, gpu, under) = (overture.clone(), init.gpu.clone(), Arc::clone(&ground));
         let tiles = init.tile_set(
             sources(),
             BuildingSelect::new(tess::city_lod()),
@@ -528,7 +532,13 @@ impl BuildingsRealistic {
                 refinement: Refinement::KeepCoarserUntilIn,
                 ..Default::default()
             },
-            move |tile, bytes, cancel| roofs::decode(tile, &bytes, cancel, Some(&overture)),
+            move |tile, bytes, cancel| {
+                Ok(roofs::decode(tile, &bytes, cancel, Some(&heights))?.map(|decoded| {
+                    let vertices = decoded.vertices.iter().chain(&decoded.roofs);
+                    let standing = if decoded.extruded { stood(&gpu, &under, tile, vertices.map(|v| v.position)) } else { Standing::at_sea(&gpu.device, vertices.count()) };
+                    (decoded, standing)
+                }))
+            },
         );
         let shader = BuildingShader::with_replaced(init, "realistic buildings", replaced);
         let pipeline = |fragment_entry| {
@@ -540,6 +550,8 @@ impl BuildingsRealistic {
         let roofs = Roofs::new(init, &shader);
         BuildingsRealistic {
             tiles,
+            overture,
+            ground,
             shader,
             walls,
             whole,
@@ -557,7 +569,7 @@ impl BuildingsRealistic {
     }
 
     /// The tile set (tests).
-    pub fn tiles(&self) -> &TileSet<RealisticTile, TileMeshes> {
+    pub fn tiles(&self) -> &TileSet<(RealisticTile, Standing), TileMeshes> {
         &self.tiles
     }
 
@@ -585,6 +597,7 @@ impl Layer for BuildingsRealistic {
             // deck drops a layer that leaves the list, its tiles with it
             if !self.tiles.is_empty() {
                 self.tiles.clear();
+                self.overture.arrived(|_| false);
             }
             self.textures_loading = false;
             self.look = None;
@@ -592,6 +605,11 @@ impl Layer for BuildingsRealistic {
             self.fade.clear();
             return;
         }
+        let again = self.overture.arrived(|tile| self.tiles.state(tile).is_some());
+        if !again.is_empty() {
+            self.tiles.reload_where(|tile| again.contains(&tile));
+        }
+        *self.ground.lock().unwrap_or_else(PoisonError::into_inner) = cx.scene.stands_on.clone();
         cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| upload(&gpu.device, tile, decoded));
         load_textures(cx);
         self.textures_loading = cx.textures.pending();
@@ -604,20 +622,15 @@ impl Layer for BuildingsRealistic {
             cx.frames.push(&frame)
         });
         // standing on the 3D terrain where it is drawn (Z3)
-        let mut budget = StandBudget::default();
         let visible: Vec<TileIndex> = self.tiles.visible().map(|(t, _)| t).collect();
-        let ground = &cx.scene.stands_on;
+        self.unstood = 0;
         for &tile in &visible {
             if let Some(m) = self.tiles.get_mut(tile)
                 && m.extruded
-                && (m.standing.stale(tile, ground) || m.roofs_standing.stale(tile, ground))
-                && budget.take()
             {
-                m.standing.stand(&cx.gpu.queue, tile, ground);
-                m.roofs_standing.stand(&cx.gpu.queue, tile, ground);
+                self.unstood += usize::from(m.standing.stand_on(&cx.gpu.queue, &cx.tiles.pool, tile, &cx.scene.stands_on));
             }
         }
-        self.unstood = budget.left;
         let tiles = &self.tiles;
         for (tile, band) in self.fade.update(Instant::now(), &visible, |t| tiles.get(t).is_some()) {
             let (slot, whole) = faded_frame(cx, tile, band);
@@ -653,7 +666,7 @@ impl Layer for BuildingsRealistic {
             }
             // a Streets GL tile's pitched roofs over its buildings (R6)
             if let Some(roofs) = &meshes.roofs {
-                self.roofs.draw(pass, cx, &self.shader, (slot, whole), roofs, &meshes.roofs_standing, &meshes.roof_anchors);
+                self.roofs.draw(pass, cx, &self.shader, (slot, whole), roofs, (&meshes.standing, meshes.first_roof), &meshes.roof_anchors);
             }
         }
         // what may be left out in part comes last, so the GPU skips it behind the rest
@@ -677,7 +690,13 @@ impl Layer for BuildingsRealistic {
     }
 
     fn pending(&self) -> bool {
-        self.shown && (self.tiles.loading() || self.textures_loading || self.shadows.pending() || self.unstood > 0 || self.fade.busy())
+        self.shown
+            && (self.tiles.loading()
+                || self.textures_loading
+                || self.shadows.pending()
+                || self.unstood > 0
+                || self.fade.busy()
+                || self.overture.awaited_by(|tile| self.tiles.is_selected(tile) || self.tiles.is_visible(tile)))
     }
 }
 

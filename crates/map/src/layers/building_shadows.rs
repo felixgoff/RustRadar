@@ -345,7 +345,7 @@ impl BuildingShadows {
     ///
     /// The tile buildings the airport models stand in for (`replaced`'s masks at their anchors)
     /// cast no shadow and have no foot shade; the models' own footprints cast theirs.
-    pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, tiles: &TileSet<RealisticTile, TileMeshes>, replaced: &Replaced) {
+    pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, tiles: &TileSet<(RealisticTile, crate::layers::terrain::ground::Standing), TileMeshes>, replaced: &Replaced) {
         let look = self.light.prepare(cx);
         self.strength = shadow_strength(&look);
         let centre = &cx.view.view;

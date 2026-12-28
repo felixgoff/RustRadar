@@ -49,6 +49,8 @@
 //!   (a developer's `cargo build --release`), a Linux binary outside an AppImage, or a macOS
 //!   binary outside an `.app` look for no update ([`Target::detect`]). The plugin would replace
 //!   the binary (or the folder holding it) with the download.
+//! - An app in a place no new version can be put in (a disk image, another user's folder) looks for
+//!   none ([`Target::current`]); the plugin downloaded it and failed, at every start.
 //! - Windows `.zip` updater archives (Tauri 1's format; today's releases publish the installers
 //!   themselves) are refused as `invalid updater binary format`.
 //! - macOS: the administrator step runs `osascript` as a child process rather than through
@@ -200,11 +202,14 @@ pub enum Handover {
 }
 
 impl Target {
-    /// What this build updates, or why it updates nothing.
+    /// What this build updates, or why it updates nothing: also when [`Self::install`] could not
+    /// put a new version in its place, so that none is downloaded for nothing.
     pub fn current() -> Result<Target, String> {
         let os = super::manifest::os().unwrap_or("");
         let exe = STARTING_BINARY.clone()?;
-        Target::detect(os, Installer::current(), &exe, std::env::var_os("APPIMAGE").as_deref())
+        let target = Target::detect(os, Installer::current(), &exe, std::env::var_os("APPIMAGE").as_deref())?;
+        target.check().map_err(|e| format!("no new version can be put in this one's place: {e}"))?;
+        Ok(target)
     }
 
     /// [`Target::current`] for `os` (the manifest's name), the installer the marker names, the
@@ -232,6 +237,18 @@ impl Target {
                 None => Err("not run from an AppImage ($APPIMAGE is unset)".into()),
             },
             _ => Err("this system has no self-update".into()),
+        }
+    }
+
+    /// Whether [`Self::install`] can write where it must.
+    fn check(&self) -> Result<(), Error> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Target::App(bundle) => bundle::check(bundle, &bundle::Ops::system(bundle)),
+            #[cfg(target_os = "linux")]
+            Target::AppImage(path) => linux::check(path),
+            // (Windows' installer asks for the rights it needs itself)
+            _ => Ok(()),
         }
     }
 
@@ -462,16 +479,25 @@ mod bundle {
         }
     }
 
-    /// Replaces the bundle at `target` with the `.app.tar.gz` in `bytes`.
-    pub fn install(target: &Path, bytes: &[u8], ops: &Ops<'_>) -> Result<(), Error> {
+    /// Whether [`install`] can unpack a new version for the bundle at `target`. That the bundle's own
+    /// folder may refuse it is no matter: the administrator is asked then.
+    pub fn check(target: &Path, ops: &Ops<'_>) -> Result<(), Error> {
+        TempDir::new_in(tmp_root(target, ops)?, "tauri_updated_app")?;
+        Ok(())
+    }
+
+    /// The folder for the temp folders.
+    fn tmp_root<'a>(target: &Path, ops: &'a Ops<'_>) -> Result<&'a Path, Error> {
         // renames work within one file system only, and act on the path itself (no symlink
         // followed)
         let app_dev = fs::symlink_metadata(target)?.dev();
-        let tmp_root = ops
-            .tmp_roots
-            .iter()
-            .find(|dir| dir.metadata().is_ok_and(|m| m.dev() == app_dev))
-            .ok_or(Error::TempDirNotOnSameMountPoint)?;
+        let root = ops.tmp_roots.iter().find(|dir| dir.metadata().is_ok_and(|m| m.dev() == app_dev));
+        root.map(PathBuf::as_path).ok_or(Error::TempDirNotOnSameMountPoint)
+    }
+
+    /// Replaces the bundle at `target` with the `.app.tar.gz` in `bytes`.
+    pub fn install(target: &Path, bytes: &[u8], ops: &Ops<'_>) -> Result<(), Error> {
+        let tmp_root = tmp_root(target, ops)?;
         let tmp_backup_dir = TempDir::new_in(tmp_root, "tauri_current_app")?;
         let tmp_extract_dir = TempDir::new_in(tmp_root, "tauri_updated_app")?;
 
@@ -664,6 +690,13 @@ mod linux {
     /// Where temp folders go, in order: the temp folder, the cache folder, beside `beside`.
     pub fn tmp_locations(beside: &Path) -> Vec<Option<PathBuf>> {
         vec![Some(std::env::temp_dir()), cache_dir(), beside.parent().map(Path::to_path_buf)]
+    }
+
+    /// Whether [`install_appimage`] can replace the AppImage at `path`: its folder can be written to
+    /// (and so take the temp folder too, [`tmp_locations`]).
+    pub fn check(path: &Path) -> Result<(), Error> {
+        TempDir::new_in(path.parent().unwrap_or(path), "tauri_current_app")?;
+        Ok(())
     }
 
     /// Replaces the AppImage at `path` with `bytes` (an AppImage, or a `.tar.gz` holding one).
@@ -1042,6 +1075,10 @@ pub(super) mod tests {
         assert_eq!(windows_args::escape_nsis_current_exe_arg("/x"), "\"/x\"");
     }
 
+    /// A folder nobody can make a folder in, root neither (as on a disk image).
+    #[cfg(unix)]
+    const READ_ONLY: &str = if cfg!(target_os = "linux") { "/proc" } else { "/dev" };
+
     // ---- the macOS bundle swap and its rollback, on temp folders --------------------------------
 
     #[cfg(unix)]
@@ -1171,6 +1208,11 @@ pub(super) mod tests {
                 fs::remove_dir_all(staged).map_err(|e| e.to_string())
             };
             let ops = Ops { tmp_roots: vec![tmp.path().to_path_buf()], swap: &denied, privileged: &admin, home: None };
+            // (nor does a folder that refuses keep the new version from being downloaded)
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).unwrap();
+            let checked = bundle::check(&app, &ops);
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+            checked.unwrap();
             bundle::install(&app, &app_archive("new"), &ops).unwrap();
             assert_eq!(asked.load(Ordering::SeqCst), 1);
             assert_eq!(version_of(&app), "binary new");
@@ -1182,6 +1224,19 @@ pub(super) mod tests {
             assert_eq!(err.to_string(), "Failed to move the new app into place");
             assert_eq!(version_of(&app), "binary new");
             assert!(leftovers(tmp.path()).is_empty());
+        }
+
+        /// An app on a disk image, or on a volume without a folder for the new version.
+        #[test]
+        fn an_app_no_new_version_can_be_unpacked_for_is_told_before_the_download() {
+            let ops = |root: &Path| Ops { tmp_roots: vec![root.to_path_buf()], swap: &no_swap, privileged: &no_admin, home: None };
+            let image = Path::new(READ_ONLY);
+            assert!(matches!(bundle::check(image, &ops(image)), Err(Error::Io(_))));
+            let dir = scratch();
+            let app = installed(dir.path());
+            assert!(matches!(bundle::check(&app, &ops(image)), Err(Error::TempDirNotOnSameMountPoint)));
+            bundle::check(&app, &ops(dir.path())).unwrap();
+            assert_eq!(leftovers(dir.path()), ["RustRadar.app"]);
         }
 
         /// The plugin's `replace_bundle_moves_the_staged_bundle_into_place` and
@@ -1348,6 +1403,14 @@ pub(super) mod tests {
             linux::install_appimage(&path, &archive, &[Some(tmp.path().to_path_buf())]).unwrap();
             assert_eq!(fs::read(&path).unwrap(), b"unpacked AppImage");
             assert_eq!(mode(&path), 0o755, "the archive's mode");
+        }
+
+        #[test]
+        fn an_appimage_that_cannot_be_replaced_is_told_before_the_download() {
+            assert!(linux::check(&Path::new(READ_ONLY).join("RustRadar.AppImage")).is_err());
+            let dir = scratch();
+            linux::check(&installed(dir.path())).unwrap();
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "only the AppImage is there");
         }
 
         #[test]

@@ -841,9 +841,19 @@ impl App {
     /// The launch's update (P3): the splash opened or updated, the main window shown once there
     /// is nothing to install, the app closed once the new version has been started.
     fn step_launch(&mut self, event_loop: &ActiveEventLoop) {
-        let (Some(launch), view) = (&mut self.launch, &self.view) else { return };
+        let now = self.clock.now_ms();
+        let (Some(launch), view) = (&mut self.launch, &mut self.view) else { return };
         match launch.poll(event_loop, view.as_ref().map(|v| &v.gpu)) {
-            crate::update::splash::Step::Wait => {}
+            // the first data is asked for while the check holds the window back, and read as it
+            // comes: when that is sets the aircraft's clock (an update found: nothing is shown)
+            crate::update::splash::Step::Wait => {
+                if let Some(view) = view
+                    && launch.shown().is_none()
+                    && view.engine.state.poll(now).scene
+                {
+                    view.engine.pacer.force();
+                }
+            }
             crate::update::splash::Step::Open => {
                 self.launch = None;
                 if let Some(view) = &self.view {

@@ -681,9 +681,9 @@ impl Layer for GroundRails {
                 for &(slot, tile) in self.rails_drawn.iter().filter(|_| standing) {
                     let Some(m) = self.flat.get(tile) else { continue };
                     if !cx.scene.terrain.shown {
-                        self.structures.draw_flat(pass, cx, shader, slot, m.structures.as_ref(), [&m.bridge_edges, &m.bridge_lines], RAILS_WIDTH);
+                        self.structures.draw_flat(pass, cx, shader, (slot, tile), m.structures.as_ref(), [&m.bridge_edges, &m.bridge_lines], RAILS_WIDTH);
                     } else if let Some(bridges) = &m.standing {
-                        self.structures.draw_standing(pass, cx, shader, slot, bridges, RAILS_WIDTH);
+                        self.structures.draw_standing(pass, cx, shader, (slot, tile), bridges, RAILS_WIDTH);
                     }
                 }
                 if standing && self.track_drawn {

@@ -260,11 +260,12 @@ pub struct Lines {
     strips: wgpu::RenderPipeline,
 }
 
-/// Whether lines `widest` metres wide show under [`STRIP_DOTS`] wide even where `tile` is nearest.
-fn show_thin(view: &ViewFrame, tile: TileIndex, widest: f32) -> bool {
+/// Whether lines `widest` metres wide, anywhere from the sea to `highest` metres up, show under
+/// [`STRIP_DOTS`] wide even where `tile` is nearest.
+fn show_thin(view: &ViewFrame, tile: TileIndex, widest: f32, highest: f64) -> bool {
     let viewport = &view.viewport;
     let dots_at_1_m = viewport.focal_distance * viewport.height * view.map_scale;
-    f64::from(widest) * dots_at_1_m < STRIP_DOTS * tile_distance_m(viewport, tile, [0.0; 2])
+    f64::from(widest) * dots_at_1_m < STRIP_DOTS * tile_distance_m(viewport, tile, [0.0, highest])
 }
 
 // ------------------------------------------------------------------ textures
@@ -541,7 +542,9 @@ impl GroundShader {
             return;
         }
         let on_map = cx.pass == Pass::Map;
-        let thin = on_map && show_thin(cx.view, tile, edges.widest.max(lines.widest));
+        // (a bridge on the 3D terrain: as high as any mountain)
+        let highest = if cx.scene.terrain.shown { 9000.0 } else { 0.0 };
+        let thin = on_map && show_thin(cx.view, tile, edges.widest.max(lines.widest), highest);
         let (pipeline, corners) = if thin { (&pipelines.strips, STRIP) } else { (&pipelines.whole, 0..CORNER_INDICES.len() as u32) };
         self.begin(pass, pipeline, width);
         // (no edging far out, where it is as thin a hairline as the lines that then cover it: the
@@ -1262,6 +1265,15 @@ mod tests {
         eprintln!("changed: {flat:.4} flat, {globe:.4} on the globe, {near:.4} near");
         assert!([flat, globe].iter().all(|&c| 0.0 < c && c < 0.03));
         assert_eq!(near, 0.0);
+    }
+
+    /// From high over a road its lines are thin; those of a bridge on a mountain there may be close.
+    #[test]
+    fn a_bridge_on_a_mountain_is_not_taken_for_far() {
+        let state = ViewState { latitude: 63.4, longitude: 13.08, zoom: 14.0, pitch: 0.0, bearing: 0.0, position: None };
+        let view = ViewFrame::new(&state, SIZE, 1.0, 0.0);
+        let below = TileIndex::new(8787, 4431, 14);
+        assert!(show_thin(&view, below, 8.0, 0.0) && !show_thin(&view, below, 8.0, 9000.0));
     }
 
     /// Doc 04 §6.8's weather on the ground: the rain darkens what is paved (a road, its plain

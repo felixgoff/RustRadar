@@ -535,7 +535,7 @@ impl GroundCity {
         if !cx.scene.terrain.shown {
             for &(slot, tile) in &self.bridged {
                 let Some(m) = self.tiles.get(tile) else { continue };
-                self.structures.draw_flat(pass, cx, shader, slot, m.structures.as_ref(), [&m.bridge_edges, &m.bridge_lines], line_width(tile));
+                self.structures.draw_flat(pass, cx, shader, (slot, tile), m.structures.as_ref(), [&m.bridge_edges, &m.bridge_lines], line_width(tile));
             }
         }
     }
@@ -544,7 +544,7 @@ impl GroundCity {
     pub fn draw_standing(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader) {
         for &(slot, tile) in &self.bridged {
             if let Some(standing) = self.tiles.get(tile).and_then(|m| m.standing.as_ref()) {
-                self.structures.draw_standing(pass, cx, shader, slot, standing, line_width(tile));
+                self.structures.draw_standing(pass, cx, shader, (slot, tile), standing, line_width(tile));
             }
         }
     }

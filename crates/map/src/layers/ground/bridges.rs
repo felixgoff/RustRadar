@@ -16,7 +16,7 @@ use rustradar_scene::bridges::Structures;
 
 use crate::frame::FrameSlot;
 use super::city::SQUARE;
-use super::{GroundShader, LineMesh, LineWidth};
+use super::{GroundShader, LineMesh, LineWidth, Lines};
 use crate::jobs::{Job, JobPoll, Pool};
 use crate::layers::terrain::ground::{Footing, Ground};
 use crate::layers::{DrawCx, Init, Pass, PrepareCx, TileIndex};
@@ -160,7 +160,7 @@ pub struct BridgeStructures {
     /// The structures' and the lines'.
     standing: MeshPipeline,
     standing_style: Style,
-    standing_lines: wgpu::RenderPipeline,
+    standing_lines: Lines,
     /// This frame's key light direction.
     light: [f64; 3],
 }
@@ -171,7 +171,7 @@ impl BridgeStructures {
         let device = &init.gpu.device;
         let standing = MeshPipeline::local(init, label, DrawState::NO_CULL);
         let standing_style = standing.style(device, &StyleUniform::new(&Material::DECK_DEFAULT, 1.0, [255; 4]));
-        let standing_lines = shader.lines(init, label, DrawState::SURFACE_NO_CULL);
+        let standing_lines = shader.edged_lines(init, label, DrawState::SURFACE_NO_CULL);
         let shadows = Fill::new(init, label, SQUARE);
         let shadow_style = shadows.style(device, fill::OPAQUE);
         BridgeStructures { shadows, shadow_style, standing, standing_style, standing_lines, light: [0.0, 0.0, -1.0] }
@@ -207,25 +207,22 @@ impl BridgeStructures {
     /// One tile's bridges over the ground without the 3D terrain (the map pass), their edging and
     /// lines (`lines`) at least `width` wide.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_flat(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, slot: FrameSlot, bridges: Option<&TileBridges>, lines: [&LineMesh; 2], width: LineWidth) {
+    pub fn draw_flat(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, at: (FrameSlot, TileIndex), bridges: Option<&TileBridges>, lines: [&LineMesh; 2], width: LineWidth) {
         if let Some(b) = bridges {
-            self.draw_raised(pass, cx, shader, slot, &b.shape, lines, width);
+            self.draw_raised(pass, cx, shader, at, &b.shape, lines, width);
         }
     }
 
     /// One tile's bridges on the 3D terrain (the map pass), their lines at least `width` wide.
-    pub fn draw_standing(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, slot: FrameSlot, bridges: &StandingBridges, width: LineWidth) {
+    pub fn draw_standing(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, at: (FrameSlot, TileIndex), bridges: &StandingBridges, width: LineWidth) {
         if let Some((_, shape, [edges, lines])) = &bridges.stood {
-            self.draw_raised(pass, cx, shader, slot, shape, [edges, lines], width);
+            self.draw_raised(pass, cx, shader, at, shape, [edges, lines], width);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_raised(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, slot: FrameSlot, shape: &Shape, lines: [&LineMesh; 2], width: LineWidth) {
-        self.standing.draw_local(pass, cx, slot, &self.standing_style, shape);
-        shader.begin(pass, &self.standing_lines, width);
-        for mesh in lines {
-            shader.draw_lines(pass, cx, slot, mesh);
-        }
+    fn draw_raised(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, at: (FrameSlot, TileIndex), shape: &Shape, lines: [&LineMesh; 2], width: LineWidth) {
+        self.standing.draw_local(pass, cx, at.0, &self.standing_style, shape);
+        shader.draw_edged(pass, cx, &self.standing_lines, at, lines, width);
     }
 }

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::rail_motion as motion;
-use crate::trains::{Kind, Train, TrainSource, unix_ms};
+use crate::trains::{Kept, Kind, Train, TrainSource, unix_ms};
 use crate::{BackendEvent, FollowSender, Notifier};
 
 const URL: &str = "https://api.trafikinfo.trafikverket.se/v2/data.json";
@@ -543,6 +543,11 @@ fn frames_in(
     sim
 }
 
+/// Whether the train with this number is drawn along its way, for its next report to carry on from there.
+fn is_drawn(lookup: &str, now_ms: i64) -> bool {
+    plans().lock().unwrap().get(lookup).is_some_and(|d| now_ms - d.made_ms < CONTINUE_MS)
+}
+
 /// How the train with this report's number is drawn now, if it is.
 fn drawn_now(lookup: &str, now_ms: i64) -> Option<motion::Drawn> {
     let plans = plans().lock().unwrap();
@@ -648,9 +653,27 @@ impl Report {
     pub fn lookup(&self) -> &str {
         self.operational.as_deref().or(self.advertised.as_deref()).unwrap_or_default()
     }
+
+    /// Orders reports so that neighbours, whose ways are found on the same track, come after each other.
+    pub fn place(&self) -> (i64, i64) {
+        ((self.lon * 10.0) as i64, (self.lat * 100.0) as i64)
+    }
+
+    /// Whether the train can have come within `km` of the view since (none here does over 200 km/h).
+    pub fn near_view(&self, km: f64, now_ms: i64) -> bool {
+        let gone = 200.0 * (now_ms - self.at_ms).max(0) as f64 / 3_600_000.0;
+        crate::trains::near(self.lat, self.lon, km + gone)
+    }
+
+    /// Whether the map needs the train's way ahead: it can be in the view, or be there before the map
+    /// asks again, or it is followed.
+    pub fn wanted(&self, now_ms: i64) -> bool {
+        self.near_view(5.0, now_ms)
+            || crate::trains::followed_id().is_some_and(|id| number_of(&id).as_deref() == Some(self.lookup()))
+    }
 }
 
-/// The newest report of each active train.
+/// The newest report of each active train, neighbours after each other (`Report::place`).
 pub fn parse_positions(body: &str) -> Result<Vec<Report>, String> {
     let results = results(body)?;
     let mut newest: HashMap<String, Report> = HashMap::new();
@@ -689,10 +712,13 @@ pub fn parse_positions(body: &str) -> Result<Vec<Report>, String> {
             newest.insert(key, report);
         }
     }
-    Ok(newest.into_values().collect())
+    let mut reports: Vec<Report> = newest.into_values().collect();
+    reports.sort_by_key(Report::place);
+    Ok(reports)
 }
 
-/// A train from its report, named and described from its timetable when known.
+/// A train from its report, named and described from its timetable when known. `trace`: on its way
+/// along the track; else where the report puts it (the way along the track is what takes the time).
 pub fn train(
     report: &Report,
     prev: Option<&Report>,
@@ -700,6 +726,7 @@ pub fn train(
     delays: &HashMap<String, i32>,
     stations: &HashMap<String, Station>,
     now_ms: i64,
+    trace: bool,
 ) -> Train {
     let runs = services.get(report.lookup()).or_else(|| services.get(report.advertised.as_deref()?));
     let service = runs.and_then(|r| run_of(r, report.date.as_deref()));
@@ -710,12 +737,13 @@ pub fn train(
     let advertised = service.map(|s| s.ident.clone()).or_else(|| report.advertised.clone());
     let number = advertised.clone().unwrap_or_else(|| report.lookup().to_owned());
     let delay = delays.get(report.lookup()).or_else(|| delays.get(advertised.as_deref()?)).copied();
-    let stops = service.map(|s| stops_ahead(s, delay, stations, report.at_ms)).unwrap_or_default();
+    let stops = service.filter(|_| trace).map(|s| stops_ahead(s, delay, stations, report.at_ms)).unwrap_or_default();
     // along the track, on its limits for its kind of train
     let class = service.map(|s| crate::train_class::class_of(s.product_code.as_deref(), s.product.as_deref()));
     let rail = crate::rail::Rail { class };
     let guide = |drawn| service.map(|s| guide_of(s, delay, stations, report.fix(), drawn, now_ms)).unwrap_or_default();
-    let motion::Sim { frames, predicted } = frames_for(report, prev, &stops, now_ms, &rail, &guide);
+    let motion::Sim { frames, predicted } =
+        if trace { frames_for(report, prev, &stops, now_ms, &rail, &guide) } else { Default::default() };
     // the track behind it, as long as its cars (three where not known), for them to be drawn on
     let cars = service.and_then(|s| s.cars).unwrap_or(DEFAULT_CARS);
     let tail = tail_of(&frames, report, f64::from(cars) * CAR_M + TAIL_SPARE_M);
@@ -724,7 +752,7 @@ pub fn train(
     let place = frames
         .first()
         .map(|f| (f.0, f.1))
-        .or_else(|| crate::rail::snap((report.lat, report.lon)))
+        .or_else(|| trace.then(|| crate::rail::snap((report.lat, report.lon)))?)
         .unwrap_or((report.lat, report.lon));
     let id = format!("trafikverket:{date}:{}{number}", if advertised.is_some() { "" } else { "~" });
     let ended_unix = ended_at(&id, service, report, stations).map(|ms| ms / 1000);
@@ -875,7 +903,7 @@ const THROUGH_CALLS: usize = 4;
 /// elsewhere, isn't. None for its first place, and while the track isn't
 /// loaded. The same for every train going that way: worked out once.
 fn through_platform(placed: &[Placed], i: usize) -> Option<(f64, f64)> {
-    type Key = ((i64, i64), (i64, i64), (i64, i64), Option<String>);
+    type Key = ((i64, i64), (i64, i64), (i64, i64), Option<String>, bool);
     // the spot, or when it couldn't be worked out (tried again a while later)
     type Chosen = Mutex<HashMap<Key, Result<(f64, f64), Instant>>>;
     static CHOSEN: OnceLock<Chosen> = OnceLock::new();
@@ -884,7 +912,10 @@ fn through_platform(placed: &[Placed], i: usize) -> Option<(f64, f64)> {
     }
     let round = |p: (f64, f64)| ((p.0 * 1e5).round() as i64, (p.1 * 1e5).round() as i64);
     let next = placed.get(i + 1).map_or(placed[i].2, |n| n.2);
-    let key = (round(placed[i - 1].2), round(placed[i].2), round(next), placed[i].0.track.clone());
+    let track = placed[i].0.track.clone();
+    // (and once more when the mapped platforms come, as `rail::platforms`)
+    let mapped = track.is_some() && crate::osm_platforms::near(placed[i].2).is_some();
+    let key = (round(placed[i - 1].2), round(placed[i].2), round(next), track, mapped);
     let chosen = CHOSEN.get_or_init(Default::default);
     match chosen.lock().unwrap().get(&key) {
         Some(Ok(p)) => return Some(*p),
@@ -899,6 +930,10 @@ fn through_platform(placed: &[Placed], i: usize) -> Option<(f64, f64)> {
         let way = crate::rail::way(&places, None);
         way.spots.get(1).copied().flatten().filter(|_| way.complete)
     })();
+    // (with track still on its way here, the next to ask may find it)
+    if found.is_none() && crate::rail::loading() {
+        return None;
+    }
     let mut chosen = chosen.lock().unwrap();
     if chosen.len() > 20_000 {
         chosen.clear();
@@ -1106,12 +1141,20 @@ fn delay_cache() -> &'static Cached<HashMap<String, i32>> {
     C.get_or_init(Default::default)
 }
 
-/// Runs per number, kept across refreshes, with when they were asked for (a
-/// number with no runs is asked again after `UNKNOWN_TTL`).
-type Services = HashMap<String, (Instant, Vec<Service>)>;
+/// Runs per number, kept across refreshes and shared with whoever reads them.
+type Services = Arc<HashMap<String, Vec<Service>>>;
 
-fn service_cache() -> &'static Mutex<(String, Services)> {
-    static C: OnceLock<Mutex<(String, Services)>> = OnceLock::new();
+#[derive(Default)]
+struct KnownServices {
+    /// The key they were asked for with.
+    key: String,
+    runs: Services,
+    /// When each number was asked for (one with no runs is asked again after `UNKNOWN_TTL`).
+    asked: HashMap<String, Instant>,
+}
+
+fn service_cache() -> &'static Mutex<KnownServices> {
+    static C: OnceLock<Mutex<KnownServices>> = OnceLock::new();
     C.get_or_init(Default::default)
 }
 
@@ -1145,14 +1188,18 @@ async fn stations(http: &reqwest::Client, key: &str) -> Result<Arc<HashMap<Strin
 }
 
 /// Asks for the runs of the numbers it doesn't know yet, a batch per query.
-async fn learn_services(http: &reqwest::Client, key: &str, numbers: Vec<String>) -> HashMap<String, Vec<Service>> {
+async fn learn_services(http: &reqwest::Client, key: &str, numbers: Vec<String>) -> Services {
     let missing: Vec<String> = {
         let mut cache = service_cache().lock().unwrap();
-        if cache.0 != key {
-            *cache = (key.to_owned(), HashMap::new());
+        if cache.key != key {
+            *cache = KnownServices { key: key.to_owned(), ..Default::default() };
         }
-        cache.1.retain(|_, (at, runs)| at.elapsed() < if runs.is_empty() { UNKNOWN_TTL } else { KNOWN_TTL });
-        let mut missing: Vec<String> = numbers.into_iter().filter(|n| !cache.1.contains_key(n)).collect();
+        let KnownServices { runs, asked, .. } = &mut *cache;
+        asked.retain(|n, at| at.elapsed() < if runs.get(n).is_none_or(Vec::is_empty) { UNKNOWN_TTL } else { KNOWN_TTL });
+        if runs.len() > asked.len() {
+            Arc::make_mut(runs).retain(|n, _| asked.contains_key(n));
+        }
+        let mut missing: Vec<String> = numbers.into_iter().filter(|n| !asked.contains_key(n)).collect();
         missing.sort();
         missing.dedup();
         missing
@@ -1163,22 +1210,26 @@ async fn learn_services(http: &reqwest::Client, key: &str, numbers: Vec<String>)
     )
     .await;
     let mut cache = service_cache().lock().unwrap();
+    let KnownServices { runs, asked, .. } = &mut *cache;
     for (batch, answer) in missing.chunks(SERVICE_BATCH).zip(answers) {
         match answer {
             Ok(mut found) => {
+                let runs = Arc::make_mut(runs);
                 for number in batch {
-                    cache.1.insert(number.clone(), (Instant::now(), found.remove(number).unwrap_or_default()));
+                    asked.insert(number.clone(), Instant::now());
+                    runs.insert(number.clone(), found.remove(number).unwrap_or_default());
                 }
             }
             // asked again on the next refresh
             Err(e) => eprintln!("trafikverket: train details: {e}"),
         }
     }
-    cache.1.iter().map(|(k, (_, runs))| (k.clone(), runs.clone())).collect()
+    runs.clone()
 }
 
-/// Every passenger train in Sweden reporting a position.
-pub async fn trains(http: &reqwest::Client, key: &str, now_ms: i64) -> Result<Vec<Train>, String> {
+/// Every passenger train in Sweden reporting a position. Those the map already draws along their
+/// ways come with them; the others' ways come after (`trace_near`), so they don't keep the map waiting.
+pub async fn trains(http: &reqwest::Client, key: &str, now_ms: i64) -> Result<Vec<Kept>, String> {
     let (positions, delays) = (positions_query(), delays_query());
     let (stations, delays, positions) = futures_util::future::join3(
         stations(http, key),
@@ -1190,23 +1241,93 @@ pub async fn trains(http: &reqwest::Client, key: &str, now_ms: i64) -> Result<Ve
     let numbers = reports.iter().map(|r| r.lookup().to_owned()).filter(|n| !n.is_empty()).collect();
     let services = learn_services(http, key, numbers).await;
     // names, places and delays are niceties: positions alone still make trains
-    let stations = stations.unwrap_or_else(|e| {
+    if let Err(e) = stations {
         eprintln!("trafikverket: stations: {e}");
-        Default::default()
-    });
-    let delays = delays.unwrap_or_else(|e| {
+    }
+    if let Err(e) = delays {
         eprintln!("trafikverket: delays: {e}");
-        Default::default()
-    });
-    let trains: Vec<Train> =
-        reports.iter().map(|r| train(r, previous(r).as_ref(), &services, &delays, &stations, now_ms)).collect();
+    }
+    let trace = move |r: &Report| r.wanted(now_ms) && is_drawn(r.lookup(), now_ms);
+    let made = crate::rt().spawn_blocking(move || (make_trains(&reports, &services, now_ms, trace), reports)).await;
+    let (trains, reports) = made.map_err(|e| e.to_string())?;
     remember(&trains, &reports, now_ms, true);
     Ok(trains)
 }
 
+/// What a train's way ahead is to be worked out from, while it isn't.
+#[derive(Debug)]
+pub struct Untraced {
+    pub report: Report,
+    /// The track it went without when that was last tried, on its way here then.
+    lacks: Vec<crate::rail::Key>,
+}
+
+/// The trains of these reports: those `trace` picks on their way along the track, the others where they were reported.
+pub fn make_trains(
+    reports: &[Report],
+    services: &HashMap<String, Vec<Service>>,
+    now_ms: i64,
+    trace: impl Fn(&Report) -> bool,
+) -> Vec<Kept> {
+    let stations = station_cache().lock().unwrap().clone().map(|(_, _, s)| s).unwrap_or_default();
+    let delays = delay_cache().lock().unwrap().clone().map(|(_, _, d)| d).unwrap_or_default();
+    let make = |r: &Report| {
+        let prev = previous(r);
+        let train = |trace| Arc::new(train(r, prev.as_ref(), services, &delays, &stations, now_ms, trace));
+        let (mut lacks, mut so_far) = (Vec::new(), None);
+        if trace(r) {
+            let drawn = is_drawn(r.lookup(), now_ms);
+            crate::rail::lacked();
+            let train = train(true);
+            lacks = crate::rail::lacked();
+            if drawn || lacks.is_empty() {
+                return Kept { train, untraced: None };
+            }
+            // (without the track there it stands where it was reported)
+            so_far = Some(train).filter(|t| (t.lat, t.lon) != (r.lat, r.lon));
+        }
+        // worked out from the start when its way is wanted and the track for it is here
+        plans().lock().unwrap().remove(r.lookup());
+        let train = so_far.unwrap_or_else(|| train(false));
+        Kept { train, untraced: Some(Arc::new(Untraced { report: r.clone(), lacks })) }
+    };
+    reports.iter().map(make).collect()
+}
+
+/// Tells the map of trains that changed with nobody asking.
+static MAP: Mutex<Option<Notifier>> = Mutex::new(None);
+
+/// This many trains are traced before the map gets to see them.
+const TRACE_BATCH: usize = 20;
+
+/// Works out the ways ahead that trains wait for (`trains::untraced`) and puts them on the map as they
+/// come, until none is left. Those whose track is still on its way here wait for it.
+pub fn trace_near() {
+    let source = crate::trains::Source::Trafikverket;
+    loop {
+        let waiting = crate::trains::untraced(source);
+        if waiting.is_empty() {
+            return;
+        }
+        let next: Vec<_> = waiting.into_iter().filter(|u| !crate::rail::coming(&u.lacks)).take(TRACE_BATCH).collect();
+        if next.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        let reports: Vec<Report> = next.iter().map(|u| u.report.clone()).collect();
+        let services = known_services(&crate::keys::current().trafikverket);
+        let trains = make_trains(&reports, &services, crate::now_ms(), |_| true);
+        let seen = trains.iter().any(|t| !t.frames.is_empty() && crate::trains::near(t.lat, t.lon, 0.0));
+        crate::trains::traced(source, next.into_iter().zip(trains).collect());
+        if seen && let Some(map) = &*MAP.lock().unwrap() {
+            map.notify(BackendEvent::TrainsChanged);
+        }
+    }
+}
+
 /// Notes which number each train runs under (for following it) and where
 /// it was last seen (for its route); `all`: these are all the trains now.
-fn remember(trains: &[Train], reports: &[Report], now_ms: i64, all: bool) {
+fn remember(trains: &[Kept], reports: &[Report], now_ms: i64, all: bool) {
     note_operators(trains, reports, all);
     let mut numbers = operational_numbers().lock().unwrap();
     if all {
@@ -1298,7 +1419,7 @@ pub fn hide_operators(names: Vec<String>) {
 }
 
 /// Notes each train's operator and number; `all`: these are all the trains now.
-fn note_operators(trains: &[Train], reports: &[Report], all: bool) {
+fn note_operators(trains: &[Kept], reports: &[Report], all: bool) {
     let mut ops = operator_trains().lock().unwrap();
     if all {
         ops.clear();
@@ -1542,6 +1663,7 @@ pub fn watch(ids: &[String]) {
 /// Keeps one live stream for the trains in view (`watch`), reopened when
 /// the set changes (once it settles) and closed when it empties.
 pub fn start_view_streams(notifier: Notifier) {
+    *MAP.lock().unwrap() = Some(notifier.clone());
     crate::rt().spawn(async move {
         // the trains and the key the stream runs with: a new key restarts it too
         let mut running: Option<(Vec<String>, String, tokio::task::JoinHandle<()>)> = None;
@@ -1575,7 +1697,7 @@ pub fn start_view_streams(notifier: Notifier) {
     });
 }
 
-/// The trains these reports move, worked out and put in the trains' cache.
+/// The trains these reports move, worked out and put in the trains' cache; the map is told of those near it.
 async fn move_trains(notifier: &Notifier, http: &reqwest::Client, key: &str, reports: Vec<Report>) {
     let now_ms = crate::now_ms();
     // only what is newer than what the map has
@@ -1589,20 +1711,14 @@ async fn move_trains(notifier: &Notifier, http: &reqwest::Client, key: &str, rep
     }
     let numbers = reports.iter().map(|r| r.lookup().to_owned()).collect();
     let services = learn_services(http, key, numbers).await;
-    let stations = station_cache().lock().unwrap().clone().map(|(_, _, s)| s).unwrap_or_default();
-    let delays = delay_cache().lock().unwrap().clone().map(|(_, _, d)| d).unwrap_or_default();
     // the way along the track is worked out off the async threads
-    let worked = crate::rt().spawn_blocking(move || {
-        let trains: Vec<Train> = reports
-            .iter()
-            .map(|r| train(r, previous(r).as_ref(), &services, &delays, &stations, now_ms))
-            .collect();
-        (trains, reports)
-    })
-    .await;
+    let worked = crate::rt()
+        .spawn_blocking(move || (make_trains(&reports, &services, now_ms, |r| r.wanted(now_ms)), reports))
+        .await;
     let Ok((trains, reports)) = worked else { return };
     remember(&trains, &reports, now_ms, false);
-    if crate::trains::patch(crate::trains::Source::Trafikverket, trains) {
+    let near = reports.iter().any(|r| r.wanted(now_ms));
+    if crate::trains::patch(crate::trains::Source::Trafikverket, trains) && near {
         notifier.notify(BackendEvent::TrainsChanged);
     }
 }
@@ -1817,7 +1933,7 @@ fn followed_train(reports: Vec<Report>, last: &mut i64, delay: Option<i32>, key:
         delays.insert(report.lookup().to_owned(), d);
     }
     let prev = previous(&report);
-    let train = train(&report, prev.as_ref(), &services, &delays, &stations, now);
+    let train = train(&report, prev.as_ref(), &services, &delays, &stations, now, true);
     last_places().lock().unwrap().insert(train.id.clone(), Seen { latest: report.fix() });
     Some(train)
 }
@@ -1842,12 +1958,16 @@ fn latest_position_query(number: &str) -> String {
     )
 }
 
+/// The operational number of the train with this id, else the one in the id.
+fn number_of(id: &str) -> Option<String> {
+    let ident = id.strip_prefix("trafikverket:").and_then(|r| r.split_once(':')).map(|(_, i)| i.trim_start_matches('~'));
+    operational_numbers().lock().unwrap().get(id).cloned().or(ident.map(str::to_owned))
+}
+
 /// Forgets how the train with this id is drawn, so its next report works it out anew from
 /// where the report puts it (the panel's Reload).
 pub fn redraw(id: &str) {
-    let ident = id.strip_prefix("trafikverket:").and_then(|r| r.split_once(':')).map(|(_, i)| i.trim_start_matches('~'));
-    let number = operational_numbers().lock().unwrap().get(id).cloned().or(ident.map(str::to_owned));
-    if let Some(number) = number {
+    if let Some(number) = number_of(id) {
         plans().lock().unwrap().remove(&number);
     }
 }
@@ -2011,12 +2131,9 @@ fn route_from(
 }
 
 /// The runs known so far, by number.
-fn known_services(key: &str) -> HashMap<String, Vec<Service>> {
+fn known_services(key: &str) -> Services {
     let cache = service_cache().lock().unwrap();
-    if cache.0 != key {
-        return HashMap::new();
-    }
-    cache.1.iter().map(|(k, (_, runs))| (k.clone(), runs.clone())).collect()
+    if cache.key == key { cache.runs.clone() } else { Default::default() }
 }
 
 #[cfg(test)]
@@ -2116,7 +2233,7 @@ mod tests {
         let services = parse_services(ANNOUNCEMENTS).unwrap();
         let delays = parse_delays(ANNOUNCEMENTS, now).unwrap();
         let reports = parse_positions(POSITIONS).unwrap();
-        let mut trains: Vec<Train> = reports.iter().map(|r| train(r, None, &services, &delays, &stations, now)).collect();
+        let mut trains: Vec<Train> = reports.iter().map(|r| train(r, None, &services, &delays, &stations, now, true)).collect();
         trains.sort_by(|a, b| a.id.cmp(&b.id));
         assert_eq!(trains.len(), 3, "the inactive one is left out, the repeat merged");
 
@@ -2222,7 +2339,7 @@ mod tests {
         assert_eq!(report.lookup(), "11065");
         assert!(services_query(&["11065".into()]).contains("<EQ name=\"OperationalTrainNumber\" value=\"11065\"/>"));
 
-        let t = train(report, None, &services, &delays, &HashMap::new(), now);
+        let t = train(report, None, &services, &delays, &HashMap::new(), now, true);
         assert_eq!(t.name, "Öresundståg 1065", "named by the number travellers see");
         assert_eq!(t.operator.as_deref(), Some("Skånetrafiken"));
         assert_eq!(t.id, "trafikverket:2026-10-15:1065", "its stops are found by the advertised number");
@@ -2287,6 +2404,40 @@ mod tests {
     }
 
     #[test]
+    fn a_new_train_is_on_the_track_under_it_before_the_track_to_its_station_is_here() {
+        let (now, here) = (crate::now_ms(), (65.5, 19.0));
+        let (far, at) = (motion::ahead(here, 90.0, 60_000.0), motion::ahead(here, 90.0, 1_000.0));
+        let station = Station { name: "Far".into(), lat: Some(far.0), lon: Some(far.1) };
+        *station_cache().lock().unwrap() = Some((Instant::now(), String::new(), Arc::new([("Far".into(), station)].into())));
+        let call = Call { station: "Far".into(), arrive: Some(now + 1_800_000), stops: true, ..Default::default() };
+        let run = Service { ident: "bound far".into(), calls: vec![call], ..Default::default() };
+        let services = [("bound far".to_owned(), vec![run])].into();
+        let report = Report {
+            advertised: None,
+            operational: Some("bound far".into()),
+            date: None,
+            lat: at.0 + 3.0 / 111_000.0,
+            lon: at.1,
+            bearing: Some(90.0),
+            speed: Some(120.0),
+            at_ms: now - 5_000,
+        };
+        let make = || make_trains(std::slice::from_ref(&report), &services, now, |_| true).remove(0);
+        let waits_for = |t: &Kept| t.untraced.as_ref().unwrap().lacks.clone();
+
+        // no track here: where it was reported, and the track under it is what it waits for first
+        let first = make();
+        assert!(first.frames.is_empty() && (first.lat, first.lon) == (report.lat, report.lon));
+        assert!(crate::rail::coming(&waits_for(&first)));
+        crate::rail::lay_track_for_tests(here);
+        assert!(!crate::rail::coming(&waits_for(&first)));
+        // then on its way along that, and the rest is waited for
+        let second = make();
+        assert!(second.frames.len() > 2 && motion::distance((second.lat, second.lon), (report.lat, report.lon)) > 100.0);
+        assert!(crate::rail::coming(&waits_for(&second)));
+    }
+
+    #[test]
     fn each_operator_is_streamed_apart_but_not_those_left_out() {
         let train = |id: &str, op: Option<&str>| Train {
             id: id.into(),
@@ -2311,6 +2462,7 @@ mod tests {
             shape: None,
             model: None,
         };
+        let train = |id: &str, op| Kept { train: Arc::new(train(id, op)), untraced: None };
         let report = |n: &str| Report {
             advertised: None,
             operational: Some(n.into()),

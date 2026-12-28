@@ -14,9 +14,9 @@
 //! - **The foot shade** ([`foot_shade`]): every ring of the tile's footprints (outlines and holes,
 //!   `primitivePolygonIndices`) an open path (`_pathType: "open"`: capped at both ends where the ring
 //!   closes) 5 m wide ([`FOOT_SHADE_M`], `widthUnits: "meters"`), centred on the wall so half of it
-//!   is under the building, in the shadow colour at alpha `round(0.42 · 255)` ([`FOOT_SHADE_ALPHA`],
-//!   [`foot_color`]); the shader fades it from its middle line to nothing at its edges and into the
-//!   distance's air. Drawn whatever the sun (at night too), as today.
+//!   is under the building, in the shadow colour at alpha 0.42 (`FOOT_SHADE_ALPHA`, G:1016: the
+//!   shader's `FOOT_COLOR`); the shader fades it from its middle line to nothing at its edges and into
+//!   the distance's air. Drawn whatever the sun (at night too), as today.
 //! - **The shadows** (doc 04 §7.6): the tile's footprints swept away from the sun
 //!   (`rustradar_scene::tess::buildings::tile_shadows`: the sun at the tile's middle, Streets GL's
 //!   buildings from half way up their roofs, `castHeight`), in [`SHADOW_COLOR`] `[6,12,28]` at
@@ -53,14 +53,15 @@
 //! when the sun moves the tiles are recast to exactly what a fresh cast draws; at night the
 //! strength is 0 and no tile casts.
 //!
-//! Deviations, invisible: the foot shade's path is `rustradar_scene::geom::path`'s segments of
-//! each ring (deck's PathLayer tessellation, made on the main thread when the tile is first drawn,
-//! as deck makes its attributes); a tile's shadow colour is a uniform of its own (deck's constant
+//! Deviations, invisible: the foot shade is a mesh with the shape deck's PathLayer gives each ring
+//! (made on the main thread when the tile is first drawn), as its shader working that shape out for
+//! six corners of every wall in every picture took a sixth of the GPU's time over a city; a tile's
+//! shadow colour is a uniform of its own (deck's constant
 //! `getFillColor`), written again only when it changes; the real sun is held by this layer alone
 //! (today's `buildingSun` is one for the dark map's buildings and these, so after a switch of
 //! basemap it may be up to a quarter of a degree older there).
 //!
-//! Cost (K8): V5's 65 Streets GL tiles hold 34 516 foot-shade segments (2.9 MB of instances) and
+//! Cost (K8): V5's 65 Streets GL tiles hold 34 516 walls with foot shade (1.7 MB) and
 //! 17 252 shadow parallelograms at the low sun (1 MB); making all of them takes 18 ms and 10 ms in a
 //! debug build (1.3 ms for the worst tile), on the main thread as the tiles arrive (at most four a
 //! frame) and when the sun has moved (within the recasting budget). Two draws a near tile.
@@ -69,8 +70,8 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
+use glam::DVec2;
 use rustradar_core::num::js_round;
-use rustradar_scene::geom::path::{LocalMercator, Paint, PathBuilder, PathSegment, PathType};
 use rustradar_scene::tess::buildings::{self as tess, Footprints, RealisticTile, ShadowSun};
 
 use std::sync::Arc;
@@ -86,7 +87,7 @@ use super::{DrawCx, Init, PrepareCx, TileIndex, TileSet, note_drawn_area};
 use crate::frame::{FrameSlot, tile_extent};
 use crate::look::{LightUniform, Look, from_local, scene_sun};
 use crate::pipelines::fill::{self, uniform_group, uniform_layout};
-use crate::pipelines::{Desc, build, path};
+use crate::pipelines::{Desc, build};
 use crate::shaders;
 use crate::state::DrawState;
 
@@ -102,11 +103,11 @@ pub const SHADOW_COLOR: [u8; 3] = [6, 12, 28];
 /// How dark a building's shadow gets in full sun, against its usual (`REALISTIC_SHADOW_STRENGTH`,
 /// G:1014).
 pub const SHADOW_STRENGTH: f64 = 1.55;
-/// How dark the ground gets at the foot of a wall (`FOOT_SHADE_ALPHA`, G:1016).
-pub const FOOT_SHADE_ALPHA: f64 = 0.42;
 /// The band of shade along the foot of a wall, metres across, half under the building
 /// (`FOOT_SHADE_M`, `BL:325`).
 pub const FOOT_SHADE_M: f64 = 5.0;
+/// Its tip at a sharp corner reaches this many half widths out at most (deck's `miterLimit` 4, + 1).
+const MITER_LIMIT: f64 = 5.0;
 
 /// How much of the sun gets through now, 0 to 1 (`sunStrength`, G:1031: `Math.max(...look.sunColor)
 /// / 3.2`).
@@ -128,24 +129,62 @@ pub fn shadow_color(alpha: f64, strength: f64) -> [u8; 4] {
     [SHADOW_COLOR[0], SHADOW_COLOR[1], SHADOW_COLOR[2], a.clamp(0.0, 255.0) as u8]
 }
 
-/// The foot shade's colour (`[...shadowColor, Math.round(footShade * 255)]`): alpha 107.
-pub fn foot_color() -> [u8; 4] {
-    [SHADOW_COLOR[0], SHADOW_COLOR[1], SHADOW_COLOR[2], js_round(FOOT_SHADE_ALPHA * 255.0) as u8]
+/// Half the foot shade's width in `tile`'s units.
+fn half_width(tile: TileIndex) -> f64 {
+    let latitude = osm_tile_to_lng_lat(f64::from(tile.x), f64::from(tile.y) + 0.5, tile.z)[1];
+    FOOT_SHADE_M / 2.0 * mercator_units_per_meter(latitude) / WORLD_SIZE * 2f64.powi(tile.z as i32)
 }
 
-/// The foot shade of a tile's footprints: each ring an open path [`FOOT_SHADE_M`] wide in
-/// [`foot_color`], in the tile's units (the `-foot` PathLayer's data: `startIndices:
-/// primitivePolygonIndices`, `getPath: positions`, `positionFormat: "XY"`, `_pathType: "open"`).
-pub fn foot_shade(tile: TileIndex, footprints: &Footprints) -> Vec<PathSegment> {
-    let mut builder = PathBuilder::new(LocalMercator::tile(tile));
-    let paint = Paint { path_type: PathType::Open, ..Paint::solid(foot_color(), FOOT_SHADE_M) };
-    let mut ring = Vec::new();
+/// The foot shade of a tile's footprints: along each ring a band [`FOOT_SHADE_M`] wide with mitred
+/// corners, cut square where the ring closes (the shape of deck's PathLayer with `_pathType:
+/// "open"`). Its corners `(u, v)` in the tile's units with how far across the band they are, −1 to 1
+/// from edge to edge, and three indices per triangle.
+pub fn foot_shade(tile: TileIndex, footprints: &Footprints) -> (Vec<[f32; 3]>, Vec<u32>) {
+    let half = half_width(tile);
+    let (mut corners, mut triangles) = (Vec::new(), Vec::new());
     for w in footprints.ring_starts.windows(2) {
-        ring.clear();
-        ring.extend((w[0] as usize..w[1] as usize).map(|i| [f64::from(footprints.positions[2 * i]), f64::from(footprints.positions[2 * i + 1]), 0.0]));
-        builder.push(&ring, &paint);
+        let positions = &footprints.positions[2 * w[0] as usize..2 * w[1] as usize];
+        let mut ring: Vec<DVec2> = positions.as_chunks::<2>().0.iter().map(|&[u, v]| DVec2::new(u.into(), v.into())).collect();
+        ring.dedup();
+        // the band's two edges where the wall before ends
+        let mut from: Option<[u32; 2]> = None;
+        for (i, &p) in ring.iter().enumerate() {
+            let before = i.checked_sub(1).map(|j| (p - ring[j]) / half);
+            let after = ring.get(i + 1).map(|&next| (next - p) / half);
+            let (Some(a), Some(b)) = (before.or(after), after.or(before)) else { break };
+            let (longest, a, b) = (a.length().max(b.length()), a.normalize(), b.normalize());
+            // the side the corner points to, and that way; the sine and cosine of half its angle
+            let side = if a.perp_dot(b) >= 0.0 { -1.0 } else { 1.0 };
+            let out = if a.dot(b) > 0.0 { (a.perp() + b.perp()) * side } else { a - b }.normalize();
+            let (sin, cos) = (out.dot(a.perp()).abs(), out.dot(a).abs());
+            let first = corners.len() as u32;
+            let mut corner = |from_wall: DVec2, across: f64| {
+                let at = p + from_wall * half;
+                corners.push([at.x as f32, at.y as f32, across as f32]);
+            };
+            let inward = (1.0 / sin).min(longest / cos);
+            corner(-out * inward, -side * inward * sin);
+            let last = if 1.0 / sin <= MITER_LIMIT {
+                corner(out / sin, side);
+                first + 1
+            } else {
+                // too sharp: its tip is cut off
+                let along = (MITER_LIMIT - sin) / cos;
+                corner(a.perp() * side + a * along, side);
+                corner(out * MITER_LIMIT, side * MITER_LIMIT * sin);
+                corner(b.perp() * side - b * along, side);
+                triangles.extend([first, first + 1, first + 2, first, first + 2, first + 3]);
+                first + 3
+            };
+            let edges = |outer: u32| if side < 0.0 { [outer, first] } else { [first, outer] };
+            if let Some([left, right]) = from {
+                let [to_left, to_right] = edges(first + 1);
+                triangles.extend([left, right, to_left, to_left, right, to_right]);
+            }
+            from = Some(edges(last));
+        }
     }
-    builder.finish()
+    (corners, triangles)
 }
 
 /// The sun the realistic map's building shadows are cast with (`realisticShadowSun`, G:1021-1029):
@@ -195,15 +234,9 @@ const SHADOW_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayou
     attributes: &wgpu::vertex_attr_array![0 => Float32x2],
 };
 
-/// The corners of a segment (deck's `SEGMENT_POSITIONS`, as `pipelines::path`'s).
-const CORNERS: [[f32; 2]; 6] = [[0.0, 0.0], [0.0, -1.0], [0.0, 1.0], [1.0, -1.0], [1.0, 1.0], [1.0, 0.0]];
-/// deck's `SEGMENT_INDICES`.
-const CORNER_INDICES: [u16; 12] = [0, 1, 2, 1, 4, 2, 1, 3, 4, 3, 5, 4];
-const CORNER_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
-    array_stride: 8,
-    step_mode: wgpu::VertexStepMode::Vertex,
-    attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-};
+/// A foot shade's corner, as [`foot_shade`] makes them.
+const FOOT_LAYOUT: wgpu::VertexBufferLayout<'static> =
+    wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &wgpu::vertex_attr_array![0 => Float32x3] };
 
 /// A tile's shadows under one sun on the GPU, with their colour.
 struct Shadows {
@@ -234,9 +267,7 @@ struct Shade {
     masks: u64,
     dropped: Vec<bool>,
     kept: Option<Footprints>,
-    /// The foot shade's segments (an instance buffer; `None` with none).
-    foot: Option<wgpu::Buffer>,
-    foot_count: u32,
+    foot: fill::Mesh<[f32; 3]>,
     /// The area of the footprints and the shade round them ([`bounds`]).
     foot_area: [f32; 4],
     cast: Option<Cast>,
@@ -246,17 +277,10 @@ impl Shade {
     /// Of `footprints` (less those `dropped` leaves out) in `tile`, with the masks of `masks`.
     fn new(device: &wgpu::Device, tile: TileIndex, footprints: &Footprints, masks: u64, dropped: Vec<bool>) -> Shade {
         let kept = dropped.iter().any(|&d| d).then(|| footprints.without(&dropped));
-        let segments = foot_shade(tile, kept.as_ref().unwrap_or(footprints));
-        // (a sharp corner's reaches four times its half width at most: deck's miter limit)
-        let latitude = osm_tile_to_lng_lat(f64::from(tile.x), f64::from(tile.y) + 0.5, tile.z)[1];
-        let reach = 2.0 * FOOT_SHADE_M * mercator_units_per_meter(latitude) / WORLD_SIZE * 2f64.powi(tile.z as i32);
-        let foot = (!segments.is_empty()).then(|| {
-            wgpu::util::DeviceExt::create_buffer_init(
-                device,
-                &wgpu::util::BufferInitDescriptor { label: Some("foot shade"), contents: bytemuck::cast_slice(&segments), usage: wgpu::BufferUsages::VERTEX },
-            )
-        });
-        Shade { key: key_of(footprints), masks, dropped, kept, foot, foot_count: segments.len() as u32, foot_area: bounds(&footprints.positions, reach as f32), cast: None }
+        let (corners, triangles) = foot_shade(tile, kept.as_ref().unwrap_or(footprints));
+        let foot = fill::Mesh::new(device, "foot shade", &corners, &triangles);
+        let foot_area = bounds(&footprints.positions, (MITER_LIMIT * half_width(tile)) as f32);
+        Shade { key: key_of(footprints), masks, dropped, kept, foot, foot_area, cast: None }
     }
 
     /// The 3D terrain's covers that show it are out of date (`tile`: the one it is in; an airport's
@@ -303,8 +327,6 @@ pub struct BuildingShadows {
     foot: wgpu::RenderPipeline,
     shadow: wgpu::RenderPipeline,
     shadow_layout: wgpu::BindGroupLayout,
-    corners: wgpu::Buffer,
-    corner_indices: wgpu::Buffer,
     sun: RealisticShadowSun,
     tiles: HashMap<TileIndex, Shade>,
     /// The airport models' masks as last read, and their version.
@@ -329,18 +351,13 @@ impl BuildingShadows {
                 &Desc { label, module: &module, vertex_entry, fragment_entry, buffers, topology: wgpu::PrimitiveTopology::TriangleList, state: DrawState::SHADOW, groups },
             )
         };
-        let foot = pipeline("building foot shade", "vs_foot", "fs_foot", &[Some(CORNER_LAYOUT), Some(path::SEGMENT_LAYOUT)], &[light.layout()]);
+        let foot = pipeline("building foot shade", "vs_foot", "fs_foot", &[Some(FOOT_LAYOUT)], &[light.layout()]);
         let shadow = pipeline("building shadows", "vs_shadow", "fs_shadow", &[Some(SHADOW_LAYOUT)], &[light.layout(), &shadow_layout]);
-        let buffer = |contents: &[u8], usage| {
-            wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some("foot shade corners"), contents, usage })
-        };
         BuildingShadows {
             light,
             foot,
             shadow,
             shadow_layout,
-            corners: buffer(bytemuck::cast_slice(&CORNERS), wgpu::BufferUsages::VERTEX),
-            corner_indices: buffer(bytemuck::cast_slice(&CORNER_INDICES), wgpu::BufferUsages::INDEX),
             sun: RealisticShadowSun::default(),
             tiles: HashMap::new(),
             masks: ReplacedMasks::default(),
@@ -454,16 +471,11 @@ impl BuildingShadows {
     }
 
     fn draw_shade(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, slot: FrameSlot, tile: TileIndex, shade: &Shade) {
-        if let Some(foot) = &shade.foot
-            && cx.meets_area(tile, shade.foot_area)
-        {
+        if cx.meets_area(tile, shade.foot_area) {
             pass.set_pipeline(&self.foot);
             self.light.bind(pass);
             cx.bind_frame(pass, slot);
-            pass.set_vertex_buffer(0, self.corners.slice(..));
-            pass.set_index_buffer(self.corner_indices.slice(..), wgpu::IndexFormat::Uint16);
-            pass.set_vertex_buffer(1, foot.slice(..));
-            pass.draw_indexed(0..CORNER_INDICES.len() as u32, 0, 0..shade.foot_count);
+            shade.foot.draw(pass);
         }
         if self.strength <= 0.0 {
             return;
@@ -503,13 +515,12 @@ mod tests {
     use std::path::{Path as FilePath, PathBuf};
     use std::sync::Arc;
 
-    use glam::DVec2;
     use rustradar_core::geo::Basemap;
     use rustradar_core::sun::{local_sun, sun_direction, sunlight};
     use rustradar_core::weather::PRESETS;
     use rustradar_scene::building_shadow::{BUILDING_SHADOW_ALPHA, shadow_step};
     use rustradar_scene::camera::{ViewState, lng_lat_to_world, mercator_units_per_meter};
-    use rustradar_scene::geom::path::{END_CAP, START_CAP};
+    use rustradar_scene::geom::path::LocalMercator;
     use rustradar_scene::lod::distance_tile_indices;
     use rustradar_scene::streets_gl::SGL_ZOOM;
 
@@ -534,6 +545,8 @@ mod tests {
     const MIDSUMMER: f64 = 1_782_036_000_000.0;
     /// 2026-12-21 22:00 UTC: night over Stockholm.
     const MIDWINTER_NIGHT: f64 = 1_797_890_400_000.0;
+    /// The foot shade's alpha at the wall (`overlay.wgsl`'s `FOOT_COLOR`).
+    const FOOT: f64 = 107.0 / 255.0;
 
     fn shots_dir() -> PathBuf {
         let dir = FilePath::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shots");
@@ -562,7 +575,6 @@ mod tests {
     fn the_shader_validates_and_the_numbers_are_today_s() {
         shaders::tests::validate("overlay.wgsl", &shaders::expand(SHADER).expect("libraries known"));
         assert_eq!(SHADOW_COLOR, [6, 12, 28]);
-        assert_eq!(foot_color(), [6, 12, 28, 107]);
         // `Math.round(Math.min(1, alpha * strength) * 255)`
         assert_eq!(shadow_color(0.35, 0.8), [6, 12, 28, 71]);
         assert_eq!(shadow_color(0.35, 1.55), [6, 12, 28, 138]);
@@ -584,48 +596,46 @@ mod tests {
         assert_eq!(shadow_strength(&frame_look(&input, &V5, V5_SIZE, MIDWINTER_NIGHT)), 0.0);
     }
 
-    /// Each ring (outline and hole) is a path of its own, open (capped at both ends where it
-    /// closes), 5 m wide in the foot shade's colour, on the ground in the tile's units.
+    /// Along each ring (outline or hole) lies a band of its own, 5 m wide: mitred at its corners,
+    /// cut square where the ring closes, and the tip of a sharp corner cut off.
     #[test]
-    fn the_foot_shade_is_each_ring_an_open_path_five_metres_wide() {
+    fn the_foot_shade_is_a_band_along_each_ring_five_metres_wide() {
         let tile = TileIndex::new(36057, 19267, 16);
-        let outline = [[0.1f32, 0.1], [0.3, 0.1], [0.3, 0.3], [0.1, 0.3], [0.1, 0.1]];
-        let hole = [[0.15f32, 0.15], [0.15, 0.2], [0.2, 0.2], [0.15, 0.15]];
-        let other = [[0.5f32, 0.5], [0.6, 0.5], [0.6, 0.6], [0.5, 0.5]];
-        let mut f = Footprints::default();
-        for (rings, height) in [(vec![&outline[..], &hole[..]], 20.0), (vec![&other[..]], 0.0)] {
-            f.polygon_starts.push((f.positions.len() / 2) as u32);
+        let half = half_width(tile);
+        // (a tile here is 311.4 m wide)
+        assert!((half * 311.4 - 2.5).abs() < 0.001, "{half}");
+        let of = |rings: &[&[[f32; 2]]]| {
+            let mut f = Footprints::default();
             for ring in rings {
                 f.ring_starts.push((f.positions.len() / 2) as u32);
                 f.positions.extend(ring.iter().flatten());
             }
-            f.heights.push(height);
-        }
-        f.polygon_starts.push((f.positions.len() / 2) as u32);
-        f.ring_starts.push((f.positions.len() / 2) as u32);
-        let segments = foot_shade(tile, &f);
-        // every edge of every ring, a building of no height too
-        assert_eq!(segments.len(), 4 + 3 + 3);
-        for (range, ring) in [(0..4, &outline[..]), (4..7, &hole[..]), (7..10, &other[..])] {
-            let s = &segments[range.clone()];
-            for (k, segment) in s.iter().enumerate() {
-                assert_eq!(segment.start, [ring[k][0], ring[k][1], 0.0]);
-                assert_eq!(segment.end, [ring[k + 1][0], ring[k + 1][1], 0.0]);
-                assert_eq!(segment.width, 5.0);
-                assert_eq!(segment.color, [6, 12, 28, 107]);
-                assert_eq!(segment.dash_array, [0.0, 0.0]);
-            }
-            let last = s.len() - 1;
-            assert_eq!(s[0].types & START_CAP, START_CAP);
-            assert_eq!(s[last].types & END_CAP, END_CAP);
-            assert!(s[1..last].iter().all(|seg| seg.types == 0));
-            // joined to its neighbours in between, the ends left as they are
-            assert_eq!(s[0].left, s[0].start);
-            assert_eq!(s[last].right, s[last].end);
-            assert_eq!(s[1].left, s[0].start);
-            assert_eq!(s[0].right, s[1].end);
-        }
-        assert!(foot_shade(tile, &Footprints::default()).is_empty());
+            f.ring_starts.push((f.positions.len() / 2) as u32);
+            foot_shade(tile, &f)
+        };
+        // a corner in half widths from a point of the ring
+        let from = |[u, v, across]: [f32; 3], at: [f32; 2]| [(f64::from(u - at[0]) / half) as f32, (f64::from(v - at[1]) / half) as f32, across].map(|x| (x * 100.0).round() / 100.0);
+
+        let square = [[0.1f32, 0.1], [0.3, 0.1], [0.3, 0.3], [0.1, 0.3], [0.1, 0.1]];
+        let (corners, triangles) = of(&[&square]);
+        let around: Vec<[[f32; 3]; 2]> = corners.as_chunks::<2>().0.iter().zip(square).map(|(pair, at)| pair.map(|c| from(c, at))).collect();
+        // (its first corner inside, its second outside; v grows south, so the ring turns right on the map)
+        assert_eq!(around[1..4], [[[-1.0, 1.0, 1.0], [1.0, -1.0, -1.0]], [[-1.0, -1.0, 1.0], [1.0, 1.0, -1.0]], [[1.0, -1.0, 1.0], [-1.0, 1.0, -1.0]]]);
+        assert_eq!([around[0], around[4]], [[[0.0, 1.0, 1.0], [0.0, -1.0, -1.0]], [[1.0, 0.0, 1.0], [-1.0, 0.0, -1.0]]]);
+        // two triangles a wall, from edge to edge of it
+        assert_eq!(triangles, (0..4).flat_map(|k| [1, 0, 3, 3, 0, 2].map(|i| 2 * k + i)).collect::<Vec<u32>>());
+        // another ring has its own, and a point given twice is one
+        let (more, _) = of(&[&square, &[[0.5, 0.5], [0.6, 0.5], [0.6, 0.5], [0.6, 0.6], [0.5, 0.5]]]);
+        assert_eq!((&more[..10], more.len()), (&corners[..], 10 + 8));
+
+        // a needle pointing east: cut off five half widths out, the band whole up to there
+        let (needle, _) = of(&[&[[0.5, 0.5], [0.6, 0.502], [0.5, 0.504], [0.5, 0.5]]]);
+        let tip: Vec<[f32; 3]> = needle[3..6].iter().map(|&c| from(c, [0.6, 0.502])).collect();
+        assert!(tip.iter().all(|t| (t[0] - 5.0).abs() < 0.03), "{tip:?}");
+        assert_eq!([tip[0][2].abs(), tip[1][2].abs(), tip[2][2].abs()], [1.0, 0.1, 1.0]);
+
+        assert_eq!(of(&[]), (Vec::new(), Vec::new()));
+        assert_eq!(of(&[&[[0.5, 0.5]]]), (Vec::new(), Vec::new()));
     }
 
     /// With daylight the real sun, held until it has moved a quarter of a degree (B7's
@@ -884,7 +894,6 @@ mod tests {
         assert_eq!(strength, 0.75);
         assert!((9.0..10.0).contains(&altitude), "{altitude}");
         let single = f64::from(shadow_color(BUILDING_SHADOW_ALPHA * sunlight(altitude.to_radians().sin()), strength)[3]) / 255.0;
-        let foot = f64::from(foot_color()[3]) / 255.0;
         let ground = Ground::new(&V5);
 
         // every blended pixel: its place on the ground, its alpha, the air's `rl_clear` there
@@ -900,7 +909,7 @@ mod tests {
         let is_single = |a: f64, c: f64| (a - single * c).abs() <= 0.03;
         let is_double = |a: f64, c: f64| (a - (1.0 - (1.0 - single * c).powi(2))).abs() <= 0.03;
         let shadows: Vec<(DVec2, f64, f64)> = blends.iter().copied().filter(|&(_, a, c)| is_single(a, c)).collect();
-        let darkest = blends.iter().map(|&(_, a, c)| a - foot * c).fold(f64::NEG_INFINITY, f64::max);
+        let darkest = blends.iter().map(|&(_, a, c)| a - FOOT * c).fold(f64::NEG_INFINITY, f64::max);
         let footed = blends.iter().filter(|&&(_, a, c)| a > single * c + 0.05).count();
         let (lo, hi) = shadows.iter().fold((1.0f64, 0.0f64), |(lo, hi), &(_, _, c)| (lo.min(c), hi.max(c)));
         let off = shadows.iter().map(|&(_, a, c)| a - single * c).sum::<f64>() / shadows.len() as f64;
@@ -972,7 +981,6 @@ mod tests {
         let light = RLight::new(&look, &view, 0.0);
         let (_, altitude) = sun_at(&V5, LOW_SUN);
         let single = f64::from(shadow_color(BUILDING_SHADOW_ALPHA * sunlight(altitude.to_radians().sin()), shadow_strength(&look))[3]) / 255.0;
-        let foot = f64::from(foot_color()[3]) / 255.0;
         let ground = Ground::new(&V5);
         let tiles = near_tiles(&view);
         let cast = Quads::new(&tiles, &ground, sun_direction(LOW_SUN));
@@ -991,8 +999,8 @@ mod tests {
                 let is_single = (a - single * c).abs() <= 0.03;
                 blends += 1;
                 shadows += usize::from(is_single);
-                darkest = darkest.max(a - foot * c);
-                darker += usize::from(a - foot * c > 0.03);
+                darkest = darkest.max(a - FOOT * c);
+                darker += usize::from(a - FOOT * c > 0.03);
                 if cast.count(ground.lng_lat(ll)) >= 2 {
                     once += usize::from(is_single);
                     // (far off, deep in the air, once and twice are too alike to tell apart)
@@ -1116,7 +1124,6 @@ mod tests {
         let view = ViewFrame::new(&close, size, 1.0, 0.0);
         let look = frame_look(&realistic(close, size, MIDSUMMER, true, false).sky, &close, size, MIDSUMMER);
         let light = RLight::new(&look, &view, 0.0);
-        let foot = f64::from(foot_color()[3]) / 255.0;
         let ground = Ground::new(&close);
         let tiles = near_tiles(&view);
         let walls = Walls::new(&tiles, &ground);
@@ -1136,7 +1143,7 @@ mod tests {
                 if (0.4..2.1).contains(&d) {
                     // (a pixel in the band not blended: a wall in front of it)
                     if let Some(a) = a {
-                        band.push((d, a, foot * clear * (1.0 - d / 2.5)));
+                        band.push((d, a, FOOT * clear * (1.0 - d / 2.5)));
                     }
                 } else if d > 2.8 {
                     past.push(a.unwrap_or(0.0));
@@ -1261,7 +1268,7 @@ mod tests {
         let bytes = DirTiles::fixtures().read(io::STREETS_GL, tile).expect("read").expect("a V5 tile");
         let decoded = decode(tile, &bytes, &Cancel::new()).expect("decoded").expect("buildings");
         assert!(tess::tile_shadows(tile, &decoded.footprints, sun_direction(MIDWINTER_NIGHT)).is_none());
-        assert!(!foot_shade(tile, &decoded.footprints).is_empty());
+        assert!(!foot_shade(tile, &decoded.footprints).1.is_empty());
         render_with(&gpu, &mut renderer, &input, 1.0).expect("rendered").save_png(&shots_dir().join("r5-v5-night.png")).expect("png");
     }
 }

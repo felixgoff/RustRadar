@@ -27,7 +27,7 @@
 use std::cmp::Ordering;
 
 use rustradar_core::geo::{altitude_color, cos_angle, elevation};
-use rustradar_core::model::{Airport, f32_as_js};
+use rustradar_core::model::{Airport, TrailPoint, f32_as_js};
 use rustradar_core::motion::aircraft::Motion;
 use rustradar_core::routes::{PathPoint, distance_km, trim_to_position};
 use rustradar_core::flightpath::{DEFAULT_NEAR_M, DEFAULT_SEARCH_M};
@@ -86,7 +86,11 @@ fn airport_mark(a: &Airport) -> AirportMark {
 
 /// The selected flight on the map: trail and its shadow, route, airport and place markers, selection ring.
 #[derive(Debug, Default)]
-pub struct Flight {}
+pub struct Flight {
+    /// The trail as last made, up to the aircraft, and for which flight, exaggeration and number of
+    /// points: until the next whole scene (new reports may move it) only its end moves.
+    pub(super) made: Option<((u32, f64, usize), Trail)>,
+}
 
 impl Flight {
     /// Fills its layers' inputs in `scene` from `state` (see [`super::SceneBuilder::build`]), after
@@ -120,19 +124,22 @@ impl Flight {
                 .iter()
                 .filter(|p| (truthy(p.latitude) || truthy(p.longitude)) && (p.timestamp as f64).partial_cmp(&drawn_s) != Some(Ordering::Greater))
                 .collect();
-            // the same airport-relative heights as the aircraft, so the trail meets it
-            let mut path: Vec<[f64; 3]> = trail
-                .iter()
-                .map(|p| {
+            let opaque = |[r, g, b]: [u8; 3]| [r, g, b, 255];
+            let key = (id, ex, trail.len());
+            let made = self.made.take().filter(|(of, _)| *of == key).unwrap_or_else(|| {
+                // the same airport-relative heights as the aircraft, so the trail meets it
+                let at = |p: &&TrailPoint| {
                     let (lon, lat) = (f32_as_js(p.longitude), f32_as_js(p.latitude));
                     [lon, lat, elevation(motion.draw_altitude(id, f64::from(p.altitude), lat, lon), ex)]
-                })
-                .collect();
-            path.push(pos);
-            let opaque = |[r, g, b]: [u8; 3]| [r, g, b, 255];
-            let mut colors: Vec<[u8; 4]> = trail.iter().map(|p| opaque(altitude_color(f64::from(p.altitude)))).collect();
-            colors.push(opaque(altitude_color(f64::from(selected.alt))));
-            route_input.trail = Some(Trail { path, colors });
+                };
+                let colors = trail.iter().map(|p| opaque(altitude_color(f64::from(p.altitude)))).collect();
+                (key, Trail { path: trail.iter().map(at).collect(), colors })
+            });
+            let mut trail = made.1.clone();
+            self.made = Some(made);
+            trail.path.push(pos);
+            trail.colors.push(opaque(altitude_color(f64::from(selected.alt))));
+            route_input.trail = Some(trail);
 
             if let Some(r) = state.flight.route() {
                 if r.filed.len() > 1 {

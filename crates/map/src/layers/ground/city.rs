@@ -381,7 +381,7 @@ impl GroundCity {
         GroundCity {
             tiles,
             areas: shader.areas(init, "city ground areas", SQUARE),
-            lines: shader.edged_lines(init, "city ground lines", SQUARE, true),
+            lines: shader.edged_lines(init, "city ground lines", SQUARE),
             water: shader.water(init, "city ground water", WATER_MARK),
             marks_water: false,
             structures: BridgeStructures::new(init, "city ground bridges", shader),

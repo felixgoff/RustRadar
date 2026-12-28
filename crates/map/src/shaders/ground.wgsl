@@ -11,7 +11,7 @@
 // own way, the platforms), `vs_line`/`fs_line` for lines (deck's PathLayer with widths in
 // metres, round joints and caps, `geometry.uv` for the textures laid along a line; GLSL's
 // `RL_LINE`: a line's sides lie a way out from its middle, and lines take no town lights),
-// `vs_strip`/`fs_strip` for those of them a few dots wide on the flat map.
+// `vs_strip`/`fs_strip` for those of them a few dots wide.
 //
 // What differs from the GLSL, and why (doc 04 §16.2):
 // - a feature's paint arrives as explicit integers, tint and surface id (`Uint8x4`, flat), not as
@@ -304,8 +304,18 @@ fn half_width(segment: Segment) -> f32 {
     return 0.5 * clamp(segment.width * globals.centre.z * globals.pixels_per_unit, min_pixels, ground.line.y) / globals.pixels_per_unit;
 }
 
-// A line's vertex at `rel`, `m` its place for the light (`rl_vertex`), its middle `d` from the view's centre.
-fn line_vertex(rel: vec3<f32>, m: vec2<f32>, d: vec2<f32>, paint: vec4<u32>) -> GroundOut {
+// A line's vertex, `side` (common units east and north) off its middle's point `at`.
+fn line_vertex(at: vec3<f32>, side: vec2<f32>, paint: vec4<u32>) -> GroundOut {
+    let d = local_offset(at.xy);
+    let middle = project_local(at).rel;
+    // the light's terms where the vertex is (on the globe: its middle's place, out across the
+    // line's width; on the flat map: its own place)
+    var rel = middle + vec3<f32>(side, 0.0);
+    var m = rel.xy;
+    if (globals.mode != MODE_FLAT) {
+        rel = middle + local_basis(at.xy) * vec3<f32>(side, 0.0);
+        m = rl_mercator(d) + rl_line_side(d, side / globals.centre.z);
+    }
     let rl = rl_vertex(rel, m);
     var out: GroundOut;
     out.clip = globals.centre_cam * vec4<f32>(rel, 1.0);
@@ -332,7 +342,6 @@ fn vs_line(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     let curr_local = select(segment.start, segment.end, is_end);
     let next_local = select(segment.end, segment.right, is_end);
 
-    let curr_position = project_local(curr_local).rel;
     let width = half_width(segment);
 
     // getLineJoinOffset (the flat map's plane is the tile's own: the neighbours need no projecting)
@@ -341,6 +350,7 @@ fn vs_line(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     var delta_b = (next_local.xy - curr_local.xy) * half_widths;
     if (globals.mode != MODE_FLAT) {
         let rotation = local_basis(curr_local.xy);
+        let curr_position = project_local(curr_local).rel;
         delta_a = ((curr_position - project_local(prev_local).rel) * rotation).xy / width;
         delta_b = ((project_local(next_local).rel - curr_position) * rotation).xy / width;
     }
@@ -377,20 +387,7 @@ fn vs_line(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     }
 
     let offset_from_start_of_path = offset_vec + delta_a * select(0.0, 1.0, is_end);
-    // the vertex's offset east and north (common units), and in the render frame
-    let side = offset_vec * width;
-    var rel = curr_position + vec3<f32>(side, 0.0);
-
-    // the light's terms where the vertex is (on the globe: its middle's place, out across the
-    // line's width; on the flat map: its own place)
-    let d = local_offset(curr_local.xy);
-    var m = rel.xy;
-    if (globals.mode != MODE_FLAT) {
-        rel = curr_position + local_basis(curr_local.xy) * vec3<f32>(side, 0.0);
-        m = rl_mercator(d) + rl_line_side(d, side / globals.centre.z);
-    }
-
-    var out = line_vertex(rel, m, d, segment.paint);
+    var out = line_vertex(curr_local, offset_vec * width, segment.paint);
     // vPathPosition (no dashes): across −1 to 1, along from the segment's start in half widths
     out.uv = vec2<f32>(dot(offset_from_start_of_path, perp), dot(offset_from_start_of_path, dir));
     out.corner_offset = offset_vec;
@@ -398,17 +395,19 @@ fn vs_line(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     return out;
 }
 
-// A line's piece as one plain strip, on the flat map where the line is a few dots wide
-// (`layers::ground::STRIP_DOTS`): two triangles, its sides out to where they meet the next piece's
-// (past a sharp bend its own square end), an open end as much further as a round one covers.
-// Nothing is cut from it (`fs_strip`): a `discard` has the GPU colour all the ground beneath as well.
+// A line's piece as one plain strip, where the line is a few dots wide (`layers::ground::STRIP_DOTS`):
+// two triangles, its sides out to where they meet the next piece's (past a sharp bend its own square
+// end), an open end as much further as a round one covers. Nothing is cut from it (`fs_strip`): a
+// `discard` has the GPU colour all the ground beneath as well.
 @vertex
 fn vs_strip(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     let is_end = corner.x > 0.0;
     let at = select(segment.start, segment.end, is_end);
     let width = half_width(segment);
-    // the ways to here and on from here, half widths east and north
-    let half_widths = vec2<f32>(frame.scale, -frame.scale) / width;
+    // the ways to here and on from here, half widths east and north (Mercator's: on the globe about
+    // as long as they are at the view's centre)
+    let shrink = select(RADIANS_PER_UNIT * GLOBE_RADIUS * globals.centre.x, 1.0, globals.mode == MODE_FLAT);
+    let half_widths = vec2<f32>(frame.scale, -frame.scale) * shrink / width;
     let here = (at.xy - select(segment.left.xy, segment.start.xy, is_end)) * half_widths;
     let on = (select(segment.end.xy, segment.right.xy, is_end) - at.xy) * half_widths;
     let own = select(on, here, is_end);
@@ -423,9 +422,7 @@ fn vs_strip(@location(0) corner: vec2<f32>, segment: Segment) -> GroundOut {
     } else if (dot(middle, middle) > 1.8) {
         offset = vec2<f32>(-middle.y, middle.x) * (2.0 * corner.y / dot(middle, middle));
     }
-    let d = local_offset(at.xy);
-    let rel = flat_rel(d, at.z + frame.z_offset) + vec3<f32>(offset * width, 0.0);
-    var out = line_vertex(rel, rel.xy, d, segment.paint);
+    var out = line_vertex(at, offset * width, segment.paint);
     out.uv = vec2<f32>(corner.y, dot(offset, dir) + select(0.0, l, is_end));
     return out;
 }

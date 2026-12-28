@@ -471,12 +471,12 @@ impl GroundRails {
         );
         let track_shadows = fill::Fill::new(init, "ground-rails track shadows", DrawState::SURFACE_NO_CULL);
         GroundRails {
-            flat_lines: shader.edged_lines(init, "ground-rails-flat", CLIPPED, true),
-            globe_lines: shader.edged_lines(init, "ground-rails-globe", DrawState::SURFACE_NO_CULL, false),
+            flat_lines: shader.edged_lines(init, "ground-rails-flat", CLIPPED),
+            globe_lines: shader.edged_lines(init, "ground-rails-globe", DrawState::SURFACE_NO_CULL),
             structures: BridgeStructures::new(init, "ground rails bridges", &shader),
             platform_areas: shader.platforms(init, "ground-platforms", SOLID),
             platform_areas_on_terrain: shader.platforms(init, "ground-platforms on the terrain", DrawState::NO_CULL),
-            platform_lines: shader.edged_lines(init, "ground-platforms lines", SOLID, false),
+            platform_lines: shader.edged_lines(init, "ground-platforms lines", SOLID),
             track: shader.track(init, "ground-rails track", DrawState::NO_CULL),
             sleepers: shader.sleepers(init, "ground-rails sleepers", DrawState::NO_CULL),
             sleeper_box: {

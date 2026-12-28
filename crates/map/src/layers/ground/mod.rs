@@ -254,11 +254,10 @@ impl LineMesh {
 }
 
 /// A layer's pipelines for its tiles' lines ([`GroundShader::edged_lines`]): deck's, whose round joints
-/// and ends are cut from squares, and on the flat map plain strips, half as dear, for lines too thin to
-/// show which they are.
+/// and ends are cut from squares, and plain strips, half as dear, for lines too thin to show which.
 pub struct Lines {
     whole: wgpu::RenderPipeline,
-    strips: Option<wgpu::RenderPipeline>,
+    strips: wgpu::RenderPipeline,
 }
 
 /// Whether lines `widest` metres wide show under [`STRIP_DOTS`] wide even where `tile` is nearest.
@@ -425,10 +424,10 @@ impl GroundShader {
         self.pipeline(init, label, "vs_line", "fs_line", &[Some(CORNER_LAYOUT), Some(SEGMENT_LAYOUT)], state)
     }
 
-    /// [`Self::lines`], and on the flat map (`flat`) the strips' pipeline too (`vs_strip`, `fs_strip`).
-    pub fn edged_lines(&self, init: &Init<'_>, label: &str, state: DrawState, flat: bool) -> Lines {
-        let strips = || self.pipeline(init, label, "vs_strip", "fs_strip", &[Some(CORNER_LAYOUT), Some(SEGMENT_LAYOUT)], state);
-        Lines { whole: self.lines(init, label, state), strips: flat.then(strips) }
+    /// [`Self::lines`], and the strips' pipeline (`vs_strip`, `fs_strip`).
+    pub fn edged_lines(&self, init: &Init<'_>, label: &str, state: DrawState) -> Lines {
+        let strips = self.pipeline(init, label, "vs_strip", "fs_strip", &[Some(CORNER_LAYOUT), Some(SEGMENT_LAYOUT)], state);
+        Lines { whole: self.lines(init, label, state), strips }
     }
 
     /// The standing areas' pipeline (`vs_platform`, `fs_area`; [`rails::PLATFORM_LAYOUT`]: the
@@ -542,9 +541,9 @@ impl GroundShader {
             return;
         }
         let on_map = cx.pass == Pass::Map;
-        let strips = pipelines.strips.as_ref().filter(|_| on_map && show_thin(cx.view, tile, edges.widest.max(lines.widest)));
-        let corners = if strips.is_some() { STRIP } else { 0..CORNER_INDICES.len() as u32 };
-        self.begin(pass, strips.unwrap_or(&pipelines.whole), width);
+        let thin = on_map && show_thin(cx.view, tile, edges.widest.max(lines.widest));
+        let (pipeline, corners) = if thin { (&pipelines.strips, STRIP) } else { (&pipelines.whole, 0..CORNER_INDICES.len() as u32) };
+        self.begin(pass, pipeline, width);
         // (no edging far out, where it is as thin a hairline as the lines that then cover it: the
         // shader's `half_width`)
         let pixels = f64::from(edges.widest * cx.view.globals.centre[2] * cx.view.globals.pixels_per_unit);
@@ -592,7 +591,7 @@ impl Ground {
     pub fn new(init: &Init<'_>) -> Self {
         let shader = GroundShader::new(init, "ground");
         let areas = shader.areas(init, "ground areas", DrawState::SURFACE_NO_CULL);
-        let lines = shader.edged_lines(init, "ground lines", DrawState::SURFACE_NO_CULL, false);
+        let lines = shader.edged_lines(init, "ground lines", DrawState::SURFACE_NO_CULL);
         let city = city::GroundCity::new(init, &shader);
         Ground { shader, areas, lines, globe: vector::GroundGlobe::new(init), city, shown: false, textures_loading: false, look: None }
     }
@@ -1114,16 +1113,20 @@ mod tests {
         mesh: LineMesh,
         slot: Option<FrameSlot>,
         anchor: DVec2,
+        /// World units a local unit.
+        scale: f64,
+        /// Drawn as deck draws them, however thin.
+        whole: bool,
         loading: bool,
     }
 
     impl Strokes {
-        fn new(gpu: &crate::gpu::Gpu, renderer: &MapRenderer, anchor: DVec2, segments: &[PathSegment], strips: bool) -> Self {
+        fn new(gpu: &crate::gpu::Gpu, renderer: &MapRenderer, (anchor, scale): (DVec2, f64), segments: &[PathSegment], whole: bool) -> Self {
             let init = renderer.init(gpu);
             let shader = GroundShader::new(&init, "test strokes");
-            let pipelines = shader.edged_lines(&init, "test strokes", DrawState::SURFACE_NO_CULL, strips);
+            let pipelines = shader.edged_lines(&init, "test strokes", DrawState::SURFACE_NO_CULL);
             let mesh = LineMesh::new(&gpu.device, "test strokes", segments);
-            Strokes { shader, pipelines, mesh, slot: None, anchor, loading: true }
+            Strokes { shader, pipelines, mesh, slot: None, anchor, scale, whole, loading: true }
         }
     }
 
@@ -1136,12 +1139,16 @@ mod tests {
             load_textures(cx);
             self.loading = cx.textures.pending();
             self.shader.prepare(cx);
-            self.slot = Some(cx.frames.push(&cx.view.local(self.anchor, STROKE_SCALE, 0.0)));
+            self.slot = Some(cx.frames.push(&cx.view.local(self.anchor, self.scale, 0.0)));
         }
 
         fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-            let none = LineMesh { buffer: None, count: 0, widest: 0.0 };
-            if let Some(slot) = self.slot {
+            let Some(slot) = self.slot else { return };
+            if self.whole {
+                self.shader.begin(pass, &self.pipelines.whole, LineWidth::Hairline);
+                self.shader.draw_lines(pass, cx, slot, &self.mesh);
+            } else {
+                let none = LineMesh { buffer: None, count: 0, widest: 0.0 };
                 self.shader.draw_edged(pass, cx, &self.pipelines, (slot, STROKE_TILE), [&none, &self.mesh], LineWidth::Hairline);
             }
         }
@@ -1175,7 +1182,7 @@ mod tests {
         paths.push(&[[-2.0, -1.0, 0.0], [2.0, -1.0, 0.0]], &Paint { path_type: PathType::Open, ..Paint::solid(explicit(32), 11.0) });
         paths.push(&[[-2.0, 1.0, 0.0], [2.0, 1.0, 0.0]], &Paint { path_type: PathType::Open, ..Paint::solid(explicit(35), 2.6) });
         let mut renderer = MapRenderer::new(&gpu, FORMAT);
-        let strokes = Strokes::new(&gpu, &renderer, anchor, &paths.finish(), true);
+        let strokes = Strokes::new(&gpu, &renderer, (anchor, STROKE_SCALE), &paths.finish(), false);
         renderer.add_layer(Box::new(strokes));
         let mut scene = SceneInput::new(view, SIZE, 1.0, Basemap::Realistic);
         scene.local_now_ms = MIDSUMMER;
@@ -1211,47 +1218,49 @@ mod tests {
     }
 
     /// Lines too thin to show it are drawn as strips, which look as deck's lines do: bends of every kind,
-    /// closed rings and open ends, 6 dots wide. Closer in the lines are deck's own, dot for dot.
+    /// closed rings and open ends, 6 dots wide on the flat map and on the globe. Closer in the lines are
+    /// deck's own, dot for dot.
     #[test]
     fn thin_lines_are_strips_that_look_the_same() {
         use rustradar_scene::geom::path::{LocalMercator, Paint, PathBuilder, PathType};
         let Some(gpu) = gpu() else { return };
-        let at = |zoom| ViewState { latitude: 59.3293, longitude: 18.0686, zoom, pitch: 0.0, bearing: 20.0, position: None };
         let anchor = DVec2::from_array(lng_lat_to_world([18.0686, 59.3293]));
-        let picture = |zoom: f64, strips: bool| {
-            let mut paths = PathBuilder::new(LocalMercator::new(anchor, STROKE_SCALE));
-            let road = Paint::solid(rustradar_scene::tess::ground::explicit(rustradar_scene::ground::paint(32, [255, 255, 255])), 7.5);
+        // how much of what the lines cover differs, in all: lines `metres` wide, a local unit 32 dots at `drawn`
+        let changed = |zoom: f64, metres: f64, drawn: i32| {
+            let scale = 32.0 / 2f64.powi(drawn);
+            let mut paths = PathBuilder::new(LocalMercator::new(anchor, scale));
+            let road = Paint::solid(rustradar_scene::tess::ground::explicit(rustradar_scene::ground::paint(32, [255, 255, 255])), metres);
             for i in 0..9 {
-                // (a bend of 20° more each time, its ways 48 dots long at zoom 15)
+                // (a bend of 20° more each time)
                 let (x, y, turn) = (f64::from(i % 3) * 4.0 - 4.0, f64::from(i / 3) * 4.0 - 4.0, f64::from(i + 1) * 0.349);
-                paths.push(&[[x - 1.5, y, 0.0], [x, y, 0.0], [x + 1.5 * turn.cos(), y + 1.5 * turn.sin(), 0.0]], &Paint { path_type: PathType::Open, ..road });
+                let ways = [[x - 1.5, y, 0.0], [x, y, 0.0], [x + 1.5 * turn.cos(), y + 1.5 * turn.sin(), 0.0]];
+                paths.push(&ways, &Paint { path_type: PathType::Open, ..road });
             }
             paths.push(&[[-7.0, -7.0, 0.0], [7.0, -7.0, 0.0], [7.0, 7.0, 0.0], [-7.0, 7.0, 0.0], [-7.0, -7.0, 0.0]], &road);
-            let mut renderer = MapRenderer::new(&gpu, FORMAT);
-            let strokes = Strokes::new(&gpu, &renderer, anchor, &paths.finish(), strips);
-            renderer.add_layer(Box::new(strokes));
-            let mut scene = SceneInput::new(at(zoom), SIZE, 1.0, Basemap::Realistic);
+            let segments = paths.finish();
+            let view = ViewState { latitude: 59.3293, longitude: 18.0686, zoom, pitch: 0.0, bearing: 20.0, position: None };
+            let mut scene = SceneInput::new(view, SIZE, 1.0, Basemap::Realistic);
             scene.local_now_ms = MIDSUMMER;
             scene.sky = sky::Input { shown: false, weather: Some(PRESETS.sunny), daylight: true };
-            render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered")
-        };
-        // how much of what the lines cover changes, in all
-        let changed = |zoom: f64| {
-            let (whole, strips) = (picture(zoom, false), picture(zoom, true));
-            save(&whole, &format!("ground-lines-{zoom}-whole.png"));
-            save(&strips, &format!("ground-lines-{zoom}-strips.png"));
-            let background = whole.pixel(550, 100);
+            let [whole, strips] = [true, false].map(|whole| {
+                let mut renderer = MapRenderer::new(&gpu, FORMAT);
+                let strokes = Strokes::new(&gpu, &renderer, (anchor, scale), &segments, whole);
+                renderer.add_layer(Box::new(strokes));
+                let image = render_with(&gpu, &mut renderer, &scene, 1.0).expect("rendered");
+                save(&image, &format!("ground-lines-{zoom}-{}.png", if whole { "whole" } else { "strips" }));
+                image
+            });
+            let ground = f64::from(whole.pixel(550, 100)[1]);
             let (mut covered, mut off) = (0.0, 0.0);
-            for (x, y) in (0..whole.height).flat_map(|y| (0..whole.width).map(move |x| (x, y))) {
-                let (a, b) = (f64::from(whole.pixel(x, y)[1]), f64::from(strips.pixel(x, y)[1]));
-                covered += (a - f64::from(background[1])).abs();
-                off += (a - b).abs();
+            for (a, b) in whole.rgba.chunks_exact(4).zip(strips.rgba.chunks_exact(4)) {
+                covered += (f64::from(a[1]) - ground).abs();
+                off += (f64::from(a[1]) - f64::from(b[1])).abs();
             }
             off / covered
         };
-        let (thin, near) = (changed(15.0), changed(17.0));
-        eprintln!("changed: {thin:.4} thin, {near:.4} near");
-        assert!(0.0 < thin && thin < 0.03, "{thin}");
+        let (flat, globe, near) = (changed(15.0, 7.5, 15), changed(11.0, 120.0, 11), changed(17.0, 7.5, 15));
+        eprintln!("changed: {flat:.4} flat, {globe:.4} on the globe, {near:.4} near");
+        assert!([flat, globe].iter().all(|&c| 0.0 < c && c < 0.03));
         assert_eq!(near, 0.0);
     }
 

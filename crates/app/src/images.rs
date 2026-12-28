@@ -515,7 +515,12 @@ mod tests {
         drop(asked);
         let Remote::Ready(texture) = ui.settled(&uri) else { panic!("not loaded") };
         assert_eq!(texture.size, Vec2::new(64.0, 36.0), "its size in texels");
-        assert!(ui.woken.load(Ordering::SeqCst) >= 1, "the loop was woken");
+        // (a moment after the answer is in)
+        let started = Instant::now();
+        while ui.woken.load(Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "the loop was not woken");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(ui.loader.counts(), (0, 1, 0));
         assert_eq!(ui.loader.byte_size(), 64 * 36 * 4);
         // asked again: the same texture, nothing downloaded again

@@ -49,6 +49,8 @@ fn shot_at(gpu: &rustradar_map::Gpu, view: rustradar_scene::camera::ViewState, s
     app_shot_with(gpu, &options, |state| {
         state.persisted.settings.sky = sky;
         state.persisted.settings.tilt_shift = tilt_shift;
+        // (a letter's edge depends on where it lands in the atlas: in the order the tiles came)
+        state.persisted.settings.labels = false;
     })
 }
 

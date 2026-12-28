@@ -88,6 +88,9 @@ pub struct DrawState {
     /// The stencil's read and write masks: [`LOW_STENCIL`] for every test but the water's
     /// ([`WATER_STENCIL`]).
     pub stencil_masks: [u32; 2],
+    /// The depth lies a hair behind what is drawn: what it is written for, the same shapes drawn after
+    /// it in colour, passes it however either was rounded.
+    pub behind: bool,
 }
 
 impl DrawState {
@@ -98,6 +101,7 @@ impl DrawState {
         depth_compare: wgpu::CompareFunction::LessEqual,
         stencil: None,
         stencil_masks: [LOW_STENCIL; 2],
+        behind: false,
     };
     /// `NO_CULL` (G:327): camera-facing quads and geometry with inconsistent winding.
     pub const NO_CULL: DrawState = DrawState { cull: None, ..Self::DEFAULT };
@@ -123,6 +127,7 @@ impl DrawState {
         depth_compare: wgpu::CompareFunction::Always,
         stencil: None,
         stencil_masks: [LOW_STENCIL; 2],
+        behind: false,
     };
     /// `THROUGH_GROUND` (G:1885).
     pub const THROUGH_GROUND: DrawState = Self::LABEL;
@@ -135,6 +140,7 @@ impl DrawState {
         depth_compare: wgpu::CompareFunction::LessEqual,
         stencil: Some(SHADOW_STENCIL),
         stencil_masks: [LOW_STENCIL; 2],
+        behind: false,
     };
 
     /// The primitive state for this preset (counter-clockwise front faces).
@@ -161,7 +167,7 @@ impl DrawState {
             depth_write_enabled: Some(self.depth_write),
             depth_compare: Some(self.depth_compare),
             stencil,
-            bias: wgpu::DepthBiasState::default(),
+            bias: if self.behind { wgpu::DepthBiasState { constant: 16, slope_scale: 1.0, clamp: 0.0 } } else { Default::default() },
         }
     }
 }

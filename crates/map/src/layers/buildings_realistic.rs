@@ -531,7 +531,10 @@ impl BuildingsRealistic {
             move |tile, bytes, cancel| roofs::decode(tile, &bytes, cancel, Some(&overture)),
         );
         let shader = BuildingShader::with_replaced(init, "realistic buildings", replaced);
-        let pipeline = |fragment_entry| shader.pipeline(init, "realistic buildings", "vs_building", fragment_entry, DrawState::NO_CULL);
+        let pipeline = |fragment_entry| {
+            let state = DrawState { behind: fragment_entry == "fs_depth", ..DrawState::NO_CULL };
+            shader.pipeline(init, "realistic buildings", "vs_building", fragment_entry, state)
+        };
         let [walls, whole, depth] = ["fs_building", "fs_whole", "fs_depth"].map(pipeline);
         let shadows = BuildingShadows::new(init);
         let roofs = Roofs::new(init, &shader);

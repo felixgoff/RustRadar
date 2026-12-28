@@ -214,8 +214,7 @@ struct BuildingIn {
 }
 
 struct BuildingOut {
-    // (the same to the last bit in each pipeline: the colour is drawn on `fs_depth`'s depth)
-    @builtin(position) @invariant clip: vec4<f32>,
+    @builtin(position) clip: vec4<f32>,
     // `rl_eye`, `rl_sun`, `rl_t`, `rl_c`
     @location(0) eye: vec3<f32>,
     @location(1) sun: vec3<f32>,

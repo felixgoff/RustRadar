@@ -22,11 +22,16 @@
 //!
 //! **When**: on the realistic basemap with its buildings shown, from zoom [`MIN_ZOOM`]; otherwise
 //! nothing is drawn and no tile building is left out (what was made is kept for when they show
-//! again). On the 3D terrain every vertex stands on the ground under it (`Drape::Offset`), stood
-//! again when that ground changes: each foot once ([`Made::feet`]: a wall's top and bottom share
-//! one), into a buffer kept for it.
+//! again). Only the airports in view are drawn ([`Airport`]); their masks, shadows and lights do
+//! not depend on it.
+//!
+//! On the 3D terrain every vertex stands on the ground under it (`Drape::Offset`), stood again on
+//! the worker pool when the ground under the airports changes ([`OnGround`]), each foot once
+//! ([`Made::feet`]: a wall's top and bottom share one). Until that is done they stand as they stood;
+//! a new build is not drawn before it stands.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use glam::DVec2;
@@ -36,16 +41,18 @@ use rustradar_core::motion::aircraft::Phase;
 use rustradar_scene::aircraft::GroupModel;
 use rustradar_scene::airport_models::bridges::{Cab, Parked, dock};
 use rustradar_scene::airport_models::{self as models, AirportModels as Built, Caster, MASK_TEXELS, ModelLight, ModelVertex, ReplaceMask};
+use rustradar_scene::apron_lights::ApronLights;
 use rustradar_scene::tess::buildings::Footprints;
-use rustradar_scene::camera::world_to_lng_lat;
+use rustradar_scene::camera::{WORLD_SIZE, lng_lat_to_world, world_to_lng_lat};
 
 use super::aircraft::assets::published;
 use super::apron_lights::Floodlit;
 use super::ground::load_textures;
 use super::buildings_realistic::{Replaced, ReplacedMasks};
+use super::terrain::ground::{Footing, Ground};
 use super::{DrawCx, Drape, Init, Layer, PrepareCx, TileIndex};
 use crate::frame::FrameSlot;
-use crate::jobs::{Job, JobPoll};
+use crate::jobs::{Job, JobPoll, Pool};
 use crate::look::LightUniform;
 use crate::pipelines::fill::Mesh;
 use crate::pipelines::glow::{Anchor, Glow, GlowStyle, Instance, Params, Sprites};
@@ -97,12 +104,140 @@ pub const FLOOD_SHARE: f64 = 0.4;
 /// The obstruction lights' and the roof lamps' glows: least and most CSS pixels round.
 pub const LIGHT_PIXELS: [f64; 2] = [2.0, 12.0];
 
+/// The zoom of the tiles the ground under an airport is compared by ([`OnGround`]) and airports are
+/// told apart by ([`Airport`]): a kilometre or two across.
+const TILE_ZOOM: u32 = 14;
+
+/// The tile of [`TILE_ZOOM`] at `[lon, lat]`.
+pub(super) fn tile_of(lon_lat: [f64; 2]) -> TileIndex {
+    let [x, y] = lng_lat_to_world(lon_lat);
+    let tiles = f64::from(1u32 << TILE_ZOOM) / WORLD_SIZE;
+    TileIndex::new((x.rem_euclid(WORLD_SIZE) * tiles) as u32, ((WORLD_SIZE - y) * tiles) as u32, TILE_ZOOM)
+}
+
+/// The tiles of the rectangle round `corners`.
+pub(super) fn tiles_between(corners: &[TileIndex]) -> impl Iterator<Item = TileIndex> + use<> {
+    let span = |of: fn(&TileIndex) -> u32| corners.iter().map(of).min().unwrap_or_default()..=corners.iter().map(of).max().unwrap_or_default();
+    let (across, down) = (span(|t| t.x), span(|t| t.y));
+    across.flat_map(move |x| down.clone().map(move |y| TileIndex::new(x, y, TILE_ZOOM)))
+}
+
+/// Something of the airports' that stands on the 3D terrain (heights, lights in their places),
+/// worked out on the worker pool, and again when the ground under it changes: until then it stands
+/// as it stood (as [`super::terrain::ground::Standing::stand_on`] has it for one tile's mesh).
+pub(super) struct OnGround<T> {
+    /// The tiles it stands in.
+    tiles: Vec<TileIndex>,
+    /// The ground last looked at, and what of it is under `tiles`: what it stands on, or will once
+    /// `rising` is done.
+    on: Option<(u64, Vec<Footing>)>,
+    rising: Option<Job<T>>,
+}
+
+impl<T: Send + 'static> OnGround<T> {
+    /// Something in `tiles`, not worked out yet.
+    pub(super) fn new(tiles: impl IntoIterator<Item = TileIndex>) -> Self {
+        let mut own = Vec::new();
+        for tile in tiles {
+            if !own.contains(&tile) {
+                own.push(tile);
+            }
+        }
+        OnGround { tiles: own, on: None, rising: None }
+    }
+
+    /// What `work` made on the pool, once when it is done; has it done (again) where the ground
+    /// under the tiles is not what it was last done on.
+    pub(super) fn stand(&mut self, pool: &Pool, ground: &Ground, work: impl FnOnce(&Ground) -> T + Send + 'static) -> Option<T> {
+        let stood = match self.rising.as_mut().map(Job::poll) {
+            Some(JobPoll::Pending) => return None,
+            Some(JobPoll::Done(stood)) => Some(stood),
+            // (work that failed is not tried again on the same ground)
+            Some(JobPoll::Cancelled | JobPoll::Lost) | None => None,
+        };
+        self.rising = None;
+        if self.on.as_ref().is_none_or(|(version, _)| *version != ground.version()) {
+            let under: Vec<Footing> = self.tiles.iter().map(|&t| ground.footing(t)).collect();
+            if self.on.as_ref().is_none_or(|(_, on)| *on != under) {
+                let ground = ground.clone();
+                self.rising = Some(pool.spawn(0.0, move |_| work(&ground)));
+            }
+            self.on = Some((ground.version(), under));
+        }
+        stood
+    }
+
+    /// Whether some is to come.
+    pub(super) fn pending(&self) -> bool {
+        self.rising.is_some()
+    }
+
+    /// Has it worked out anew at the next [`Self::stand`]; what is under way is dropped.
+    fn restart(&mut self) {
+        self.on = None;
+        self.rising = None;
+    }
+}
+
+/// One airport's models, drawn when any of its tiles is in view.
+pub struct Airport {
+    /// The tiles its triangles lie in, and those its jet bridges can swing into.
+    pub tiles: Vec<TileIndex>,
+    /// Its triangles, of the mesh's indices.
+    pub indices: Range<u32>,
+}
+
+/// A jet bridge's cab stays within this much more than its rest's distance from its rotunda,
+/// metres (`bridges::DOCKED_M` and `DOCK_REACH_M`, and the cab itself).
+const SWING_M: f64 = 60.0;
+
+/// Puts each airport's triangles together, in the order they were; `tile` has the tile a vertex
+/// stands in. An airport is all that lies in tiles that touch.
+fn by_airport(models: &mut Built, tile: impl Fn(u32) -> TileIndex) -> Vec<Airport> {
+    let mut tiles: Vec<TileIndex> = Vec::new();
+    let mut mark = |corners: &[TileIndex]| {
+        for t in tiles_between(corners) {
+            if !tiles.contains(&t) {
+                tiles.push(t);
+            }
+        }
+    };
+    for t in models.indices.chunks_exact(3) {
+        mark(&[tile(t[0]), tile(t[1]), tile(t[2])]);
+    }
+    for b in &models.bridges {
+        let reach = b.rest.at.distance(b.rotunda()) + SWING_M;
+        mark(&[-reach, reach].map(|r| tile_of(models.lon_lat((b.rotunda() + r).as_vec2().to_array()))));
+    }
+    let mut airports: Vec<Vec<TileIndex>> = Vec::new();
+    for t in tiles {
+        let touches = |a: &Vec<TileIndex>| a.iter().any(|o| o.x.abs_diff(t.x) <= 1 && o.y.abs_diff(t.y) <= 1);
+        let (one, mut others): (Vec<_>, Vec<_>) = airports.into_iter().partition(touches);
+        others.push(one.into_iter().flatten().chain([t]).collect());
+        airports = others;
+    }
+    let mut indices = Vec::with_capacity(models.indices.len());
+    let airports = airports.into_iter().map(|tiles| {
+        let start = indices.len() as u32;
+        for t in models.indices.chunks_exact(3).filter(|t| tiles.contains(&tile(t[0]))) {
+            indices.extend_from_slice(t);
+        }
+        Airport { tiles, indices: start..indices.len() as u32 }
+    });
+    let airports = airports.collect();
+    models.indices = indices;
+    airports
+}
+
 /// The models as made on the pool: their vertices in `anchor`'s frame, each one's foot (its place
 /// on the ground: a wall's top and bottom share one) for standing them on the ground, the replace
 /// masks, and their shadows' footprints.
 pub struct Made {
     pub anchor: Anchor,
     pub models: Built,
+    pub airports: Vec<Airport>,
+    /// How high the highest of them is over the ground, metres.
+    pub tall: f64,
     /// The vertices' feet (the anchor's frame), and which is each vertex's.
     pub feet: Vec<[f32; 2]>,
     pub foot_of: Vec<u32>,
@@ -133,9 +268,60 @@ pub fn make(features: &[AirportFeature]) -> Made {
         });
         foot_of.push(foot);
     }
+    let tiles: Vec<TileIndex> = feet.iter().map(|&foot| tile_of(lon_lat_of(&anchor, foot))).collect();
+    let airports = by_airport(&mut models, |v| tiles[foot_of[v as usize] as usize]);
+    let tall = models.vertices.iter().map(|v| f64::from(v.position[2])).fold(0.0, f64::max);
     let masks = Arc::new(std::mem::take(&mut models.masks));
     let casters = ModelCasters::of(&models.casters).map(Arc::new);
-    Made { anchor, models, feet, foot_of, masks, casters }
+    Made { anchor, models, airports, tall, feet, foot_of, masks, casters }
+}
+
+/// The models standing on the ground.
+struct Stood {
+    /// What is under each vertex ([`GROUND_LAYOUT`]), the jet bridges' with their cabs at `cabs`.
+    under: Vec<[f32; 4]>,
+    cabs: Vec<Cab>,
+    lights: Arc<PlacedLights>,
+}
+
+impl Made {
+    /// The indices of the airports of which any tile is `in_view`.
+    fn seen(&self, in_view: impl Fn(TileIndex) -> bool) -> Vec<Range<u32>> {
+        self.airports.iter().filter(|a| a.tiles.iter().any(|&t| in_view(t))).map(|a| a.indices.clone()).collect()
+    }
+
+    /// The height of `ground` under `foot`, and the light of the floodlights `lit` on it.
+    fn under(&self, foot: [f32; 2], ground: &Ground, lit: Option<&ApronLights>) -> [f32; 4] {
+        let at = lon_lat_of(&self.anchor, foot);
+        let l = lit.map_or([0.0; 3], |lights| lights.light_at(at));
+        [ground.at(at) as f32, l[0] as f32, l[1] as f32, l[2] as f32]
+    }
+
+    /// The vertices of jet bridge `k` with its cab at `cab`, and what is under each.
+    fn bridge(&self, k: usize, cab: Cab, ground: &Ground, lit: Option<&ApronLights>) -> (Vec<ModelVertex>, Vec<[f32; 4]>) {
+        let b = &self.models.bridges[k];
+        let mut vertices = b.mesh(cab);
+        debug_assert_eq!(vertices.len(), b.vertices.len());
+        for v in &mut vertices {
+            to_anchor(self.models.origin, &self.anchor, v);
+        }
+        let under = vertices.iter().map(|v| self.under([v.position[0], v.position[1]], ground, lit)).collect();
+        (vertices, under)
+    }
+
+    /// Stands the models on `ground` in the light of the floodlights `lit`, their bridges' cabs at
+    /// `cabs`.
+    fn stand(&self, cabs: Vec<Cab>, ground: &Ground, lit: Option<&ApronLights>) -> Stood {
+        // (each foot once: a wall's top and bottom, a roof's corner on its walls')
+        let feet: Vec<[f32; 4]> = self.feet.iter().map(|&foot| self.under(foot, ground, lit)).collect();
+        let mut under: Vec<[f32; 4]> = self.foot_of.iter().map(|&k| feet[k as usize]).collect();
+        for (k, b) in self.models.bridges.iter().enumerate().filter(|&(k, b)| cabs[k] != b.rest) {
+            under[b.vertices.clone()].copy_from_slice(&self.bridge(k, cabs[k], ground, lit).1);
+        }
+        let place = |l: &ModelLight| glow(l, self.anchor.local(l.at, l.height_m + ground.at(l.at)));
+        let lights = [true, false].map(|always| self.models.lights.iter().filter(|l| l.always == always).map(place).collect());
+        Stood { under, cabs, lights: Arc::new(lights) }
+    }
 }
 
 /// The `[lon, lat]` of a place `p` in `anchor`'s frame.
@@ -144,13 +330,15 @@ fn lon_lat_of(anchor: &Anchor, p: [f32; 2]) -> [f64; 2] {
     world_to_lng_lat(w.to_array())
 }
 
-/// What the models' layer hands the lights' layer each frame: the lights, their anchor and the
-/// ground they stand on (`None` while the models are not drawn).
+/// What the models' layer hands the lights' layer each frame: the lights where they stand and
+/// their anchor (`None` while the models are not drawn).
 #[derive(Debug, Clone, Default)]
 pub struct ModelsShown(Arc<Mutex<Option<Shown>>>);
 
-/// The lights shown, their anchor and the ground under them.
-type Shown = (Arc<Vec<ModelLight>>, Anchor, super::terrain::ground::Ground);
+/// The models' lights as glows: those lit by day too, and those only at night.
+type PlacedLights = [Vec<Instance>; 2];
+
+type Shown = (Arc<PlacedLights>, Anchor);
 
 impl ModelsShown {
     fn get(&self) -> Option<Shown> {
@@ -167,7 +355,7 @@ impl ModelsShown {
 /// The models on the GPU, and what they were made from.
 struct OnGpu {
     of: Arc<Made>,
-    lights: Arc<Vec<ModelLight>>,
+    lights: Arc<PlacedLights>,
     mesh: Mesh<ModelVertex>,
     ground: wgpu::Buffer,
     masks: Option<wgpu::TextureView>,
@@ -216,13 +404,13 @@ pub struct AirportModels {
     /// What is on the GPU (an older build's until the newer one's is uploaded, so the tile
     /// buildings never come back between).
     gpu: Option<OnGpu>,
-    /// Whether what was made waits for the frame's upload budget.
-    waiting: bool,
-    /// The ground the vertices stand on ([`super::terrain::ground::Ground::version`]: 0 without
-    /// the 3D terrain), and the floodlights' light they were given (none by day).
-    stood_on: Option<(u64, Option<Arc<rustradar_scene::apron_lights::ApronLights>>)>,
-    /// The ground buffer's contents, kept to be written again.
-    baked: Vec<[f32; 4]>,
+    /// `made` standing on the ground, in the floodlights' light `lit` (none by day).
+    standing: OnGround<Stood>,
+    lit: Option<Arc<ApronLights>>,
+    /// `made` as it stands, waiting for the frame's upload budget.
+    stood: Option<Stood>,
+    /// The indices of the airports in view.
+    seen: Vec<Range<u32>>,
     /// Whether the masks are handed over, and a counter of their versions.
     masks_shown: bool,
     versions: u64,
@@ -344,9 +532,10 @@ impl AirportModels {
             made: None,
             building: None,
             gpu: None,
-            waiting: false,
-            stood_on: None,
-            baked: Vec::new(),
+            standing: OnGround::new([]),
+            lit: None,
+            stood: None,
+            seen: Vec::new(),
             masks_shown: false,
             versions: 0,
             fresh_masks: false,
@@ -378,7 +567,6 @@ impl AirportModels {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        // (on the sea until stood on the ground)
         ground.unmap();
         let masks = (!made.masks.is_empty()).then(|| {
             let n = MASK_TEXELS;
@@ -405,11 +593,9 @@ impl AirportModels {
             texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
         });
         let corners = made.masks.iter().map(|k| [k.north_west, k.south_east]).collect();
-        let lights = Arc::new(m.lights.clone());
         let rest: Vec<Cab> = m.bridges.iter().map(|b| b.rest).collect();
         let docking = Docking { cabs: rest.clone(), to: rest, ..Default::default() };
-        self.gpu = Some(OnGpu { of: made.clone(), lights, mesh, ground, masks, corners, casters: made.casters.clone(), docking });
-        self.stood_on = None;
+        self.gpu = Some(OnGpu { of: made.clone(), lights: Arc::default(), mesh, ground, masks, corners, casters: made.casters.clone(), docking });
         // (the new masks handed over in the same frame)
         self.masks_shown = false;
         true
@@ -490,7 +676,6 @@ impl AirportModels {
 
     fn off(&mut self) {
         self.slot = None;
-        self.waiting = false;
         self.show_masks(false);
         self.shown_to.set(None);
     }
@@ -569,6 +754,8 @@ impl Layer for AirportModels {
         let shown = scene.buildings.shown && scene.basemap == Basemap::Realistic && scene.view.zoom >= MIN_ZOOM && !input.features.is_empty();
         if !shown {
             self.building = None;
+            self.stood = None;
+            self.standing.restart();
             self.off();
             return;
         }
@@ -592,6 +779,8 @@ impl Layer for AirportModels {
                 JobPoll::Cancelled | JobPoll::Lost => Some(Made {
                     anchor: Anchor::at([0.0, 0.0]),
                     models: Built::default(),
+                    airports: Vec::new(),
+                    tall: 0.0,
                     feet: Vec::new(),
                     foot_of: Vec::new(),
                     masks: Arc::default(),
@@ -601,6 +790,8 @@ impl Layer for AirportModels {
             if let Some(made) = made {
                 self.built = Some(from.clone());
                 self.building = None;
+                self.stood = None;
+                self.standing = OnGround::new(made.airports.iter().flat_map(|a| a.tiles.iter().copied()));
                 self.made = Some(Arc::new(made));
             }
         }
@@ -614,81 +805,64 @@ impl Layer for AirportModels {
             self.off();
             return;
         }
-        // (until the new build is uploaded, the old one stays drawn with its masks)
-        self.waiting = !self.upload(cx, &made);
+        // standing on the 3D terrain's ground, again when that changes under them; in the
+        // floodlights' light at night, again when they change
+        let (ground, lit) = (&scene.stands_on, self.floodlit.get());
+        if self.lit.as_ref().map(Arc::as_ptr) != lit.lights.as_ref().map(Arc::as_ptr) {
+            self.lit = lit.lights.clone();
+            self.standing.restart();
+        }
+        let shown = self.gpu.as_ref().filter(|g| Arc::ptr_eq(&g.of, &made));
+        let cabs = shown.map_or_else(|| made.models.bridges.iter().map(|b| b.rest).collect(), |g| g.docking.cabs.clone());
+        let (of, by) = (made.clone(), lit.lights.clone());
+        if let Some(stood) = self.standing.stand(&cx.tiles.pool, ground, move |ground| of.stand(cabs, ground, by.as_deref())) {
+            self.stood = Some(stood);
+        }
+        // (until the new build stands and is uploaded, the old one stays drawn with its masks)
+        let stood = if self.stood.is_some() && self.upload(cx, &made) { self.stood.take() } else { None };
         let mut moved = self.dock(cx);
-        let Some(g) = &self.gpu else {
+        let Some(g) = &mut self.gpu else {
             self.off();
-            self.waiting = true;
             return;
         };
         let on = g.of.clone();
-        // standing on the 3D terrain's ground, again when that changes; in the floodlights' light
-        // at night, again when they change
-        let ground = &scene.stands_on;
-        let terrain = ground.heights().is_some();
-        let version = if terrain { ground.version() } else { 0 };
-        let lit = self.floodlit.get();
-        let same = |(v, l): &(u64, Option<Arc<_>>)| {
-            *v == version
-                && match (l, &lit.lights) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    (a, b) => a.is_none() && b.is_none(),
-                }
-        };
-        let foot_at = |foot: [f32; 2]| {
-            if !terrain && lit.lights.is_none() {
-                return [0.0; 4];
-            }
-            let at = lon_lat_of(&on.anchor, foot);
-            let h = if terrain { ground.at(at) as f32 } else { 0.0 };
-            let l = lit.lights.as_ref().map_or([0.0; 3], |lights| lights.light_at(at));
-            [h, l[0] as f32, l[1] as f32, l[2] as f32]
-        };
-        if !self.stood_on.as_ref().is_some_and(same) {
-            // (each foot once: a wall's top and bottom, a roof's corner on its walls')
-            let feet: Vec<[f32; 4]> = on.feet.iter().map(|&foot| foot_at(foot)).collect();
-            self.baked.clear();
-            self.baked.extend(on.foot_of.iter().map(|&k| feet[k as usize]));
-            if !self.baked.is_empty() {
-                cx.gpu.queue.write_buffer(&g.ground, 0, bytemuck::cast_slice(&self.baked));
-            }
-            self.stood_on = Some((version, lit.lights.clone()));
-            // (made at rest: those away from it stood where they are)
-            moved = (0..on.models.bridges.len()).filter(|&k| g.docking.cabs[k] != on.models.bridges[k].rest).collect();
+        if let Some(stood) = stood {
+            cx.gpu.queue.write_buffer(&g.ground, 0, bytemuck::cast_slice(&stood.under));
+            g.lights = stood.lights;
+            // (and the bridges that moved while it was worked out)
+            moved = (0..stood.cabs.len()).filter(|&k| moved.contains(&k) || g.docking.cabs[k] != stood.cabs[k]).collect();
         }
         for k in moved {
-            let b = &on.models.bridges[k];
-            let mut vertices = b.mesh(g.docking.cabs[k]);
-            debug_assert_eq!(vertices.len(), b.vertices.len());
-            for v in &mut vertices {
-                to_anchor(on.models.origin, &on.anchor, v);
-            }
-            let stands: Vec<[f32; 4]> = vertices.iter().map(|v| foot_at([v.position[0], v.position[1]])).collect();
-            g.mesh.rewrite(&cx.gpu.queue, b.vertices.start, &vertices);
-            cx.gpu.queue.write_buffer(&g.ground, 16 * b.vertices.start as u64, bytemuck::cast_slice(&stands));
+            let (vertices, under) = on.bridge(k, g.docking.cabs[k], ground, lit.lights.as_deref());
+            let first = on.models.bridges[k].vertices.start;
+            g.mesh.rewrite(&cx.gpu.queue, first, &vertices);
+            cx.gpu.queue.write_buffer(&g.ground, 16 * first as u64, bytemuck::cast_slice(&under));
         }
+        self.seen = on.seen(|tile| cx.in_view(tile, on.tall, 0.0));
         let flood_gain = if lit.lights.is_some() { (lit.gain * FLOOD_SHARE) as f32 } else { 0.0 };
         self.shader.prepare(cx, flood_gain);
         let lights = g.lights.clone();
         self.show_masks(true);
-        self.shown_to.set(Some((lights, on.anchor, ground.clone())));
+        self.shown_to.set(Some((lights, on.anchor)));
         self.light.prepare(cx);
         self.slot = Some(cx.frames.push(&on.anchor.frame(cx.view)));
     }
 
     fn pending(&self) -> bool {
-        self.building.is_some() || self.fresh_masks || self.waiting || (self.slot.is_some() && self.shader.textures_loading)
+        self.building.is_some() || self.standing.pending() || self.stood.is_some() || self.fresh_masks || (self.slot.is_some() && self.shader.textures_loading)
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
         let (Some(slot), Some(g)) = (self.slot, &self.gpu) else { return };
-        if !cx.pass.draws(self.drape()) || g.mesh.index_count() == 0 || !self.shader.bind(pass, &self.light) {
+        if !cx.pass.draws(self.drape()) || self.seen.is_empty() || !self.shader.bind(pass, &self.light) {
             return;
         }
         cx.bind_frame(pass, slot);
+        g.mesh.bind(pass);
         pass.set_vertex_buffer(1, g.ground.slice(..));
-        g.mesh.draw(pass);
+        for airport in &self.seen {
+            pass.draw_indexed(airport.clone(), 0, 0..1);
+        }
     }
 
     fn drape(&self) -> Drape {
@@ -713,8 +887,7 @@ pub struct AirportModelLights {
     always: Sprites,
     night: Sprites,
     shown: ModelsShown,
-    /// The lights written, and the ground they stand on.
-    written: Option<(Arc<Vec<ModelLight>>, u64)>,
+    written: Option<Arc<PlacedLights>>,
     slot: Option<FrameSlot>,
 }
 
@@ -737,17 +910,15 @@ impl Layer for AirportModelLights {
     }
 
     fn prepare(&mut self, cx: &mut PrepareCx<'_>) {
-        let Some((lights, anchor, ground)) = self.shown.get() else {
+        let Some((lights, anchor)) = self.shown.get() else {
             self.slot = None;
             return;
         };
-        if !self.written.as_ref().is_some_and(|(w, v)| Arc::ptr_eq(w, &lights) && *v == ground.version()) {
-            let place = |l: &ModelLight| glow(l, anchor.local(l.at, l.height_m + ground.at(l.at)));
-            let always: Vec<Instance> = lights.iter().filter(|l| l.always).map(place).collect();
-            let night: Vec<Instance> = lights.iter().filter(|l| !l.always).map(place).collect();
-            self.always.write(&cx.gpu.device, &cx.gpu.queue, &always);
-            self.night.write(&cx.gpu.device, &cx.gpu.queue, &night);
-            self.written = Some((lights, ground.version()));
+        if !self.written.as_ref().is_some_and(|w| Arc::ptr_eq(w, &lights)) {
+            let [always, night] = &*lights;
+            self.always.write(&cx.gpu.device, &cx.gpu.queue, always);
+            self.night.write(&cx.gpu.device, &cx.gpu.queue, night);
+            self.written = Some(lights);
         }
         self.always.set_params(&cx.gpu.queue, &Params::new(&cx.look, cx.local_now_ms, &GlowStyle::ALWAYS));
         self.night.set_params(&cx.gpu.queue, &Params::new(&cx.look, cx.local_now_ms, &GlowStyle::NIGHT));
@@ -775,17 +946,28 @@ impl Layer for AirportModelLights {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use rustradar_core::model::AirportFeatureKind as Kind;
+    use rustradar_core::model::{Runway, RunwayEnd};
+    use rustradar_core::weather::PRESETS;
     use rustradar_scene::camera::ViewState;
+    use rustradar_scene::lod::tile_in_view;
+    use rustradar_scene::terrain::heights::{GRID_SIDE, HeightGrid, Heights};
 
     use super::*;
+    use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
     use crate::headless::FORMAT;
+    use crate::layers::{airport_paint, buildings, ground, sky, terrain};
     use crate::pipelines::fill::tests::wgsl_members;
     use crate::renderer::{MapRenderer, SceneInput};
 
     /// 2026-06-21 10:00 UTC: noon in Stockholm.
     const NOON: f64 = 1_782_036_000_000.0;
+    /// 2026-12-20 21:00 UTC: 22:00 in Stockholm.
+    const NIGHT: f64 = 1_797_800_400_000.0;
 
     /// The shader validates; its vertex is the scene's `ModelVertex`, its params the Rust struct,
     /// and its material numbers the scene's.
@@ -864,6 +1046,7 @@ mod tests {
         let mut scene = SceneInput::new(view, [400.0, 300.0], 1.0, Basemap::Realistic);
         scene.local_now_ms = NOON;
         scene.feed_now_ms = NOON;
+        scene.buildings = buildings::Input::SHOWN;
         scene.airport_osm = crate::layers::apron_lights::Input { features: Arc::new(features) };
         scene
     }
@@ -928,7 +1111,6 @@ mod tests {
             let pose = Pose { lon, lat, alt_ft: 0.0, heading: 0.0, track: 0.0, pitch: 0.0, bank: 0.0, gear: 1.0, phase };
             let mut s = scene(view, Vec::new());
             s.airport_osm.features = features.clone();
-            s.buildings = crate::layers::buildings::Input::SHOWN;
             s.aircraft.scene = AircraftBuilder::new().build(&inputs, published(), [&flight], |_| pose, |_| DEFAULT_LIVERY);
             s.local_now_ms = NOON + ms;
             renderer.update(s);
@@ -944,6 +1126,139 @@ mod tests {
         assert!(!frame(0.0, Phase::Taxi).0);
         let moving = (1..400).take_while(|&i| frame(f64::from(i) * 200.0, Phase::Parked).0).count();
         assert!((10..200).contains(&moving), "{moving} frames of a fifth of a second");
+    }
+
+    /// A terrain tile's grid, `h` metres high.
+    fn flat(h: f64) -> Arc<HeightGrid> {
+        Arc::new(HeightGrid::from_fn(GRID_SIDE, move |_, _| h))
+    }
+
+    /// A terrain tile elsewhere, or one gone from there, is no work; one under a place is, on the
+    /// pool: until it is done nothing new stands, then the place on the ground asked for.
+    #[test]
+    fn only_new_ground_under_it_is_worked_out_and_on_the_pool() {
+        let (pool, main, at) = (Pool::new(1), std::thread::current().id(), [17.93, 59.65]);
+        let (here, there) = (tile_of(at), tile_of([18.2, 59.3]));
+        let [low, high] = [40.0, 45.0].map(flat);
+        let ground = |tiles: &[(TileIndex, &Arc<HeightGrid>)]| Ground::new(Heights::new(tiles.iter().map(|&(t, g)| (t, g.clone()))));
+        let mut place = OnGround::new([here]);
+        let mut stand = |ground: Ground| place.stand(&pool, &ground, move |g| (g.at(at), std::thread::current().id() != main));
+        assert_eq!(stand(Ground::default()), None);
+        pool.wait_idle();
+        assert_eq!(stand(ground(&[(here, &low)])), Some((0.0, true)));
+        pool.wait_idle();
+        assert_eq!(stand(ground(&[(here, &low), (there, &high)])), Some((40.0, true)));
+        for tiles in [vec![(here, &low), (there, &low)], vec![(here, &low)]] {
+            assert_eq!((stand(ground(&tiles)), pool.queued() + pool.running()), (None, 0));
+        }
+        assert_eq!(stand(ground(&[(here, &high)])), None);
+        pool.wait_idle();
+        assert_eq!(stand(Ground::default()), Some((45.0, true)));
+    }
+
+    /// The terrain, of a ground given.
+    struct Terrain(Rc<RefCell<Ground>>);
+
+    impl Layer for Terrain {
+        fn name(&self) -> &'static str {
+            "terrain"
+        }
+
+        fn prepare(&mut self, _: &mut PrepareCx<'_>) {}
+
+        fn draw(&self, _: &mut wgpu::RenderPass<'_>, _: &DrawCx<'_>) {}
+
+        fn ground(&self) -> Option<Ground> {
+            Some(self.0.borrow().clone())
+        }
+    }
+
+    /// At night by an airport the models, the floodlights, their light on the ground and the
+    /// runways' lights wait for the pool when a terrain tile comes in under them, and none of them
+    /// when one does elsewhere.
+    #[test]
+    fn a_terrain_tile_elsewhere_makes_the_airport_layers_no_work() {
+        const LAYERS: [&str; 4] = ["apron-light-maps", "airport-models", "airfield-lights", "apron-lights"];
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        for other in renderer.layer_names().into_iter().filter(|l| !LAYERS.contains(l)) {
+            renderer.remove_layer(other);
+        }
+        let terrain = Rc::new(RefCell::new(Ground::default()));
+        renderer.add_layer(Box::new(Terrain(terrain.clone())));
+        // metres east and north
+        let at = |x: f64, y: f64| [17.93 + x / 56_254.0, 59.65 + y / 111_320.0];
+        let square = |r: f64| vec![at(-r, -r), at(r, -r), at(r, r), at(-r, r), at(-r, -r)];
+        let mast = AirportFeature { kind: Kind::LightMast, r#ref: None, height_m: None, levels: None, min_height_m: None, roof: None, roof_height_m: None, points: vec![at(0.0, -90.0)], area: false, holes: Vec::new() };
+        let apron = AirportFeature { kind: Kind::Apron, points: square(150.0), area: true, ..mast.clone() };
+        let terminal = AirportFeature { kind: Kind::Terminal, points: square(40.0), area: true, ..mast.clone() };
+        let view = ViewState { latitude: 59.65, longitude: 17.93, zoom: 15.0, pitch: 45.0, bearing: 0.0, position: None };
+        let mut night = scene(view, vec![mast, apron, terminal]);
+        (night.local_now_ms, night.feed_now_ms) = (NIGHT, NIGHT);
+        night.sky = sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+        night.ground = ground::Input::SHOWN;
+        night.terrain = terrain::Input { shown: true };
+        let end = |ident: &str, y: f64| RunwayEnd { ident: ident.into(), lat: at(300.0, y)[1], lon: at(300.0, y)[0], elevation_ft: None, displaced_ft: 0.0, lights: None };
+        let runway = Runway { length_ft: Some(1300.0), width_ft: Some(148.0), surface: "ASP".into(), ends: [end("18", 200.0), end("36", -200.0)], lighted: Some(true) };
+        night.airport_paint = airport_paint::Input { runways: Arc::new(vec![runway]), ..Default::default() };
+        renderer.update(night);
+        let mut tiles = Vec::new();
+        for (y, waiting) in [(9000.0, &[][..]), (0.0, &LAYERS[..])] {
+            let since = std::time::Instant::now();
+            while { renderer.prepare(&gpu, NIGHT); renderer.pending() } {
+                assert!(since.elapsed().as_secs() < 60, "{:?}", renderer.pending_layers());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            tiles.push((tile_of(at(0.0, y)), flat(45.0)));
+            *terrain.borrow_mut() = Ground::new(Heights::new(tiles.clone()));
+            // (the layers stand on it from the frame after the terrain's)
+            renderer.prepare(&gpu, NIGHT);
+            renderer.prepare(&gpu, NIGHT);
+            assert_eq!(renderer.pending_layers(), waiting, "a tile {y} m north");
+        }
+    }
+
+    /// The scene crate's OSM bundle of `code`, what is at `from` moved `to`.
+    fn bundle(code: &str, from: [f64; 2], to: [f64; 2]) -> Vec<AirportFeature> {
+        let text = std::fs::read_to_string(format!("{}/../scene/tests/data/airport_osm/{code}.json", env!("CARGO_MANIFEST_DIR"))).expect("fixture");
+        let mut features = rustradar_core::airport_osm::parse(&text).expect("parsed");
+        for p in features.iter_mut().flat_map(|f| f.points.iter_mut().chain(f.holes.iter_mut().flatten())) {
+            *p = [p[0] + to[0] - from[0], p[1] + to[1] - from[1]];
+        }
+        features
+    }
+
+    /// San Francisco alone is drawn as it was built; with Arlanda's buildings laid 17 km south of
+    /// it there are two airports, each with all its triangles in tiles of its own. Behind the
+    /// camera one is not drawn, ahead of it is.
+    #[test]
+    fn an_airport_behind_the_camera_is_not_drawn() {
+        let (sfo, arlanda) = ([-122.379, 37.6213], [17.9186, 59.6519]);
+        let mut features = bundle("KSFO", sfo, sfo);
+        let alone = make(&features);
+        assert_eq!(alone.airports.len(), 1);
+        assert!(alone.models.indices == models::build(&features).indices);
+        features.extend(bundle("ESSA", arlanda, [sfo[0], sfo[1] - 0.153]));
+        let both = make(&features);
+        assert_eq!(both.airports.len(), 2);
+        let triangles = |indices: &[u32]| {
+            let mut t: Vec<[u32; 3]> = indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+            t.sort_unstable();
+            t
+        };
+        assert!(triangles(&both.models.indices) == triangles(&models::build(&features).indices));
+        for a in &both.airports {
+            let own = &both.models.indices[a.indices.start as usize..a.indices.end as usize];
+            let tile = |&v: &u32| tile_of(lon_lat_of(&both.anchor, both.feet[both.foot_of[v as usize] as usize]));
+            assert!(!own.is_empty() && own.iter().all(|v| a.tiles.contains(&tile(v))));
+        }
+        let seen = |zoom: f64, pitch: f64, bearing: f64| {
+            let view = ViewFrame::new(&ViewState { latitude: sfo[1], longitude: sfo[0], zoom, pitch, bearing, position: None }, [1470.0, 890.0], 1.0, 0.0);
+            both.seen(|t| tile_in_view(&view.viewport, t, [0.0, both.tall], 0.0))
+        };
+        let here = both.airports.iter().find(|a| a.tiles.contains(&tile_of(sfo))).expect("San Francisco");
+        assert_eq!(seen(14.6, 60.0, 0.0), std::slice::from_ref(&here.indices));
+        assert_eq!(seen(13.0, 75.0, 180.0).len(), 2);
     }
 
     /// The models' shadows' footprints: in the zoom-16 tile at their first point, closed rings,

@@ -112,14 +112,12 @@ const RUN: usize = 64;
 fn runs(mesh: &PaintMesh) -> Vec<(Range<u32>, DrawnArea)> {
     // (a line's corners as the shader widens them)
     let corner = |v: &PaintVertex| mesh.local.to_world([0, 1].map(|i| f64::from(v.pos[i] + v.across[i] * v.st[1] * v.dims[0]))).to_array();
-    let mut first = 0;
-    mesh.vertices
-        .chunks(4 * RUN)
-        .map(|quads| {
-            let indices = first..first + quads.len() as u32 / 4 * 6;
-            first = indices.end;
-            let boxes = quads.iter().map(corner).map(|p| DrawnArea::world(p, p, 2.0));
-            (indices, boxes.reduce(DrawnArea::join).expect("a run has quads"))
+    (0..)
+        .step_by(6 * RUN)
+        .zip(mesh.vertices.chunks(4 * RUN))
+        .filter_map(|(first, quads)| {
+            let area = quads.iter().map(corner).map(|p| DrawnArea::world(p, p, 2.0)).reduce(DrawnArea::join)?;
+            Some((first..first + quads.len() as u32 / 4 * 6, area))
         })
         .collect()
 }

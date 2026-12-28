@@ -36,11 +36,12 @@
 //! - **The covers** ([`Covers`], `scene::terrain::cover`): one `Rgba8Unorm` texture a terrain tile
 //!   drawn, its size by today's patched rule (1024 texels; the deepest tiles with the view's zoom,
 //!   to 2048), kept within [`BUDGET`], at most [`TEXELS_PER_FRAME`] dots drawn a frame (never-drawn
-//!   ones first; what is out of date mainly once the camera rests). A cover is drawn again when a cover layer's tiles drawn change within its square
-//!   ([`crate::layers::drawn_changes`]: `update_tiles`, and `note_drawn_changes` for shadows recast
-//!   under a new sun), where what a layer that is not tiled draws changed ([`DrawnArea`], noted by
-//!   `note_drawn_area`: only the chunks that show the change, item G3), and every cover when what
-//!   the cover layers draw changes everywhere
+//!   ones first; what is out of date mainly once the camera rests). A cover is drawn again when a
+//!   cover layer's tiles drawn change within its square ([`crate::layers::drawn_changes`]:
+//!   `update_tiles`, and `note_drawn_changes` for shadows recast under a new sun), where what a
+//!   layer that is not tiled draws changed ([`DrawnArea`], noted by `note_drawn_area`; item G3),
+//!   only the chunks that show the change either way, and every cover when what the cover layers
+//!   draw changes everywhere
 //!   ([`CoverLook`]: the basemap, the projection, the weather and *daylight*, the ground's and the
 //!   relief's settings and the relief's zoom-stepped opacity, the dark map's land, roads and
 //!   runways, the night's minute, the realistic textures arriving). Animated effects (water, the

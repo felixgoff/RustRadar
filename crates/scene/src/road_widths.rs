@@ -6,8 +6,8 @@
 //! draw it by.
 //!
 //! The TypeScript keeps the stretches in module state; here they are a [`RoadWidths`] the caller
-//! owns. Asking is the caller's too: [`RoadWidths::want`] names the squares to ask the backend
-//! for, and [`RoadWidths::arrived`] / [`RoadWidths::failed`] take its answers.
+//! owns. Asking is the caller's too: [`Squares::want`] names the squares to ask the backend for, and
+//! [`RoadWidths::arrived`] / [`Squares::failed`] take its answers.
 
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
@@ -58,13 +58,12 @@ struct Segment {
     piece: usize,
 }
 
-/// The stretches known, indexed by cells of `INDEX_DEG` (0.002°), the squares asked for, and a version
-/// bumped as stretches come in (the ground's tiles drawn again with them).
+/// The stretches known, indexed by cells of `INDEX_DEG` (0.002°), and a version bumped as stretches
+/// come in (the ground's tiles drawn again with them).
 #[derive(Debug, Clone, Default)]
 pub struct RoadWidths {
     pieces: Vec<RoadPiece>,
     index: HashMap<(i64, i64), Vec<Segment>>,
-    asked: HashSet<(i64, i64)>,
     version: u64,
 }
 
@@ -121,6 +120,51 @@ pub(crate) fn lon_lat(tile: (u32, u32), n: f64, x: f64, y: f64) -> [f64; 2] {
     ]
 }
 
+/// The squares asked for: beside the stretches, which workers read at length while a view asks each
+/// frame.
+#[derive(Debug, Clone, Default)]
+pub struct Squares(HashSet<(i64, i64)>);
+
+impl Squares {
+    /// The squares to ask the backend for (once a square) round the view's centre, in Sweden:
+    /// the square here and those within a kilometre or so. Each is taken as asked; tell
+    /// [`failed`](Self::failed) of one that had no answer.
+    pub fn want(&mut self, lon: f64, lat: f64) -> Vec<Cell> {
+        // (the TypeScript asks only in the app, which has the backend; this app always has it.
+        // Written as it is there: a NaN centre is not out of Sweden)
+        #[allow(clippy::manual_range_contains)]
+        if lon < 10.5 || lon > 24.5 || lat < 55.0 || lat > 69.2 {
+            return Vec::new();
+        }
+        let here = cell_of(lon, lat);
+        let step_lat = (CELL_M / EARTH_RADIUS) * (180.0 / PI);
+        let step_lon = step_lat / js_max(0.05, ((lat * PI) / 180.0).cos());
+        let mut out = Vec::new();
+        for (di, dj) in [(0.0, 0.0), (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+            let cell = cell_of(lon + di * step_lon * 0.6, lat + dj * step_lat * 0.6);
+            if self.0.contains(&cell.key)
+                || (cell.key != here.key
+                    && ((cell.centre[0] - lon) / step_lon).hypot((cell.centre[1] - lat) / step_lat) > 1.1)
+            {
+                continue;
+            }
+            self.0.insert(cell.key);
+            out.push(cell);
+        }
+        out
+    }
+
+    /// Every square is to be asked for again as the view comes to it.
+    pub fn ask_again(&mut self) {
+        self.0.clear();
+    }
+
+    /// A square the backend could not answer for: asked again when the view comes back.
+    pub fn failed(&mut self, key: (i64, i64)) {
+        self.0.remove(&key);
+    }
+}
+
 impl RoadWidths {
     pub fn new() -> Self {
         Self::default()
@@ -157,34 +201,6 @@ impl RoadWidths {
         self.pieces.push(piece);
     }
 
-    /// The squares to ask the backend for (once a square) round the view's centre, in Sweden:
-    /// the square here and those within a kilometre or so. Each is taken as asked; tell
-    /// [`arrived`](Self::arrived) or [`failed`](Self::failed) how it went.
-    pub fn want(&mut self, lon: f64, lat: f64) -> Vec<Cell> {
-        // (the TypeScript asks only in the app, which has the backend; this app always has it.
-        // Written as it is there: a NaN centre is not out of Sweden)
-        #[allow(clippy::manual_range_contains)]
-        if lon < 10.5 || lon > 24.5 || lat < 55.0 || lat > 69.2 {
-            return Vec::new();
-        }
-        let here = cell_of(lon, lat);
-        let step_lat = (CELL_M / EARTH_RADIUS) * (180.0 / PI);
-        let step_lon = step_lat / js_max(0.05, ((lat * PI) / 180.0).cos());
-        let mut out = Vec::new();
-        for (di, dj) in [(0.0, 0.0), (-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
-            let cell = cell_of(lon + di * step_lon * 0.6, lat + dj * step_lat * 0.6);
-            if self.asked.contains(&cell.key)
-                || (cell.key != here.key
-                    && ((cell.centre[0] - lon) / step_lon).hypot((cell.centre[1] - lat) / step_lat) > 1.1)
-            {
-                continue;
-            }
-            self.asked.insert(cell.key);
-            out.push(cell);
-        }
-        out
-    }
-
     /// A square's stretches, come from the backend; true when there were any, and the version
     /// was bumped (`onLoad`: the ground's tiles to be drawn again). A square without any is not
     /// asked for again.
@@ -197,16 +213,6 @@ impl RoadWidths {
         }
         self.version += 1;
         true
-    }
-
-    /// Every square is to be asked for again as the view comes to it.
-    pub fn ask_again(&mut self) {
-        self.asked.clear();
-    }
-
-    /// A square the backend could not answer for: asked again when the view comes back.
-    pub fn failed(&mut self, key: (i64, i64)) {
-        self.asked.remove(&key);
     }
 
     /// The stretch a road at `p` running `heading` (degrees, either way) is on, or none.
@@ -411,19 +417,21 @@ mod tests {
 
     #[test]
     fn the_squares_round_the_view_asked_for_once() {
-        let mut widths = RoadWidths::new();
-        assert!(widths.want(10.0, 59.0).is_empty());
-        assert!(widths.want(13.0, 54.9).is_empty());
-        let first = widths.want(13.19, 55.705);
+        let mut squares = Squares::default();
+        assert!(squares.want(10.0, 59.0).is_empty());
+        assert!(squares.want(13.0, 54.9).is_empty());
+        let first = squares.want(13.19, 55.705);
         assert!(!first.is_empty() && first.len() <= 5);
         assert_eq!(first[0], cell_of(13.19, 55.705));
         let keys: HashSet<_> = first.iter().map(|c| c.key).collect();
         assert_eq!(keys.len(), first.len());
         // asked already
-        assert!(widths.want(13.19, 55.705).is_empty());
-        // a failure is asked again; an empty answer is not, and bumps nothing
-        widths.failed(first[0].key);
-        assert_eq!(widths.want(13.19, 55.705), [first[0]]);
+        assert!(squares.want(13.19, 55.705).is_empty());
+        // a failure is asked again
+        squares.failed(first[0].key);
+        assert_eq!(squares.want(13.19, 55.705), [first[0]]);
+        // an empty answer bumps nothing
+        let mut widths = RoadWidths::new();
         assert!(!widths.arrived(Vec::new()));
         assert_eq!(widths.version(), 0);
         assert!(widths.arrived(vec![RoadPiece { line: vec![[13.18, 55.7], [13.2, 55.7]], width: 7.0, paved: false, ..Default::default() }]));

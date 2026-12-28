@@ -38,7 +38,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use rustradar_core::model::RoadPiece;
 use rustradar_scene::bridges::{Lines, Properties};
 use rustradar_scene::ground::{is_car_road, is_main_road};
-use rustradar_scene::road_widths::{self, Cell, RoadWidths};
+use rustradar_scene::road_widths::{self, Cell, RoadWidths, Squares};
 
 use crate::io::{Fetch, FetchResult};
 use crate::layers::{PrepareCx, TileIndex};
@@ -133,6 +133,7 @@ impl Survey {
 pub struct Roads {
     source: &'static str,
     survey: Survey,
+    squares: Squares,
     /// Squares on their way.
     asking: Vec<(Cell, Fetch)>,
     /// When the conditions were last asked for, local clock, and each square's last answer.
@@ -143,7 +144,7 @@ pub struct Roads {
 impl Roads {
     /// Of [`ROAD_WIDTHS`], [`ROAD_TRAFFIC`] or [`ROAD_CONDITIONS`].
     pub fn new(source: &'static str) -> Self {
-        Self { source, survey: Survey::default(), asking: Vec::new(), asked_ms: 0.0, last: Default::default() }
+        Self { source, survey: Survey::default(), squares: Squares::default(), asking: Vec::new(), asked_ms: 0.0, last: Default::default() }
     }
 
     /// The stretches, for the city ground's decode step.
@@ -161,6 +162,7 @@ impl Roads {
         let any = self.survey.version() > 0;
         if any || self.pending() {
             *self.survey.write() = RoadWidths::new();
+            self.squares = Squares::default();
             self.asking.clear();
             self.last.clear();
         }
@@ -174,10 +176,10 @@ impl Roads {
         let view = &cx.view.view;
         if self.source == ROAD_CONDITIONS && (cx.local_now_ms - self.asked_ms).abs() > CONDITIONS_MS {
             self.asked_ms = cx.local_now_ms;
-            self.survey.write().ask_again();
+            self.squares.ask_again();
         }
         if !cx.view.is_globe() && view.zoom >= ROAD_WIDTHS_ZOOM {
-            let cells = self.survey.write().want(view.longitude, view.latitude);
+            let cells = self.squares.want(view.longitude, view.latitude);
             if !cells.is_empty() {
                 let fetcher = cx.tiles.fetcher();
                 for cell in cells {
@@ -221,7 +223,7 @@ impl Roads {
             Ok(pieces) => self.survey.write().arrived(pieces),
             Err(e) => {
                 log::debug!("road widths for {:?}: {e}", cell.centre);
-                self.survey.write().failed(cell.key);
+                self.squares.failed(cell.key);
                 false
             }
         }

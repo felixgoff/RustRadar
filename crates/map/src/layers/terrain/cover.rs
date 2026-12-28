@@ -32,7 +32,8 @@
 //!   covers, which outlast the view: the surface adds it each frame (`lib/seen_ground.wgsl`), from
 //!   the water the cover's alpha marks. Pixels are the cover's texels (deck draws the pass at
 //!   `devicePixelRatio` 1), so lines given in pixels are that many texels wide: at a tile's zoom
-//!   plus one, thinner on the screen close in, as today.
+//!   plus one, thinner on the screen close in, as today (a cover smaller than a [`CHUNK`] shows the
+//!   same picture in fewer dots, so its lines are as wide on the ground).
 //! - **The covers** ([`Covers`], `scene::terrain::cover`): one `Rgba8Unorm` texture a terrain tile
 //!   drawn, its size by today's patched rule (1024 texels; the deepest tiles with the view's zoom,
 //!   to 2048), kept within [`BUDGET`], at most [`TEXELS_PER_FRAME`] dots drawn a frame (never-drawn
@@ -49,10 +50,10 @@
 //!   today. Textures are made when their first pass is due, so a terrain layer nobody draws holds
 //!   none.
 //! - **The passes** ([`CoverJob`]): encoded and submitted in the renderer's `prepare` (so a shot,
-//!   which only prepares while it waits, has its covers), each into a [`CHUNK`]-sized scratch with
-//!   the map pass's sample count and depth and stencil (the layers' pipelines are the map pass's),
-//!   resolved and copied into the cover; a 2048 cover is four chunks, drawn over several frames:
-//!   it shows the picture it had until then, stretched. The stencil is cleared to 0, so the
+//!   which only prepares while it waits, has its covers), each into a [`CHUNK`]-sized scratch (or one
+//!   of half its side) with the map pass's sample count and depth and stencil (the layers'
+//!   pipelines are the map pass's), resolved and copied into the cover; a 2048 cover is four chunks,
+//!   drawn over several frames: it shows the picture it had until then, stretched. The stencil is cleared to 0, so the
 //!   ground's tile clips and the shadows' rule work as in the map pass.
 //! - **The surface** ([`TerrainPipeline`]): `terrain.wgsl`: the cover over `MESH_COLOR` and lit as
 //!   the bare mesh is (Z1: deck's `material: false` lights the draped colour too), with the
@@ -382,7 +383,7 @@ struct CoverTexture {
     group: wgpu::BindGroup,
 }
 
-/// What a cover pass draws into: a [`CHUNK`]² colour of the map pass's sample count, its
+/// What a cover pass draws into: a square colour of the map pass's sample count, its
 /// depth/stencil, and (with MSAA) a single-sample one to resolve into before copying.
 #[derive(Clone)]
 struct Scratch {
@@ -406,11 +407,11 @@ struct Narrow {
 }
 
 impl Scratch {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32) -> Self {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat, samples: u32, side: u32) -> Self {
         let texture = |label, format, sample_count, usage| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
-                size: wgpu::Extent3d { width: CHUNK, height: CHUNK, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count,
                 dimension: wgpu::TextureDimension::D2,
@@ -449,8 +450,8 @@ impl Scratch {
 
 /// Where a pass ends up.
 enum Target {
-    /// Resolved (or drawn) straight into the cover: the chunk is the whole cover and [`CHUNK`]
-    /// wide.
+    /// Resolved (or drawn) straight into the cover: the chunk is the whole cover and as wide as the
+    /// scratch.
     Cover(wgpu::TextureView),
     /// Copied from the scratch into the cover at this texel.
     Copy { texture: wgpu::Texture, origin: [u32; 2] },
@@ -535,7 +536,8 @@ pub struct Covers {
     globals_layout: wgpu::BindGroupLayout,
     /// The cover passes' globals, reused frame to frame.
     globals: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
-    scratch: Option<Scratch>,
+    /// Of a whole [`CHUNK`]'s side, and of half of one.
+    scratch: [Option<Scratch>; 2],
     look: Option<CoverLook>,
     /// The camera of the last frame: at rest while it stays.
     camera: Option<ViewState>,
@@ -596,7 +598,7 @@ impl Covers {
             samples: init.samples,
             globals_layout: init.bindings.globals_layout.clone(),
             globals: Vec::new(),
-            scratch: None,
+            scratch: [None, None],
             look: None,
             camera: None,
             drawn: 0,
@@ -653,7 +655,7 @@ impl Covers {
         self.cache.clear();
         self.textures.clear();
         self.planned.clear();
-        self.scratch = None;
+        self.scratch = [None, None];
         self.globals.clear();
         self.look = None;
     }
@@ -664,12 +666,16 @@ impl Covers {
         self.cache.moving = self.camera.replace(cx.view.view) != Some(cx.view.view);
         self.drawing = false;
         let zoom = cx.view.view.zoom;
+        // while the camera moves a new cover is half as fine where the screen has no more dots for it
+        // (its weight times `focal` across), a quarter of the work; it grows once the camera rests
+        let focal = cx.view.viewport.focal_distance * cx.view.viewport.height * cx.view.map_scale;
         let wants: Vec<Want> = tiles
             .visible()
-            .map(|(tile, gpu)| Want {
-                tile,
-                size: cover_size(tile.z, cover_zoom(tile.z, MAX_ZOOM, zoom)).min(cx.gpu.device.limits().max_texture_dimension_2d),
-                weight: screen_weight(cx.view, tile, gpu.z_range()),
+            .map(|(tile, gpu)| {
+                let weight = screen_weight(cx.view, tile, gpu.z_range());
+                let size = cover_size(tile.z, cover_zoom(tile.z, MAX_ZOOM, zoom)).min(cx.gpu.device.limits().max_texture_dimension_2d);
+                let few = self.cache.moving && weight * focal <= f64::from(CHUNK / 2);
+                Want { tile, size: if few { size.min(CHUNK / 2) } else { size }, weight }
             })
             .collect();
         let plan = self.cache.plan(&wants, |tile| tiles.state(tile).is_some());
@@ -704,7 +710,7 @@ impl Covers {
             let view = texture.create_view(&Default::default());
             let group = cover_group(device, &self.layout, &view, &self.sampler);
             let old = self.textures.insert(tile, CoverTexture { texture, view: view.clone(), group });
-            if let (Some(old), Some(scratch)) = (old, &self.scratch) {
+            if let (Some(old), Some(scratch)) = (old, self.scratch.iter().flatten().next()) {
                 let encoder = resized.get_or_insert_with(|| device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("terrain covers resized") }));
                 scratch.stretch.copy(device, encoder, &old.view, &view);
             }
@@ -747,13 +753,15 @@ impl Covers {
         if drawn.is_empty() {
             return Vec::new();
         }
-        let scratch = self.scratch.get_or_insert_with(|| Scratch::new(&gpu.device, self.format, self.samples));
         let mut jobs = Vec::new();
         for (tile, chunk) in drawn {
             let (Some(cover), Some(entry)) = (self.textures.get(&tile), self.cache.get(tile)) else { continue };
             let n = entry.across();
             let (i, j, texels) = (chunk % n, chunk / n, entry.size / n);
-            let into = if n == 1 && texels == CHUNK {
+            let half = usize::from(texels <= CHUNK / 2);
+            let side = CHUNK >> half;
+            let scratch = self.scratch[half].get_or_insert_with(|| Scratch::new(&gpu.device, self.format, self.samples, side));
+            let into = if n == 1 && texels == side {
                 Target::Cover(cover.view.clone())
             } else {
                 Target::Copy { texture: cover.texture.clone(), origin: [i * texels, j * texels] }
@@ -773,7 +781,7 @@ impl Covers {
                 self.globals.push((buffer, group));
             }
             let (buffer, globals) = &self.globals[jobs.len()];
-            gpu.queue.write_buffer(buffer, 0, bytemuck::bytes_of(&cover_globals(view, tile, n * texels, n, i, j)));
+            gpu.queue.write_buffer(buffer, 0, bytemuck::bytes_of(&cover_globals(view, tile, (n * texels).max(CHUNK), n, i, j)));
             self.drawn += 1;
             let tile = TileIndex { x: tile.x * n + i, y: tile.y * n + j, z: tile.z + n.ilog2() };
             jobs.push(CoverJob { tile, globals: globals.clone(), texels, into, scratch: scratch.clone() });
@@ -1526,6 +1534,32 @@ mod tests {
         let close = full.rgba.chunks_exact(4).zip(small.rgba.chunks_exact(4)).filter(|(a, b)| (0..3).all(|c| a[c].abs_diff(b[c]) <= 12)).count();
         eprintln!("{close} of {} px within 12 levels", full.rgba.len() / 4);
         assert!(close * 10 >= full.rgba.len() / 4 * 8, "{close} px");
+    }
+
+    /// A cover that comes in while the camera moves is half as fine; once it rests all are whole, and
+    /// the picture is the one of a camera that never moved.
+    #[test]
+    fn covers_are_halved_while_the_camera_moves_and_whole_at_rest() {
+        let Some(gpu) = gpu() else { return };
+        let fixtures: Arc<dyn TileFetcher> = Arc::new(DirTiles::fixtures());
+        let at = |east: f64| realistic(ViewState { longitude: ZERMATT.longitude + east, ..ZERMATT }, ZERMATT_SIZE, true);
+        let halved = |renderer: &mut MapRenderer| {
+            renderer.terrain_covers().map_or(0, |c| c.cache().iter().filter(|(_, c)| c.visible() && c.size == CHUNK / 2).count())
+        };
+        let mut renderer = renderer_on(&gpu, Arc::clone(&fixtures));
+        let mut frames = 0;
+        while halved(&mut renderer) < 8 {
+            let scene = at(1e-9 * f64::from(frames % 2));
+            renderer.update(scene.clone());
+            renderer.prepare(&gpu, scene.local_now_ms);
+            frames += 1;
+            assert!(frames < 10_000, "{} covers halved", halved(&mut renderer));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let moved = render_with(&gpu, &mut renderer, &at(0.0), 1.0).expect("rendered");
+        assert!(!renderer.pending() && halved(&mut renderer) == 0, "{} covers halved at rest", halved(&mut renderer));
+        let still = render_with(&gpu, &mut renderer_on(&gpu, fixtures), &at(0.0), 1.0).expect("rendered");
+        assert_eq!(differing(&moved, &still), 0);
     }
 
     /// A layer draped in part ([`crate::layers::Drape::Part`]): over a surface at sea level the

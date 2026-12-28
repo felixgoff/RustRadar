@@ -8,7 +8,7 @@
 //! The window's test needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`);
 //! without one it prints `skipped: …` and passes.
 
-mod common;
+use crate::common;
 
 use std::path::{Path, PathBuf};
 

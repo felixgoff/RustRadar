@@ -8,7 +8,7 @@
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes.
 
-mod common;
+use crate::common;
 
 use common::shots::{Rect, bounds, gpu, pixel, save};
 use egui::{Align, Color32, Event, Layout, Pos2, RawInput, Sense, UiBuilder, Vec2};

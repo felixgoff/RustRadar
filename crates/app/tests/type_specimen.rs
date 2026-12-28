@@ -9,7 +9,7 @@
 //! Needs a wgpu adapter (SwiftShader or lavapipe through `VK_ICD_FILENAMES`); without one it prints
 //! `skipped: …` and passes. The shot goes to `target/shots/u1-type-specimen.png`.
 
-mod common;
+use crate::common;
 
 use common::shots::{Rect, components, gpu, pixel, save};
 use egui::{Color32, CornerRadius, Pos2, RawInput, Sense, Vec2};

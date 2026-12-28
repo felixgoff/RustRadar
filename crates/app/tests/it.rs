@@ -1,0 +1,53 @@
+//! The app's integration tests as one program: one for each file would hold a copy of the app each.
+//! A new file here needs a line below, or its tests never run.
+
+mod common;
+
+mod aircraft_icons;
+mod aircraft_labels;
+mod aircraft_meshes;
+mod aircraft_shadows;
+mod airport_panel;
+mod altitude_chart;
+mod altitude_chart_panel;
+mod dev_panel;
+mod dialogs;
+mod flight_panel;
+mod flight_panel_tabs;
+mod ground_aim;
+mod headless;
+mod hillshade;
+mod hover_card;
+mod icon_sheet;
+mod lock;
+mod map_controls;
+mod map_error;
+mod modebar;
+mod phone;
+mod picking;
+mod radar;
+mod search;
+mod selected_flight;
+mod set_flag;
+mod shell;
+mod ship_icons;
+mod ship_models;
+mod ship_picking;
+mod ship_ui;
+mod shot_photos;
+mod shots;
+mod signal_blocks;
+mod standing;
+mod toast;
+mod top_flights_filters;
+mod touch_ui;
+mod train_cars;
+mod train_icons;
+mod train_picking;
+mod train_route;
+mod train_ui;
+mod trees;
+mod type_specimen;
+mod weather_effects;
+mod widgets_a;
+mod widgets_b;

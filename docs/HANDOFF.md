@@ -112,6 +112,12 @@ filled-in GitHub issue. A new way of ending the app on purpose must call `crash:
   camera is, or neighbouring squares stop matching; that goes in `lib/seen_ground.wgsl`, which the
   terrain's surface adds each frame. Squares still loading show the flat ground (`Layer::gaps`), and
   from 150 km up the terrain is off (`terrain::rise`).
+- A picture is drawn only when something on it has moved half a pixel (`scene_builder::Pacer`). What
+  moves by itself in a layer says when it next does (`Layer::next_frame_ms`), or it stands still.
+- The map's workers never wait for the network: a tile is shown with what is there, and loaded again
+  once the rest has come (`layers/roofs.rs`, the crop fields in `layers/ground/city.rs`).
+- A debug build reads the large assets from the folder it was built in; only a release build can be
+  moved to another computer or outlive that folder.
 - Lights must not change the day picture or the other two basemaps. Comparing screenshots byte for
   byte is how that was checked.
 - The app icon is drawn in `platform/icons/icon.svg`; every other icon file is made from it. Desktop:
@@ -139,7 +145,6 @@ filled-in GitHub issue. A new way of ending the app on purpose must call `crash:
   which approach lights a runway has is guessed.
 - Tail liveries are hard to see on some aircraft; the OSM runway
   outline shows beside the narrower painted runway; Arlanda's grass may look too dry.
-- The Overture building fetch still blocks a worker thread (left over from a code audit).
 - `docs/port/` describes the original port and is out of date in places, as are the aircraft
   model counts in `README.md`.
 

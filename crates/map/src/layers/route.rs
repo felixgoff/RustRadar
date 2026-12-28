@@ -104,10 +104,11 @@ pub struct Input {
     pub ahead: Vec<[f64; 3]>,
 }
 
-/// One of the layer's paths: its mesh and the frame it is in.
+/// One of the layer's paths: its segments, their mesh and the frame they are in.
 struct Line {
     mesh: Mesh,
     local: LocalMercator,
+    segments: Vec<Segment>,
 }
 
 /// The paths in draw order.
@@ -172,16 +173,45 @@ fn segments(path: &[[f64; 3]], globe: bool, paint: &Paint<'_>, dashed: bool) -> 
     Some((local, builder.finish()))
 }
 
+/// The trail (or its shadow on the ground) from its point `from` on: the points and their paint.
+fn trail_part(trail: &Trail, which: Which, from: usize) -> (Vec<[f64; 3]>, Paint<'_>) {
+    let points = trail.path[from..].iter();
+    if which == Which::TrailShadow {
+        return (points.map(|&[lon, lat, _]| [lon, lat, 0.0]).collect(), Paint::solid(TRAIL_SHADOW_COLOR, TRAIL_SHADOW_WIDTH));
+    }
+    let color = Colors::PerVertex(&trail.colors[from..]);
+    (points.copied().collect(), Paint { color, width: TRAIL_WIDTH, dash_array: [0.0, 0.0], path_type: PathType::Auto })
+}
+
+/// Moves the end of the trail (or of its shadow) in `segments`, made in `local` for the flat map from
+/// a trail that differs from `trail` in its last point alone: makes the two segments again which that
+/// shapes. Returns whether it could (not far outside its frame, nor where the path may close).
+fn move_end(segments: &mut Vec<Segment>, local: LocalMercator, trail: &Trail, which: Which) -> bool {
+    let Some(from) = trail.path.len().checked_sub(4).filter(|from| segments.len() == from + 3) else { return false };
+    let (points, paint) = trail_part(trail, which, from);
+    let points: Vec<[f64; 3]> = normalise(&points, false).iter().map(|&[lon, lat, h]| {
+        let [u, v] = local.from_world(DVec2::from(lng_lat_to_world([lon, lat])));
+        [u, v, h]
+    }).collect();
+    if points[0] == points[3] || points[3][..2].iter().any(|x| !(-1.0..2.0).contains(x)) {
+        return false;
+    }
+    let mut end = PathBuilder::new(local);
+    end.push(&points, &paint);
+    segments.truncate(from + 1);
+    segments.extend(&end.segments()[1..]);
+    true
+}
+
 /// The input's paths as the layer draws them, in draw order: each one's segments and frame (or
 /// none when it is not drawn), for a globe or a flat map.
 pub fn lines(input: &Input, globe: bool) -> [Option<(LocalMercator, Vec<Segment>)>; PATHS] {
     let mut out: [Option<(LocalMercator, Vec<_>)>; PATHS] = Default::default();
     if let Some(trail) = &input.trail {
-        // the trail's shadow on the ground
-        let ground: Vec<[f64; 3]> = trail.path.iter().map(|&[lon, lat, _]| [lon, lat, 0.0]).collect();
-        out[Which::TrailShadow as usize] = segments(&ground, globe, &Paint::solid(TRAIL_SHADOW_COLOR, TRAIL_SHADOW_WIDTH), false);
-        let paint = Paint { color: Colors::PerVertex(&trail.colors), width: TRAIL_WIDTH, dash_array: [0.0, 0.0], path_type: PathType::Auto };
-        out[Which::Trail as usize] = segments(&trail.path, globe, &paint, false);
+        for which in [Which::TrailShadow, Which::Trail] {
+            let (path, paint) = trail_part(trail, which, 0);
+            out[which as usize] = segments(&path, globe, &paint, false);
+        }
     }
     if input.filed.len() > 1 {
         let filed: Vec<[f64; 3]> = input.filed.iter().map(|&[lon, lat]| [lon, lat, 0.0]).collect();
@@ -262,6 +292,25 @@ impl Route {
         self.slots.map(|s| s.is_some())
     }
 
+    /// Moves the ends of the trail and its shadow to where the aircraft is now, if that is all that
+    /// changed of them since they were made for the flat map, as from picture to picture. Returns
+    /// whether it did.
+    fn move_ends(&mut self, trail: Option<&Trail>, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        let (Some((Input { trail: Some(was), .. }, false)), Some(is)) = (&self.built_for, trail) else { return false };
+        let body = is.path.len().saturating_sub(1);
+        if was.path.len() != is.path.len() || was.path[..body] != is.path[..body] || was.colors[..body] != is.colors[..body] {
+            return false;
+        }
+        [Which::TrailShadow, Which::Trail].into_iter().all(|which| {
+            let Some(line) = &mut self.paths[which as usize] else { return false };
+            let moved = move_end(&mut line.segments, line.local, is, which);
+            if moved {
+                line.mesh.write(device, queue, "route", &line.segments);
+            }
+            moved
+        })
+    }
+
     fn pipeline(&self, which: usize) -> &Path {
         if which == Which::TrailShadow as usize || which == Which::Filed as usize { &self.surface } else { &self.lines }
     }
@@ -278,15 +327,16 @@ impl Layer for Route {
         let device = &cx.gpu.device;
         let queue = &cx.gpu.queue;
         if self.built_for.as_ref().is_none_or(|(built, was_globe)| built != input || *was_globe != globe) {
-            for (slot, made) in self.paths.iter_mut().zip(lines(input, globe)) {
+            let moved = !globe && self.move_ends(input.trail.as_ref(), device, queue);
+            let (made, kept) = if moved { (lines(&Input { trail: None, ..input.clone() }, globe), Which::Filed as usize) } else { (lines(input, globe), 0) };
+            for (slot, made) in self.paths.iter_mut().zip(made).skip(kept) {
                 *slot = match (slot.take(), made) {
                     (_, None) => None,
                     (Some(mut line), Some((local, segments))) => {
                         line.mesh.write(device, queue, "route", &segments);
-                        line.local = local;
-                        Some(line)
+                        Some(Line { local, segments, ..line })
                     }
-                    (None, Some((local, segments))) => Some(Line { mesh: Mesh::new(device, "route", &segments), local }),
+                    (None, Some((local, segments))) => Some(Line { mesh: Mesh::new(device, "route", &segments), local, segments }),
                 };
             }
             self.built_for = Some((input.clone(), globe));
@@ -433,6 +483,26 @@ mod tests {
         let globe = lines(&crossing, true);
         let globe: Vec<[u8; 4]> = globe[Which::Trail as usize].as_ref().unwrap().1.iter().map(|s| s.color).collect();
         assert_eq!(globe, vec![[1, 0, 0, 255], [2, 0, 0, 255]]);
+    }
+
+    /// Following an aircraft only the trail's end moves: moved, it is what the whole trail made anew
+    /// is; where it leaves the frame or meets the trail's start, it is left to be made anew.
+    #[test]
+    fn the_trails_end_moves_as_if_the_trail_were_made_anew() {
+        let trail = |end: [f64; 3]| Trail {
+            path: vec![[18.0, 59.9, 900.0], [18.1, 59.8, 700.0], [18.1, 59.8, 700.0], [18.3, 59.7, 500.0], end],
+            colors: (0..5).map(|i| [i, 0, 0, 255]).collect(),
+        };
+        let made = |trail: &Trail| lines(&Input { trail: Some(trail.clone()), ..Default::default() }, false);
+        let (was, is) = (trail([18.35, 59.66, 300.0]), trail([18.36, 59.65, 290.0]));
+        for which in [Which::TrailShadow, Which::Trail] {
+            let (local, mut segments) = made(&was)[which as usize].take().unwrap();
+            assert!(move_end(&mut segments, local, &is, which));
+            assert_eq!(Some((local, segments.clone())), made(&is)[which as usize].take());
+            let far = trail([19.5, 59.65, 290.0]);
+            assert!(!move_end(&mut segments, local, &far, which), "a frame's width past it");
+            assert!(!move_end(&mut segments, local, &trail([18.1, 59.8, 700.0]), which), "back where the end's points begin");
+        }
     }
 
     /// Draws `input` alone over the dark map's land (no tiles) at `v` on a 640 × 400 canvas.

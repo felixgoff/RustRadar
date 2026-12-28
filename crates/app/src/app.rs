@@ -1136,6 +1136,51 @@ mod tests {
         assert_eq!(wait(true, Sky::Rain), BEHIND_FRAME_MS, "the rain behind");
     }
 
+    /// A map with nothing on it is drawn four times a second, a mouse moving over it draws nothing,
+    /// and a change is in the very next picture.
+    #[test]
+    fn a_map_where_nothing_moves_rests_until_something_changes() {
+        let Ok(gpu) = Gpu::headless() else {
+            println!("skipped: no graphics adapter");
+            return;
+        };
+        let view = ViewState { latitude: 56.2, longitude: 14.2, zoom: 11.0, pitch: 0.0, bearing: 0.0, position: None };
+        let startup = Startup { basemap: Some(Basemap::Dark), ..Default::default() };
+        let mut engine = Engine::new(&gpu, headless::FORMAT, AppState::new(startup, None, None, None, view, [800.0, 500.0]));
+        engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
+        engine.draw = false;
+        let target = headless::Offscreen::new(&gpu, [810, 500]);
+        let mut frame = |engine: &mut Engine, width: u32, mouse: Option<f32>, now: f64| {
+            let events = mouse.map(|x| egui::Event::PointerMoved(egui::pos2(x, 200.0))).into_iter().collect();
+            let (_, next) = engine.frame(&gpu, target.view(), [width, 500], 1.0, egui::RawInput { events, ..Default::default() }, now);
+            (next, engine.map.scene().local_now_ms == now)
+        };
+        let mut now = 1_782_036_000_000.0;
+        let tried = Instant::now();
+        while frame(&mut engine, 800, None, now).0 != (Next { now: false, at_ms: now + 250.0 }) || engine.map.pending() {
+            assert!(tried.elapsed() < Duration::from_secs(300), "no rest: {:?}", engine.map.pending_layers());
+            std::thread::sleep(Duration::from_millis(5));
+            now += 1000.0;
+        }
+
+        let to = |x: f64| WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: winit::dpi::PhysicalPosition::new(x, 200.0) };
+        assert!(engine.window_event(&to(300.0), 1.0, now), "come into the window it gets its cursor");
+        assert!(!frame(&mut engine, 800, Some(300.0), now + 1.0).0.now, "and egui no picture more");
+        for x in 301..400 {
+            assert!(!engine.window_event(&to(x.into()), 1.0, now + 2.0), "{x}");
+        }
+        assert_eq!(frame(&mut engine, 800, Some(399.0), now + 3.0), (Next { now: false, at_ms: now + 250.0 }, false));
+
+        engine.state.persisted.settings.labels ^= true;
+        assert!(frame(&mut engine, 800, None, now + 4.0).1, "a setting");
+        engine.state.persisted.settings.basemap = Basemap::Satellite;
+        assert!(frame(&mut engine, 800, None, now + 5.0).1, "the basemap");
+        assert!(frame(&mut engine, 810, None, now + 6.0).1, "the window's size");
+        engine.pacer.force();
+        assert!(frame(&mut engine, 810, None, now + 7.0).1, "whatever forces it");
+        assert!(!frame(&mut engine, 810, None, now + 8.0).1, "once");
+    }
+
     #[test]
     fn without_folders_the_app_goes_on_without_the_backend() {
         let rt = requests::runtime().expect("runtime");

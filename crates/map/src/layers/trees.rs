@@ -95,7 +95,7 @@ use crate::frame::FrameSlot;
 use crate::io::{self, Fetch, FetchError, FetchResult, TileFetcher};
 use crate::jobs::{Job, JobPoll, Pool};
 use crate::layers::ground::load_textures;
-use crate::layers::terrain::ground::{StandBudget, Standing};
+use crate::layers::terrain::ground::Standing;
 use crate::look::{LightUniform, Look};
 use crate::pipelines::{Desc, build};
 use crate::shaders;
@@ -182,9 +182,10 @@ pub fn tiles_for(viewport: &Viewport, extent: &Extent) -> [Vec<TileAround>; 2] {
 }
 
 /// The tiles to draw for those `wanted`, of the ones `ready`: a wanted tile that is not has the
-/// coarser one over it, or the finer ones in it, stand there (`keep_coarser_until_in`).
+/// coarser one over it, or the finer ones in it, stand there (`keep_coarser_until_in`). Those wanted
+/// first, in their order (nearest first: what they hide costs nothing).
 pub fn standing(wanted: &[TileIndex], ready: &HashSet<TileIndex>) -> Vec<TileIndex> {
-    let tiles: Vec<TileIndex> = ready.iter().chain(wanted.iter().filter(|t| !ready.contains(t))).copied().collect();
+    let tiles: Vec<TileIndex> = wanted.iter().chain(ready.iter().filter(|t| !wanted.contains(t))).copied().collect();
     let mut refine: Vec<RefineTile> =
         tiles.iter().map(|t| RefineTile { is_selected: wanted.contains(t), zoom: t.z, ready: ready.contains(t), ..Default::default() }).collect();
     link_tree(&mut refine, &tiles, TREE_TILE_ZOOM);
@@ -823,13 +824,49 @@ pub fn fixture_canopy(root: &Path, tile: TileIndex) -> Option<FetchResult> {
 
 // --- the layer -----------------------------------------------------------------------------------------
 
-/// `shaders/tree_shadow.wgsl`'s `TreeUniform`: the shadows' colour (0 to 1), their sun's step, then
-/// where the trees start to shrink away and where they end, metres from the camera.
+/// `shaders/tree.wgsl`'s `TreeUniform` (`tree_shadow.wgsl` has all but the last): the shadows' colour
+/// (0 to 1), their sun's step, then where the trees start to shrink away and where they end, metres
+/// from the camera; and where they turn into one card each ([`TURN_M`]).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct TreeUniform {
     pub shadow: [f32; 4],
     pub step: [f32; 4],
+    pub turn: [f32; 4],
+}
+
+/// Trees at least this far from the camera, metres, are drawn the cheaper way (`tree.wgsl`).
+const FAR_M: f64 = 800.0;
+/// Between these distances from the camera a far tree turns from its two cards into one, little by
+/// little: nothing jumps. (A cell is drawn one way as a whole, by its nearest point: the turning
+/// starts past the far corner of one that has just become far.)
+const TURN_M: [f64; 2] = [1200.0, 1500.0];
+
+/// How a cell's trees are drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// Two crossed cards, each dot in the full light.
+    Near,
+    /// The two cards still, in the light worked out once a tree.
+    Far,
+    /// One card.
+    OneCard,
+}
+
+impl Way {
+    /// For a cell that begins `metres` from the camera.
+    fn at(metres: f64) -> Self {
+        match metres {
+            m if m >= TURN_M[1] => Way::OneCard,
+            m if m >= FAR_M => Way::Far,
+            _ => Way::Near,
+        }
+    }
+
+    /// The cards' corners it draws (`card_arrays`' triangles).
+    fn corners(self) -> Range<u32> {
+        if self == Way::OneCard { 0..6 } else { 0..12 }
+    }
 }
 
 /// A tile's trees are drawn by the squares of this zoom that are in view: a tree costs the GPU the
@@ -856,6 +893,28 @@ fn by_cell(tile: TileIndex, instances: &[TreeInstance]) -> (Vec<TreeInstance>, V
     (sorted, starts)
 }
 
+/// The trees of `tile` to draw, those of the cells in view (a shadow reaching `out` metres in) within
+/// `end` metres of the camera: runs of cells next to each other that are drawn the same way. `starts`
+/// as [`by_cell`] has them, `heights` those of the ground and the trees on it.
+fn runs(viewport: &Viewport, tile: TileIndex, starts: &[u32], heights: [f64; 2], out: f64, end: f64) -> Vec<(Way, Range<u32>)> {
+    let mut runs: Vec<(Way, Range<u32>)> = Vec::new();
+    for (cell, w) in cells(tile).zip(starts.windows(2)) {
+        if w[0] == w[1] || !tile_in_view(viewport, cell, heights, out) {
+            continue;
+        }
+        let metres = tile_distance_m(viewport, cell, heights);
+        if metres > end {
+            continue;
+        }
+        let way = Way::at(metres);
+        match runs.last_mut() {
+            Some((last, run)) if *last == way && run.end == w[0] => run.end = w[1],
+            _ => runs.push((way, w[0]..w[1])),
+        }
+    }
+    runs
+}
+
 /// A planted tile's instances on the GPU.
 struct TileBuffer {
     planted: Arc<Planted>,
@@ -869,8 +928,9 @@ struct TileBuffer {
 /// Row 10 of doc 04 §1: `trees-z/x/y-shadows`, `-conifers`, `-broadleaves`.
 pub struct Trees {
     tiles: TreeTiles,
-    trees: wgpu::RenderPipeline,
-    shadows: wgpu::RenderPipeline,
+    /// The trees and their shadows, near ([`Way::Near`]) and far.
+    trees: [wgpu::RenderPipeline; 2],
+    shadows: [wgpu::RenderPipeline; 2],
     light: LightUniform,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
@@ -880,7 +940,12 @@ pub struct Trees {
     group: Option<wgpu::BindGroup>,
     bound: Option<bool>,
     card: wgpu::Buffer,
+    /// The cards' triangles by their corners.
+    triangles: wgpu::Buffer,
     buffers: HashMap<TileIndex, TileBuffer>,
+    /// Tiles just planted, their trees at sea level until a worker has their heights on the 3D terrain:
+    /// then among the `buffers`.
+    rising: HashMap<TileIndex, TileBuffer>,
     /// The fetcher's generation the cache holds the answers of.
     generation: u64,
     shown: bool,
@@ -891,7 +956,7 @@ pub struct Trees {
     /// This frame's shadows' colour and step, none without them.
     shadow: Option<([u8; 4], [f64; 2])>,
     /// This frame's tiles in draw order, each with its frame and the trees of it in view.
-    drawn: Vec<(FrameSlot, TileIndex, Vec<Range<u32>>)>,
+    drawn: Vec<(FrameSlot, TileIndex, Vec<(Way, Range<u32>)>)>,
     /// The crossfade as tiles come in and the other level's go.
     fade: LodFade,
 }
@@ -899,15 +964,16 @@ pub struct Trees {
 impl Trees {
     pub fn new(init: &Init<'_>) -> Self {
         let device = &init.gpu.device;
+        // (a far tree's corners read its leaves' mean colour)
         let texture = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension, multisampled: false },
             count: None,
         };
         let sampler = |binding| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             count: None,
         };
@@ -946,8 +1012,14 @@ impl Trees {
             )
         };
         // the trees: deck's own parameters (depth tested and written, no culling)
-        let trees = pipeline("trees", SHADER, "vs_tree", "fs_tree", DrawState::NO_CULL);
-        let shadows = pipeline("tree shadows", SHADOW_SHADER, "vs_tree_shadow", "fs_tree_shadow", DrawState::SHADOW);
+        let trees = [
+            pipeline("trees", SHADER, "vs_tree", "fs_tree", DrawState::NO_CULL),
+            pipeline("far trees", SHADER, "vs_tree_far", "fs_tree_far", DrawState::NO_CULL),
+        ];
+        let shadows = [
+            pipeline("tree shadows", SHADOW_SHADER, "vs_tree_shadow", "fs_tree_shadow", DrawState::SHADOW),
+            pipeline("far tree shadows", SHADER, "vs_tree_shadow_far", "fs_tree_shadow_far", DrawState::SHADOW),
+        ];
         let cards = card_arrays();
         let vertices: Vec<f32> = (0..cards.positions.len() / 3)
             .flat_map(|i| {
@@ -957,7 +1029,9 @@ impl Trees {
                 [p[0], p[1], p[2], n[0], n[1], n[2], t[0], t[1]]
             })
             .collect();
-        let card = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("tree card"), contents: bytemuck::cast_slice(&vertices), usage: wgpu::BufferUsages::VERTEX });
+        let buffer = |label, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+        let card = buffer("tree card", bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX);
+        let triangles = buffer("tree card's triangles", bytemuck::cast_slice(&cards.triangles), wgpu::BufferUsages::INDEX);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("trees"),
             size: size_of::<TreeUniform>() as u64,
@@ -976,7 +1050,9 @@ impl Trees {
             group: None,
             bound: None,
             card,
+            triangles,
             buffers: HashMap::new(),
+            rising: HashMap::new(),
             generation: init.tiles.generation(),
             shown: false,
             waiting: false,
@@ -1059,6 +1135,7 @@ impl Layer for Trees {
         if !self.shown {
             // (deck finalizes the layers that leave the list: their buffers go)
             self.buffers.clear();
+            self.rising.clear();
             self.fade.clear();
             self.textures_loading = false;
             self.shadow = None;
@@ -1075,6 +1152,7 @@ impl Layer for Trees {
         let uniform = TreeUniform {
             shadow: colour.map(|c| f32::from(c) / 255.0),
             step: [step[0], step[1], end * (1.0 - EDGE_FADE), end].map(|v| v as f32),
+            turn: [TURN_M[0] as f32, TURN_M[1] as f32, 0.0, 0.0],
         };
         cx.gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
         // the tiles in view, nearest first, a tree's shadow reaching in from beside it with them, then
@@ -1088,8 +1166,10 @@ impl Layer for Trees {
         let around = self.tiles.around(&*fetcher, &cx.tiles.pool, &[seen, round].concat(), cx.scene.feed_now_ms);
         // (those round the camera are not waited for: nothing shows them)
         self.waiting = wanted.iter().any(|&tile| self.tiles.planted(tile).is_none() && !self.tiles.failed(tile));
+        self.rising.retain(|tile, _| around.planted.iter().any(|(planted, _)| planted == tile));
         for (tile, planted) in &around.planted {
-            if planted.is_empty() || self.buffers.get(tile).is_some_and(|held| Arc::ptr_eq(&held.planted, planted)) {
+            let held = |tiles: &HashMap<TileIndex, TileBuffer>| tiles.get(tile).is_some_and(|held| Arc::ptr_eq(&held.planted, planted));
+            if planted.is_empty() || held(&self.buffers) || held(&self.rising) {
                 continue;
             }
             if !cx.budget.take(planted.instances.len() * size_of::<TreeInstance>()) {
@@ -1103,8 +1183,14 @@ impl Layer for Trees {
                 usage: wgpu::BufferUsages::VERTEX,
             });
             let standing = Standing::new(&cx.gpu.device, &instances, |t| [t.place[0], t.place[1], 0.0]);
-            self.buffers.insert(*tile, TileBuffer { planted: Arc::clone(planted), starts, buffer, standing });
+            self.rising.insert(*tile, TileBuffer { planted: Arc::clone(planted), starts, buffer, standing });
         }
+        // each tree stands on the 3D terrain, by the ground under it (Z3), which a worker works out: a tile
+        // just planted is not there until its first heights are (it has left the sea)
+        let sea = super::terrain::ground::Ground::default();
+        let (queue, pool) = (&cx.gpu.queue, &cx.tiles.pool);
+        self.buffers.extend(self.rising.extract_if(|&tile, held| !held.standing.stand_on(queue, pool, tile, ground) || held.standing.stale(tile, &sea)));
+        self.waiting |= self.rising.keys().any(|tile| wanted.contains(tile));
         // what is there of them, the other level's trees where they are still to come
         let bare = around.planted.iter().filter(|(_, planted)| planted.is_empty()).map(|(tile, _)| *tile);
         let ready: HashSet<TileIndex> = self.buffers.keys().copied().chain(bare).collect();
@@ -1114,33 +1200,18 @@ impl Layer for Trees {
         // (the tiles neither wanted nor drawn let their buffers go)
         let kept: HashSet<TileIndex> = around.planted.iter().map(|(tile, _)| *tile).chain(faded.iter().map(|(tile, _)| *tile)).collect();
         self.buffers.retain(|tile, _| kept.contains(tile));
-        // each tree standing on the 3D terrain, by the ground under it (Z3); those in view alone drawn
-        let mut budget = StandBudget::default();
+        // those in view alone drawn, each tree as it stood until its new height is in
         for (tile, band) in faded {
             let Some(held) = self.buffers.get_mut(&tile) else { continue };
-            if held.standing.stale(tile, ground) && budget.take() {
-                held.standing.stand(&cx.gpu.queue, tile, ground);
-            }
+            self.waiting |= held.standing.stand_on(&cx.gpu.queue, &cx.tiles.pool, tile, ground);
             if cx.in_view(tile, TALLEST_M, out) {
                 let mut frame = cx.view.tile(tile, 0.0);
                 frame.pad = band;
-                // (runs of cells next to each other in one draw)
                 let [low, high] = cx.ground_under(tile);
-                let mut runs: Vec<Range<u32>> = Vec::new();
-                for (cell, w) in cells(tile).zip(held.starts.windows(2)) {
-                    let heights = [low, high + TALLEST_M];
-                    if w[0] == w[1] || !tile_in_view(viewport, cell, heights, out) || tile_distance_m(viewport, cell, heights) > end {
-                        continue;
-                    }
-                    match runs.last_mut() {
-                        Some(run) if run.end == w[0] => run.end = w[1],
-                        _ => runs.push(w[0]..w[1]),
-                    }
-                }
+                let runs = runs(viewport, tile, &held.starts, [low, high + TALLEST_M], out, end);
                 self.drawn.push((cx.frames.push(&frame), tile, runs));
             }
         }
-        self.waiting |= budget.left > 0;
     }
 
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -1150,17 +1221,24 @@ impl Layer for Trees {
         let Some(group) = &self.group else { return };
         for &(slot, tile, ref runs) in &self.drawn {
             let Some(held) = self.buffers.get(&tile) else { continue };
-            let mut draw = |pipeline: &wgpu::RenderPipeline| {
-                pass.set_pipeline(pipeline);
-                self.light.bind(pass);
-                pass.set_bind_group(TREE_GROUP, group, &[]);
-                cx.bind_frame(pass, slot);
-                pass.set_vertex_buffer(0, self.card.slice(..));
-                for run in runs {
-                    // (from its place in the buffers: OpenGL has no first instance)
-                    pass.set_vertex_buffer(1, held.buffer.slice(u64::from(run.start) * size_of::<TreeInstance>() as u64..));
-                    held.standing.bind_from(pass, 2, run.start);
-                    pass.draw(0..12, 0..run.end - run.start);
+            let mut draw = |[near, far]: &[wgpu::RenderPipeline; 2]| {
+                for (pipeline, is_near) in [(near, true), (far, false)] {
+                    let mut runs = runs.iter().filter(|(way, _)| (*way == Way::Near) == is_near).peekable();
+                    if runs.peek().is_none() {
+                        continue;
+                    }
+                    pass.set_pipeline(pipeline);
+                    self.light.bind(pass);
+                    pass.set_bind_group(TREE_GROUP, group, &[]);
+                    cx.bind_frame(pass, slot);
+                    pass.set_vertex_buffer(0, self.card.slice(..));
+                    pass.set_index_buffer(self.triangles.slice(..), wgpu::IndexFormat::Uint16);
+                    for (way, run) in runs {
+                        // (from its place in the buffers: OpenGL has no first instance)
+                        pass.set_vertex_buffer(1, held.buffer.slice(u64::from(run.start) * size_of::<TreeInstance>() as u64..));
+                        held.standing.bind_from(pass, 2, run.start);
+                        pass.draw_indexed(way.corners(), 0, 0..run.end - run.start);
+                    }
                 }
             };
             // in sunshine the tile's shadows first, then its trees
@@ -1189,15 +1267,19 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use glam::DVec3;
     use rustradar_core::weather::PRESETS;
+    use rustradar_scene::camera::lng_lat_to_world;
     use rustradar_scene::landcover::{self, lc};
+    use rustradar_scene::lod::LodViewport;
+    use rustradar_scene::tiles::osm_tile_to_lng_lat;
 
     use super::*;
     use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
     use crate::headless::{FORMAT, Image, render_with};
     use crate::io::{DirTiles, FetchRequest, FnFetcher};
-    use crate::layers::{buildings, earth, ground, sky};
+    use crate::layers::{buildings, earth, ground, sky, terrain};
 
     /// Every tree of a tile is in one cell's run, the one it stands in, those on the tile's edges too.
     #[test]
@@ -1307,8 +1389,8 @@ mod tests {
         ];
         assert_eq!(offsets, want.map(|o| o as u64));
         let cards = card_arrays();
-        assert_eq!((CARD_LAYOUT.array_stride, cards.positions.len()), (32, 36));
-        assert_eq!(size_of::<TreeUniform>(), 32);
+        assert_eq!((CARD_LAYOUT.array_stride, cards.positions.len(), cards.triangles.len()), (32, 24, 12));
+        assert_eq!(size_of::<TreeUniform>(), 48);
     }
 
     /// The tiles, the radius and the shadows' rule, as G:2695-2716 have them.
@@ -1343,6 +1425,42 @@ mod tests {
         assert_eq!(shadow_color(&look), Some([6, 12, 28, 153]), "0.6 at most");
         look.sun_dir[2] = 0.02;
         assert_eq!(shadow_color(&look), None, "a sun 0.02 up casts none");
+    }
+
+    /// Where the cheaper ways begin: a tree nearer than [`FAR_M`] always has the full light, one still
+    /// turning both its cards, and each in the picture within the trees' reach is drawn, once.
+    #[test]
+    fn near_trees_never_take_the_cheaper_ways() {
+        assert_eq!([0.0, 799.9, 800.0, 1499.9, 1500.0].map(Way::at), [Way::Near, Way::Near, Way::Far, Way::Far, Way::OneCard]);
+        for (zoom, pitch, taken) in [(17.5, 45.0, vec![Way::Near]), (15.5, 60.0, vec![Way::Near, Way::Far, Way::OneCard]), (14.6, 60.0, vec![Way::Far, Way::OneCard])] {
+            let viewport = ViewFrame::new(&ViewState { zoom, pitch, ..HUMLEGARDEN }, SIZE, 1.0, 0.0).viewport;
+            let mut seen = Vec::new();
+            for TileAround { tile, .. } in tiles_for(&viewport, &Extent::SEA).concat() {
+                // a tree every 64th of the tile
+                let place = |i: u32| [i % 64, i / 64].map(|v| (v as f32 + 0.5) / 64.0);
+                let (trees, starts) = by_cell(tile, &(0..64 * 64).map(|i| TreeInstance { place: place(i), ..Zeroable::zeroed() }).collect::<Vec<_>>());
+                let mut ways = vec![None; trees.len()];
+                for (way, run) in runs(&viewport, tile, &starts, [0.0, TALLEST_M], 0.0, reach(&viewport)) {
+                    seen.push(way);
+                    ways[run.start as usize..run.end as usize].iter_mut().for_each(|w| assert_eq!(w.replace(way), None, "drawn twice"));
+                }
+                for (tree, way) in trees.iter().zip(ways) {
+                    let [u, v] = tree.place.map(f64::from);
+                    let lng_lat = osm_tile_to_lng_lat(f64::from(tile.x) + u, f64::from(tile.y) + v, tile.z);
+                    let [x, y] = lng_lat_to_world(lng_lat);
+                    let metres = DVec3::new(x, y, 0.0).distance(viewport.camera_position) / viewport.units_per_meter();
+                    let [px, py, _] = viewport.project([lng_lat[0], lng_lat[1], 0.0]);
+                    let in_picture = (0.0..=SIZE[0]).contains(&px) && (0.0..=SIZE[1]).contains(&py);
+                    match way {
+                        Some(Way::Near) => {}
+                        Some(Way::Far) => assert!(metres >= FAR_M, "{metres} m"),
+                        Some(Way::OneCard) => assert!(metres >= TURN_M[1], "{metres} m"),
+                        None => assert!(!in_picture || metres > reach(&viewport), "none at {px}, {py}, {metres} m away"),
+                    }
+                }
+            }
+            assert!([Way::Near, Way::Far, Way::OneCard].iter().all(|way| seen.contains(way) == taken.contains(way)), "from zoom {zoom}");
+        }
     }
 
     /// While the level wanted loads, the other stands there; never both, never neither.
@@ -1639,6 +1757,95 @@ mod tests {
             assert!(!self.renderer.pending(), "{:?}", self.renderer.pending_layers());
             image
         }
+    }
+
+    /// The trees alone, on the bare map: a fine midsummer's noon.
+    fn trees_alone(view: ViewState) -> SceneInput {
+        let mut scene = realistic(view, SIZE, MIDSUMMER, false);
+        (scene.earth, scene.ground, scene.buildings) = Default::default();
+        scene
+    }
+
+    /// A wood between [`FAR_M`] and where the trees turn is as dense and as bright the cheaper way as
+    /// with the full light on the same cards.
+    #[test]
+    fn a_far_wood_looks_as_it_does_near() {
+        let Some(gpu) = gpu() else { return };
+        let mut park = Park::new(&gpu);
+        // (1 km from the camera in the middle of the picture; the turning starts above these rows)
+        let scene = trees_alone(ViewState { zoom: 15.4, ..HUMLEGARDEN });
+        let shot = |park: &mut Park, trees: bool| {
+            park.shown.set(trees);
+            render_with(&gpu, &mut park.renderer, &scene, 1.0).expect("rendered")
+        };
+        let (bare, far) = (shot(&mut park, false), shot(&mut park, true));
+        let near = park.watch.borrow().trees[0].clone();
+        park.watch.borrow_mut().trees[1] = near;
+        let near = shot(&mut park, true);
+        let look = |image: &Image| {
+            let dots = (240..SIZE[1] as u32).flat_map(|y| (0..SIZE[0] as u32).map(move |x| (x, y)));
+            let dots: Vec<[u8; 4]> = dots.filter(|&(x, y)| image.pixel(x, y) != bare.pixel(x, y)).map(|(x, y)| image.pixel(x, y)).collect();
+            (dots.len() as f64, [0, 1, 2].map(|c| dots.iter().map(|p| f64::from(p[c])).sum::<f64>() / dots.len() as f64))
+        };
+        let ((far_dots, far), (near_dots, near)) = (look(&far), look(&near));
+        assert!(near_dots > 10_000.0 && (far_dots / near_dots - 1.0).abs() < 0.03, "{near_dots} dots, {far_dots} far");
+        assert!(far.iter().zip(near).all(|(f, n)| (f - n).abs() < 4.0), "{near:?}, {far:?} far");
+        assert_ne!(far, near, "the far light was drawn");
+    }
+
+    /// On the 3D terrain a worker lifts the trees, and the layer says so while some are to come: a tile
+    /// that comes in shows once its trees stand there, one that is there stays as it stood.
+    #[test]
+    fn a_worker_lifts_the_trees_onto_the_terrain() {
+        let Some(gpu) = gpu() else { return };
+        // a plain 40 m up, as the terrain's pictures have it
+        let mut plain = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(256, 256, image::Rgb([128, 40, 0])).write_to(&mut plain, image::ImageFormat::Png).expect("a PNG");
+        let mut park = Park::new(&gpu);
+        let dir = park.fixtures.clone();
+        let tiles = FnFetcher(move |source: &str, tile: TileIndex| match source {
+            crate::io::MAPTERHORN => Ok(Some(plain.get_ref().clone())),
+            LAND_COVER => Ok(land_of(&dir, tile)),
+            _ => dir.read(source, tile),
+        });
+        park.renderer.set_tiles(Arc::new(tiles), None);
+        // the frames until all is in, each looked at
+        let mut settle = |terrain: bool, trees: bool, look: &mut dyn FnMut(&Trees)| {
+            let mut scene = trees_alone(HUMLEGARDEN);
+            scene.terrain = terrain::Input { shown: terrain };
+            park.shown.set(trees);
+            park.renderer.update(scene);
+            let started = Instant::now();
+            loop {
+                park.renderer.prepare(&gpu, MIDSUMMER);
+                look(&park.watch.borrow());
+                if !park.renderer.pending() {
+                    return park.renderer.ground().clone();
+                }
+                assert!(started.elapsed() < Duration::from_secs(60), "{:?}", park.renderer.pending_layers());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let stale = |trees: &Trees, ground: &terrain::ground::Ground| trees.drawn.iter().filter(|(_, tile, _)| trees.buffers[tile].standing.stale(*tile, ground)).count();
+        let sea = terrain::ground::Ground::default();
+        let ground = settle(true, false, &mut |_| {});
+        assert!(!ground.is_none(), "the terrain is there before the trees");
+        let (mut rising, mut lifted, mut left) = (0, 0, 0);
+        settle(true, true, &mut |trees| {
+            rising += usize::from(!trees.rising.is_empty());
+            (lifted, left) = (stale(trees, &sea), stale(trees, &ground));
+            // (beside the picture no terrain is drawn to stand on)
+            let sunk = |tile: TileIndex| !trees.buffers[&tile].standing.stale(tile, &sea) && !ground.footing(tile).is_empty();
+            assert!(!trees.drawn.iter().any(|&(_, tile, _)| sunk(tile)), "one is drawn at sea level");
+        });
+        assert!(rising > 0 && lifted > 0 && left == 0, "{rising} frames with trees to come, {lifted} tiles lifted, {left} left");
+        let mut first = None;
+        settle(false, true, &mut |trees| {
+            left = stale(trees, &sea);
+            first.get_or_insert((left, trees.pending()));
+        });
+        assert_eq!(first, Some((lifted, true)), "as they stood, until the worker is done");
+        assert_eq!(left, 0, "back at sea level");
     }
 
     /// Where a planted tree's two cards are on the screen: each card's corners (CSS px), its

@@ -21,13 +21,15 @@
 //!   are longitudes and latitudes and each row of the image is spaced evenly in latitude, clamped to
 //!   ±180° and ±90°); here every tile is in its Web Mercator frame on both projections, as its image
 //!   is, so its rows land where they belong on the globe too.
+//! - Far out `meshMaxError` is a quarter of the tile's pixel where that is more than 2 m (from zoom
+//!   12 down in Europe), and the skirt twice that ([`decode`]); deck keeps 2 m at every zoom.
 //! - A tile that is not square with a power-of-two side would go to loaders.gl's Delatin, which is
 //!   not ported: it fails to decode (neither source sends one).
 
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
-use rustradar_scene::hillshade::{MESH_COLOR, TerrainSurface};
+use rustradar_scene::hillshade::{MESH_COLOR, TerrainSurface, tile_row_meters_per_pixel};
 use rustradar_scene::terrain::heights::{GRID_SIDE, HeightGrid};
 use rustradar_scene::terrain::martini::{
     TerrainMesh, TerrainOptions, effective_mesh_max_error, overlapped_bounds, skirt_height, terrain_mesh,
@@ -153,7 +155,7 @@ pub fn slopes(vertices: &[[f32; 3]], indices: &[u32], surface_triangles: usize) 
 
 /// The decode step, on the worker pool: a height tile's bytes to its mesh. `None` for no bytes; an
 /// error for bytes that are no picture, a picture martini cannot take, or once cancelled.
-pub fn decode(_tile: TileIndex, bytes: &[u8], cancel: &Cancel, options: &TerrainOptions) -> Result<Option<SurfaceMesh>, String> {
+pub fn decode(tile: TileIndex, bytes: &[u8], cancel: &Cancel, options: &TerrainOptions) -> Result<Option<SurfaceMesh>, String> {
     if bytes.is_empty() {
         return Ok(None);
     }
@@ -165,7 +167,10 @@ pub fn decode(_tile: TileIndex, bytes: &[u8], cancel: &Cancel, options: &Terrain
         return Err("cancelled".into());
     }
     let (width, height) = image.dimensions();
-    let mesh = terrain_mesh(image.as_raw(), width as usize, height as usize, options)?;
+    // (a quarter of a pixel is not seen, and 2 m far out is two triangles for every pixel)
+    let error = options.mesh_max_error.max(0.25 * tile_row_meters_per_pixel(tile.z, tile.y, 256, TILE_SIZE as usize));
+    let options = TerrainOptions { mesh_max_error: error, skirt_height: skirt_height(error, true), ..*options };
+    let mesh = terrain_mesh(image.as_raw(), width as usize, height as usize, &options)?;
     Ok(Some(SurfaceMesh::from_loader(&mesh, width)))
 }
 
@@ -382,7 +387,7 @@ mod tests {
     fn a_tile_decodes_into_its_frame() {
         let png = terrarium_png(256, |x, y| 3000.0 - 4.0 * f64::from(x) - 2.0 * f64::from(y));
         let options = loader_options(&terrain_surface(&[]));
-        let mesh = decode(TileIndex::new(1, 2, 3), &png, &Cancel::default(), &options).expect("decoded").expect("a mesh");
+        let mesh = decode(TileIndex::new(1, 2, 14), &png, &Cancel::default(), &options).expect("decoded").expect("a mesh");
         assert_eq!(mesh.size, 256);
         let pad = 1.0f32 / 512.0;
         let at = |u: f32, v: f32| mesh.vertices.iter().find(|p| (p[0] - u).abs() < 1e-6 && (p[1] - v).abs() < 1e-6).map(|p| p[2]);
@@ -402,6 +407,20 @@ mod tests {
         let mut png = Vec::new();
         odd.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).expect("a PNG");
         assert!(decode(TileIndex::ROOT, &png, &Cancel::default(), &options).is_err());
+    }
+
+    /// Bumps of 5 m are all in a near tile's mesh, and in none far out, where a pixel is 300 m; its
+    /// skirt hangs half a pixel down there.
+    #[test]
+    fn a_far_tile_leaves_out_what_is_too_small_to_see() {
+        let png = terrarium_png(256, |x, y| 100.0 + 5.0 * f64::from((x + y) % 2));
+        let options = loader_options(&terrain_surface(&[]));
+        let mesh = |z: u32| decode(TileIndex::new(0, 1 << (z - 1), z), &png, &Cancel::default(), &options).expect("decoded").expect("a mesh");
+        let skirt = |m: &SurfaceMesh| m.z_range[0] - f64::from(m.vertices.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min));
+        let (near, far) = (mesh(14), mesh(8));
+        assert!(near.surface_triangles > 50_000 && far.surface_triangles < 64, "{} and {}", near.surface_triangles, far.surface_triangles);
+        assert_eq!(skirt(&near), 4.0);
+        assert!((skirt(&far) - 0.5 * 305.7).abs() < 3.0, "{}", skirt(&far));
     }
 
     /// A committed Mapterhorn tile (lossless WebP, 512 px) north of Zermatt decodes to a mesh whose

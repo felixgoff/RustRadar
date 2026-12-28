@@ -687,8 +687,8 @@ mod tests {
     }
 
     /// The land cover (R8): the backend's tables and rules are the scene's (`backend::landcover`
-    /// cannot see `scene::landcover`, so they are kept equal by hand), its decode of every fixture
-    /// picture the map's, and a `--fixture` folder's land cover through the state's fetcher the
+    /// cannot see `scene::landcover`, so they are kept equal by hand), its decode of NMD's fixture
+    /// pictures the map's, and a `--fixture` folder's land cover through the state's fetcher the
     /// backend's put together from the same pictures.
     #[test]
     fn a_fixture_folder_s_land_cover_is_the_backend_s() {
@@ -698,15 +698,13 @@ mod tests {
         use rustradar_scene::landcover as scene;
         assert_eq!((map::LAND_COVER, map::NMD, map::WORLDCOVER), (backend::NAME, backend::NMD, backend::WORLDCOVER));
         assert_eq!((scene::SIZE, scene::MAX_CACHED, scene::WORLD_COVER_MIN_ZOOM), (backend::SIZE, backend::MAX_CACHED, backend::WORLD_COVER_MIN_ZOOM));
-        assert_eq!((scene::LANDCOVER_ATTRIBUTION, scene::WORLD_COVER_SEARCH), (backend::ATTRIBUTION, backend::WORLD_COVER_SEARCH));
-        assert_eq!(scene::WORLD_COVER_REGISTER, backend::register_url(backend::PC));
+        assert_eq!(scene::LANDCOVER_ATTRIBUTION, backend::ATTRIBUTION);
         for z in [6, 10, 14] {
             let n = 1u32 << z;
             for (x, y) in (0..40).map(|i| ((i * 7919 + 13) % n, (i * 104_729 + 7) % n)).chain([(n * 35 / 64, n * 18 / 64), (n / 2, n / 2)]) {
                 assert_eq!(scene::in_sweden(x, y, z), backend::in_sweden(x, y, z), "{z}/{x}/{y}");
                 assert_eq!(scene::bbox(x, y, z), backend::bbox(x, y, z));
                 assert_eq!(scene::nmd_url(x, y, z), backend::nmd_url(x, y, z));
-                assert_eq!(scene::world_cover_url("pc1.id", x, y, z), backend::world_cover_url("pc1.id", x, y, z));
             }
         }
         // the colours: every legend colour and its neighbours, and a spread of all the others
@@ -716,7 +714,7 @@ mod tests {
             assert_eq!(scene::nmd_classes(&[r, g, b, 255]), [backend::nmd_class(colour)], "#{colour:06X}");
         }
         for code in 0..=255u8 {
-            assert_eq!(scene::world_cover_classes(&[code, code, code, 255]), backend::world_cover_classes(&[code, code, code, 255]), "{code}");
+            assert_eq!(scene::world_cover_classes(&[code, code, code, 255]), [backend::world_cover_class(code)], "{code}");
         }
         assert_eq!(scene::combine(Some(vec![0, 1, 0]), Some(vec![13, 4, 7])).map(|g| g.classes), backend::combine(Some(vec![0, 1, 0]), Some(vec![13, 4, 7])));
         // every fixture picture decoded alike, and the fixture folder's land cover the backend's
@@ -729,11 +727,8 @@ mod tests {
             let nmd = read(map::NMD).expect("NMD's picture");
             let theirs = backend::pixels(&nmd).map(|px| backend::nmd_classes(&px));
             assert_eq!(map::land_classes(&nmd, true), theirs, "{tile:?}");
-            let world = read(map::WORLDCOVER).map(|png| (map::land_classes(&png, false), backend::pixels(&png).map(|px| backend::world_cover_classes(&px))));
-            if let Some((ours, theirs)) = &world {
-                assert_eq!(ours, theirs, "{tile:?}");
-            }
-            let want = if backend::wants_world_cover(theirs.as_deref()) { backend::combine(theirs, world.and_then(|(_, w)| w)) } else { theirs };
+            let world = read(map::WORLDCOVER).and_then(|png| map::land_classes(&png, false));
+            let want = if backend::wants_world_cover(theirs.as_deref()) { backend::combine(theirs, world) } else { theirs };
             let mut fetch = Fetch::start(&*fetcher, map::LAND_COVER.into(), tile);
             assert_eq!(answer(&mut fetch), Ok(want), "{tile:?}");
         }

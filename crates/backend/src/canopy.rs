@@ -36,7 +36,8 @@
 //! The TIFF reading is what geotiff.js does for these files: classic or big TIFF of either byte
 //! order; tiled images of one 8-bit unsigned sample, none or Deflate compression (`Compression` 1,
 //! 8 or 32946), with or without horizontal differencing (`Predictor` 2); an internal tile without
-//! bytes reads as 0 (GDAL's sparse tiles). Anything else is a file that can't be read.
+//! bytes reads as 0 (GDAL's sparse tiles). Anything else is a file that can't be read. The land
+//! cover abroad comes in the same kind of files, read here too ([`Files`]).
 //!
 //! Deviations, invisible: the first bytes are read in blocks of [`HEAD_BYTES`] until every IFD is
 //! in (geotiff.js reads blocks of the same size, but as its reads ask, and keeps them); each
@@ -364,10 +365,10 @@ pub fn assemble(image: &TiffImage, win: Window, tiles: &[(usize, usize, Vec<u8>)
 
 // --- where the bytes come from ----------------------------------------------------------------------
 
-/// Where a canopy's files are read from.
+/// Where the files are read from.
 enum Source {
-    /// The network: `{base}{key}.tif` with range requests, what they brought kept in `store`.
-    Http { http: reqwest::Client, base: String, store: Store },
+    /// The network: `{base}{key}.tif` with range requests, what they brought kept in `store`'s folder `name`.
+    Http { http: reqwest::Client, name: &'static str, base: String, store: Store },
     /// A recording of the files' ranges (a `--fixture` folder's [`FIXTURE`] folder).
     Recorded { dir: PathBuf },
 }
@@ -377,7 +378,7 @@ impl Source {
     /// first, `None` where there is no such file.
     async fn read(&self, key: &str, start: u64, end: u64) -> CmdResult<Option<Vec<u8>>> {
         match self {
-            Source::Http { http, base, store } => {
+            Source::Http { http, name, base, store } => {
                 let url = format!("{base}{key}.tif");
                 let ask = read_range(http.clone(), url.clone(), start, end);
                 let ask = async move {
@@ -386,7 +387,7 @@ impl Source {
                     let whole = body.as_ref().is_none_or(|b| b.len() as u64 == end - start);
                     Ok(Downloaded { body, keep: whole.then_some(MADE_FRESH) })
                 };
-                store.kept_or(&format!("{NAME}/{key}/{start}-{end}"), &url, false, ask).await
+                store.kept_or(&format!("{name}/{key}/{start}-{end}"), &url, false, ask).await
             }
             Source::Recorded { dir } => read_recorded(dir, key, start, end),
         }
@@ -433,39 +434,41 @@ pub fn read_recorded(dir: &Path, key: &str, start: u64, end: u64) -> CmdResult<O
 // --- the canopy -------------------------------------------------------------------------------------
 
 /// A file's images (not its masks), largest first; none where the file can't be had.
-type Images = Option<Arc<Vec<TiffImage>>>;
+pub type Images = Option<Arc<Vec<TiffImage>>>;
 /// The tiles kept, by `(z, x, y)`, the most recently used last.
 type Tiles = IndexMap<(u32, u32, u32), Arc<OnceCell<Option<Arc<Grid>>>>>;
 
-/// One canopy height map (see the module docs): where its files are, and what has been read.
-pub struct Canopy {
+/// Cloud-optimised GeoTIFFs of one place: the canopy's, and ESA WorldCover's (`backend::landcover`).
+pub struct Files {
     source: Source,
-    files: Mutex<IndexMap<String, Arc<OnceCell<Images>>>>,
-    tiles: Mutex<Tiles>,
+    images: Mutex<IndexMap<String, Arc<OnceCell<Images>>>>,
 }
 
-impl std::fmt::Debug for Canopy {
+impl std::fmt::Debug for Files {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.source {
-            Source::Http { base, .. } => f.debug_struct("Canopy").field("base", base).finish_non_exhaustive(),
-            Source::Recorded { dir } => f.debug_struct("Canopy").field("dir", dir).finish_non_exhaustive(),
+            Source::Http { base, .. } => f.debug_struct("Files").field("base", base).finish_non_exhaustive(),
+            Source::Recorded { dir } => f.debug_struct("Files").field("dir", dir).finish_non_exhaustive(),
         }
     }
 }
 
-impl Canopy {
-    fn new(source: Source) -> Self {
-        Canopy { source, files: Mutex::new(IndexMap::new()), tiles: Mutex::new(IndexMap::new()) }
-    }
+/// One canopy height map (see the module docs): where its files are, and what has been read.
+#[derive(Debug)]
+pub struct Canopy {
+    files: Files,
+    tiles: Mutex<Tiles>,
+}
 
+impl Canopy {
     /// The files at `base` (`{base}{key}.tif`; [`CHM`]), asked with `http`, their ranges kept in `store`.
     pub fn network(http: reqwest::Client, base: &str, store: &Store) -> Self {
-        Self::new(Source::Http { http, base: base.to_owned(), store: store.clone() })
+        Canopy { files: Files::network(http, NAME, base, store), tiles: Mutex::default() }
     }
 
     /// The recording in the folder `dir` (`<key>.json`, `<key>/<start>-<end>.bin`).
     pub fn recorded(dir: impl Into<PathBuf>) -> Self {
-        Self::new(Source::Recorded { dir: dir.into() })
+        Canopy { files: Files::new(Source::Recorded { dir: dir.into() }), tiles: Mutex::default() }
     }
 
     /// A `--fixture` folder's recording ([`FIXTURE`] in `dir`, or beside `dir` when `dir` is the
@@ -476,7 +479,7 @@ impl Canopy {
 
     /// How many files and tiles are kept now.
     pub fn kept(&self) -> (usize, usize) {
-        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner).len();
+        let files = self.files.images.lock().unwrap_or_else(PoisonError::into_inner).len();
         (files, self.tiles.lock().unwrap_or_else(PoisonError::into_inner).len())
     }
 
@@ -507,39 +510,52 @@ impl Canopy {
 
     async fn read_tile(&self, x: u32, y: u32, z: u32) -> CmdResult<Option<Grid>> {
         let place = place_in_file(x, y, z);
-        let Some(images) = self.images(&place.key).await? else { return Ok(None) };
+        let Some(images) = self.files.images(&place.key).await? else { return Ok(None) };
         let widths: Vec<u32> = images.iter().map(|im| im.width).collect();
         let Some(i) = pick_image(&widths, place.span) else { return Ok(None) };
-        let image = images[i].clone();
-        let win = window(image.width, &place);
-        let mut stored = Vec::new();
-        for (k, col, row) in tiles_under(&image, win) {
-            let (Some(&offset), Some(&count)) = (image.offsets.get(k), image.byte_counts.get(k)) else { continue };
-            // (a tile without bytes: GDAL's sparse tile, read as 0)
-            if count == 0 {
-                continue;
+        let win = window(images[i].width, &place);
+        let mut tiles = Vec::new();
+        for (k, col, row) in tiles_under(&images[i], win) {
+            if let Some(pixels) = self.files.pixels(&place.key, &images, i, k).await? {
+                tiles.push((col, row, pixels));
             }
-            let bytes = self.source.read(&place.key, offset, offset + count).await?.ok_or_else(|| format!("canopy {}: the file went", place.key))?;
-            if bytes.len() as u64 != count {
-                return Err(format!("canopy {}: {} bytes of an internal tile of {count}", place.key, bytes.len()));
-            }
-            stored.push((col, row, bytes));
+        }
+        Ok(Some(assemble(&images[i], win, &tiles)))
+    }
+}
+
+impl Files {
+    fn new(source: Source) -> Self {
+        Files { source, images: Mutex::default() }
+    }
+
+    /// The files at `base` (`{base}{key}.tif`), asked with `http`, their ranges kept in `store`'s folder `name`.
+    pub fn network(http: reqwest::Client, name: &'static str, base: &str, store: &Store) -> Self {
+        Self::new(Source::Http { http, name, base: base.to_owned(), store: store.clone() })
+    }
+
+    /// The pixels of internal tile `k` of file `key`'s image `i` ([`decode_tile`]); none for a tile
+    /// without bytes (GDAL's sparse tile, read as 0).
+    pub async fn pixels(&self, key: &str, images: &Arc<Vec<TiffImage>>, i: usize, k: usize) -> CmdResult<Option<Vec<u8>>> {
+        let image = &images[i];
+        let (offset, count) = match (image.offsets.get(k), image.byte_counts.get(k)) {
+            (Some(&offset), Some(&count)) if count > 0 => (offset, count),
+            _ => return Ok(None),
+        };
+        let bytes = self.source.read(key, offset, offset + count).await?.ok_or_else(|| format!("{key}: the file went"))?;
+        if bytes.len() as u64 != count {
+            return Err(format!("{key}: {} bytes of an internal tile of {count}", bytes.len()));
         }
         // (inflating is work for a thread of its own, not the runtime's)
-        let grid = tokio::task::spawn_blocking(move || -> CmdResult<Grid> {
-            let tiles = stored.into_iter().map(|(col, row, bytes)| Ok((col, row, decode_tile(&image, &bytes)?))).collect::<CmdResult<Vec<_>>>()?;
-            Ok(assemble(&image, win, &tiles))
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        Ok(Some(grid))
+        let images = Arc::clone(images);
+        tokio::task::spawn_blocking(move || decode_tile(&images[i], &bytes)).await.map_err(|e| e.to_string())?.map(Some)
     }
 
     /// File `key`'s images, read once from its first bytes; none where there is no such file (kept
     /// so until it is forgotten).
-    async fn images(&self, key: &str) -> CmdResult<Images> {
+    pub async fn images(&self, key: &str) -> CmdResult<Images> {
         let cell = {
-            let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut files = self.images.lock().unwrap_or_else(PoisonError::into_inner);
             match files.get(key) {
                 Some(cell) => Arc::clone(cell),
                 None => {
@@ -568,10 +584,10 @@ impl Canopy {
                 Err(TiffError::Short(need)) if got > 0 && need <= MAX_HEAD_BYTES => {
                     // (the file, or what is held of it, ended before the IFDs did)
                     if got < HEAD_BYTES && need > head.len() as u64 {
-                        return Err(format!("canopy {key}: its IFDs run past its end ({need} bytes)"));
+                        return Err(format!("{key}: its IFDs run past its end ({need} bytes)"));
                     }
                 }
-                Err(e) => return Err(format!("canopy {key}: {e:?}")),
+                Err(e) => return Err(format!("{key}: {e:?}")),
             }
         };
         let mut readable: Vec<TiffImage> = images.into_iter().filter(|im| !is_mask(im.new_subfile_type)).collect();
@@ -856,7 +872,7 @@ mod tests {
         canopy.tile(4, 0, 10).await;
         let kept: Vec<(u32, u32, u32)> = canopy.tiles.lock().unwrap().keys().copied().collect();
         assert_eq!((kept.first(), kept.last()), (Some(&(10, 5, 0)), Some(&(10, 4, 0))));
-        let files: Vec<String> = canopy.files.lock().unwrap().keys().cloned().collect();
+        let files: Vec<String> = canopy.files.images.lock().unwrap().keys().cloned().collect();
         assert_eq!(files.last(), Some(&quadkey(99, 0, 10)));
         assert_eq!(files.first(), Some(&quadkey(76, 0, 10)));
     }

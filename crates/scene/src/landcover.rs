@@ -7,7 +7,7 @@
 //!   colour, read back here to the class.
 //! - Elsewhere (and past Sweden's borders and waters, where NMD is clear), ESA WorldCover 2021
 //!   (CC BY 4.0) through Microsoft's Planetary Computer, whose tiles carry the class codes
-//!   themselves.
+//!   themselves (the app reads ESA's own files instead: `backend::landcover`).
 //!
 //! Each is read as a picture of a map tile, a class per pixel. This is the pure part: the
 //! classes, the colour and code tables, the URLs, and how the two sources are put together.
@@ -215,11 +215,10 @@ pub fn nmd_url(x: u32, y: u32, z: u32) -> String {
 
 const PC: &str = "https://planetarycomputer.microsoft.com/api/data/v1";
 /// Where the WorldCover 2021 mosaic is registered: a POST of [`WORLD_COVER_SEARCH`] as JSON,
-/// answered with its id ([`mosaic_id`]; a hash of the query, the same each time, so once is
-/// enough; a failure is asked again later).
+/// answered with its id ([`mosaic_id`], good for a day; a failure is asked again later).
 pub const WORLD_COVER_REGISTER: &str = "https://planetarycomputer.microsoft.com/api/data/v1/mosaic/register";
 /// The body registered, as `JSON.stringify` writes it.
-pub const WORLD_COVER_SEARCH: &str = r#"{"collections":["esa-worldcover"],"filter-lang":"cql2-json","filter":{"op":"anyinteracts","args":[{"property":"datetime"},{"interval":["2021-01-01T23:59:59Z","2021-12-31T23:59:59Z"]}]}}"#;
+pub const WORLD_COVER_SEARCH: &str = r#"{"collections":["esa-worldcover"],"filter-lang":"cql2-json","filter":{"op":"anyinteracts","args":[{"property":"datetime"},{"interval":["2021-01-01T00:00:00Z","2021-12-31T23:59:59Z"]}]}}"#;
 /// WorldCover's mosaic is drawn from this zoom.
 pub const WORLD_COVER_MIN_ZOOM: u32 = 6;
 

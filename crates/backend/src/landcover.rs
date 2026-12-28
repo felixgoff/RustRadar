@@ -5,32 +5,30 @@
 //! - In Sweden, Naturvårdsverket's Nationella Marktäckedata (NMD2023, CC0), from its WMS
 //!   ([`nmd_url`]): each class drawn in its legend's exact colour, read back here to the class
 //!   ([`nmd_classes`]); clear where it has nothing (past the borders and out at sea).
-//! - Elsewhere, and where NMD is clear, ESA WorldCover 2021 (CC BY 4.0) through Microsoft's
-//!   Planetary Computer: a mosaic registered once ([`LandCover::mosaic`], the POST of
-//!   [`WORLD_COVER_SEARCH`]), whose tiles from zoom [`WORLD_COVER_MIN_ZOOM`] carry the class codes
-//!   in their grey ([`world_cover_url`], [`world_cover_classes`]).
+//! - Elsewhere, and where NMD is clear, ESA WorldCover 2021 (CC BY 4.0) from zoom
+//!   [`WORLD_COVER_MIN_ZOOM`], out of ESA's own files ([`WORLD_COVER`], [`world_cover_file`]): class
+//!   codes ([`world_cover_class`]) every 1/12000 of a degree, read by ranges as the canopy's are.
 //!
 //! What today's `landCover(tile)` does, and so [`LandCover::tile`]: NMD's picture of the tile
 //! when its middle is in Sweden's box ([`in_sweden`]); WorldCover's when that is not to be had or
-//! is clear somewhere ([`wants_world_cover`]), filling NMD's clear pixels ([`combine`]); each
+//! is clear somewhere ([`wants_world_cover`]), filling NMD's clear pixels ([`combine`]); NMD's
 //! picture read as stored (no colour management, no premultiplying), drawn to [`SIZE`] × [`SIZE`]
-//! without smoothing ([`pixels`]); a picture that can't be had or read is none, and a tile with
+//! without smoothing ([`pixels`]), WorldCover's class under each pixel's middle; a tile with
 //! neither is none. The [`MAX_CACHED`] tiles asked last are kept, the most recently used last,
 //! each ask while one is on its way waits for that one, and a tile that came to nothing is
-//! forgotten once it has (asked again next time). The mosaic is registered once; an answer
-//! without an id is kept as none, a registration that fails is asked again after
-//! [`REGISTER_PAUSE`]. A tile that came to nothing because an ask failed is an error, so the map
-//! asks for it again.
+//! forgotten once it has (asked again next time). A tile that came to nothing because an ask
+//! failed is an error, so the map asks for it again.
 //!
 //! The map asks through the app's tile fetcher for the source [`NAME`]: a tile's classes, the
 //! answer `SIZE²` bytes, one class a pixel from the north-west corner, row by row (the land cover
 //! ground, `map::layers::ground::landcover`, and the trees, `map::layers::trees`, the same tiles
-//! kept once here as today's one cache serves both). The app's fetcher hands those asks to
-//! [`tile`] (the network through [`global`]); the pictures are kept like every other tile in
-//! `backend::tiles`' disk cache (folders [`NMD`] and [`WORLDCOVER`]: fresh for the server's
-//! `max-age`, else 7 days; a stale copy is shown while a new one is fetched). A `--fixture`
-//! folder's pictures (its `tiles/nmd` and `tiles/worldcover`) are put together by the map itself,
-//! `map::io::DirTiles`, the same way.
+//! kept once here as today's one cache serves both). A tile past zoom [`MAX_ZOOM`] (the trees' at
+//! 16) is cut out of the one the ground has there, a smaller square. The app's fetcher hands those
+//! asks to [`tile`] (the network through [`global`]); the pictures and the files' ranges are kept
+//! like every other tile in `backend::tiles`' disk cache (folders [`NMD`]: fresh for the server's
+//! `max-age`, else 7 days; and [`WORLDCOVER`]; a stale copy is shown while a new one is fetched). A
+//! `--fixture` folder's pictures (its `tiles/nmd` and `tiles/worldcover`) are put together by the
+//! map itself, `map::io::DirTiles`, the same way.
 //!
 //! `scene::landcover` has the same tables and rules (ported with `landcover.ts` in stage 1); this
 //! module cannot see it (the backend depends on `core` only), so the two are kept equal by hand
@@ -41,7 +39,7 @@
 //! holds them premultiplied and gives them back rounded; neither server sends any).
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -49,15 +47,16 @@ use indexmap::IndexMap;
 use rustradar_core::num::to_fixed;
 
 use crate::CmdResult;
-use crate::tiles::{DEFAULT_FRESH, Downloaded, Tiles};
+use crate::canopy::Files;
+use crate::tiles::{DEFAULT_FRESH, Tiles};
 
 /// The source of a tile's classes, as the map's land cover ground asks the app's tile fetcher
 /// for it (`map::layers::ground::landcover::LAND_COVER`).
 pub const NAME: &str = "landcover";
 /// NMD's pictures: their folder in the disk cache, as a fixture folder's `tiles/nmd`.
 pub const NMD: &str = "nmd";
-/// WorldCover's pictures: their folder in the disk cache, as a fixture folder's
-/// `tiles/worldcover`.
+/// WorldCover: its files' ranges' folder in the disk cache, and a fixture folder's pictures of it
+/// (`tiles/worldcover`).
 pub const WORLDCOVER: &str = "worldcover";
 /// Their credit (`LANDCOVER_ATTRIBUTION`).
 pub const ATTRIBUTION: &str = "Land cover: NMD2023 Naturvårdsverket · ESA WorldCover 2021";
@@ -67,16 +66,16 @@ pub const SIZE: usize = 256;
 pub const MAX_CACHED: usize = 96;
 /// NMD's WMS (`NMD_WMS`).
 pub const NMD_WMS: &str = "https://geodata.naturvardsverket.se/geoserver/wms";
-/// Microsoft's Planetary Computer's data API (`PC`).
-pub const PC: &str = "https://planetarycomputer.microsoft.com/api/data/v1";
-/// The query registered for WorldCover 2021's mosaic, as `JSON.stringify` writes it.
-pub const WORLD_COVER_SEARCH: &str = r#"{"collections":["esa-worldcover"],"filter-lang":"cql2-json","filter":{"op":"anyinteracts","args":[{"property":"datetime"},{"interval":["2021-01-01T23:59:59Z","2021-12-31T23:59:59Z"]}]}}"#;
-/// WorldCover's mosaic is drawn from this zoom.
+/// ESA's files of WorldCover 2021, each `<key>.tif` ([`world_cover_file`]).
+pub const WORLD_COVER: &str = "https://esa-worldcover.s3.eu-central-1.amazonaws.com/v200/2021/map/";
+/// Degrees across one of them, either way.
+const FILE_DEGREES: f64 = 3.0;
+/// WorldCover is read from this zoom.
 pub const WORLD_COVER_MIN_ZOOM: u32 = 6;
-/// How long the mosaic's registration may take.
+/// The deepest zoom read: its pixels are finer than the data's 10 m.
+pub const MAX_ZOOM: u32 = 14;
+/// How long an ask of ESA's files may take.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a failed registration stands, so that a view full of tiles does not each ask for one.
-pub const REGISTER_PAUSE: Duration = Duration::from_secs(20);
 /// Half the web mercator world, metres.
 const HALF_WORLD: f64 = 20_037_508.342789244;
 
@@ -165,12 +164,6 @@ pub fn nmd_classes(rgba: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// A WorldCover picture's pixels (its grey, the red channel, the code) to classes; none where it
-/// is clear.
-pub fn world_cover_classes(rgba: &[u8]) -> Vec<u8> {
-    rgba.chunks_exact(4).map(|px| if px[3] < 128 { lc::NONE } else { world_cover_class(px[0]) }).collect()
-}
-
 /// A tile's corners in web mercator metres: west, south, east, north.
 pub fn bbox(x: u32, y: u32, z: u32) -> [f64; 4] {
     let span = (2.0 * HALF_WORLD) / 2f64.powi(z as i32);
@@ -202,26 +195,11 @@ pub fn nmd_url(x: u32, y: u32, z: u32) -> String {
     nmd_url_at(NMD_WMS, x, y, z)
 }
 
-/// Where the mosaic is registered, under the data API `pc` ([`PC`]).
-pub fn register_url(pc: &str) -> String {
-    format!("{pc}/mosaic/register")
-}
-
-/// The mosaic's id in the register's answer (`j?.searchid ?? null`; an empty one is none, as
-/// `worldCover`'s `if (!id)` has it).
-pub fn mosaic_id(answer: &serde_json::Value) -> Option<&str> {
-    answer.get("searchid").and_then(serde_json::Value::as_str).filter(|id| !id.is_empty())
-}
-
-/// WorldCover's picture of a tile in the mosaic `id` under the data API `pc`; none under
-/// [`WORLD_COVER_MIN_ZOOM`].
-pub fn world_cover_url_at(pc: &str, id: &str, x: u32, y: u32, z: u32) -> Option<String> {
-    (z >= WORLD_COVER_MIN_ZOOM).then(|| format!("{pc}/mosaic/{id}/tiles/WebMercatorQuad/{z}/{x}/{y}@1x?assets=map&collection=esa-worldcover&format=png"))
-}
-
-/// WorldCover's picture of a tile in the mosaic `id`.
-pub fn world_cover_url(id: &str, x: u32, y: u32, z: u32) -> Option<String> {
-    world_cover_url_at(PC, id, x, y, z)
+/// The key of the file whose south-west corner is so many files east of Greenwich and north of the
+/// equator.
+pub fn world_cover_file(east: i32, north: i32) -> String {
+    let (lon, lat) = (east * FILE_DEGREES as i32, north * FILE_DEGREES as i32);
+    format!("ESA_WorldCover_10m_2021_v200_{}{:02}{}{:03}_Map", if lat < 0 { 'S' } else { 'N' }, lat.abs(), if lon < 0 { 'W' } else { 'E' }, lon.abs())
 }
 
 /// Whether WorldCover is wanted for a tile with these NMD classes: none (out of Sweden, or not to
@@ -278,13 +256,13 @@ pub fn pixels(picture: &[u8]) -> Option<Vec<u8>> {
 pub struct Endpoints {
     /// NMD's WMS ([`NMD_WMS`]).
     pub nmd_wms: String,
-    /// The Planetary Computer's data API ([`PC`]).
-    pub pc: String,
+    /// WorldCover's files ([`WORLD_COVER`]).
+    pub world_cover: String,
 }
 
 impl Endpoints {
     pub fn live() -> Self {
-        Endpoints { nmd_wms: NMD_WMS.to_owned(), pc: PC.to_owned() }
+        Endpoints { nmd_wms: NMD_WMS.to_owned(), world_cover: WORLD_COVER.to_owned() }
     }
 }
 
@@ -299,11 +277,9 @@ pub struct LandCover {
 }
 
 struct Inner {
-    http: reqwest::Client,
     endpoints: Endpoints,
-    /// The mosaic's id once registered (`Ok(None)`: the answer had none, kept so), or why and when
-    /// that failed.
-    mosaic: tokio::sync::Mutex<Option<(Instant, CmdResult<Option<String>>)>>,
+    tiles: Tiles,
+    world: Files,
     /// The tiles asked last, the most recently used last.
     cache: Mutex<IndexMap<(u32, u32, u32), Pending>>,
 }
@@ -315,10 +291,10 @@ impl std::fmt::Debug for LandCover {
 }
 
 impl LandCover {
-    /// Land cover from `endpoints`, the mosaic registered with `http` (the pictures go through the
-    /// [`Tiles`] each ask brings).
-    pub fn new(http: reqwest::Client, endpoints: Endpoints) -> Self {
-        LandCover { inner: Arc::new(Inner { http, endpoints, mosaic: tokio::sync::Mutex::new(None), cache: Mutex::new(IndexMap::new()) }) }
+    /// Land cover from `endpoints`, WorldCover's files asked with `http`; what they bring is kept in `tiles`.
+    pub fn new(http: reqwest::Client, endpoints: Endpoints, tiles: &Tiles) -> Self {
+        let world = Files::network(http, WORLDCOVER, &endpoints.world_cover, tiles);
+        LandCover { inner: Arc::new(Inner { endpoints, tiles: tiles.clone(), world, cache: Mutex::default() }) }
     }
 
     /// The tiles kept, least recently used first (`z, x, y`).
@@ -326,73 +302,57 @@ impl LandCover {
         self.inner.cache.lock().unwrap_or_else(PoisonError::into_inner).keys().copied().collect()
     }
 
-    /// WorldCover 2021's mosaic id (`worldCoverMosaic`), registered at the first ask: none when
-    /// the registration answers without one (kept so), an error when it fails (kept for
-    /// [`REGISTER_PAUSE`]). Asks made while it is being registered wait for it.
-    pub async fn mosaic(&self) -> CmdResult<Option<String>> {
-        let mut mosaic = self.inner.mosaic.lock().await;
-        if let Some((at, answer)) = &*mosaic
-            && (answer.is_ok() || at.elapsed() < REGISTER_PAUSE)
-        {
-            return answer.clone();
-        }
-        let answer = self.register().await;
-        if let Err(e) = &answer {
-            log::warn!("land cover: WorldCover's mosaic: {e}");
-        }
-        *mosaic = Some((Instant::now(), answer.clone()));
-        answer
+    /// NMD's picture of tile `z/x/y` as the WMS sends it (kept in the folder [`NMD`]): none where the
+    /// server has nothing (404).
+    pub async fn nmd_picture(&self, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
+        self.inner.tiles.get(&format!("{NMD}/{z}/{x}/{y}"), &nmd_url_at(&self.inner.endpoints.nmd_wms, x, y, z), DEFAULT_FRESH).await
     }
 
-    /// One registration: the id (none for an answer that holds none), or why it failed (no answer,
-    /// one that is not ok, or one that is no JSON).
-    async fn register(&self) -> CmdResult<Option<String>> {
-        let response = self
-            .inner
-            .http
-            .post(register_url(&self.inner.endpoints.pc))
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(WORLD_COVER_SEARCH)
-            .timeout(TIMEOUT)
-            .send()
-            .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|e| format!("can't reach the Planetary Computer: {e}"))?;
-        let body = response.bytes().await.map_err(|e| e.to_string())?;
-        let answer: serde_json::Value = serde_json::from_slice(&body).map_err(|e| format!("the register's answer is no JSON: {e}"))?;
-        Ok(answer.get("searchid").and_then(serde_json::Value::as_str).map(str::to_owned))
-    }
-
-    /// NMD's picture of tile `z/x/y` as the WMS sends it, through `tiles` (folder [`NMD`]): none
-    /// where the server has nothing (404).
-    pub async fn nmd_picture(&self, tiles: &Tiles, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
-        tiles.get(&format!("{NMD}/{z}/{x}/{y}"), &nmd_url_at(&self.inner.endpoints.nmd_wms, x, y, z), DEFAULT_FRESH).await
-    }
-
-    /// WorldCover's picture of tile `z/x/y` as the mosaic sends it, through `tiles` (folder
-    /// [`WORLDCOVER`]): none under [`WORLD_COVER_MIN_ZOOM`] (nothing is asked), without a mosaic,
-    /// or where the server has nothing. Kept by the search and not the mosaic's URL, so that one on
-    /// disk does not wait for the mosaic.
-    pub async fn world_cover_picture(&self, tiles: &Tiles, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
+    /// WorldCover's classes of tile `z/x/y`, each the file's under its pixel's middle, from the smallest
+    /// of the file's images that is as fine: none under [`WORLD_COVER_MIN_ZOOM`] (nothing is asked), and
+    /// where ESA has no file (the open sea).
+    pub async fn world_cover(&self, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
         if z < WORLD_COVER_MIN_ZOOM {
             return Ok(None);
         }
-        let (land, server) = (self.clone(), tiles.clone());
-        let ask = async move {
-            let id = land.mosaic().await?.filter(|id| !id.is_empty());
-            match id.and_then(|id| world_cover_url_at(&land.inner.endpoints.pc, &id, x, y, z)) {
-                Some(url) => server.download(url, DEFAULT_FRESH).await,
-                None => Ok(Downloaded { body: None, keep: None }),
+        // a pixel's middle, in files east of Greenwich and north of the equator
+        let across = 2f64.powi(z as i32) * SIZE as f64;
+        let place = |tile: u32, px: usize| (f64::from(tile) * SIZE as f64 + px as f64 + 0.5) / across;
+        let east: Vec<f64> = (0..SIZE).map(|px| (place(x, px) * 360.0 - 180.0) / FILE_DEGREES).collect();
+        let north: Vec<f64> = (0..SIZE).map(|py| (std::f64::consts::PI * (1.0 - 2.0 * place(y, py))).sinh().atan().to_degrees() / FILE_DEGREES).collect();
+        let files = |from: f64, to: f64| from.floor() as i32..=to.floor() as i32;
+        let mut classes = None;
+        for (n, e) in files(north[SIZE - 1], north[0]).flat_map(|n| files(east[0], east[SIZE - 1]).map(move |e| (n, e))) {
+            let key = world_cover_file(e, n);
+            let Some(images) = self.inner.world.images(&key).await? else { continue };
+            let fine = images.iter().rposition(|im| f64::from(im.width) * 360.0 / FILE_DEGREES >= across);
+            let i = fine.unwrap_or(0);
+            let Some(image) = images.get(i) else { continue };
+            let [wide, high, tile_wide, tile_high] = [image.width, image.height, image.tile_width, image.tile_height].map(|v| v as usize);
+            // the pixels in this file, each with its column or row there
+            let columns: Vec<(usize, usize)> = (0..SIZE).filter(|&px| east[px].floor() as i32 == e).map(|px| (px, ((east[px] - f64::from(e)) * wide as f64) as usize)).collect();
+            let rows: Vec<(usize, usize)> = (0..SIZE).filter(|&py| north[py].floor() as i32 == n).map(|py| (py, ((f64::from(n + 1) - north[py]) * high as f64) as usize)).collect();
+            let classes = classes.get_or_insert_with(|| vec![lc::NONE; SIZE * SIZE]);
+            for rows in rows.chunk_by(|a, b| a.1 / tile_high == b.1 / tile_high) {
+                for columns in columns.chunk_by(|a, b| a.1 / tile_wide == b.1 / tile_wide) {
+                    let k = rows[0].1 / tile_high * wide.div_ceil(tile_wide) + columns[0].1 / tile_wide;
+                    let Some(codes) = self.inner.world.pixels(&key, &images, i, k).await? else { continue };
+                    for &(py, row) in rows {
+                        for &(px, column) in columns {
+                            classes[py * SIZE + px] = world_cover_class(codes[row % tile_high * tile_wide + column % tile_wide]);
+                        }
+                    }
+                }
             }
-        };
-        tiles.kept_or(&format!("{WORLDCOVER}/{z}/{x}/{y}"), WORLD_COVER_SEARCH, false, ask).await
+        }
+        Ok(classes)
     }
 
     /// Tile `z/x/y`'s classes (`landCover`, see the module docs): [`SIZE`]² of them from its
     /// north-west corner, row by row, or none where there are none to be had, or why
     /// they could not be asked for. Kept (the [`MAX_CACHED`] asked last); an ask while the tile is on its way waits for the same answer,
     /// which comes to its end whoever waits. Spawns on the current tokio runtime.
-    pub fn tile(&self, tiles: &Tiles, z: u32, x: u32, y: u32) -> impl Future<Output = CmdResult<Option<Arc<[u8]>>>> + Send + 'static {
+    pub fn tile(&self, z: u32, x: u32, y: u32) -> impl Future<Output = CmdResult<Option<Arc<[u8]>>>> + Send + 'static {
         let key = (z, x, y);
         let mut cache = self.inner.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(hit) = cache.shift_remove(&key) {
@@ -400,9 +360,9 @@ impl LandCover {
             cache.insert(key, hit.clone());
             return hit;
         }
-        let (this, tiles) = (self.clone(), tiles.clone());
+        let this = self.clone();
         let work = tokio::spawn(async move {
-            let got = this.classes(&tiles, z, x, y).await;
+            let got = this.classes(z, x, y).await;
             if !matches!(got, Ok(Some(_))) {
                 // a failure is asked again once forgotten
                 this.inner.cache.lock().unwrap_or_else(PoisonError::into_inner).shift_remove(&key);
@@ -418,18 +378,18 @@ impl LandCover {
     }
 
     /// One tile's classes, asked for now: an error only when an ask failed and the other gave none.
-    async fn classes(&self, tiles: &Tiles, z: u32, x: u32, y: u32) -> CmdResult<Option<Arc<[u8]>>> {
+    async fn classes(&self, z: u32, x: u32, y: u32) -> CmdResult<Option<Arc<[u8]>>> {
         let (mut classes, mut failed) = (None, None);
         if in_sweden(x, y, z) {
-            match self.nmd_picture(tiles, z, x, y).await {
+            match self.nmd_picture(z, x, y).await {
                 Ok(png) => classes = png.and_then(|png| pixels(&png)).map(|px| nmd_classes(&px)),
                 Err(e) => failed = Some(e),
             }
         }
         // past NMD's edge, WorldCover's
         if wants_world_cover(classes.as_deref()) {
-            match self.world_cover_picture(tiles, z, x, y).await {
-                Ok(png) => classes = combine(classes, png.and_then(|png| pixels(&png)).map(|px| world_cover_classes(&px))),
+            match self.world_cover(z, x, y).await {
+                Ok(world) => classes = combine(classes, world),
                 Err(e) => failed = Some(e),
             }
         }
@@ -440,9 +400,9 @@ impl LandCover {
     }
 }
 
-/// The app's land cover: the live servers, the mosaic registered through the app's HTTP client
-/// (`fr24::client_builder()`, doc 07 §2.3), made at the first ask.
-pub fn global() -> Option<&'static LandCover> {
+/// The app's land cover: the live servers, WorldCover's files read through the app's HTTP client
+/// (`fr24::client_builder()`, doc 07 §2.3), what they bring kept in `tiles`, made at the first ask.
+pub fn global(tiles: &Tiles) -> Option<&'static LandCover> {
     static LAND_COVER: OnceLock<Option<LandCover>> = OnceLock::new();
     LAND_COVER
         .get_or_init(|| {
@@ -451,18 +411,25 @@ pub fn global() -> Option<&'static LandCover> {
                 .timeout(TIMEOUT)
                 .build()
                 .ok()?;
-            Some(LandCover::new(http, Endpoints::live()))
+            Some(LandCover::new(http, Endpoints::live(), tiles))
         })
         .as_ref()
 }
 
-/// Tile `z/x/y`'s classes from the app's land cover ([`global`]), its pictures through `tiles`:
-/// the answer for the source [`NAME`] (`Ok(None)`: none to be had).
+/// Tile `z/x/y`'s classes from the app's land cover ([`global`]): the answer for the source [`NAME`]
+/// (`Ok(None)`: none to be had).
 pub async fn tile(tiles: &Tiles, z: u32, x: u32, y: u32) -> CmdResult<Option<Vec<u8>>> {
-    let land = global().ok_or("no HTTP client for the land cover")?;
-    Ok(land.tile(tiles, z, x, y).await?.map(|classes| classes.to_vec()))
+    let land = global(tiles).ok_or("no HTTP client for the land cover")?;
+    let up = z.saturating_sub(MAX_ZOOM);
+    Ok(land.tile(z - up, x >> up, y >> up).await?.map(|classes| part(&classes, up, x, y)))
 }
 
+/// The classes of tile `x, y` cut out of those of the tile `up` zooms above it.
+fn part(classes: &[u8], up: u32, x: u32, y: u32) -> Vec<u8> {
+    let size = SIZE >> up;
+    let from = |t: u32| (t as usize % (1 << up)) * size;
+    (from(y)..from(y) + size).flat_map(|row| &classes[row * SIZE + from(x)..][..size]).copied().collect()
+}
 
 #[cfg(test)]
 mod tests {
@@ -527,12 +494,6 @@ mod tests {
     }
 
     #[test]
-    fn worldcovers_codes_its_grey() {
-        let rgba = [[10, 10, 10, 255], [40, 40, 40, 255], [80, 80, 80, 255], [50, 50, 50, 0]].concat();
-        assert_eq!(world_cover_classes(&rgba), [lc::FOREST, lc::ARABLE, lc::WATER, lc::NONE]);
-    }
-
-    #[test]
     fn every_legend_colour_is_read_back_and_no_colour_is_named_twice() {
         let count: usize = NMD_COLOURS.iter().map(|(_, colours)| colours.len()).sum();
         assert_eq!(count, 51);
@@ -572,8 +533,6 @@ mod tests {
                 (100, lc::HEATH)
             ]
         );
-        // only the red channel is the code
-        assert_eq!(world_cover_classes(&[10, 0, 0, 200, 10, 0, 0, 127]), [lc::FOREST, lc::NONE]);
     }
 
     #[test]
@@ -604,24 +563,10 @@ mod tests {
     }
 
     #[test]
-    fn worldcovers_mosaic_its_id_and_tiles_from_zoom_6() {
-        let search: serde_json::Value = serde_json::from_str(WORLD_COVER_SEARCH).unwrap();
-        assert_eq!(search["collections"][0], "esa-worldcover");
-        assert_eq!(search["filter-lang"], "cql2-json");
-        assert_eq!(search["filter"]["args"][1]["interval"][0], "2021-01-01T23:59:59Z");
-        assert_eq!(search["filter"]["args"][1]["interval"][1], "2021-12-31T23:59:59Z");
-        assert_eq!(register_url(PC), "https://planetarycomputer.microsoft.com/api/data/v1/mosaic/register");
-        assert_eq!(mosaic_id(&serde_json::json!({"searchid": "abc"})), Some("abc"));
-        assert_eq!(mosaic_id(&serde_json::json!({"searchid": ""})), None);
-        assert_eq!(mosaic_id(&serde_json::json!(null)), None);
-        assert_eq!(world_cover_url("abc", 1, 2, 5), None);
-        assert_eq!(
-            world_cover_url("abc", 35, 20, 6).as_deref(),
-            Some("https://planetarycomputer.microsoft.com/api/data/v1/mosaic/abc/tiles/WebMercatorQuad/6/35/20@1x?assets=map&collection=esa-worldcover&format=png")
-        );
-        // the fixtures' registration
-        let register: serde_json::Value = serde_json::from_slice(&std::fs::read(fixtures().join("worldcover/register.json")).unwrap()).unwrap();
-        assert!(mosaic_id(&register).is_some_and(|id| id.starts_with("pc1.")));
+    fn worldcovers_files_are_named_by_their_south_west_corner() {
+        assert_eq!(world_cover_file(0, 16), "ESA_WorldCover_10m_2021_v200_N48E000_Map");
+        assert_eq!(world_cover_file(-25, 13), "ESA_WorldCover_10m_2021_v200_N39W075_Map");
+        assert_eq!(world_cover_file(50, -12), "ESA_WorldCover_10m_2021_v200_S36E150_Map");
     }
 
     #[test]
@@ -655,19 +600,27 @@ mod tests {
         }
         for (z, x, y, path) in &world {
             let px = pixels(&std::fs::read(path).unwrap()).unwrap_or_else(|| panic!("{z}/{x}/{y} is no picture"));
-            for (p, c) in px.chunks_exact(4).zip(world_cover_classes(&px)) {
-                assert!(p[3] == 0 || (c != lc::NONE && p[0] == p[1] && p[1] == p[2]), "{z}/{x}/{y}: {p:?}");
+            for p in px.chunks_exact(4) {
+                assert!(p[3] == 0 || (world_cover_class(p[0]) != lc::NONE && p[0] == p[1] && p[1] == p[2]), "{z}/{x}/{y}: {p:?}");
             }
         }
         // Arlanda's west (V4) and the middle of Stockholm (V5's close-up), counted by PIL
-        let at = |source: &str, z, x, y| histogram(&if source == NMD { nmd_classes } else { world_cover_classes }(&pixels(&fixture(source, z, x, y)).unwrap()));
+        let at = |z, x, y| histogram(&nmd_classes(&pixels(&fixture(NMD, z, x, y)).unwrap()));
         assert_eq!(
-            at(NMD, 14, 9007, 4787),
+            at(14, 9007, 4787),
             [(1, 10873), (2, 2183), (3, 13804), (5, 13577), (6, 4032), (7, 580), (8, 7491), (9, 1887), (10, 5894), (11, 748), (12, 4417), (13, 50)]
         );
-        assert_eq!(at(WORLDCOVER, 14, 9007, 4787), [(4, 41419), (6, 335), (7, 130), (8, 21976), (11, 220), (12, 1456)]);
-        assert_eq!(at(NMD, 16, 36057, 19273), [(1, 961), (2, 1405), (3, 2750), (8, 2536), (9, 871), (10, 1521), (11, 264), (12, 38314), (13, 16914)]);
-        assert_eq!(at(WORLDCOVER, 16, 36057, 19273), [(4, 5823), (8, 2540), (11, 458), (12, 37827), (13, 18888)]);
+        assert_eq!(at(16, 36057, 19273), [(1, 961), (2, 1405), (3, 2750), (8, 2536), (9, 871), (10, 1521), (11, 264), (12, 38314), (13, 16914)]);
+    }
+
+    #[test]
+    fn a_tile_past_zoom_14_is_its_part_of_the_one_there() {
+        // each class its cell's column + 4 × row, 64 pixels a cell: the sixteen zoom-16 tiles
+        let classes: Vec<u8> = (0..SIZE * SIZE).map(|i| ((i % SIZE) / 64 + 4 * (i / SIZE / 64)) as u8).collect();
+        for (x, y) in [(0, 0), (3, 0), (1, 2), (3, 3)] {
+            assert_eq!(part(&classes, 2, 36048 + x, 19272 + y), vec![(x + 4 * y) as u8; 64 * 64], "{x} {y}");
+        }
+        assert_eq!(part(&classes, 0, 9013, 4818), classes);
     }
 
     #[test]
@@ -694,11 +647,9 @@ mod tests {
 
     /// What the test server answers.
     struct Answers {
-        /// The register's status and body.
-        register: (u16, &'static str),
         /// NMD's picture by its box's west edge (`bbox=<west>,…`), else 404.
         nmd: Vec<(String, Vec<u8>)>,
-        /// WorldCover's picture by its tile path (`z/x/y`), else 404.
+        /// WorldCover's file by its corner (`N48E000`), else 404; an empty one answers 500.
         world: Vec<(String, Vec<u8>)>,
     }
 
@@ -723,26 +674,12 @@ mod tests {
                     let mut words = text.split_whitespace();
                     let (method, path) = (words.next().unwrap_or("").to_owned(), words.next().unwrap_or("/").to_owned());
                     noted.lock().unwrap().push(format!("{method} {path}"));
-                    let (status, body): (u16, Vec<u8>) = if path == "/pc/mosaic/register" {
-                        // (the body is read and checked to be the query)
-                        let length: usize = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap_or(0);
-                        let start = text.find("\r\n\r\n").unwrap() + 4;
-                        let mut body = head[start..].to_vec();
-                        while body.len() < length {
-                            let n = socket.read(&mut buf).await.unwrap_or(0);
-                            if n == 0 {
-                                break;
-                            }
-                            body.extend_from_slice(&buf[..n]);
-                        }
-                        assert_eq!(body, WORLD_COVER_SEARCH.as_bytes());
-                        assert!(text.to_ascii_lowercase().contains("content-type: application/json"));
-                        (answers.register.0, answers.register.1.as_bytes().to_vec())
+                    let (status, body): (u16, Vec<u8>) = if let Some((_, file)) = answers.world.iter().find(|(corner, _)| path == format!("/world/ESA_WorldCover_10m_2021_v200_{corner}_Map.tif")) {
+                        let range = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("range: bytes=").map(str::to_owned)).unwrap();
+                        let (from, last) = range.trim().split_once('-').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
+                        file.get(from..=last).map_or((500, Vec::new()), |part| (206, part.to_vec()))
                     } else if path.starts_with("/wms?") {
                         let found = answers.nmd.iter().find(|(west, _)| path.contains(&format!("&bbox={west},")));
-                        found.map_or((404, Vec::new()), |(_, png)| (200, png.clone()))
-                    } else if let Some(rest) = path.strip_prefix("/pc/mosaic/") {
-                        let found = answers.world.iter().find(|(zxy, _)| rest.contains(&format!("/tiles/WebMercatorQuad/{zxy}@1x?")));
                         found.map_or((404, Vec::new()), |(_, png)| (200, png.clone()))
                     } else {
                         (404, Vec::new())
@@ -754,7 +691,7 @@ mod tests {
                 });
             }
         });
-        (Endpoints { nmd_wms: format!("{base}/wms"), pc: format!("{base}/pc") }, asked)
+        (Endpoints { nmd_wms: format!("{base}/wms"), world_cover: format!("{base}/world/") }, asked)
     }
 
     /// A cache folder of its own for one test, removed when it ends.
@@ -790,6 +727,21 @@ mod tests {
         to_fixed(bbox(x, y, z)[0], 3)
     }
 
+    /// One of ESA's files, 32 × 32 pixels: four internal tiles, each of one code.
+    fn file(codes: [u8; 4]) -> Vec<u8> {
+        let mut tiff = [b"II*\0".as_slice(), &8u32.to_le_bytes(), &9u16.to_le_bytes()].concat();
+        for (tag, count, value) in [(256u16, 1u32, 32u32), (257, 1, 32), (258, 1, 8), (259, 1, 1), (277, 1, 1), (322, 1, 16), (323, 1, 16), (324, 4, 122), (325, 4, 138)] {
+            tiff.extend([&tag.to_le_bytes()[..], &4u16.to_le_bytes(), &count.to_le_bytes(), &value.to_le_bytes()].concat());
+        }
+        tiff.extend([0; 4]);
+        tiff.extend((0..4u32).flat_map(|k| (154 + 256 * k).to_le_bytes()));
+        tiff.extend([256u32; 4].iter().flat_map(|n| n.to_le_bytes()));
+        tiff.extend(codes.iter().flat_map(|&code| [code; 256]));
+        // (longer than the first block read)
+        tiff.resize(70_000, 0);
+        tiff
+    }
+
     /// A picture `SIZE` across of one colour, its left `clear` columns clear.
     fn solid_png(rgb: [u8; 3], clear: usize) -> Vec<u8> {
         let image = image::RgbaImage::from_fn(SIZE as u32, SIZE as u32, |x, _| if (x as usize) < clear { image::Rgba([0, 0, 0, 0]) } else { image::Rgba([rgb[0], rgb[1], rgb[2], 255]) });
@@ -804,90 +756,80 @@ mod tests {
     #[tokio::test]
     async fn a_swedish_tile_is_nmd_s_and_is_kept() {
         let root = TempRoot::new();
-        let (endpoints, asked) = server(Answers { register: (200, r#"{"searchid":"abc"}"#), nmd: vec![(west(9007, 4787, 14), fixture(NMD, 14, 9007, 4787))], world: vec![] }).await;
-        let land = LandCover::new(client(), endpoints);
-        let tiles = root.tiles();
-        let classes = land.tile(&tiles, 14, 9007, 4787).await.unwrap().expect("classes");
+        let (endpoints, asked) = server(Answers { nmd: vec![(west(9007, 4787, 14), fixture(NMD, 14, 9007, 4787))], world: vec![] }).await;
+        let land = LandCover::new(client(), endpoints, &root.tiles());
+        let classes = land.tile(14, 9007, 4787).await.unwrap().expect("classes");
         assert_eq!(&*classes, nmd_classes(&pixels(&fixture(NMD, 14, 9007, 4787)).unwrap()).as_slice());
         assert!(root.0.join("nmd/14/9007/4787").is_file());
         assert_eq!(asked.lock().unwrap().len(), 1, "{:?}", asked.lock().unwrap());
         assert!(asked.lock().unwrap()[0].starts_with("GET /wms?service=WMS&version=1.3.0&request=GetMap&layers=lc-nmd:"));
-        let again = land.tile(&tiles, 14, 9007, 4787).await.unwrap().expect("classes");
+        let again = land.tile(14, 9007, 4787).await.unwrap().expect("classes");
         assert!(Arc::ptr_eq(&classes, &again));
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert_eq!(land.cached(), [(14, 9007, 4787)]);
     }
 
-    /// Past NMD's edge: where its picture is clear WorldCover's classes fill it (the mosaic
-    /// registered once, for every tile); out of Sweden WorldCover's alone; under zoom 6 nothing is
-    /// to be had, and nothing is asked.
+    /// Past NMD's edge: where its picture is clear WorldCover's classes fill it; out of Sweden
+    /// WorldCover's alone; under zoom 6 nothing is to be had, and nothing is asked.
     #[tokio::test]
     async fn worldcover_fills_what_nmd_leaves_clear_and_stands_alone_abroad() {
         let root = TempRoot::new();
         // a tile on Sweden's edge, NMD's left half clear (pine), WorldCover farmland; Berlin
         let (edge, berlin) = ((8792, 5125, 14), (8801, 5374, 14));
         let (endpoints, asked) = server(Answers {
-            register: (200, r#"{"searchid":"m1"}"#),
             nmd: vec![(west(edge.0, edge.1, edge.2), solid_png([0x6E, 0x8C, 0x05], 100))],
-            world: vec![("14/8792/5125".into(), solid_png([40, 40, 40], 0)), ("14/8801/5374".into(), solid_png([10, 10, 10], 0))],
+            world: vec![("N54E012".into(), file([40; 4])), ("N51E012".into(), file([10; 4]))],
         })
         .await;
-        let land = LandCover::new(client(), endpoints);
-        let tiles = root.tiles();
-        let classes = land.tile(&tiles, edge.2, edge.0, edge.1).await.unwrap().expect("classes");
+        let land = LandCover::new(client(), endpoints, &root.tiles());
+        let classes = land.tile(edge.2, edge.0, edge.1).await.unwrap().expect("classes");
         assert_eq!(classes.len(), SIZE * SIZE);
         for y in [0, 128, 255] {
             for x in [0, 99, 100, 255] {
                 assert_eq!(classes[y * SIZE + x], if x < 100 { lc::ARABLE } else { lc::CONIFERS }, "{x}, {y}");
             }
         }
-        let abroad = land.tile(&tiles, berlin.2, berlin.0, berlin.1).await.unwrap().expect("classes");
+        let abroad = land.tile(berlin.2, berlin.0, berlin.1).await.unwrap().expect("classes");
         assert!(abroad.iter().all(|&c| c == lc::FOREST));
-        assert_eq!(land.tile(&tiles, 5, 16, 10).await, Ok(None));
-        let asked = asked.lock().unwrap().clone();
-        assert_eq!(asked.iter().filter(|a| a.starts_with("POST /pc/mosaic/register")).count(), 1, "{asked:?}");
-        assert_eq!(asked.iter().filter(|a| a.starts_with("GET /wms?")).count(), 1, "{asked:?}");
-        assert!(asked.iter().any(|a| a == "GET /pc/mosaic/m1/tiles/WebMercatorQuad/14/8792/5125@1x?assets=map&collection=esa-worldcover&format=png"));
-        assert!(asked.iter().any(|a| a.starts_with("GET /pc/mosaic/m1/tiles/WebMercatorQuad/14/8801/5374@1x?")));
-        assert_eq!(asked.len(), 4, "{asked:?}");
-        assert!(root.0.join("worldcover/14/8801/5374").is_file());
-        // the pictures themselves, as kept on disk
-        assert_eq!(land.world_cover_picture(&tiles, 14, 8801, 5374).await, Ok(Some(solid_png([10, 10, 10], 0))));
-        assert_eq!(land.world_cover_picture(&tiles, 5, 17, 9).await, Ok(None));
-        assert_eq!(land.nmd_picture(&tiles, 14, 8792, 5125).await, Ok(Some(solid_png([0x6E, 0x8C, 0x05], 100))));
-        // at the next start without the mosaic's server: what is on disk does not wait for it
-        let (endpoints, asked) = server(Answers { register: (500, "busy"), nmd: vec![], world: vec![] }).await;
-        let land = LandCover::new(client(), endpoints);
-        assert_eq!(land.tile(&root.tiles(), berlin.2, berlin.0, berlin.1).await, Ok(Some(abroad)));
-        assert!(asked.lock().unwrap().is_empty(), "{asked:?}");
+        assert_eq!(land.tile(5, 16, 10).await, Ok(None));
+        // NMD's picture, and of each file its first block and the pixels under the tile (Berlin's lies
+        // over two rows of them)
+        let asks = asked.lock().unwrap().clone();
+        assert_eq!(asks.len(), 1 + 2 + 3, "{asks:?}");
+        assert_eq!(land.nmd_picture(14, 8792, 5125).await, Ok(Some(solid_png([0x6E, 0x8C, 0x05], 100))));
+        // at the next start nothing is asked: it is on disk
+        let (endpoints, asked) = server(Answers { nmd: vec![], world: vec![] }).await;
+        let land = LandCover::new(client(), Endpoints { nmd_wms: String::new(), ..endpoints }, &root.tiles());
+        assert!(land.tile(berlin.2, berlin.0, berlin.1).await.is_ok_and(|classes| classes == Some(abroad)), "{asked:?}");
     }
 
-    /// A tile whose asks failed is an error and forgotten, so it is asked again; so is a register
-    /// that was busy, after a pause; its answer without an id is kept (WorldCover never asked for).
+    /// Each pixel is the file's under its middle, over the corner of four files, one of them the sea's.
     #[tokio::test]
-    async fn failures_are_asked_again_and_a_mosaic_without_an_id_is_kept() {
+    async fn worldcover_is_read_where_each_pixel_lies() {
         let root = TempRoot::new();
-        let (endpoints, asked) = server(Answers { register: (500, "busy"), nmd: vec![], world: vec![] }).await;
-        let land = LandCover::new(client(), endpoints);
-        let tiles = root.tiles();
-        let registered = || asked.lock().unwrap().iter().filter(|a| a.starts_with("POST ")).count();
-        assert!(land.tile(&tiles, 14, 9007, 4787).await.is_err());
-        assert!(land.cached().is_empty());
-        assert!(land.tile(&tiles, 14, 9007, 4787).await.is_err());
-        assert_eq!(registered(), 1, "not for every tile");
-        // the pause over
-        if let Some((at, _)) = &mut *land.inner.mosaic.lock().await {
-            *at -= REGISTER_PAUSE;
+        let world = vec![("N51E009".into(), file([10, 20, 30, 40])), ("N51E012".into(), file([50, 60, 70, 80])), ("N54E009".into(), file([10, 20, 30, 40]))];
+        let (endpoints, _) = server(Answers { nmd: vec![], world }).await;
+        let land = LandCover::new(client(), endpoints, &root.tiles());
+        let classes = land.world_cover(8, 136, 82).await.unwrap().expect("classes");
+        // where 12° E and 54° N lie in the tile
+        let column = (12.0 + 180.0) / 360.0 * 65536.0 - 136.0 * 256.0;
+        let row = (1.0 - 54f64.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0 * 65536.0 - 82.0 * 256.0;
+        for (i, &class) in classes.iter().enumerate() {
+            let (east, south) = ((i % SIZE) as f64 + 0.5 > column, (i / SIZE) as f64 + 0.5 > row);
+            assert_eq!(class, [[lc::ARABLE, lc::NONE], [lc::SHRUB, lc::BUILT]][usize::from(south)][usize::from(east)], "{} {}", i % SIZE, i / SIZE);
         }
-        assert!(land.tile(&tiles, 14, 9007, 4787).await.is_err());
-        assert_eq!(registered(), 2);
-        assert!(asked.lock().unwrap().iter().all(|a| !a.contains("/tiles/WebMercatorQuad/")), "{asked:?}");
-        // an answer without an id is none, kept
-        let (endpoints, asked) = server(Answers { register: (200, r#"{"links":[]}"#), nmd: vec![], world: vec![] }).await;
-        let land = LandCover::new(client(), endpoints);
-        assert_eq!(land.mosaic().await, Ok(None));
-        assert_eq!(land.mosaic().await, Ok(None));
-        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failures_are_asked_again() {
+        let root = TempRoot::new();
+        let (endpoints, asked) = server(Answers { nmd: vec![], world: vec![("N57E015".into(), vec![])] }).await;
+        let land = LandCover::new(client(), endpoints, &root.tiles());
+        for times in 1..=2 {
+            assert!(land.tile(14, 9007, 4787).await.is_err());
+            assert!(land.cached().is_empty());
+            assert_eq!(asked.lock().unwrap().iter().filter(|a| a.contains("/world/")).count(), times);
+        }
     }
 
     /// Asks for one tile while it is on its way wait for the same answer (one request); past
@@ -897,19 +839,18 @@ mod tests {
         let root = TempRoot::new();
         let png = solid_png([0x38, 0xA8, 0x00], 0);
         let nmd: Vec<(String, Vec<u8>)> = (0..MAX_CACHED as u32 + 2).map(|i| (west(9000 + i, 4787, 14), png.clone())).collect();
-        let (endpoints, asked) = server(Answers { register: (200, "{}"), nmd, world: vec![] }).await;
-        let land = LandCover::new(client(), endpoints);
-        let tiles = root.tiles();
-        let (a, b) = tokio::join!(land.tile(&tiles, 14, 9000, 4787), land.tile(&tiles, 14, 9000, 4787));
+        let (endpoints, asked) = server(Answers { nmd, world: vec![] }).await;
+        let land = LandCover::new(client(), endpoints, &root.tiles());
+        let (a, b) = tokio::join!(land.tile(14, 9000, 4787), land.tile(14, 9000, 4787));
         assert!(Arc::ptr_eq(&a.unwrap().unwrap(), &b.unwrap().unwrap()));
         assert_eq!(asked.lock().unwrap().len(), 1);
         for i in 1..MAX_CACHED as u32 {
-            assert!(land.tile(&tiles, 14, 9000 + i, 4787).await.unwrap().is_some_and(|c| c.iter().all(|&c| c == lc::MIXED)));
+            assert!(land.tile(14, 9000 + i, 4787).await.unwrap().is_some_and(|c| c.iter().all(|&c| c == lc::MIXED)));
         }
         assert_eq!(land.cached().len(), MAX_CACHED);
         // the first, used again, outlives the second
-        land.tile(&tiles, 14, 9000, 4787).await.unwrap();
-        land.tile(&tiles, 14, 9000 + MAX_CACHED as u32, 4787).await.unwrap();
+        land.tile(14, 9000, 4787).await.unwrap();
+        land.tile(14, 9000 + MAX_CACHED as u32, 4787).await.unwrap();
         let cached = land.cached();
         assert_eq!(cached.len(), MAX_CACHED);
         assert!(cached.contains(&(14, 9000, 4787)) && !cached.contains(&(14, 9001, 4787)));

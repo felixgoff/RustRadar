@@ -26,8 +26,8 @@
 //! drawn hidden and shown only when there is no launch; [`Launch::poll`] on every wake and before
 //! the loop waits ([`Step::Open`] shows the main window, [`Step::Exit`] closes the app);
 //! [`Launch::window_event`] takes the splash's events; [`Launch::about_to_wait`] keeps the splash
-//! moving, at most every [`FRAME`] (60 a second, also without vsync), and the main window idle
-//! meanwhile.
+//! moving, at most every [`FRAME`] (60 a second, also without vsync; every [`COVERED`] while it
+//! cannot be drawn), and the main window idle meanwhile.
 //!
 //! **Checked** against Chromium's rendering of `updater.html` (with Overpass) at 380 × 150 for
 //! `Updating…` (the sliver frozen at the same phase), `Downloading…` at 50 % and `Installing…`: the
@@ -111,6 +111,9 @@ pub const STALL: Duration = Duration::from_secs(60);
 /// The splash's frames while it moves: at most 60 a second, also where nothing paces the
 /// presentation (no vsync).
 pub const FRAME: Duration = Duration::from_nanos(16_666_667);
+/// How soon a splash that could not be drawn is tried again: a covered one is refused at once, and
+/// asking again at once would keep a processor core busy.
+pub const COVERED: Duration = Duration::from_millis(250);
 
 /// The launch's time limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +388,30 @@ impl Page {
 // ------------------------------------------------------------------------------------------------
 // the window
 
+/// When the splash is drawn.
+struct Pace {
+    /// The page moves, or changed since it was last drawn.
+    moving: bool,
+    /// When its next frame is due.
+    due: Instant,
+}
+
+impl Pace {
+    /// A frame was asked for at `now`, and drawn or not.
+    fn tried(&mut self, drawn: bool, now: Instant) {
+        self.due = now + if drawn { FRAME } else { COVERED };
+    }
+
+    /// Before the loop waits, at `now`: whether to ask for a frame, and what to wait for.
+    fn wait(&self, now: Instant) -> (bool, ControlFlow) {
+        if self.moving && now < self.due {
+            (false, ControlFlow::WaitUntil(self.due))
+        } else {
+            (self.moving, ControlFlow::Wait)
+        }
+    }
+}
+
 /// The splash window: [`Page`] on a surface of its own, on the main window's device.
 pub struct Splash {
     window: Arc<Window>,
@@ -392,9 +419,7 @@ pub struct Splash {
     config: wgpu::SurfaceConfiguration,
     page: Page,
     opened: Instant,
-    moving: bool,
-    /// When the last frame was drawn (the pace of [`FRAME`]).
-    drawn: Instant,
+    pace: Pace,
 }
 
 /// The position that centres a window of `size` logical px on the primary monitor (Tauri's
@@ -434,7 +459,7 @@ impl Splash {
         surface.configure(&gpu.device, &config);
         let page = Page::new(gpu, config.format, shown);
         let now = Instant::now();
-        let mut splash = Splash { window, surface, config, page, opened: now, moving: true, drawn: now };
+        let mut splash = Splash { window, surface, config, page, opened: now, pace: Pace { moving: true, due: now } };
         splash.draw(gpu);
         splash.window.set_visible(true);
         Ok(splash)
@@ -454,12 +479,14 @@ impl Splash {
     pub fn show(&mut self, shown: Shown) {
         let t = self.time();
         if self.page.show(shown, t) {
-            self.moving = true;
+            self.pace.moving = true;
         }
     }
 
     /// Draws a frame and presents it.
     pub fn draw(&mut self, gpu: &Gpu) {
+        // (set again below, once it is drawn)
+        self.pace.tried(false, Instant::now());
         let size = self.window.inner_size();
         if size.width > 0 && size.height > 0 && (size.width, size.height) != (self.config.width, self.config.height) {
             self.config.width = size.width;
@@ -477,8 +504,8 @@ impl Splash {
         let view = frame.texture.create_view(&Default::default());
         let t = self.time();
         let size = [self.config.width, self.config.height];
-        self.moving = self.page.render(gpu, &view, size, self.window.scale_factor() as f32, t);
-        self.drawn = Instant::now();
+        self.pace.moving = self.page.render(gpu, &view, size, self.window.scale_factor() as f32, t);
+        self.pace.tried(true, Instant::now());
         self.window.pre_present_notify();
         gpu.queue.present(frame);
     }
@@ -487,23 +514,19 @@ impl Splash {
     pub fn window_event(&mut self, gpu: &Gpu, event: &WindowEvent) {
         match event {
             WindowEvent::RedrawRequested => self.draw(gpu),
-            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.window.request_redraw(),
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Occluded(false) => self.window.request_redraw(),
             _ => {}
         }
     }
 
-    /// Asks for the next frame while the page moves, a [`FRAME`] after the last; otherwise the
-    /// loop waits for the next wake.
+    /// Asks for the next frame while the page moves, once it is due; otherwise the loop waits for
+    /// the next wake.
     pub fn about_to_wait(&self, event_loop: &ActiveEventLoop) {
-        let due = self.drawn + FRAME;
-        if !self.moving {
-            event_loop.set_control_flow(ControlFlow::Wait);
-        } else if Instant::now() >= due {
+        let (redraw, wait) = self.pace.wait(Instant::now());
+        if redraw {
             self.window.request_redraw();
-            event_loop.set_control_flow(ControlFlow::Wait);
-        } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(due));
         }
+        event_loop.set_control_flow(wait);
     }
 }
 
@@ -697,14 +720,17 @@ impl Launch {
         step
     }
 
-    /// Takes the splash window's events; false for another window's.
+    /// Takes the splash window's events, and while it is open the main window's redraws too: that one
+    /// is hidden, and each redraw would ask for the next (egui answers "repaint" to any). False for
+    /// anything else.
     pub fn window_event(&mut self, gpu: &Gpu, id: WindowId, event: &WindowEvent) -> bool {
         match &mut self.splash {
             Some(splash) if splash.id() == id => {
                 splash.window_event(gpu, event);
                 true
             }
-            _ => false,
+            Some(_) => matches!(event, WindowEvent::RedrawRequested),
+            None => false,
         }
     }
 
@@ -769,6 +795,29 @@ mod tests {
         assert_eq!(l.bar, Rect::from_min_size(Pos2::new(33.0, 108.0), Vec2::new(314.0, 3.0)));
         assert_eq!(title_style().line_px(), 21.0);
         assert!((status_style().line_px() - 19.6).abs() < 1e-5);
+    }
+
+    /// What a second of the event loop asks for: 60 frames, or a few tries while the splash is covered.
+    #[test]
+    fn a_covered_splash_does_not_keep_a_processor_core_busy() {
+        let start = Instant::now();
+        let asked = |drawn: bool| {
+            let (mut pace, mut now, mut asked) = (Pace { moving: true, due: start }, start, 0);
+            while now < start + Duration::from_secs(1) {
+                match pace.wait(now) {
+                    (false, ControlFlow::WaitUntil(due)) => now = due,
+                    (redraw, _) => {
+                        assert!(redraw && asked < 100, "asked {asked} times: it never waits");
+                        asked += 1;
+                        pace.tried(drawn, now);
+                    }
+                }
+            }
+            asked
+        };
+        assert_eq!(asked(true), 60);
+        assert_eq!(asked(false), 4);
+        assert_eq!(Pace { moving: false, due: start }.wait(start), (false, ControlFlow::Wait), "nothing moves: only the next wake");
     }
 
     #[test]
@@ -1036,6 +1085,7 @@ mod tests {
             started: Instant,
             opened_at: Option<Instant>,
             frames: usize,
+            main_redraws: usize,
             steps: Vec<Step>,
         }
 
@@ -1045,6 +1095,7 @@ mod tests {
                 let step = launch.poll(event_loop, self.main.as_ref().map(|m| &m.1));
                 if launch.splash_open() && self.opened_at.is_none() {
                     self.opened_at = Some(Instant::now());
+                    self.main.as_ref().unwrap().0.request_redraw();
                     let splash = launch.splash.as_ref().unwrap();
                     let (at, size) = (splash.window.outer_position().unwrap(), splash.window.inner_size());
                     let monitor = event_loop.primary_monitor().unwrap().size();
@@ -1088,10 +1139,14 @@ mod tests {
 
             fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
                 if let (Some(launch), Some((main, gpu))) = (&mut self.launch, &self.main) {
-                    if matches!(event, WindowEvent::RedrawRequested) && main.id() != id {
+                    let redraw = matches!(event, WindowEvent::RedrawRequested);
+                    if redraw && main.id() != id {
                         self.frames += 1;
                     }
-                    assert!(launch.window_event(gpu, id, &event) || main.id() == id);
+                    // the splash's events, and the hidden main window's redraws behind it
+                    let taken = launch.window_event(gpu, id, &event);
+                    assert_eq!(taken, main.id() != id || (redraw && launch.splash_open()));
+                    self.main_redraws += usize::from(taken && main.id() == id);
                 }
             }
 
@@ -1121,6 +1176,7 @@ mod tests {
             started: Instant::now(),
             opened_at: None,
             frames: 0,
+            main_redraws: 0,
             steps: Vec::new(),
         };
         event_loop.run_app(&mut harness).unwrap();
@@ -1130,6 +1186,7 @@ mod tests {
         assert!(shown_for > 1.0, "{shown_for} s");
         assert!(harness.frames as f64 > shown_for * 20.0, "it moved: {} frames in {shown_for} s", harness.frames);
         assert!((harness.frames as f64) < shown_for * 64.0 + 2.0, "at most 60 a second: {} in {shown_for} s", harness.frames);
+        assert!(harness.main_redraws > 0, "the hidden main window's redraw was dropped");
         assert_eq!(harness.launch.as_ref().unwrap().shown(), Some(Shown::INSTALLING));
     }
 

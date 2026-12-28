@@ -5,6 +5,8 @@
 //! - [`load`] reads it at start. A missing file, one that cannot be read, or one that is not the
 //!   JSON object of doc 06 §23 gives the defaults; a readable one is merged part by part with the
 //!   rules of doc 06 §23 ([`rustradar_core::settings::load_persisted`]).
+//! - [`keep`] moves one that is there but gave the defaults out of the way of the first write: it
+//!   may hold the user's settings still.
 //! - [`write()`] replaces it atomically: the text goes to a temporary file in the same folder, is
 //!   flushed to the disk, and is renamed over the old file, so a crash or a full disk mid-write
 //!   leaves the old settings whole (`persist`'s `localStorage.setItem` could not half-write either).
@@ -45,20 +47,38 @@ pub struct Loaded {
     pub persisted: Persisted,
     /// The file's text as it was read; `None` when there is no file or it could not be read.
     pub text: Option<String>,
+    /// There is a file, but it could not be read or its text is not a JSON object: [`keep`] it
+    /// before writing another.
+    pub unusable: bool,
 }
 
 /// Reads the settings file at `path` (`loadPersisted`). No file gives the defaults; so does a file
 /// that cannot be read (logged) or whose text is not a JSON object.
 pub fn load(path: &Path) -> Loaded {
     match fs::read_to_string(path) {
-        Ok(text) => Loaded { persisted: load_persisted(Some(&text)), text: Some(text) },
+        Ok(text) => {
+            let unusable = !serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|v| v.is_object());
+            Loaded { persisted: load_persisted(Some(&text)), text: Some(text), unusable }
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Loaded::default(),
         Err(e) => {
             // a folder in its place, no permission, bytes that are not UTF-8: as unreadable JSON
             log::warn!("couldn't read {}, using the default settings: {e}", path.display());
-            Loaded::default()
+            Loaded { unusable: true, ..Loaded::default() }
         }
     }
+}
+
+/// Moves what is at `path` out of the way of the next [`write()`], beside it as
+/// `settings.unreadable-1.json` (or the first number that is free). Nothing there any more is fine.
+pub fn keep(path: &Path) -> io::Result<()> {
+    let kept = (1..).map(|n| path.with_extension(format!("unreadable-{n}.json"))).find(|p| !p.exists()).expect("a free number");
+    match fs::rename(path, &kept) {
+        Ok(()) => log::warn!("kept the settings that could not be used as {}", kept.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(())
 }
 
 /// Writes `text` as the settings file at `path`, atomically: into a temporary file beside it
@@ -247,7 +267,7 @@ pub(crate) mod tests {
     #[test]
     fn a_missing_file_gives_the_defaults() {
         let dir = TempDir::new("missing");
-        assert_eq!(load(&dir.0.join(FILE)), Loaded { persisted: Persisted::default(), text: None });
+        assert_eq!(load(&dir.0.join(FILE)), Loaded { persisted: Persisted::default(), text: None, unusable: false });
         // nor does reading make one
         assert!(dir.files().is_empty());
         // a missing folder too
@@ -264,14 +284,29 @@ pub(crate) mod tests {
             let loaded = load(&file);
             assert_eq!(loaded.persisted, Persisted::default(), "{text:?}");
             assert_eq!(loaded.text.as_deref(), Some(text), "the text is kept, so the next save replaces it");
+            assert!(loaded.unusable, "{text:?}");
         }
         // bytes that are not UTF-8 cannot be read as text at all
+        let unreadable = Loaded { unusable: true, ..Loaded::default() };
         fs::write(&file, [0xff, 0xfe, b'{', 0x80]).unwrap();
-        assert_eq!(load(&file), Loaded::default());
+        assert_eq!(load(&file), unreadable);
         // a folder where the file should be
         fs::remove_file(&file).unwrap();
         fs::create_dir(&file).unwrap();
-        assert_eq!(load(&file), Loaded::default());
+        assert_eq!(load(&file), unreadable);
+    }
+
+    #[test]
+    fn a_file_is_kept_under_a_name_that_is_free() {
+        let dir = TempDir::new("keep");
+        let file = dir.0.join(FILE);
+        for text in ["one", "two"] {
+            fs::write(&file, text).unwrap();
+            keep(&file).unwrap();
+        }
+        keep(&file).expect("nothing there: nothing to keep");
+        assert_eq!(dir.files(), ["settings.unreadable-1.json", "settings.unreadable-2.json"]);
+        assert_eq!(fs::read_to_string(dir.0.join("settings.unreadable-1.json")).unwrap(), "one");
     }
 
     #[test]
@@ -281,7 +316,7 @@ pub(crate) mod tests {
         let text = persisted_json(&changed());
         write(&file, &text).unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), text);
-        assert_eq!(load(&file), Loaded { persisted: changed(), text: Some(text) });
+        assert_eq!(load(&file), Loaded { persisted: changed(), text: Some(text), unusable: false });
         assert_eq!(dir.files(), [FILE], "no temporary file is left behind");
     }
 

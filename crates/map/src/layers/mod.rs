@@ -113,6 +113,7 @@ pub mod trees;
 pub mod vector_map;
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustradar_core::geo::Basemap;
 use rustradar_scene::lod::tile_in_view;
@@ -459,6 +460,24 @@ pub trait Layer {
 
 /// Every layer, in draw order (the table above).
 pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
+    ordered_on(init, making_threads(init.gpu.adapter.get_info().backend))
+}
+
+/// How many threads make the layers, whose time goes into compiling their shaders: one a core, up to
+/// 8 (more gain nothing: one layer alone, the ground's rails, is near a third of the work), on a
+/// phone up to 4, for the memory each takes. One on OpenGL, where wgpu compiles one shader at a time
+/// and panics when another waits too long for its turn (1 s on Windows).
+fn making_threads(backend: wgpu::Backend) -> usize {
+    let most = match backend {
+        wgpu::Backend::Gl => 1,
+        _ if cfg!(any(target_os = "android", target_os = "ios")) => 4,
+        _ => 8,
+    };
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(most)
+}
+
+/// [`ordered`], made on `threads` threads, this one among them.
+fn ordered_on(init: &Init<'_>, threads: usize) -> Vec<Box<dyn Layer>> {
     // (the airfield's lights, the street lamps and the aircraft's lights are drawn with one glow
     // pipeline, the vehicles' lamps with its params)
     let glow = crate::pipelines::glow::Glow::new(init, "glows");
@@ -470,53 +489,77 @@ pub fn ordered(init: &Init<'_>) -> Vec<Box<dyn Layer>> {
     let models_shown = airport_models::ModelsShown::default();
     // (the clouds hand their picture to the lightning that lights them)
     let cloud_picture = lightning::CloudPicture::default();
-    vec![
-        Box::new(sky::Sky::new(init)),
-        Box::new(earth::Earth::new(init)),
-        Box::new(terrain::Terrain::new(init)),
-        Box::new(imagery::Imagery::new(init)),
-        Box::new(ground::land::GroundLand::new(init)),
-        Box::new(ground::landcover::GroundLandCover::new(init)),
-        Box::new(ground::Ground::new(init)),
-        Box::new(airport_paint::AirportPaint::new(init)),
-        Box::new(ground::rails::GroundRails::new(init)),
-        Box::new(earth::Land::new(init)),
-        Box::new(hillshade::Hillshade::new(init)),
-        Box::new(apron_lights::ApronLightMaps::new(init, &glow, floodlit.clone())),
-        Box::new(clouds::Clouds::with_picture(init, cloud_picture.clone())),
-        Box::new(vector_map::VectorMap::new(init)),
-        Box::new(rail::Rail::new(init)),
-        Box::new(radar::Radar::new(init)),
-        Box::new(night::Night::new(init)),
-        Box::new(sky::Sky::air(init)),
-        Box::new(buildings::Buildings::new(init)),
-        Box::new(airport_models::AirportModels::new(init, replaced.clone(), models_shown.clone(), floodlit.clone())),
-        Box::new(buildings_realistic::BuildingsRealistic::with_replaced(init, replaced)),
-        Box::new(trees::Trees::new(init)),
-        Box::new(objects::MapObjects::new(init, glow.clone())),
-        Box::new(traffic::Traffic::with_glow(init, &glow)),
-        Box::new(lightning::Lightning::new(init, glow.clone(), cloud_picture)),
-        Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
-        Box::new(apron_lights::ApronLights::with_glow(init, glow.clone(), floodlit.clone())),
-        Box::new(street_lights::StreetLights::with_glow(init, glow.clone())),
-        Box::new(airport_models::AirportModelLights::with_glow(init, glow.clone(), models_shown)),
+    let makers: &[&(dyn Fn() -> Box<dyn Layer + Send> + Sync)] = &[
+        &|| Box::new(sky::Sky::new(init)),
+        &|| Box::new(earth::Earth::new(init)),
+        &|| Box::new(terrain::Terrain::new(init)),
+        &|| Box::new(imagery::Imagery::new(init)),
+        &|| Box::new(ground::land::GroundLand::new(init)),
+        &|| Box::new(ground::landcover::GroundLandCover::new(init)),
+        &|| Box::new(ground::Ground::new(init)),
+        &|| Box::new(airport_paint::AirportPaint::new(init)),
+        &|| Box::new(ground::rails::GroundRails::new(init)),
+        &|| Box::new(earth::Land::new(init)),
+        &|| Box::new(hillshade::Hillshade::new(init)),
+        &|| Box::new(apron_lights::ApronLightMaps::new(init, &glow, floodlit.clone())),
+        &|| Box::new(clouds::Clouds::with_picture(init, cloud_picture.clone())),
+        &|| Box::new(vector_map::VectorMap::new(init)),
+        &|| Box::new(rail::Rail::new(init)),
+        &|| Box::new(radar::Radar::new(init)),
+        &|| Box::new(night::Night::new(init)),
+        &|| Box::new(sky::Sky::air(init)),
+        &|| Box::new(buildings::Buildings::new(init)),
+        &|| Box::new(airport_models::AirportModels::new(init, replaced.clone(), models_shown.clone(), floodlit.clone())),
+        &|| Box::new(buildings_realistic::BuildingsRealistic::with_replaced(init, replaced.clone())),
+        &|| Box::new(trees::Trees::new(init)),
+        &|| Box::new(objects::MapObjects::new(init, glow.clone())),
+        &|| Box::new(traffic::Traffic::with_glow(init, &glow)),
+        &|| Box::new(lightning::Lightning::new(init, glow.clone(), cloud_picture.clone())),
+        &|| Box::new(airfield_lights::AirfieldLights::with_glow(init, glow.clone())),
+        &|| Box::new(apron_lights::ApronLights::with_glow(init, glow.clone(), floodlit.clone())),
+        &|| Box::new(street_lights::StreetLights::with_glow(init, glow.clone())),
+        &|| Box::new(airport_models::AirportModelLights::with_glow(init, glow.clone(), models_shown.clone())),
 
-        Box::new(ships::Ships::new(init)),
-        Box::new(blocks::Blocks::new(init)),
-        Box::new(trains::Trains::new(init)),
-        Box::new(labels::Labels::new(init)),
+        &|| Box::new(ships::Ships::new(init)),
+        &|| Box::new(blocks::Blocks::new(init)),
+        &|| Box::new(trains::Trains::new(init)),
+        &|| Box::new(labels::Labels::new(init)),
         // (over the places' names: a rocket the camera follows is nearer than any of them)
-        Box::new(rockets::Rockets::new(init)),
-        Box::new(route::Route::new(init)),
-        Box::new(markers::Markers::new(init)),
-        Box::new(aircraft::Aircraft::with_glow(init, glow).floodlit_by(floodlit)),
-        Box::new(markers::SelectionRing::new(init)),
-    ]
+        &|| Box::new(rockets::Rockets::new(init)),
+        &|| Box::new(route::Route::new(init)),
+        &|| Box::new(markers::Markers::new(init)),
+        &|| Box::new(aircraft::Aircraft::with_glow(init, glow.clone()).floodlit_by(floodlit.clone())),
+        &|| Box::new(markers::SelectionRing::new(init)),
+    ];
+    // each thread takes the next one left, with its place in the order
+    let next = AtomicUsize::new(0);
+    let make = || std::iter::repeat_with(|| next.fetch_add(1, Ordering::Relaxed)).map_while(|i| makers.get(i).map(|maker| (i, maker()))).collect::<Vec<_>>();
+    let mut layers = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(make)).collect();
+        let mut layers = make();
+        for other in others {
+            layers.extend(other.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+        }
+        layers
+    });
+    layers.sort_unstable_by_key(|(i, _)| *i);
+    layers.into_iter().map(|(_, layer)| layer as Box<dyn Layer>).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Many threads make the layers one makes, in the same order (`headless`'s tests spell it out).
+    #[test]
+    fn many_threads_make_the_same_layers_in_the_same_order() {
+        let Some(gpu) = crate::gpu::testing::gpu() else { return };
+        let (bindings, tiles) = (Bindings::new(&gpu.device), TileRuntime::offline(1));
+        let init = Init { gpu: &gpu, bindings: &bindings, color_format: wgpu::TextureFormat::Rgba8Unorm, samples: 4, tiles: &tiles };
+        let names = |threads| ordered_on(&init, threads).iter().map(|l| l.name()).collect::<Vec<_>>();
+        assert_eq!(names(4), names(1));
+        assert_eq!(making_threads(wgpu::Backend::Gl), 1, "OpenGL compiles one shader at a time");
+    }
 
     /// An area meets the cover it reaches into, whatever their zooms and over the antimeridian too.
     #[test]

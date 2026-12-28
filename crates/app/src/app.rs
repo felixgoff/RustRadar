@@ -169,7 +169,7 @@ pub struct Engine {
 
 /// While tiles are due or their detail changes, every picture this long after some came or the camera
 /// moved (one takes in only a few), ms.
-const ARRIVING_MS: f64 = 1000.0;
+const ARRIVING_MS: f64 = 10_000.0;
 
 /// How fast the realistic water's swell runs (`lib/seen_ground.wgsl`), Mercator metres a second.
 const SWELL_M_S: f64 = 16.4;
@@ -1175,8 +1175,8 @@ mod tests {
         assert!(frame(&mut engine, 810, None, now + 7.0).1, "whatever forces it");
         assert!(!frame(&mut engine, 810, None, now + 8.0).1, "once");
 
-        // tiles on their way: a look again soon, but every picture for a second after some came (it is woken
-        // before the time it asked for) or the camera moved
+        // tiles on their way: a look again soon, but every picture for ten seconds after some came (it is
+        // woken before the time it asked for) or the camera moved
         struct Silent;
         impl TileFetcher for Silent {
             fn fetch(&self, _: FetchRequest) -> mpsc::Receiver<FetchResult> {
@@ -1186,17 +1186,17 @@ mod tests {
             }
         }
         engine.map.set_tiles(Arc::new(Silent), None);
-        for (at, zoom, next) in [
-            (1100.0, 11.0, 1150.0),
-            (1110.0, 11.0, 1110.0),
-            (2100.0, 11.0, 2100.0),
-            (2110.0, 11.0, 2160.0),
-            (3000.0, 11.5, 3000.0),
-            (3999.0, 11.5, 3999.0),
-            (4000.0, 11.5, 4050.0),
+        for (at, zoom, wait) in [
+            (10_100.0, 11.0, 50.0),
+            (10_110.0, 11.0, 0.0),
+            (20_100.0, 11.0, 0.0),
+            (20_110.0, 11.0, 50.0),
+            (30_000.0, 11.5, 0.0),
+            (39_990.0, 11.5, 0.0),
+            (40_000.0, 11.5, 50.0),
         ] {
             engine.state.controller.set_view(ViewState { zoom, ..view });
-            assert_eq!(frame(&mut engine, 810, None, now + at).0, Next { now: false, at_ms: now + next }, "{at}");
+            assert_eq!(frame(&mut engine, 810, None, now + at).0, Next { now: false, at_ms: now + at + wait }, "{at}");
         }
     }
 

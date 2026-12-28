@@ -83,7 +83,8 @@ Data that feeds it:
   sky that stays blue while the scene is taken brighter, a low sun that is gold rather than orange.
 - `lib/rlight.wgsl` and its CPU copy in `crates/map/src/look.rs` must change together.
 - `crates/map/src/occlusion.rs` darkens corners and the feet of walls (screen-space ambient
-  occlusion, from the map pass's depth). Off at night, on the globe and through OpenGL.
+  occlusion, from the map pass's depth). Off at night, on the globe, through OpenGL and, on the Mac,
+  while the map moves.
 
 ## Materials
 

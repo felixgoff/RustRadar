@@ -958,9 +958,13 @@ mod tests {
         dir
     }
 
+    /// The pixels that differ, but for a few by some shades: a letter's place in the glyph atlas is by
+    /// the order the tiles came in, and its edges with it.
     fn differing_pixels(a: &crate::headless::Image, b: &crate::headless::Image) -> usize {
         assert_eq!((a.width, a.height), (b.width, b.height));
-        a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).filter(|(a, b)| a != b).count()
+        let by_more_than = |shades: u8| a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > shades)).count();
+        let any = by_more_than(0);
+        if any < 800 { by_more_than(80) } else { any }
     }
 
     /// While more is ready than a frame uploads, the next frame is due at once; then none is.

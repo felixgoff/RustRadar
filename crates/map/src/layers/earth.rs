@@ -248,6 +248,7 @@ pub struct Earth {
     style: Style,
     shape: Shape,
     instances: Instances,
+    horizon: MeshPipeline,
     disc: Shape,
     disc_instances: Instances,
     /// Whether this frame draws it.
@@ -257,7 +258,10 @@ pub struct Earth {
 impl Earth {
     pub fn new(init: &Init<'_>) -> Self {
         let device = &init.gpu.device;
-        let pipeline = MeshPipeline::instanced(init, "earth", DrawState::DEFAULT);
+        // (neither blends, so a tiled GPU colours no pixel of them that the ground covers)
+        let pipeline = MeshPipeline::instanced_onto(init, "earth", DrawState::DEFAULT, init.color_format.into());
+        let depth_only = wgpu::ColorTargetState { write_mask: wgpu::ColorWrites::empty(), ..init.color_format.into() };
+        let horizon = MeshPipeline::instanced_onto(init, "horizon", DrawState::DEFAULT, depth_only);
         // `material: false`: luma's default Phong material, lit (module notes); deck's opacity 1
         let style = pipeline.style(device, &StyleUniform::new(&Material::DECK_DEFAULT, 1.0, [255; 4]));
         let (vertices, indices) = earth_vertices();
@@ -266,7 +270,7 @@ impl Earth {
         let (vertices, indices) = disc_mesh();
         let disc = Shape::new(device, "horizon", &vertices, Some(&indices));
         let disc_instances = Instances::new(device, "horizon");
-        Earth { pipeline, style, shape, instances, disc, disc_instances, visible: false }
+        Earth { pipeline, style, shape, instances, horizon, disc, disc_instances, visible: false }
     }
 }
 
@@ -312,7 +316,7 @@ impl Layer for Earth {
             return;
         }
         self.pipeline.draw(pass, &self.style, &self.shape, &self.instances);
-        self.pipeline.draw(pass, &self.style, &self.disc, &self.disc_instances);
+        self.horizon.draw(pass, &self.style, &self.disc, &self.disc_instances);
     }
 }
 

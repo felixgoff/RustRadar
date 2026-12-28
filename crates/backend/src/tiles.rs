@@ -190,8 +190,7 @@ impl Host {
         *paused = Some(paused.map_or(until, |p| p.max(until)));
     }
 
-    /// Notes whether a request got an answer, whatever its status; too many in a row without one
-    /// pause the host.
+    /// Counts the requests in a row without an answer (any status is one); too many pause the host.
     fn note(&self, name: &str, answered: bool) {
         if answered {
             self.unanswered.store(0, Ordering::Relaxed);
@@ -287,14 +286,12 @@ impl Tiles {
         self.kept_or(path, url, false, self.clone().download(url.to_owned(), fresh)).await
     }
 
-    /// [`Self::get`] of what would be wrong when old (a TileJSON, a radar picture): the server is
-    /// asked before an old copy is used, which only its failure brings out.
+    /// [`Self::get`] of what would be wrong when old: a stale copy answers only when the server fails.
     pub async fn get_current(&self, path: &str, url: &str, fresh: Duration) -> Result<Option<Vec<u8>>, String> {
         self.kept_or(path, url, true, self.clone().download(url.to_owned(), fresh)).await
     }
 
-    /// What `work` puts together from requests of its own, kept at `path` as [`Self::get`] keeps a
-    /// file, for [`MADE_FRESH`]; a failure is not kept. `of` names what it is made from, as a URL does.
+    /// What `work` brings from requests of its own, kept at `path` for [`MADE_FRESH`]; `of` stands for the URL.
     pub async fn made(
         &self,
         path: &str,

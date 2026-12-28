@@ -713,22 +713,24 @@ const ALONG_DEG: f64 = 30.0;
 /// [`level_at`]'s reach from a structure's line, metres (`within = 4`).
 pub const LEVEL_WITHIN_M: f64 = 4.0;
 
-/// A structure's bounding box `[west, south, east, north]` and how far along its line each point
-/// is, metres.
-struct Measured<'a> {
-    structure: &'a Structure,
+/// A structure as [`level_at`] reads it, good for as long as the structures it was measured with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measured {
+    tunnel: bool,
+    /// `[west, south, east, north]`.
     bbox: [f64; 4],
-    along: Vec<f64>,
+    /// Its line, `[lon, lat, metres along it]`.
+    line: Vec<[f64; 3]>,
     /// A bridge's reach among the other bridges it joins ([`reaches`]).
     reach: Reach,
 }
 
 /// `structures` measured, the bridges joined where they share an end.
-fn measure_all(structures: &[Structure]) -> Vec<Measured<'_>> {
+pub fn measure_all(structures: &[Structure]) -> Vec<Measured> {
     let mut measured: Vec<Measured> = structures.iter().map(measure).collect();
     let bridges: Vec<usize> = (0..measured.len()).filter(|&i| !structures[i].tunnel && structures[i].line.len() >= 2).collect();
     let key = |p: &LonLat| (p[0].to_bits(), p[1].to_bits());
-    let lengths: Vec<f64> = bridges.iter().map(|&i| measured[i].along[measured[i].along.len() - 1]).collect();
+    let lengths: Vec<f64> = bridges.iter().map(|&i| measured[i].line[measured[i].line.len() - 1][2]).collect();
     let ends: Vec<[(u64, u64); 2]> = bridges.iter().map(|&i| [key(&structures[i].line[0]), key(&structures[i].line[structures[i].line.len() - 1])]).collect();
     let reach = reaches(&lengths, &ends, |b, k| !structures[bridges[b]].joined[k]);
     for (b, &i) in bridges.iter().enumerate() {
@@ -737,35 +739,30 @@ fn measure_all(structures: &[Structure]) -> Vec<Measured<'_>> {
     measured
 }
 
-fn measure(s: &Structure) -> Measured<'_> {
+fn measure(s: &Structure) -> Measured {
     let mut bbox = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-    let mut along = vec![0.0];
-    for (i, &[lon, lat]) in s.line.iter().enumerate() {
+    let mut line: Vec<[f64; 3]> = Vec::with_capacity(s.line.len());
+    for &[lon, lat] in &s.line {
         bbox[0] = js_min(bbox[0], lon);
         bbox[1] = js_min(bbox[1], lat);
         bbox[2] = js_max(bbox[2], lon);
         bbox[3] = js_max(bbox[3], lat);
-        if i > 0 {
-            let [plon, plat] = s.line[i - 1];
-            along.push(along[i - 1] + js_hypot2((lon - plon) * ((lat * PI) / 180.0).cos(), lat - plat) * M_PER_DEGREE);
-        }
+        let along = line.last().map_or(0.0, |&[plon, plat, along]| {
+            along + js_hypot2((lon - plon) * ((lat * PI) / 180.0).cos(), lat - plat) * M_PER_DEGREE
+        });
+        line.push([lon, lat, along]);
     }
-    Measured { structure: s, bbox, along, reach: Reach { ends: [0.0; 2], span: 0.0 } }
+    Measured { tunnel: s.tunnel, bbox, line, reach: Reach { ends: [0.0; 2], span: 0.0 } }
 }
 
 /// The level at `p` going `heading` (degrees; `None`: either way): that of the bridge or tunnel
 /// whose line is nearest, within 4 m and running the same way (not one it passes under or over);
 /// else the ground.
-pub fn level_at(p: LonLat, heading: Option<f64>, structures: &[Structure]) -> Level {
-    level_at_within(p, heading, structures, LEVEL_WITHIN_M)
-}
-
-/// [`level_at`] within `within` metres of a structure's line.
-pub fn level_at_within(p: LonLat, heading: Option<f64>, structures: &[Structure], within: f64) -> Level {
+pub fn level_at(p: LonLat, heading: Option<f64>, structures: &[Measured]) -> Level {
     if structures.is_empty() {
         return GROUND;
     }
-    level_among(p, heading, &measure_all(structures), within)
+    level_among(p, heading, structures, LEVEL_WITHIN_M)
 }
 
 fn level_among(p: LonLat, heading: Option<f64>, structures: &[Measured], within: f64) -> Level {
@@ -773,13 +770,13 @@ fn level_among(p: LonLat, heading: Option<f64>, structures: &[Measured], within:
     let pad = within / M_PER_DEGREE;
     let mut best = f64::INFINITY;
     let mut level = GROUND;
-    for Measured { structure: s, bbox, along, reach } in structures {
+    for Measured { tunnel, bbox, line, reach } in structures {
         if p[0] < bbox[0] - pad / k || p[0] > bbox[2] + pad / k || p[1] < bbox[1] - pad || p[1] > bbox[3] + pad {
             continue;
         }
-        for i in 1..s.line.len() {
-            let (ax, ay) = ((s.line[i - 1][0] - p[0]) * k * M_PER_DEGREE, (s.line[i - 1][1] - p[1]) * M_PER_DEGREE);
-            let (dx, dy) = ((s.line[i][0] - s.line[i - 1][0]) * k * M_PER_DEGREE, (s.line[i][1] - s.line[i - 1][1]) * M_PER_DEGREE);
+        for i in 1..line.len() {
+            let (ax, ay) = ((line[i - 1][0] - p[0]) * k * M_PER_DEGREE, (line[i - 1][1] - p[1]) * M_PER_DEGREE);
+            let (dx, dy) = ((line[i][0] - line[i - 1][0]) * k * M_PER_DEGREE, (line[i][1] - line[i - 1][1]) * M_PER_DEGREE);
             let len2 = dx * dx + dy * dy;
             let t = if len2 > 0.0 { clamp01(-(ax * dx + ay * dy) / len2) } else { 0.0 };
             let d = js_hypot2(ax + dx * t, ay + dy * t);
@@ -795,10 +792,10 @@ fn level_among(p: LonLat, heading: Option<f64>, structures: &[Measured], within:
                 }
             }
             best = d;
-            level = if s.tunnel {
+            level = if *tunnel {
                 Level { tunnel: true, height: 0.0 }
             } else {
-                Level { tunnel: false, height: reach.height(along[i - 1] + len2.sqrt() * t, along[along.len() - 1], RAIL_DECK_M) }
+                Level { tunnel: false, height: reach.height(line[i - 1][2] + len2.sqrt() * t, line[line.len() - 1][2], RAIL_DECK_M) }
             };
         }
     }
@@ -838,7 +835,7 @@ pub fn on_structures(line: &[LonLat], structures: &[Structure]) -> Vec<Run> {
     }
     let measured = measure_all(structures);
     let mut out: Vec<Run> = Vec::new();
-    let bridges: Vec<[f64; 4]> = measured.iter().filter(|m| !m.structure.tunnel).map(|m| m.bbox).collect();
+    let bridges: Vec<[f64; 4]> = measured.iter().filter(|m| !m.tunnel).map(|m| m.bbox).collect();
     let pad = 10.0 / M_PER_DEGREE;
     for i in 1..line.len() {
         let (a, b) = (line[i - 1], line[i]);
@@ -889,6 +886,10 @@ mod tests {
 
     fn structure(tunnel: bool, from: f64, to: f64, joined: [bool; 2]) -> Structure {
         Structure { tunnel, line: vec![at(from), at(to)], joined }
+    }
+
+    fn level_at(p: LonLat, heading: Option<f64>, structures: &[Structure]) -> Level {
+        super::level_at(p, heading, &measure_all(structures))
     }
 
     /// A 300 m bridge from 1000 m east, and a tunnel from 2000 m to 2500 m.

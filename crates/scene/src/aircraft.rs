@@ -53,7 +53,7 @@ use indexmap::IndexMap;
 use rustradar_core::geo::{AIRCRAFT_COLOR, Rgb, SELECTED_COLOR, cos_angle, effective_exaggeration, elevation, meters_per_pixel, visible_radius};
 use rustradar_core::labels::aircraft_label;
 use rustradar_core::liveries::{Livery, PARTS, Part, iata_of_flight_number};
-use rustradar_core::model::{LiveFlight, f32_as_js};
+use rustradar_core::model::LiveFlight;
 use rustradar_core::motion::aircraft::{Phase, Pose};
 use rustradar_core::num::{clamp_u8, clamp01, js_round};
 use rustradar_core::reference::airline_icao;
@@ -635,10 +635,6 @@ pub struct AircraftBuilder {
     bounds: HashMap<Airframe, [[f64; 3]; 2]>,
     /// The airframes' lights ([`Group::lights`]).
     lights: HashMap<LightsOf, Option<aircraft_lights::Spots>>,
-    /// Each flight's reported `[lon, lat]` as JavaScript reads it (`f32_as_js`), by flight id with
-    /// the report's bits, kept from the last refresh while the report is the same (P1: the
-    /// shortest-decimal round trip formats and parses text, for every flight every frame).
-    reported: HashMap<u32, ([u32; 2], [f64; 2])>,
 }
 
 impl AircraftBuilder {
@@ -727,14 +723,10 @@ impl AircraftBuilder {
 
         if inputs.show_aircraft {
             let viewport = viewport_for(&inputs.view, inputs.size);
-            let mut reported = HashMap::with_capacity(self.reported.len());
             for (row, f) in flights.into_iter().enumerate() {
-                let bits = [f.lon.to_bits(), f.lat.to_bits()];
-                let [lon, lat] = match self.reported.get(&f.id) {
-                    Some(&(was, lng_lat)) if was == bits => lng_lat,
-                    _ => [f32_as_js(f.lon), f32_as_js(f.lat)],
-                };
-                reported.insert(f.id, (bits, [lon, lat]));
+                // (within a metre of `f32_as_js`, whose text round trip is too slow for every flight
+                // in the world only to leave most of them out)
+                let [lon, lat] = [f.lon, f.lat].map(f64::from);
                 let facing = cos_angle(lon, lat, c_lon, c_lat);
                 if Some(f.id) != locked_on && (facing <= frame.min_cos || viewport.past_horizon([lon, lat, elevation(f64::from(f.alt), frame.exaggeration)])) {
                     continue;
@@ -837,7 +829,6 @@ impl AircraftBuilder {
                     airline: Airline::of(f),
                 });
             }
-            self.reported = reported;
         }
 
         // Models are centred on their bounding box, so an aircraft placed by its origin at height 0
@@ -908,6 +899,7 @@ mod tests {
     use super::*;
     use rustradar_core::assert_close;
     use rustradar_core::liveries::DEFAULT_LIVERY;
+    use rustradar_core::model::f32_as_js;
 
     fn shipped() -> AircraftModels {
         let read = |name: &str| {

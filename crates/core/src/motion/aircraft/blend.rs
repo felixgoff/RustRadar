@@ -9,6 +9,7 @@
 //! report older than two minutes, snaps instead. The angles blend out from their offset at the
 //! full rate.
 
+use super::altitude::field_removal;
 use super::consts::*;
 use super::delay::{delay_slope, draw_time, state_index};
 use super::evaluate::evaluate;
@@ -124,7 +125,50 @@ pub fn take_over(tr: &mut Track, now_ms: f64, t: f64, state: usize) {
     tr.active_ms = tr.states[state].report_ms;
 }
 
+/// How a flight still waiting to be taken in is drawn at `t`: along the last few seconds of
+/// positions its report brings, which the model's path runs within metres of (without any, back
+/// from the report at its reported speed).
+fn waiting(tr: &Track, f: &LiveFlight, t: f64) -> Raw {
+    let back = f.timestamp_ms as f64 - t;
+    // the two of the report's points around `t`, `[lat, lon, ms]` before the report
+    let (mut newer, mut older) = ([0; 3], [0; 3]);
+    for &p in &f.positions {
+        if p[2] > older[2] && f64::from(older[2]) < back {
+            (newer, older) = (older, p);
+        }
+    }
+    let (lat, lon) = (f64::from(f.lat), f64::from(f.lon));
+    let m_per_lon = M_PER_DEG * js_max((lat * DEG).cos(), 1e-3);
+    let (v_e, v_n) = if older[2] > 0 {
+        let per_s = BUFFER_SCALE * 1000.0 / f64::from(older[2] - newer[2]);
+        (f64::from(older[1] - newer[1]) * per_s * m_per_lon, f64::from(older[0] - newer[0]) * per_s * M_PER_DEG)
+    } else {
+        let (speed, track) = (f64::from(f.speed) * KNOTS_TO_MS, f64::from(f.track) * DEG);
+        (speed * track.sin(), speed * track.cos())
+    };
+    let since = (back - f64::from(newer[2])) / 1000.0;
+    let lat = clamp(lat - f64::from(newer[0]) * BUFFER_SCALE - v_n * since / M_PER_DEG, -90.0, 90.0);
+    let lon = wrap180(lon - f64::from(newer[1]) * BUFFER_SCALE - v_e * since / m_per_lon);
+    let speed_ms = v_e.hypot(v_n);
+    let track = wrap360(if speed_ms > HEADING_MIN_SPEED_MS { v_e.atan2(v_n) / DEG } else { f64::from(f.track) });
+    let alt = if f.on_ground { 0.0 } else { f64::from(f.alt) };
+    let draw_alt = js_max(0.0, alt - field_removal(tr, lat, lon));
+    Raw { lat, lon, v_e, v_n, speed_ms, track, heading: track, alt_msl: alt, draw_alt, ..Raw::default() }
+}
+
 impl World {
+    /// Whether one more report may be taken in now: a snapshot brings every aircraft's at once, so
+    /// at most INGEST_BUDGET are a frame (one frame being one `now_ms`).
+    fn may_ingest(&mut self, now_ms: f64) -> bool {
+        if now_ms != self.budget_ms {
+            self.budget_ms = now_ms;
+            self.budget = INGEST_BUDGET;
+        }
+        let may = self.budget > 0;
+        self.budget -= i32::from(may);
+        may
+    }
+
     /// Applies `change` to an existing track, blending from the pose drawn before it to the one
     /// after.
     pub fn blend_around<F: FnOnce(&mut World, &mut Track)>(&mut self, tr: &mut Track, now_ms: f64, change: F) {
@@ -143,23 +187,47 @@ impl World {
         set_offsets(tr, now_ms, &before, &after, previous_ms);
     }
 
-    /// Takes a newer report into the track and blends from the old drawn pose to the new one.
-    pub fn ingest(&mut self, tr: &mut Track, f: &LiveFlight, now_ms: f64) {
-        let first = tr.n == 0;
-        let t = f.timestamp_ms as f64;
-        if first {
-            self.update(tr, f, t, true, now_ms);
-        } else {
-            self.blend_around(tr, now_ms, |w, tr| w.update(tr, f, t, false, now_ms));
+    /// Takes a new aircraft's first report into its empty track. Once the frame's budget is spent
+    /// that waits for a later frame, unless the report is too old to be drawn from without the
+    /// model, and how to draw it until then is returned, with the drawn time. It is then taken in
+    /// as if it had been when first seen, and blends over from how it was drawn.
+    fn first_report(&mut self, tr: &mut Track, f: &LiveFlight, now_ms: f64) -> Option<(Raw, f64)> {
+        let report_ms = f.timestamp_ms as f64;
+        let waited = tr.d_ms.is_finite();
+        if (now_ms - report_ms).abs() < 2.0 * MAX_DELAY_MS && !self.may_ingest(now_ms) {
+            if !waited {
+                // the delay `note_arrival` will start it with, and the field it is drawn above
+                let k = f.positions.len().min(3);
+                let margin = if k > 0 { f64::from(f.positions[k - 1][2]) / k as f64 } else { MAX_MARGIN_MS };
+                let delay = tr.cadence_ms + clamp(margin, MIN_MARGIN_MS, MAX_MARGIN_MS) + now_ms - report_ms;
+                tr.d_to = clamp(delay, MIN_DELAY_MS, MAX_DELAY_MS);
+                (tr.lat0, tr.lon0) = (f64::from(f.lat), f64::from(f.lon));
+                self.select_field(tr, Some(f));
+            }
+            if report_ms != tr.fr24_ms {
+                (tr.fr24_ms, tr.d_ms) = (report_ms, now_ms);
+            }
+            let t = draw_time(tr, now_ms);
+            return Some((waiting(tr, f, t), t));
         }
+        let before = waited.then(|| waiting(tr, f, draw_time(tr, now_ms)));
+        let seen_ms = if report_ms == tr.fr24_ms { tr.d_ms } else { now_ms };
+        self.update(tr, f, report_ms, true, seen_ms);
+        if let Some(before) = before {
+            let t = draw_time(tr, now_ms);
+            let after = drawn(tr, now_ms, t, state_index(tr, t), false);
+            set_offsets(tr, now_ms, &before, &after, now_ms);
+            tr.gear_target = -1.0; // (as a new track: the gear starts where the model has it)
+        }
+        None
     }
 }
 
 impl Motion {
     /// Everything `Motion::pose` does before the taxi snap and the gear (S1.20 adds those): the
-    /// aircraft's track is created or found and touched, `f` ingested when the track is empty or
-    /// `f` is newer than its last Flightradar24 report (at most INGEST_BUDGET reports a frame, one
-    /// frame being one `now_ms`), stale tracks pruned once a minute, and the model drawn at the
+    /// aircraft's track is created or found and touched, `f` taken in when the track is empty or
+    /// `f` is newer than its last Flightradar24 report (at most INGEST_BUDGET reports a frame:
+    /// [`World::may_ingest`]), stale tracks pruned once a minute, and the model drawn at the
     /// drawn time, blending over to the report state in effect there. Returns the drawn,
     /// un-clamped result and the drawn time.
     pub fn pose_raw(&mut self, f: &LiveFlight, now_ms: f64) -> (Raw, f64) {
@@ -175,19 +243,13 @@ impl Motion {
             tr.touched = now_ms;
         }
         if tr.n == 0 {
-            world.ingest(tr, f, now_ms);
-        } else if report_ms > tr.fr24_ms && !ahead {
-            // a snapshot brings every aircraft's report at once: take in at most so many a frame
-            // (one frame being one `now_ms`); the rest are drawn as they were for a frame or two,
-            // which changes nothing on screen, since the drawn time is seconds behind anyway
-            if now_ms != world.budget_ms {
-                world.budget_ms = now_ms;
-                world.budget = INGEST_BUDGET;
+            if let Some(waiting) = world.first_report(tr, f, now_ms) {
+                return waiting;
             }
-            if world.budget > 0 {
-                world.budget -= 1;
-                world.ingest(tr, f, now_ms);
-            }
+        } else if report_ms > tr.fr24_ms && !ahead && world.may_ingest(now_ms) {
+            // (one left for a later frame is drawn as it was for a frame or two, which changes
+            // nothing on screen, since the drawn time is seconds behind anyway)
+            world.blend_around(tr, now_ms, |w, tr| w.update(tr, f, report_ms, false, now_ms));
         }
         if now_ms - self.world.last_prune > PRUNE_INTERVAL_MS {
             self.prune(now_ms);
@@ -618,6 +680,47 @@ mod tests {
         let p = pose(&mut m, &b, t);
         let truth = truth_at(&m, 1, t, |s| off(s - 10.0), T0);
         assert!(metres(&p, &truth) < 2.0, "{}", metres(&p, &truth));
+    }
+
+    #[test]
+    fn new_aircraft_past_a_frames_budget_are_drawn_at_once_and_never_jump() {
+        let flights: Vec<LiveFlight> = (1..=INGEST_BUDGET as u32 * 5 / 2)
+            .map(|id| {
+                // reported 0 to 9 s ago: in cruise, turning, low and slow near its airport, parked
+                let t = T0 - f64::from(id % 10) * 1000.0;
+                let f = match id % 4 {
+                    0 => LiveFlight { track: 90, ..path_flight(east(450.0), t, &BUFFER) },
+                    1 => LiveFlight { speed: 250, ..path_flight(circle(250.0, 3.0), t, &BUFFER) },
+                    2 => LiveFlight { speed: 140, alt: 2_000, track: 90, ..path_flight(east(140.0), t, &BUFFER) },
+                    _ => LiveFlight { speed: 0, alt: 0, on_ground: true, ..path_flight(|_| (0.0, 0.0), t, &BUFFER) },
+                };
+                LiveFlight { id, destination: "FLD".into(), ..f }
+            })
+            .collect();
+        let airports = [fld()];
+        let mut together = Motion::new();
+        together.set_airports(&airports);
+        // each one in a model of its own is always taken in at once
+        let mut alone: Vec<Motion> = flights.iter().map(|_| Motion::new()).collect();
+        let mut off = vec![(0.0, 0.0); flights.len()];
+        for frame in 0..=30 {
+            // (the last long after)
+            let now = if frame < 30 { T0 + f64::from(frame) * 16.0 } else { T0 + 20_000.0 };
+            for (i, f) in flights.iter().enumerate() {
+                if frame == 0 {
+                    alone[i].set_airports(&airports);
+                }
+                let (p, q) = (together.pose(f, now), alone[i].pose(f, now));
+                let was = std::mem::replace(&mut off[i], (p.lat - q.lat, p.lon - q.lon));
+                assert!(metres(&p, &q) < 25.0 && (p.alt_ft - q.alt_ft).abs() < 1.0, "{frame} {p:?} {q:?}");
+                assert!(signed(p.heading - q.heading).abs() < 6.0, "{frame} {p:?} {q:?}");
+                match frame {
+                    0 => {}
+                    30 => assert_eq!(p, q),
+                    _ => assert!(metres(&was, &off[i]) < 1.0, "{frame}: {was:?} {:?}", off[i]),
+                }
+            }
+        }
     }
 
     #[test]

@@ -51,11 +51,11 @@ use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DVec3};
 use rustradar_core::num::js_round;
 
-use super::{Desc, build};
+use super::{Desc, build_blended};
 use crate::frame::{FrameSlot, RENDER_FRAME_MAX_LATITUDE, ViewFrame};
 use crate::layers::{DrawCx, Init};
 use crate::shaders;
-use crate::state::DrawState;
+use crate::state::{DrawState, color_target};
 
 /// `shaders/mesh.wgsl`.
 pub const SHADER: &str = include_str!("../shaders/mesh.wgsl");
@@ -666,20 +666,25 @@ impl MeshPipeline {
     /// The instanced pipeline (SimpleMeshLayer) with `state`: `NO_CULL` for the aircraft and gear,
     /// `SHIP` / `TRAIN` for ship models and cars, `SHADOW` for shadows ([`super::shadow::mesh`]).
     pub fn instanced(init: &Init<'_>, label: &str, state: DrawState) -> Self {
-        Self::new(init, label, state, Entry::Instanced)
+        Self::instanced_onto(init, label, state, color_target(init.color_format))
+    }
+
+    /// [`Self::instanced`] onto `target`.
+    pub fn instanced_onto(init: &Init<'_>, label: &str, state: DrawState, target: wgpu::ColorTargetState) -> Self {
+        Self::new(init, label, state, target, Entry::Instanced)
     }
 
     /// The local Mercator pipeline (extruded polygons) with `state`.
     pub fn local(init: &Init<'_>, label: &str, state: DrawState) -> Self {
-        Self::new(init, label, state, Entry::Local)
+        Self::new(init, label, state, color_target(init.color_format), Entry::Local)
     }
 
     /// The instanced pipeline in a picture's colours, with `state`.
     pub fn skinned(init: &Init<'_>, label: &str, state: DrawState) -> Self {
-        Self::new(init, label, state, Entry::Skinned)
+        Self::new(init, label, state, color_target(init.color_format), Entry::Skinned)
     }
 
-    fn new(init: &Init<'_>, label: &str, state: DrawState, entry: Entry) -> Self {
+    fn new(init: &Init<'_>, label: &str, state: DrawState, target: wgpu::ColorTargetState, entry: Entry) -> Self {
         let device = &init.gpu.device;
         let uniform = |binding, size: usize| wgpu::BindGroupLayoutEntry {
             binding,
@@ -737,7 +742,7 @@ impl MeshPipeline {
             (layout, sampler)
         });
         let groups: Vec<&wgpu::BindGroupLayout> = std::iter::once(&group_layout).chain(skins.as_ref().map(|(layout, _)| layout)).collect();
-        let pipeline = build(
+        let pipeline = build_blended(
             init,
             &Desc {
                 label,
@@ -749,6 +754,7 @@ impl MeshPipeline {
                 state,
                 groups: &groups,
             },
+            target,
         );
         MeshPipeline { pipeline, entry, group_layout, skins, lights }
     }

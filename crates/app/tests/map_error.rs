@@ -74,9 +74,13 @@ fn renderer(gpu: &Gpu, tiles: &Arc<DirTiles>, wake: Option<rustradar_map::jobs::
     renderer
 }
 
+/// The pixels that differ, but for a few by some shades: a letter's place in the glyph atlas is by the
+/// order the tiles came in, and its edges with it.
 fn differing_pixels(a: &Image, b: &Image) -> usize {
     assert_eq!((a.width, a.height), (b.width, b.height));
-    a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).filter(|(a, b)| a != b).count()
+    let by_more_than = |shades: u8| a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > shades)).count();
+    let any = by_more_than(0);
+    if any < 800 { by_more_than(80) } else { any }
 }
 
 /// The device lost under the app's whole scene at `view` on `basemap`, the renderer rebuilt on a

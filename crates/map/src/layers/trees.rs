@@ -606,6 +606,12 @@ impl TreeTiles {
         self.loading
     }
 
+    /// Forgets the tiles `gone` names.
+    fn forget(&mut self, gone: impl Fn(&TileIndex) -> bool) {
+        self.cache.retain(|tile, _| !gone(tile));
+        self.loading = self.cache.values().filter(|e| matches!(e.state, TileState::Loading(_))).count();
+    }
+
     /// Forgets everything (a new fetcher: what the old one answered may have been nothing).
     pub fn clear(&mut self) {
         self.cache.clear();
@@ -881,8 +887,9 @@ pub struct Trees {
     bound: Option<bool>,
     card: wgpu::Buffer,
     buffers: HashMap<TileIndex, TileBuffer>,
-    /// The fetcher's generation the cache holds the answers of.
+    /// The fetcher's generation the cache holds the answers of, and how many squares of ski slopes.
     generation: u64,
+    slopes: usize,
     shown: bool,
     waiting: bool,
     textures_loading: bool,
@@ -978,6 +985,7 @@ impl Trees {
             card,
             buffers: HashMap::new(),
             generation: init.tiles.generation(),
+            slopes: 0,
             shown: false,
             waiting: false,
             textures_loading: false,
@@ -1046,12 +1054,18 @@ impl Layer for Trees {
         self.waiting = false;
         let fetcher = cx.tiles.fetcher();
         // a new fetcher: what the old one answered may have been nothing
-        // (and ski slopes that have come since have no trees on them)
-        let fetched = cx.tiles.generation() + cx.tiles.slopes() as u64;
-        if fetched != self.generation {
-            self.generation = fetched;
+        if cx.tiles.generation() != self.generation {
+            self.generation = cx.tiles.generation();
             self.tiles.clear();
             self.buffers.clear();
+        }
+        // (and ski slopes that have come since have no trees on them)
+        let slopes = cx.tiles.slopes_since(self.slopes);
+        if !slopes.is_empty() {
+            self.slopes += slopes.len();
+            let on = |tile: &TileIndex| slopes.iter().any(|square| square.contains(*tile));
+            self.tiles.forget(on);
+            self.buffers.retain(|tile, _| !on(tile));
         }
         self.tiles.poll(&cx.tiles.pool);
         let view = cx.view.view;
@@ -1533,6 +1547,27 @@ mod tests {
         let mut asked: Vec<String> = held.waiting().into_iter().map(|(source, tile)| { assert_eq!(tile, paris[0].tile); source }).collect();
         asked.sort();
         assert_eq!(asked, [CANOPY, LAND_COVER, io::OPENFREEMAP]);
+    }
+
+    /// Tiles forgotten (ski slopes came there) are asked for again, planted or still loading; the others
+    /// stay as they are.
+    #[test]
+    fn only_the_tiles_forgotten_are_asked_for_again() {
+        let pool = Pool::new(2);
+        let held = Held::default();
+        let mut set = TreeTiles::new();
+        let tiles = [0, 1, 2].map(|i| at(TileIndex::new(36050 + i, 19270, 16)));
+        set.around(&held, &pool, &tiles[..2], MIDSUMMER);
+        held.answer(|source, _| Ok((source == io::STREETS_GL).then(Vec::new)));
+        settle(&held, &pool, &mut set, &tiles[..2], MIDSUMMER);
+        set.around(&held, &pool, &tiles, MIDSUMMER);
+        assert_eq!((set.len(), set.loading()), (3, 1));
+        held.answer(|_, _| Ok(None));
+        set.forget(|t| *t != tiles[0].tile);
+        assert_eq!((set.len(), set.loading()), (1, 0));
+        let around = set.around(&held, &pool, &tiles, MIDSUMMER);
+        assert_eq!((around.planted.len(), set.loading()), (1, 2));
+        assert!(held.waiting().iter().all(|(_, t)| *t != tiles[0].tile));
     }
 
     /// Past 256 tiles the ones used longest ago are forgotten (a forgotten failure is asked again).

@@ -13,8 +13,9 @@
 //!   the look-ahead while zooming (§13.3: the view a level further on, at most 32 tiles, after
 //!   every tile in view). Refined `best-available`: a loaded coarser tile (or finer ones) stands
 //!   in for a tile still to come, clipped to what is left of it (below), so no place is drawn twice
-//!   and none is left bare while its tiles load. [`MAX_REQUESTS`] requests at a time, a cache of
-//!   `DEFAULT_CACHE_SCALE` times the selection.
+//!   and none is left bare while its tiles load; in the window OpenMapTiles' zoom 14 over Streets
+//!   GL's tiles still to come is loaded first for that ([`TileSetOptions::rough_zoom`]).
+//!   [`MAX_REQUESTS`] requests at a time, a cache of `DEFAULT_CACHE_SCALE` times the selection.
 //! - **Two sources** (`cityGroundSources`, §13.5): zooms 9–14 from OpenMapTiles (OpenFreeMap,
 //!   `io::OPENFREEMAP`) reading [`GROUND_LAYERS`], zoom 16 from Streets GL (`io::STREETS_GL`,
 //!   `backend::streets_gl`: its only zoom; `sglFetch` asks for no other) reading
@@ -72,23 +73,29 @@
 //!   rest.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
+use rustradar_core::mvt;
+use rustradar_scene::crop_fields;
 use rustradar_scene::ground::{GROUND_LAYERS, SGL_GROUND_LAYERS};
 use rustradar_scene::lod::{Lod, TILE_SIZE};
 use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::tess::ground::{self as tess, GroundTile};
+use rustradar_scene::tiles::TileBounds;
 
 use super::bridges::{self, BridgeStructures, StandingBridges, TileBridges};
 use super::roads::{Roads, Survey};
 use super::vector::{Decoded, GroundGlobe};
 use super::{GroundShader, GroundVertex, LineMesh, LineWidth};
 use crate::frame::FrameSlot;
-use crate::io;
+use crate::io::{self, Fetch, TileFetcher};
 use crate::jobs::Cancel;
 use crate::layers::vector_map::{CLIP_MARK, CLIP_RESET, CLIPPED};
-use crate::layers::{DrawCx, Init, LodSelect, PrepareCx, Source, TileIndex, TileSet, TileSetOptions};
+use crate::layers::{DrawCx, Init, LodSelect, PrepareCx, Source, TileIndex, TileSet, TileSetOptions, note_drawn_changes};
 use crate::pipelines::fill::{self, Fill};
 use crate::state::{DrawState, LOW_STENCIL, SHADOW_STENCIL_REFERENCE, WATER_STENCIL};
+use crate::tiles::RETRY_FAILED_AFTER;
 
 /// The zooms OpenMapTiles' tiles serve in the city ground (`cityGroundSources`).
 pub const OMT_ZOOMS: [u32; 6] = [9, 10, 11, 12, 13, 14];
@@ -137,6 +144,73 @@ pub fn decode_surveyed(tile: TileIndex, bytes: &[u8], survey: &Survey, condition
         Ok(decoded) => Ok(Some(Decoded(decoded))),
         Err(tess::Cancelled) => Err("cancelled".into()),
     }
+}
+
+/// The layer, an empty one, that a tile carries while the crop fields of its square
+/// (`scene::crop_fields::square`) are still to come. The ground, shown without them, then asks for the
+/// square itself, as Streets GL's tile there (which has none at that zoom).
+pub const FIELDS_TO_COME: &str = "fields-to-come";
+
+/// Squares of crop fields on their way at once.
+const FIELDS_AT_ONCE: usize = 4;
+
+/// Sweden's crop fields fetched behind the ground.
+#[derive(Default)]
+struct Fields {
+    /// The squares tiles came without ([`FIELDS_TO_COME`]).
+    lacking: Arc<Mutex<Vec<TileIndex>>>,
+    asking: Vec<(TileIndex, Fetch)>,
+    /// When each was last asked for: again after [`RETRY_FAILED_AFTER`] at the soonest.
+    asked: HashMap<TileIndex, Instant>,
+}
+
+impl Fields {
+    /// Asks for the lacking squares under the `selected` tiles; those that have come, with fields in them.
+    fn prepare(&mut self, fetcher: &dyn TileFetcher, selected: &[TileIndex]) -> Vec<TileIndex> {
+        let mut lacking = self.lacking.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut came = Vec::new();
+        self.asking.retain_mut(|(square, fetch)| {
+            match fetch.poll() {
+                None => return true,
+                Some(Ok(fields)) => {
+                    lacking.retain(|s| s != square);
+                    came.extend(fields.is_some_and(|f| !f.is_empty()).then_some(*square));
+                }
+                Some(Err(e)) => log::debug!("crop fields {square:?}: {e}"),
+            }
+            false
+        });
+        for &square in lacking.iter() {
+            if self.asking.len() < FIELDS_AT_ONCE
+                && self.asked.get(&square).is_none_or(|at| at.elapsed() >= RETRY_FAILED_AFTER)
+                && selected.iter().any(|&t| square.contains(t))
+            {
+                self.asked.insert(square, Instant::now());
+                self.asking.push((square, Fetch::start(fetcher, io::STREETS_GL.into(), square)));
+            }
+        }
+        came
+    }
+}
+
+/// `roads`' frame ([`Roads::prepare`]): the bounds of each stretch of road that came in it.
+pub(crate) fn stretches_come(roads: &mut Roads, cx: &PrepareCx<'_>) -> Vec<TileBounds> {
+    let survey = roads.survey();
+    let known = survey.read().pieces().len();
+    if !roads.prepare(cx) {
+        return Vec::new();
+    }
+    let nowhere = TileBounds { west: f64::INFINITY, north: f64::NEG_INFINITY, east: f64::NEG_INFINITY, south: f64::INFINITY };
+    let bounds = |line: &[[f64; 2]]| line.iter().fold(nowhere, |b, &[lon, lat]| TileBounds { west: b.west.min(lon), north: b.north.max(lat), east: b.east.max(lon), south: b.south.min(lat) });
+    survey.read().pieces()[known..].iter().map(|piece| bounds(&piece.line)).collect()
+}
+
+/// Whether a road of `tile` may be on one of `stretches`: its roads go on up to a tenth of a tile past
+/// its edge, and a stretch is a road's within 20 m, another tenth at zoom 16.
+pub(crate) fn stretches_reach(tile: TileIndex, stretches: &[TileBounds]) -> bool {
+    let b = tile.bounds();
+    let (w, h) = (0.2 * (b.east - b.west), 0.2 * (b.north - b.south));
+    stretches.iter().any(|s| s.west < b.east + w && s.east > b.west - w && s.south < b.north + h && s.north > b.south - h)
 }
 
 /// A tile on the GPU: its passes and its bridges' structures.
@@ -267,13 +341,16 @@ pub struct GroundCity {
     roads: Roads,
     /// The main roads' conditions, while the sky is today's.
     conditions: Roads,
+    fields: Fields,
     shown: bool,
-    /// The squares of ski slopes its tiles were asked for with ([`crate::tiles::TileRuntime::slopes`]).
+    /// How many squares of ski slopes its tiles were asked for with ([`crate::tiles::TileRuntime::slopes_since`]).
     slopes: usize,
     /// Bridges are still being raised onto the 3D terrain.
     rising: bool,
     /// This frame's tiles in draw order, each with its frame.
     drawn: Vec<(FrameSlot, TileIndex)>,
+    /// Those of them whose bridges are drawn.
+    bridged: Vec<(FrameSlot, TileIndex)>,
 }
 
 impl GroundCity {
@@ -283,11 +360,23 @@ impl GroundCity {
         let survey = roads.survey();
         let conditions = Roads::new(super::roads::ROAD_CONDITIONS);
         let states = conditions.survey();
+        let fields = Fields::default();
+        let lacking = Arc::clone(&fields.lacking);
         let tiles = init.tile_set(
             sources(),
             LodSelect::new(ground_lod(), TILE_SIZE),
-            TileSetOptions { max_requests: MAX_REQUESTS, ..Default::default() },
-            move |tile, bytes, cancel| decode_surveyed(tile, &bytes, &survey, &states, cancel),
+            TileSetOptions { max_requests: MAX_REQUESTS, rough_zoom: OMT_ZOOMS.last().copied(), ..Default::default() },
+            move |tile, bytes, cancel| {
+                if mvt::layers_called(&bytes, FIELDS_TO_COME).next().is_some()
+                    && let Some(square) = crop_fields::square(tile)
+                {
+                    let mut lacking = lacking.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !lacking.contains(&square) {
+                        lacking.push(square);
+                    }
+                }
+                decode_surveyed(tile, &bytes, &survey, &states, cancel)
+            },
         );
         GroundCity {
             tiles,
@@ -299,10 +388,12 @@ impl GroundCity {
             clip: Clip::new(init),
             roads,
             conditions,
+            fields,
             shown: false,
             slopes: 0,
             rising: false,
             drawn: Vec::new(),
+            bridged: Vec::new(),
         }
     }
 
@@ -331,7 +422,8 @@ impl GroundCity {
     /// This frame: the tiles for the camera when `shown` (the realistic map's ground on the flat
     /// map), else none (and the cache dropped, as deck drops the layer).
     pub fn prepare(&mut self, cx: &mut PrepareCx<'_>, shown: bool) {
-        self.drawn.clear();
+        let before = std::mem::take(&mut self.drawn);
+        let mut bridged = std::mem::take(&mut self.bridged);
         self.shown = shown;
         self.rising = false;
         if !shown {
@@ -340,16 +432,51 @@ impl GroundCity {
             }
             return;
         }
-        // the survey's roads close in (G:2658); as more come, the tiles take them (`roadsVersion`)
-        let slopes = std::mem::replace(&mut self.slopes, cx.tiles.slopes());
-        let states = if cx.scene.ground.conditions { self.conditions.prepare(cx) } else { self.conditions.forget() };
-        if self.roads.prepare(cx) || states || slopes != self.slopes {
+        // the survey's roads close in (G:2658); as more come, the tiles they are in take them
+        let mut stretches = stretches_come(&mut self.roads, cx);
+        if cx.scene.ground.conditions {
+            stretches.extend(stretches_come(&mut self.conditions, cx));
+        } else if self.conditions.forget() {
             self.tiles.reload_all();
         }
-        cx.update_tiles(&mut self.tiles, |gpu, tile, decoded| upload(&gpu.device, tile, &decoded.0));
+        let slopes = cx.tiles.slopes_since(self.slopes);
+        self.slopes += slopes.len();
+        if !stretches.is_empty() || !slopes.is_empty() {
+            self.tiles.reload_where(|tile| stretches_reach(tile, &stretches) || slopes.iter().any(|square| square.contains(tile)));
+        }
+        let mut arrived = Vec::new();
+        self.tiles.stand_on(&cx.scene.stands_on);
+        self.tiles.update(&cx.view.viewport, cx.budget, |tile, decoded| {
+            arrived.push(tile);
+            upload(&cx.gpu.device, tile, &decoded.0)
+        });
+        let fields = self.fields.prepare(&*cx.tiles.fetcher(), self.tiles.selected());
+        if !fields.is_empty() {
+            self.tiles.reload_where(|tile| fields.iter().any(|square| square.contains(tile)));
+        }
         self.structures.prepare(cx);
         for (tile, _) in self.tiles.visible() {
             self.drawn.push((cx.tile_frame(tile, 0.0), tile));
+        }
+        // (as `PrepareCx::update_tiles` notes them for the terrain's covers, but not a coarser tile that
+        // goes once the finer ones in it are in: they hid it)
+        let is_in = |tiles: &[(FrameSlot, TileIndex)], tile| tiles.iter().any(|t| t.1 == tile);
+        let bare = |tile: TileIndex| self.tiles.selected().iter().any(|&t| tile.contains(t) && self.tiles.get(t).is_none());
+        note_drawn_changes(arrived.into_iter().filter(|&t| is_in(&before, t)));
+        note_drawn_changes(self.drawn.iter().map(|d| d.1).filter(|&t| !is_in(&before, t)));
+        note_drawn_changes(before.iter().map(|b| b.1).filter(|&t| !is_in(&self.drawn, t) && bare(t)));
+        // (no stencil clips the bridges, and a coarser tile standing in has the same ones as the finer
+        // in it: while some are still to come, whichever drew them last frame goes on)
+        bridged.retain(|b| self.drawn.iter().any(|d| d.1 == b.1));
+        let loading = !self.tiles.is_loaded();
+        for &(slot, tile) in &self.drawn {
+            let mut others = bridged.iter().filter(|b| b.1.z > tile.z).chain(&self.bridged);
+            if loading && others.any(|b| tile.contains(b.1) || b.1.contains(tile)) {
+                continue;
+            }
+            if self.tiles.get(tile).is_some_and(|m| m.structures.is_some() || m.standing.is_some()) {
+                self.bridged.push((slot, tile));
+            }
         }
         for &(_, tile) in &self.drawn {
             let Some(m) = self.tiles.get_mut(tile) else { continue };
@@ -414,7 +541,7 @@ impl GroundCity {
         }
         pass.set_stencil_reference(SHADOW_STENCIL_REFERENCE);
         if !cx.scene.terrain.shown {
-            for &(slot, tile) in &self.drawn {
+            for &(slot, tile) in &self.bridged {
                 let Some(m) = self.tiles.get(tile) else { continue };
                 self.structures.draw_flat(pass, cx, shader, slot, m.structures.as_ref(), [&m.bridge_edges, &m.bridge_lines], line_width(tile));
             }
@@ -423,7 +550,7 @@ impl GroundCity {
 
     /// The bridges standing on the 3D terrain (the map pass).
     pub fn draw_standing(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader) {
-        for &(slot, tile) in &self.drawn {
+        for &(slot, tile) in &self.bridged {
             if let Some(standing) = self.tiles.get(tile).and_then(|m| m.standing.as_ref()) {
                 self.structures.draw_standing(pass, cx, shader, slot, standing, line_width(tile));
             }
@@ -432,7 +559,7 @@ impl GroundCity {
 
     /// Whether tiles in view (or the survey's roads) are still to come.
     pub fn pending(&self) -> bool {
-        self.shown && (self.tiles.loading() || self.roads.pending() || self.conditions.pending() || self.rising)
+        self.shown && (self.tiles.loading() || self.roads.pending() || self.conditions.pending() || !self.fields.asking.is_empty() || self.rising)
     }
 }
 
@@ -494,11 +621,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use rustradar_core::geo::Basemap;
+    use rustradar_core::model::RoadPiece;
     use rustradar_core::weather::PRESETS;
     use rustradar_scene::camera::{ViewState, lng_lat_to_world, world_to_lng_lat};
     use rustradar_scene::geom::path::LocalMercator;
     use rustradar_scene::ground::WATER_ID;
 
+    use super::super::roads::ROAD_WIDTHS;
     use super::*;
     use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
@@ -584,6 +713,8 @@ mod tests {
     #[derive(Debug, Default, Clone)]
     struct Seen {
         drawn: Vec<TileIndex>,
+        /// Those of them whose bridges are drawn.
+        bridged: Vec<TileIndex>,
         selected: Vec<TileIndex>,
         /// Selected tiles still on their way.
         loading: Vec<TileIndex>,
@@ -622,7 +753,8 @@ mod tests {
             let loading = selected.iter().copied().filter(|&t| matches!(tiles.state(t), Some(s) if !matches!(s, crate::tiles::TileState::Loaded | crate::tiles::TileState::Empty | crate::tiles::TileState::Failed))).collect();
             let cached = tiles.len();
             let ahead = tiles.cached().filter(|&t| tiles.is_ahead(t)).count();
-            *self.seen.lock().unwrap() = Seen { drawn: self.city.drawn().collect(), selected, loading, cached, ahead };
+            let bridged = self.city.bridged.iter().map(|b| b.1).collect();
+            *self.seen.lock().unwrap() = Seen { drawn: self.city.drawn().collect(), bridged, selected, loading, cached, ahead };
         }
 
         fn draw(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
@@ -709,6 +841,13 @@ mod tests {
 
         fn hold(&self) {
             self.held.lock().unwrap().get_or_insert_with(Vec::new);
+        }
+
+        /// Answers every Streets GL request held, and goes on holding.
+        fn answer(&self) {
+            for tx in self.held.lock().unwrap().iter_mut().flat_map(|held| held.drain(..)) {
+                let _ = tx.send(Ok(Some(self.sgl.clone())));
+            }
         }
 
         /// Answers every Streets GL request held, and holds no more.
@@ -921,6 +1060,138 @@ mod tests {
         assert!(after.drawn.iter().all(|t| t.z == SGL_ZOOM), "{:?}", by_zoom(&after.drawn));
         partition(&after.drawn, &after.selected).expect("covered once");
         assert_eq!(after.drawn.len(), after.selected.len());
+    }
+
+    /// Where somebody watches, OpenMapTiles' zoom 14 stands in at once for Streets GL's tiles still to
+    /// come: no gap and no bridge twice while they come in, none that was there gone on the way, and
+    /// nothing of it in the finished picture.
+    #[test]
+    fn the_rough_ground_shows_at_once_and_is_gone_once_the_detail_is_in() {
+        let Some(gpu) = gpu() else { return };
+        let fetcher = Everywhere::new(true);
+        let (mut renderer, seen) = overlay_renderer(&gpu, fetcher.clone());
+        renderer.set_tiles(fetcher.clone(), Some(Arc::new(|| ())));
+        let wait = |renderer: &mut MapRenderer, done: &dyn Fn(&Seen) -> bool| {
+            for _ in 0..1000 {
+                renderer.prepare(&gpu, MIDSUMMER);
+                let now = seen.lock().unwrap().clone();
+                partition(&now.bridged, &[]).expect("each bridge once");
+                if done(&now) {
+                    return now;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("not in 1000 frames: {:?}", seen.lock().unwrap());
+        };
+        let scene = |view| SceneInput { ground: ground::Input::SHOWN, ..bare(view) };
+        let fine = |tiles: &[TileIndex]| tiles.iter().filter(|t| t.z == SGL_ZOOM).count();
+        renderer.update(scene(V5));
+        let rough = wait(&mut renderer, &|s| !s.drawn.is_empty() && gaps(&s.drawn, &s.selected).is_ok());
+        assert!(rough.drawn.iter().all(|t| t.z == 14) && rough.bridged == rough.drawn && rough.loading == rough.selected && renderer.pending());
+        // some of the detail in: the rough ground still over the rest, its bridges too
+        fetcher.answer();
+        let some = wait(&mut renderer, &|s| fine(&s.drawn) > 0);
+        assert!(gaps(&some.drawn, &some.selected).is_ok() && fine(&some.bridged) == 0 && renderer.pending());
+        fetcher.release();
+        let all = wait(&mut renderer, &|s| s.loading.is_empty());
+        assert_eq!(all.drawn.len(), all.selected.len());
+        // moved on, the detail drawn already keeps its bridges
+        fetcher.hold();
+        let moved = ViewState { longitude: V5.longitude + 0.01, ..V5 };
+        renderer.update(scene(moved));
+        let now = wait(&mut renderer, &|s| gaps(&s.drawn, &s.selected).is_ok());
+        assert!(!now.loading.is_empty() && fine(&now.bridged) > 0 && all.bridged.iter().filter(|t| now.drawn.contains(t)).all(|t| now.bridged.contains(t)), "{now:?}");
+        fetcher.release();
+        // finished, as where nobody watches
+        let image = render_with(&gpu, &mut renderer, &scene(moved), 1.0).expect("rendered");
+        let (mut plain, unwatched) = overlay_renderer(&gpu, fetcher);
+        assert!(image == render_with(&gpu, &mut plain, &scene(moved), 1.0).expect("rendered"), "the rough ground shows in the finished picture");
+        let tiles = |s: &Mutex<Seen>| {
+            let Seen { mut drawn, mut bridged, .. } = s.lock().unwrap().clone();
+            drawn.sort_by_key(|t| t.id());
+            bridged.sort_by_key(|t| t.id());
+            (drawn, bridged)
+        };
+        assert_eq!(tiles(&seen), tiles(&unwatched));
+    }
+
+    /// [`Everywhere`], what comes behind the ground held: the crop fields (its tiles say they are to come,
+    /// but for the squares `kept`) and the survey's roads.
+    struct Behind {
+        ground: Arc<Everywhere>,
+        kept: Mutex<Vec<TileIndex>>,
+        held: Mutex<Vec<(TileIndex, Sender<FetchResult>)>>,
+        /// The ground's tiles asked for.
+        asked: Mutex<Vec<TileIndex>>,
+    }
+
+    impl TileFetcher for Behind {
+        fn fetch(&self, request: FetchRequest) -> Receiver<FetchResult> {
+            let tile = request.tile;
+            if tile.z == crop_fields::ZOOM || &*request.source == ROAD_WIDTHS {
+                let (tx, rx) = mpsc::channel();
+                self.held.lock().unwrap().push((tile, tx));
+                return rx;
+            }
+            self.asked.lock().unwrap().push(tile);
+            let bytes = self.ground.fetch(request).recv().unwrap().unwrap().unwrap();
+            let kept = crop_fields::square(tile).is_none_or(|square| self.kept.lock().unwrap().contains(&square));
+            io::answered(Ok(Some(if kept { bytes } else { mvt::with_areas(bytes, FIELDS_TO_COME, 4096, &[]) })))
+        }
+    }
+
+    /// The ground is there without the crop fields still to come, a few of whose squares are asked for
+    /// at a time. A square of fields, of surveyed roads or of ski slopes that comes has the tiles it
+    /// reaches asked for again and no other, one without anything in it none.
+    #[test]
+    fn what_comes_behind_the_ground_reloads_only_the_tiles_it_reaches() {
+        let Some(gpu) = gpu() else { return };
+        let fetcher = Arc::new(Behind { ground: Everywhere::new(false), kept: Default::default(), held: Default::default(), asked: Default::default() });
+        let (mut renderer, seen) = overlay_renderer(&gpu, fetcher.clone());
+        renderer.update(bare(V5));
+        // the ground's tiles asked for until nothing but what is held is still to come
+        let settle = |renderer: &mut MapRenderer| {
+            for _ in 0..40 {
+                renderer.prepare(&gpu, MIDSUMMER);
+                renderer.tiles().pool.wait_idle();
+            }
+            let mut asked = std::mem::take(&mut *fetcher.asked.lock().unwrap());
+            asked.sort_by_key(|t| t.id());
+            asked
+        };
+        let all = settle(&mut renderer);
+        let now = seen.lock().unwrap().clone();
+        assert!(now.loading.is_empty() && now.drawn.len() == now.selected.len() && all.len() == all.iter().collect::<HashSet<_>>().len() && renderer.pending());
+        let of = |reached: &dyn Fn(TileIndex) -> bool| all.iter().copied().filter(|&t| reached(t)).collect::<Vec<_>>();
+        let held = |fields: bool| fetcher.held.lock().unwrap().extract_if(.., |(t, _)| (t.z == crop_fields::ZOOM) == fields).collect::<Vec<_>>();
+        let mut fields = held(true);
+        assert_eq!(fields.len(), FIELDS_AT_ONCE);
+        let mut came = Vec::new();
+        while let Some((square, tx)) = fields.pop() {
+            let some = came.is_empty();
+            fetcher.kept.lock().unwrap().push(square);
+            tx.send(Ok(Some(if some { b"fields".to_vec() } else { Vec::new() }))).unwrap();
+            assert_eq!(settle(&mut renderer), if some { of(&|t| square.contains(t)) } else { Vec::new() }, "{square:?}");
+            came.extend(of(&|t| square.contains(t)));
+            fields.extend(held(true));
+        }
+        assert!(came.len() == all.len() && renderer.pending());
+        let tile = all[all.len() / 2];
+        let b = tile.bounds();
+        let at = |x: f64| [b.west + (b.east - b.west) * x, (b.north + b.south) / 2.0];
+        for (i, (_, tx)) in held(false).into_iter().enumerate() {
+            let line = [vec![at(0.4), at(0.6)], vec![at(0.7), at(0.9)]].into_iter().nth(i);
+            let stretch = |line| serde_json::to_vec(&[RoadPiece { line, width: 9.0, ..Default::default() }]).unwrap();
+            let reached = [of(&|t| t == tile), of(&|t| t.y == tile.y && (t.x == tile.x || t.x == tile.x + 1))].into_iter().nth(i);
+            tx.send(Ok(line.map(stretch))).unwrap();
+            assert_eq!(settle(&mut renderer), reached.unwrap_or_default());
+        }
+        assert!(!renderer.pending() && fetcher.held.lock().unwrap().is_empty());
+        let slope = TileIndex::new(tile.x >> 1, tile.y >> 1, tile.z - 1);
+        renderer.tiles().slopes_came(slope);
+        assert_eq!(settle(&mut renderer), of(&|t| slope.contains(t)));
+        renderer.tiles().slopes_came(slope);
+        assert_eq!(settle(&mut renderer), []);
     }
 
     /// Zooming in, each zoom-16 tile shows as soon as it is in, without waiting for its neighbours:

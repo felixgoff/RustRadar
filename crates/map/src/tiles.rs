@@ -13,12 +13,13 @@
 //!    LOD of doc 04 §13.2 with the look-ahead of §13.3), and creates and requests every tile it
 //!    lists that is new or was cancelled (`_getTile`);
 //! 3. uploads decoded tiles, nearest the view's centre first, within an [`UploadBudget`] that the
-//!    frame shares between its tile sets (plan 1.4.4: 4 tiles or 8 MB a frame), through the
+//!    frame shares between its tile sets (plan 1.4.4: 16 tiles or 8 MB a frame), through the
 //!    layer's upload function;
 //! 4. refines (`updateTileStates`): which cached tiles are drawn, with the [`Refinement`] strategy
 //!    (deck's `best-available`, the app's `keepCoarserUntilIn`, or none). A tile is ready to stand
 //!    in only once it has content: a tile that failed, or has nothing there, is not, so a loaded
-//!    parent stays drawn in its place;
+//!    parent stays drawn in its place. A set with a [`TileSetOptions::rough_zoom`] first asks for the
+//!    tiles at that zoom over the finer ones selected and still to come, which stand in for them;
 //! 5. prunes requests (`_pruneRequests`): while more tiles are loading than `max_requests`, those
 //!    neither selected nor visible are cancelled, oldest first;
 //! 6. trims the cache (`_resizeCache`) to `max_cache_size` tiles (by default `DEFAULT_CACHE_SCALE` times the
@@ -70,7 +71,7 @@ pub const MAX_REQUESTS: usize = 8;
 /// deck's 10 the ground alone held hundreds of megabytes after a few places).
 pub const DEFAULT_CACHE_SCALE: usize = 4;
 /// Tiles uploaded per frame, over all tile sets (plan 1.4.4).
-pub const UPLOAD_TILES_PER_FRAME: usize = 4;
+pub const UPLOAD_TILES_PER_FRAME: usize = 16;
 /// Bytes uploaded per frame, over all tile sets (plan 1.4.4).
 pub const UPLOAD_BYTES_PER_FRAME: usize = 8 << 20;
 /// A tile that failed is asked again this long after, if it is still selected: a brief network
@@ -89,8 +90,8 @@ pub struct TileRuntime {
     /// Whether the tiles round the camera, out of its view, are kept ready ([`Select::round`]): where
     /// it may turn, not for a picture.
     round: Arc<AtomicBool>,
-    /// The squares whose ski slopes have come ([`TileRuntime::slopes`]).
-    slopes: Arc<RwLock<std::collections::HashSet<TileIndex>>>,
+    /// The squares whose ski slopes have come, in the order they did ([`TileRuntime::slopes_since`]).
+    slopes: Arc<RwLock<Vec<TileIndex>>>,
     pub pool: Arc<Pool>,
 }
 
@@ -130,12 +131,21 @@ impl TileRuntime {
 
     /// The ski slopes of `square` are there to be had (`layers::objects`).
     pub fn slopes_came(&self, square: TileIndex) {
-        self.slopes.write().unwrap_or_else(PoisonError::into_inner).insert(square);
+        let mut slopes = self.slopes.write().unwrap_or_else(PoisonError::into_inner);
+        if !slopes.contains(&square) {
+            slopes.push(square);
+        }
     }
 
-    /// How many squares' have: as more come, the ground and the trees ask for their tiles again.
+    /// How many squares' have.
     pub fn slopes(&self) -> usize {
         self.slopes.read().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// The squares whose have come after the first `known`: the ground and the trees ask for their
+    /// tiles there again.
+    pub fn slopes_since(&self, known: usize) -> Vec<TileIndex> {
+        self.slopes.read().unwrap_or_else(PoisonError::into_inner).get(known..).unwrap_or_default().to_vec()
     }
 
     /// How many times the fetcher was set.
@@ -406,6 +416,10 @@ pub struct TileSetOptions {
     pub refinement: Refinement,
     /// How long after failing a selected tile is asked again ([`RETRY_FAILED_AFTER`]).
     pub retry_failed_after: Duration,
+    /// The zoom of the rough tiles: where finer ones are selected, those over them are loaded first
+    /// and stand in until they are in ([`Refinement::BestAvailable`]), where somebody watches
+    /// ([`TileRuntime::keeps_round`]).
+    pub rough_zoom: Option<u32>,
 }
 
 impl Default for TileSetOptions {
@@ -416,6 +430,7 @@ impl Default for TileSetOptions {
             max_cache_bytes: None,
             refinement: Refinement::BestAvailable,
             retry_failed_after: RETRY_FAILED_AFTER,
+            rough_zoom: None,
         }
     }
 }
@@ -427,11 +442,12 @@ pub struct UploadBudget {
     pub tiles: usize,
     pub bytes: usize,
     used: usize,
+    refused: bool,
 }
 
 impl UploadBudget {
     pub const fn new(tiles: usize, bytes: usize) -> Self {
-        UploadBudget { tiles, bytes, used: 0 }
+        UploadBudget { tiles, bytes, used: 0, refused: false }
     }
 
     /// A frame's budget: [`UPLOAD_TILES_PER_FRAME`] tiles and [`UPLOAD_BYTES_PER_FRAME`] bytes.
@@ -447,6 +463,7 @@ impl UploadBudget {
     /// Takes one tile of `bytes` from the budget, if it fits.
     pub fn take(&mut self, bytes: usize) -> bool {
         if self.tiles == 0 || (bytes > self.bytes && self.used > 0) {
+            self.refused = true;
             return false;
         }
         self.tiles -= 1;
@@ -458,6 +475,11 @@ impl UploadBudget {
     /// Tiles uploaded with this budget.
     pub fn used(&self) -> usize {
         self.used
+    }
+
+    /// Whether something did not fit any more and waits for the next frame's.
+    pub fn refused(&self) -> bool {
+        self.refused
     }
 }
 
@@ -529,6 +551,10 @@ struct Tile<D, T> {
     failed_at: Option<Instant>,
     is_selected: bool,
     is_visible: bool,
+    /// It has come once, if with nothing to draw: no rough tile stands in for it any more.
+    answered: bool,
+    /// Loaded only to stand in ([`TileSetOptions::rough_zoom`]), never selected itself.
+    is_rough: bool,
     /// The update it was last selected, visible or ahead in.
     last_used: u64,
 }
@@ -557,6 +583,8 @@ pub struct TileSet<D, T = D> {
     /// Requests waiting for a slot, in the scheduler's order.
     queue: Vec<TileIndex>,
     selected: Vec<TileIndex>,
+    /// The rough tiles over the selected ones still to come ([`TileSetOptions::rough_zoom`]).
+    rough: Vec<TileIndex>,
     viewport: Option<Viewport>,
     /// The ground the last selection was made on.
     ground: Ground,
@@ -604,6 +632,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
             at: HashMap::new(),
             queue: Vec::new(),
             selected: Vec::new(),
+            rough: Vec::new(),
             viewport: None,
             ground: Ground::default(),
             seq: 0,
@@ -648,6 +677,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         }
         self.load_round();
         self.upload(budget, &mut upload);
+        self.load_rough();
         let changed = self.states_dirty && self.update_tile_states();
         self.prune_requests();
         if self.dirty || self.options.max_cache_bytes.is_some_and(|max| self.cache_bytes > max) {
@@ -681,6 +711,38 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         let wanted = |t: &&TileIndex| self.at.get(t).is_none_or(|&i| self.wants_request(i));
         for tile in self.select.round().iter().filter(wanted).take(free).copied().collect::<Vec<_>>() {
             self.get_tile(tile);
+        }
+    }
+
+    /// Asks for the rough tiles ([`TileSetOptions::rough_zoom`]) over the selected ones still to come,
+    /// and gives up on those no longer needed.
+    fn load_rough(&mut self) {
+        let Some(zoom) = self.options.rough_zoom.filter(|_| self.runtime.keeps_round()) else { return };
+        let mut rough: Vec<TileIndex> = Vec::new();
+        for t in self.selected.iter().filter(|t| t.z > zoom && self.tile(**t).is_some_and(|t| !t.answered)) {
+            let over = TileIndex::new(t.x >> (t.z - zoom), t.y >> (t.z - zoom), zoom);
+            if !rough.contains(&over) {
+                rough.push(over);
+            }
+        }
+        for &tile in &rough {
+            let is_new = !self.at.contains_key(&tile);
+            self.get_tile(tile);
+            if is_new && let Some(tile) = self.tiles.last_mut() {
+                tile.is_rough = true;
+            }
+        }
+        if rough == self.rough {
+            return;
+        }
+        self.rough = rough;
+        self.states_dirty = true;
+        for i in 0..self.tiles.len() {
+            let Tile { index, is_rough, is_selected, .. } = self.tiles[i];
+            if is_rough && !is_selected && !self.rough.contains(&index) && !matches!(self.tiles[i].load, Load::Idle) {
+                self.queue.retain(|&q| q != index);
+                self.cancelled(i);
+            }
         }
     }
 
@@ -845,6 +907,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         self.at.clear();
         self.queue.clear();
         self.selected.clear();
+        self.rough.clear();
         self.viewport = None;
         self.cache_bytes = 0;
         self.dirty = false;
@@ -887,6 +950,8 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
                     failed_at: None,
                     is_selected: false,
                     is_visible: false,
+                    answered: false,
+                    is_rough: false,
                     last_used: self.clock,
                 });
                 self.seq += 1;
@@ -924,6 +989,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         tile.content = content;
         tile.bytes = bytes;
         tile.failed_at = error.is_some().then(Instant::now);
+        tile.answered |= error.is_none();
         tile.error = error;
         tile.settled = true;
         tile.load = Load::Idle;
@@ -945,15 +1011,19 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         for index in &self.selected {
             if let Some(&i) = self.at.get(index) {
                 self.tiles[i].is_selected = true;
+                self.tiles[i].is_rough = false;
             }
         }
         self.states_dirty = true;
     }
 
-    /// `_getRequestPriority`, with `LodTileset`'s for tiles loading ahead.
+    /// `_getRequestPriority`, with `LodTileset`'s for tiles loading ahead, and the rough tiles first.
     fn priority_of(&self, i: usize) -> Option<f64> {
         let tile = &self.tiles[i];
         let viewport = self.viewport.as_ref()?;
+        if !tile.is_selected && self.rough.contains(&tile.index) {
+            return Some(tile_distance_priority(viewport, tile.index) - AHEAD_PRIORITY);
+        }
         if !tile.is_selected && !tile.is_visible && self.select.is_ahead(tile.index) {
             return Some(AHEAD_PRIORITY + tile_distance_priority(viewport, tile.index));
         }
@@ -1036,7 +1106,8 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
                 is_selected: t.is_selected,
                 is_visible: t.is_visible,
                 zoom: t.index.z,
-                ready: t.content.is_some(),
+                // (a rough tile only until the last tile under it is in: a finished view is without)
+                ready: t.content.is_some() && (!t.is_rough || self.rough.contains(&t.index)),
                 ..RefineTile::default()
             })
             .collect();
@@ -1048,7 +1119,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
             let tile = &mut self.tiles[i];
             tile.is_visible = r.is_visible;
             changed |= tile.is_visible != before[i];
-            if tile.is_selected || tile.is_visible || self.select.is_ahead(tile.index) {
+            if tile.is_selected || tile.is_visible || self.rough.contains(&tile.index) || self.select.is_ahead(tile.index) {
                 tile.last_used = self.clock;
             }
         }
@@ -1064,7 +1135,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         }
         let mut ongoing = self.tiles.iter().filter(|t| t.load.is_loading()).count();
         let candidates: Vec<usize> =
-            (0..self.tiles.len()).filter(|&i| self.tiles[i].load.is_loading() && !self.tiles[i].is_selected && !self.tiles[i].is_visible).collect();
+            (0..self.tiles.len()).filter(|&i| self.tiles[i].load.is_loading() && !self.tiles[i].is_selected && !self.tiles[i].is_visible && !self.rough.contains(&self.tiles[i].index)).collect();
         for i in candidates {
             if ongoing <= max {
                 break;
@@ -1096,7 +1167,7 @@ impl<D: ByteSize + Send + 'static, T> TileSet<D, T> {
         let (mut size, mut bytes) = (self.tiles.len(), self.cache_bytes);
         for i in order {
             let tile = &self.tiles[i];
-            if !tile.is_visible && !tile.is_selected && !self.select.round().contains(&tile.index) {
+            if !tile.is_visible && !tile.is_selected && !self.rough.contains(&tile.index) && !self.select.round().contains(&tile.index) {
                 keep[i] = false;
                 size -= 1;
                 bytes -= tile.bytes;
@@ -1564,6 +1635,77 @@ mod tests {
         assert_eq!(h.visible(), [parent]);
     }
 
+    /// A set with a rough zoom: 16 finer tiles, and the rough one over them.
+    fn rough_harness() -> (Harness, TileIndex, Vec<TileIndex>) {
+        let mut h = harness(TileSetOptions { max_requests: 4, rough_zoom: Some(6), ..Default::default() });
+        h.set.runtime.keep_round(true);
+        let over = tile_at(10.0, 52.0, 6);
+        let fine: Vec<TileIndex> = over.children().iter().flat_map(|c| c.children()).collect();
+        h.choose(&fine);
+        h.update();
+        (h, over, fine)
+    }
+
+    #[test]
+    fn a_rough_tile_is_asked_for_first_and_stands_in_until_the_last_finer_one_is_in() {
+        let (mut h, over, fine) = rough_harness();
+        assert_eq!(h.fake.asked()[0], over);
+        h.fake.answer_text(over, "ok");
+        h.settle();
+        assert_eq!(h.visible(), [over]);
+        // (two have nothing to draw, one fails)
+        let (mut answered, mut drawn) = (0, 1);
+        while let Some(&tile) = h.fake.outstanding().first() {
+            assert!(h.set.pending());
+            match answered {
+                3 | 7 => h.fake.answer_text(tile, "nothing"),
+                9 => h.fake.answer(tile, Err(FetchError::Failed("HTTP 500".into()))),
+                _ => {
+                    h.fake.answer_text(tile, "ok");
+                    drawn += 1;
+                }
+            }
+            answered += 1;
+            h.settle();
+            assert_eq!((h.visible()[0], h.visible().len()), (over, drawn), "after {answered}");
+        }
+        assert_eq!(answered, fine.len());
+        assert!(!h.set.pending() && h.set.is_loaded());
+        // the one that failed comes after all: the view is as without a rough tile, bare where nothing is
+        let failed = *fine.iter().find(|&&t| h.set.state(t) == Some(TileState::Failed)).unwrap();
+        h.set.reload_where(|t| t == failed);
+        h.update();
+        h.fake.answer_text(failed, "ok");
+        h.settle();
+        assert_eq!(h.visible().len(), fine.len() - 2);
+        assert!(!h.visible().contains(&over) && h.set.state(over) == Some(TileState::Loaded));
+        // it is there again at once for others under it, and for good once it is itself in view
+        let bare = *fine.iter().find(|&&t| h.set.state(t) == Some(TileState::Empty)).unwrap();
+        h.choose(&bare.children());
+        h.update();
+        assert_eq!(h.visible(), [over]);
+        h.choose(&[over]);
+        h.update();
+        assert_eq!(h.visible(), [over]);
+        assert_eq!(h.fake.asked().iter().filter(|&&t| t == over).count(), 1);
+    }
+
+    #[test]
+    fn a_rough_tile_the_finer_ones_beat_is_given_up() {
+        let (mut h, over, fine) = rough_harness();
+        while let Some(&tile) = h.fake.outstanding().iter().find(|&&t| t != over) {
+            h.fake.answer_text(tile, "ok");
+            h.settle();
+        }
+        assert!(h.fake.cancelled(over) && !h.set.pending());
+        assert_eq!(h.visible().len(), fine.len());
+        // (where nobody watches none is asked for)
+        let mut h = harness(TileSetOptions { rough_zoom: Some(6), ..Default::default() });
+        h.choose(&fine);
+        h.load_all();
+        assert!(!h.fake.asked().contains(&over));
+    }
+
     #[test]
     fn never_draws_only_the_selected_tiles() {
         let mut h = harness(TileSetOptions { refinement: Refinement::Never, ..Default::default() });
@@ -1757,7 +1899,7 @@ mod tests {
     #[test]
     fn uploads_keep_to_the_frame_budget_nearest_first() {
         let mut h = harness(TileSetOptions { max_requests: 0, ..Default::default() });
-        let tiles = row(6);
+        let tiles = row(20);
         h.choose(&tiles);
         h.update();
         for &tile in &tiles {
@@ -1765,15 +1907,44 @@ mod tests {
         }
         h.update();
         h.pool.wait_idle();
-        h.update_with(&mut UploadBudget::per_frame());
-        assert_eq!(h.uploads.len(), 4);
-        assert_eq!(tiles.iter().filter(|&&t| h.set.state(t) == Some(TileState::Uploading)).count(), 2);
-        assert!(h.set.pending() && !h.set.is_loaded());
-        h.update_with(&mut UploadBudget::per_frame());
-        assert_eq!(h.uploads.len(), 6);
-        assert!(!h.set.pending() && h.set.is_loaded());
+        let mut budget = UploadBudget::per_frame();
+        h.update_with(&mut budget);
+        assert_eq!(h.uploads.len(), 16);
+        assert_eq!(tiles.iter().filter(|&&t| h.set.state(t) == Some(TileState::Uploading)).count(), 4);
+        assert!(h.set.pending() && !h.set.is_loaded() && budget.refused());
+        let mut budget = UploadBudget::per_frame();
+        h.update_with(&mut budget);
+        assert_eq!(h.uploads.len(), 20);
+        assert!(!h.set.pending() && h.set.is_loaded() && !budget.refused());
         let distances: Vec<f64> = h.uploads.iter().map(|&t| tile_distance_priority(&h.viewport, t)).collect();
         assert!(distances.windows(2).all(|w| w[0] <= w[1]), "{distances:?}");
+    }
+
+    /// A city whose 600 small tiles are kept on the disk, ten sets' together, is in 16 tiles a
+    /// picture (152 pictures at 4 a picture).
+    #[test]
+    fn six_hundred_kept_tiles_are_in_within_forty_five_pictures() {
+        let pool = Arc::new(Pool::new(2));
+        let runtime = TileRuntime::new(Arc::new(FnFetcher(|_: &str, _: TileIndex| Ok(Some(b"size:40000".to_vec())))), Arc::clone(&pool));
+        let viewport = viewport_for(&view(10.0, 52.0, 4.5), [800.0, 600.0]);
+        let mut sets: Vec<TileSet<Payload>> = (0..10)
+            .map(|k| {
+                let chosen = Fixed::default();
+                chosen.0.lock().unwrap().0 = (0..60).map(|i| TileIndex::new(8000 + i, 5400 + k, 14)).collect();
+                TileSet::new(&runtime, vec![Source::new("kept")], chosen, TileSetOptions::default(), decode)
+            })
+            .collect();
+        let mut pictures = 0;
+        while pictures == 0 || sets.iter().any(TileSet::loading) {
+            let mut budget = UploadBudget::per_frame();
+            for set in &mut sets {
+                set.update(&viewport, &mut budget, |_, decoded| decoded);
+            }
+            pool.wait_idle();
+            pictures += 1;
+            assert!(pictures <= 45, "still loading after {pictures} pictures");
+        }
+        eprintln!("600 kept tiles in {pictures} pictures");
     }
 
     #[test]

@@ -46,6 +46,7 @@ use rustradar_scene::road_widths::RoadWidths;
 use rustradar_scene::streets_gl::SGL_ZOOM;
 use rustradar_scene::traffic::{self, Car, MeshVertex, RunwayEnds, TileTraffic, VehicleKind};
 
+use super::ground::city::{stretches_come, stretches_reach};
 use super::ground::roads::{ROAD_TRAFFIC, Roads};
 use super::terrain::ground::Footing;
 use super::{ByteSize, DrawCx, Drape, Init, Layer, LodSelect, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
@@ -694,9 +695,9 @@ impl Layer for Traffic {
             return;
         }
         self.take_runways(&scene.airport_paint.runways);
-        // (roads nothing new is known of get the same cars again)
-        if self.roads.prepare(cx) {
-            self.tiles.reload_where(|_| true);
+        let stretches = stretches_come(&mut self.roads, cx);
+        if !stretches.is_empty() {
+            self.tiles.reload_where(|tile| stretches_reach(tile, &stretches));
         }
         let ground = scene.stands_on.clone();
         let mut scratch = std::mem::take(&mut self.scratch);

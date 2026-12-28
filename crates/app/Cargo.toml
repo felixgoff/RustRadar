@@ -16,6 +16,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [[bin]]
 name = "rustradar"
 path = "src/main.rs"
+test = false # it has no tests, and each test program is a copy of the app
 
 [[test]]
 name = "it"

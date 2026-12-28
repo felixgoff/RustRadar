@@ -117,7 +117,7 @@ pub(super) fn tile_of(lon_lat: [f64; 2]) -> TileIndex {
 
 /// The tiles of the rectangle round `corners`.
 pub(super) fn tiles_between(corners: &[TileIndex]) -> impl Iterator<Item = TileIndex> + use<> {
-    let span = |of: fn(&TileIndex) -> u32| corners.iter().map(of).min().unwrap_or(1)..=corners.iter().map(of).max().unwrap_or(0);
+    let span = |of: fn(&TileIndex) -> u32| corners.iter().map(of).min().unwrap_or_default()..=corners.iter().map(of).max().unwrap_or_default();
     let (across, down) = (span(|t| t.x), span(|t| t.y));
     across.flat_map(move |x| down.clone().map(move |y| TileIndex::new(x, y, TILE_ZOOM)))
 }
@@ -285,6 +285,11 @@ struct Stood {
 }
 
 impl Made {
+    /// The indices of the airports of which any tile is `in_view`.
+    fn seen(&self, in_view: impl Fn(TileIndex) -> bool) -> Vec<Range<u32>> {
+        self.airports.iter().filter(|a| a.tiles.iter().any(|&t| in_view(t))).map(|a| a.indices.clone()).collect()
+    }
+
     /// The height of `ground` under `foot`, and the light of the floodlights `lit` on it.
     fn under(&self, foot: [f32; 2], ground: &Ground, lit: Option<&ApronLights>) -> [f32; 4] {
         let at = lon_lat_of(&self.anchor, foot);
@@ -833,8 +838,7 @@ impl Layer for AirportModels {
             g.mesh.rewrite(&cx.gpu.queue, first, &vertices);
             cx.gpu.queue.write_buffer(&g.ground, 16 * first as u64, bytemuck::cast_slice(&under));
         }
-        self.seen.clear();
-        self.seen.extend(on.airports.iter().filter(|a| a.tiles.iter().any(|&t| cx.in_view(t, on.tall, 0.0))).map(|a| a.indices.clone()));
+        self.seen = on.seen(|tile| cx.in_view(tile, on.tall, 0.0));
         let flood_gain = if lit.lights.is_some() { (lit.gain * FLOOD_SHARE) as f32 } else { 0.0 };
         self.shader.prepare(cx, flood_gain);
         let lights = g.lights.clone();
@@ -942,17 +946,28 @@ impl Layer for AirportModelLights {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use rustradar_core::model::AirportFeatureKind as Kind;
+    use rustradar_core::model::{Runway, RunwayEnd};
+    use rustradar_core::weather::PRESETS;
     use rustradar_scene::camera::ViewState;
+    use rustradar_scene::lod::tile_in_view;
+    use rustradar_scene::terrain::heights::{GRID_SIDE, HeightGrid, Heights};
 
     use super::*;
+    use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
     use crate::headless::FORMAT;
+    use crate::layers::{airport_paint, buildings, ground, sky, terrain};
     use crate::pipelines::fill::tests::wgsl_members;
     use crate::renderer::{MapRenderer, SceneInput};
 
     /// 2026-06-21 10:00 UTC: noon in Stockholm.
     const NOON: f64 = 1_782_036_000_000.0;
+    /// 2026-12-20 21:00 UTC: 22:00 in Stockholm.
+    const NIGHT: f64 = 1_797_800_400_000.0;
 
     /// The shader validates; its vertex is the scene's `ModelVertex`, its params the Rust struct,
     /// and its material numbers the scene's.
@@ -1031,6 +1046,7 @@ mod tests {
         let mut scene = SceneInput::new(view, [400.0, 300.0], 1.0, Basemap::Realistic);
         scene.local_now_ms = NOON;
         scene.feed_now_ms = NOON;
+        scene.buildings = buildings::Input::SHOWN;
         scene.airport_osm = crate::layers::apron_lights::Input { features: Arc::new(features) };
         scene
     }
@@ -1095,7 +1111,6 @@ mod tests {
             let pose = Pose { lon, lat, alt_ft: 0.0, heading: 0.0, track: 0.0, pitch: 0.0, bank: 0.0, gear: 1.0, phase };
             let mut s = scene(view, Vec::new());
             s.airport_osm.features = features.clone();
-            s.buildings = crate::layers::buildings::Input::SHOWN;
             s.aircraft.scene = AircraftBuilder::new().build(&inputs, published(), [&flight], |_| pose, |_| DEFAULT_LIVERY);
             s.local_now_ms = NOON + ms;
             renderer.update(s);
@@ -1111,6 +1126,139 @@ mod tests {
         assert!(!frame(0.0, Phase::Taxi).0);
         let moving = (1..400).take_while(|&i| frame(f64::from(i) * 200.0, Phase::Parked).0).count();
         assert!((10..200).contains(&moving), "{moving} frames of a fifth of a second");
+    }
+
+    /// A terrain tile's grid, `h` metres high.
+    fn flat(h: f64) -> Arc<HeightGrid> {
+        Arc::new(HeightGrid::from_fn(GRID_SIDE, move |_, _| h))
+    }
+
+    /// A terrain tile elsewhere, or one gone from there, is no work; one under a place is, on the
+    /// pool: until it is done nothing new stands, then the place on the ground asked for.
+    #[test]
+    fn only_new_ground_under_it_is_worked_out_and_on_the_pool() {
+        let (pool, main, at) = (Pool::new(1), std::thread::current().id(), [17.93, 59.65]);
+        let (here, there) = (tile_of(at), tile_of([18.2, 59.3]));
+        let [low, high] = [40.0, 45.0].map(flat);
+        let ground = |tiles: &[(TileIndex, &Arc<HeightGrid>)]| Ground::new(Heights::new(tiles.iter().map(|&(t, g)| (t, g.clone()))));
+        let mut place = OnGround::new([here]);
+        let mut stand = |ground: Ground| place.stand(&pool, &ground, move |g| (g.at(at), std::thread::current().id() != main));
+        assert_eq!(stand(Ground::default()), None);
+        pool.wait_idle();
+        assert_eq!(stand(ground(&[(here, &low)])), Some((0.0, true)));
+        pool.wait_idle();
+        assert_eq!(stand(ground(&[(here, &low), (there, &high)])), Some((40.0, true)));
+        for tiles in [vec![(here, &low), (there, &low)], vec![(here, &low)]] {
+            assert_eq!((stand(ground(&tiles)), pool.queued() + pool.running()), (None, 0));
+        }
+        assert_eq!(stand(ground(&[(here, &high)])), None);
+        pool.wait_idle();
+        assert_eq!(stand(Ground::default()), Some((45.0, true)));
+    }
+
+    /// The terrain, of a ground given.
+    struct Terrain(Rc<RefCell<Ground>>);
+
+    impl Layer for Terrain {
+        fn name(&self) -> &'static str {
+            "terrain"
+        }
+
+        fn prepare(&mut self, _: &mut PrepareCx<'_>) {}
+
+        fn draw(&self, _: &mut wgpu::RenderPass<'_>, _: &DrawCx<'_>) {}
+
+        fn ground(&self) -> Option<Ground> {
+            Some(self.0.borrow().clone())
+        }
+    }
+
+    /// At night by an airport the models, the floodlights, their light on the ground and the
+    /// runways' lights wait for the pool when a terrain tile comes in under them, and none of them
+    /// when one does elsewhere.
+    #[test]
+    fn a_terrain_tile_elsewhere_makes_the_airport_layers_no_work() {
+        const LAYERS: [&str; 4] = ["apron-light-maps", "airport-models", "airfield-lights", "apron-lights"];
+        let Some(gpu) = gpu() else { return };
+        let mut renderer = MapRenderer::new(&gpu, FORMAT);
+        for other in renderer.layer_names().into_iter().filter(|l| !LAYERS.contains(l)) {
+            renderer.remove_layer(other);
+        }
+        let terrain = Rc::new(RefCell::new(Ground::default()));
+        renderer.add_layer(Box::new(Terrain(terrain.clone())));
+        // metres east and north
+        let at = |x: f64, y: f64| [17.93 + x / 56_254.0, 59.65 + y / 111_320.0];
+        let square = |r: f64| vec![at(-r, -r), at(r, -r), at(r, r), at(-r, r), at(-r, -r)];
+        let mast = AirportFeature { kind: Kind::LightMast, r#ref: None, height_m: None, levels: None, min_height_m: None, roof: None, roof_height_m: None, points: vec![at(0.0, -90.0)], area: false, holes: Vec::new() };
+        let apron = AirportFeature { kind: Kind::Apron, points: square(150.0), area: true, ..mast.clone() };
+        let terminal = AirportFeature { kind: Kind::Terminal, points: square(40.0), area: true, ..mast.clone() };
+        let view = ViewState { latitude: 59.65, longitude: 17.93, zoom: 15.0, pitch: 45.0, bearing: 0.0, position: None };
+        let mut night = scene(view, vec![mast, apron, terminal]);
+        (night.local_now_ms, night.feed_now_ms) = (NIGHT, NIGHT);
+        night.sky = sky::Input { shown: true, weather: Some(PRESETS.sunny), daylight: true };
+        night.ground = ground::Input::SHOWN;
+        night.terrain = terrain::Input { shown: true };
+        let end = |ident: &str, y: f64| RunwayEnd { ident: ident.into(), lat: at(300.0, y)[1], lon: at(300.0, y)[0], elevation_ft: None, displaced_ft: 0.0, lights: None };
+        let runway = Runway { length_ft: Some(1300.0), width_ft: Some(148.0), surface: "ASP".into(), ends: [end("18", 200.0), end("36", -200.0)], lighted: Some(true) };
+        night.airport_paint = airport_paint::Input { runways: Arc::new(vec![runway]), ..Default::default() };
+        renderer.update(night);
+        let mut tiles = Vec::new();
+        for (y, waiting) in [(9000.0, &[][..]), (0.0, &LAYERS[..])] {
+            let since = std::time::Instant::now();
+            while { renderer.prepare(&gpu, NIGHT); renderer.pending() } {
+                assert!(since.elapsed().as_secs() < 60, "{:?}", renderer.pending_layers());
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            tiles.push((tile_of(at(0.0, y)), flat(45.0)));
+            *terrain.borrow_mut() = Ground::new(Heights::new(tiles.clone()));
+            // (the layers stand on it from the frame after the terrain's)
+            renderer.prepare(&gpu, NIGHT);
+            renderer.prepare(&gpu, NIGHT);
+            assert_eq!(renderer.pending_layers(), waiting, "a tile {y} m north");
+        }
+    }
+
+    /// The scene crate's OSM bundle of `code`, what is at `from` moved `to`.
+    fn bundle(code: &str, from: [f64; 2], to: [f64; 2]) -> Vec<AirportFeature> {
+        let text = std::fs::read_to_string(format!("{}/../scene/tests/data/airport_osm/{code}.json", env!("CARGO_MANIFEST_DIR"))).expect("fixture");
+        let mut features = rustradar_core::airport_osm::parse(&text).expect("parsed");
+        for p in features.iter_mut().flat_map(|f| f.points.iter_mut().chain(f.holes.iter_mut().flatten())) {
+            *p = [p[0] + to[0] - from[0], p[1] + to[1] - from[1]];
+        }
+        features
+    }
+
+    /// San Francisco alone is drawn as it was built; with Arlanda's buildings laid 17 km south of
+    /// it there are two airports, each with all its triangles in tiles of its own. Behind the
+    /// camera one is not drawn, ahead of it is.
+    #[test]
+    fn an_airport_behind_the_camera_is_not_drawn() {
+        let (sfo, arlanda) = ([-122.379, 37.6213], [17.9186, 59.6519]);
+        let mut features = bundle("KSFO", sfo, sfo);
+        let alone = make(&features);
+        assert_eq!(alone.airports.len(), 1);
+        assert!(alone.models.indices == models::build(&features).indices);
+        features.extend(bundle("ESSA", arlanda, [sfo[0], sfo[1] - 0.153]));
+        let both = make(&features);
+        assert_eq!(both.airports.len(), 2);
+        let triangles = |indices: &[u32]| {
+            let mut t: Vec<[u32; 3]> = indices.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect();
+            t.sort_unstable();
+            t
+        };
+        assert!(triangles(&both.models.indices) == triangles(&models::build(&features).indices));
+        for a in &both.airports {
+            let own = &both.models.indices[a.indices.start as usize..a.indices.end as usize];
+            let tile = |&v: &u32| tile_of(lon_lat_of(&both.anchor, both.feet[both.foot_of[v as usize] as usize]));
+            assert!(!own.is_empty() && own.iter().all(|v| a.tiles.contains(&tile(v))));
+        }
+        let seen = |zoom: f64, pitch: f64, bearing: f64| {
+            let view = ViewFrame::new(&ViewState { latitude: sfo[1], longitude: sfo[0], zoom, pitch, bearing, position: None }, [1470.0, 890.0], 1.0, 0.0);
+            both.seen(|t| tile_in_view(&view.viewport, t, [0.0, both.tall], 0.0))
+        };
+        let here = both.airports.iter().find(|a| a.tiles.contains(&tile_of(sfo))).expect("San Francisco");
+        assert_eq!(seen(14.6, 60.0, 0.0), [here.indices.clone()]);
+        assert_eq!(seen(13.0, 75.0, 180.0).len(), 2);
     }
 
     /// The models' shadows' footprints: in the zoom-16 tile at their first point, closed rings,

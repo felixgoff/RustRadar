@@ -1073,7 +1073,7 @@ impl ApplicationHandler<UserEvent> for App {
 mod tests {
     use rustradar_core::geo::Basemap;
     use rustradar_core::weather::Sky;
-    use rustradar_map::io::DirTiles;
+    use rustradar_map::io::{DirTiles, FetchRequest, FetchResult, TileFetcher};
     use winit::dpi::Size;
 
     use super::*;
@@ -1174,6 +1174,30 @@ mod tests {
         engine.pacer.force();
         assert!(frame(&mut engine, 810, None, now + 7.0).1, "whatever forces it");
         assert!(!frame(&mut engine, 810, None, now + 8.0).1, "once");
+
+        // tiles on their way: a look again soon, but every picture for a second after some came (it is woken
+        // before the time it asked for) or the camera moved
+        struct Silent;
+        impl TileFetcher for Silent {
+            fn fetch(&self, _: FetchRequest) -> mpsc::Receiver<FetchResult> {
+                let (answer, asked) = mpsc::channel();
+                std::mem::forget(answer);
+                asked
+            }
+        }
+        engine.map.set_tiles(Arc::new(Silent), None);
+        for (at, zoom, next) in [
+            (1100.0, 11.0, 1150.0),
+            (1110.0, 11.0, 1110.0),
+            (2100.0, 11.0, 2100.0),
+            (2110.0, 11.0, 2160.0),
+            (3000.0, 11.5, 3000.0),
+            (3999.0, 11.5, 3999.0),
+            (4000.0, 11.5, 4050.0),
+        ] {
+            engine.state.controller.set_view(ViewState { zoom, ..view });
+            assert_eq!(frame(&mut engine, 810, None, now + at).0, Next { now: false, at_ms: now + next }, "{at}");
+        }
     }
 
     #[test]

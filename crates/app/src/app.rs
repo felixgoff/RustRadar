@@ -167,7 +167,8 @@ pub struct Engine {
     arrived_ms: f64,
 }
 
-/// Every picture this long after tiles came while more are due (one takes in only a few), ms.
+/// While tiles are due or their detail changes, every picture this long after some came or the camera
+/// moved (one takes in only a few), ms.
 const ARRIVING_MS: f64 = 1000.0;
 
 /// How fast the realistic water's swell runs (`lib/seen_ground.wgsl`), Mercator metres a second.
@@ -526,7 +527,7 @@ impl Engine {
         }
         if self.map.pending() {
             // tiles and textures on their way: their answers wake the loop too, but look again soon
-            let arriving = local_ms - self.arrived_ms < ARRIVING_MS;
+            let arriving = local_ms - self.arrived_ms.max(self.camera.1) < ARRIVING_MS;
             at_ms = at_ms.min(if arriving { local_ms } else { local_ms + 50.0 });
         }
         // the realistic map's water: a picture for each half pixel its swell runs, 20 a second at most

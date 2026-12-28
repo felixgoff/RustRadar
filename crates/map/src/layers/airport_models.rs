@@ -1257,7 +1257,7 @@ mod tests {
             both.seen(|t| tile_in_view(&view.viewport, t, [0.0, both.tall], 0.0))
         };
         let here = both.airports.iter().find(|a| a.tiles.contains(&tile_of(sfo))).expect("San Francisco");
-        assert_eq!(seen(14.6, 60.0, 0.0), [here.indices.clone()]);
+        assert_eq!(seen(14.6, 60.0, 0.0), std::slice::from_ref(&here.indices));
         assert_eq!(seen(13.0, 75.0, 180.0).len(), 2);
     }
 

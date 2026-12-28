@@ -44,9 +44,10 @@
 //!   draw changes everywhere
 //!   ([`CoverLook`]: the basemap, the projection, the weather and *daylight*, the ground's and the
 //!   relief's settings and the relief's zoom-stepped opacity, the dark map's land, roads and
-//!   runways, the night's minute, the realistic textures arriving). Animated effects (water, the
-//!   clouds' shadows) stay as they were when the cover was drawn, as today. Textures are made when
-//!   their first pass is due, so a terrain layer nobody draws holds none.
+//!   runways, the night's minute, the realistic textures arriving, the street lamps coming in).
+//!   Animated effects (water, the clouds' shadows) stay as they were when the cover was drawn, as
+//!   today. Textures are made when their first pass is due, so a terrain layer nobody draws holds
+//!   none.
 //! - **The passes** ([`CoverJob`]): encoded and submitted in the renderer's `prepare` (so a shot,
 //!   which only prepares while it waits, has its covers), each into a [`CHUNK`]-sized scratch with
 //!   the map pass's sample count and depth and stencil (the layers' pipelines are the map pass's),
@@ -154,6 +155,9 @@ pub struct CoverLook {
     realistic_light: Option<[i64; 6]>,
     /// The realistic textures are still loading (the ground draws with stand-ins until then).
     textures_pending: bool,
+    /// The street lamps show, and so their pools of light on the ground: once all are in, which may
+    /// be after the covers.
+    street_lamps: bool,
 }
 
 /// How finely the realistic night's steps redraw the covers (`CoverLook::realistic_night`): fine
@@ -161,8 +165,8 @@ pub struct CoverLook {
 pub const NIGHT_STEPS: f64 = 48.0;
 
 /// [`CoverLook`] of `scene` seen in `view` under this frame's light `look`, the realistic textures
-/// still loading or not.
-pub fn cover_look(scene: &SceneInput, view: &ViewFrame, look: &crate::look::Look, textures_pending: bool) -> CoverLook {
+/// still loading or not, the street lamps showing or not.
+pub fn cover_look(scene: &SceneInput, view: &ViewFrame, look: &crate::look::Look, textures_pending: bool, street_lamps: bool) -> CoverLook {
     let globe = view.is_globe();
     let dark = scene.basemap == Basemap::Dark;
     CoverLook {
@@ -181,6 +185,7 @@ pub fn cover_look(scene: &SceneInput, view: &ViewFrame, look: &crate::look::Look
             [r, g, b, look.wet, look.snow, look.season].map(|v| (v * NIGHT_STEPS).round() as i64)
         }),
         textures_pending,
+        street_lamps,
     }
 }
 
@@ -1259,15 +1264,18 @@ mod tests {
     }
 
     /// What every cover holds changes with the basemap, the projection, the weather, the relief's
-    /// opacity step and the night's minute; not with the camera moving within them.
+    /// opacity step, the night's minute and the street lamps coming in; not with the camera moving
+    /// within them.
     #[test]
     fn the_covers_look_changes_with_what_is_draped_everywhere() {
         let view = |v: &ViewState| ViewFrame::new(v, V5_SIZE, 1.0, 0.0);
-        let cover_look = |scene: &SceneInput, view: &ViewFrame, pending: bool| {
-            cover_look(scene, view, &crate::look::frame_look(&scene.sky, &view.view, view.size, scene.local_now_ms), pending)
+        let look_with = |scene: &SceneInput, view: &ViewFrame, pending: bool, lamps: bool| {
+            cover_look(scene, view, &crate::look::frame_look(&scene.sky, &view.view, view.size, scene.local_now_ms), pending, lamps)
         };
+        let cover_look = |scene: &SceneInput, view: &ViewFrame, pending: bool| look_with(scene, view, pending, false);
         let mut scene = realistic(V5, V5_SIZE, true);
         let look = cover_look(&scene, &view(&V5), false);
+        assert_ne!(look_with(&scene, &view(&V5), false, true), look, "the street lamps coming in");
         let panned = ViewState { longitude: V5.longitude + 0.01, bearing: 40.0, ..V5 };
         assert_eq!(cover_look(&scene, &view(&panned), false), look);
         assert_ne!(cover_look(&scene, &view(&V5), true), look, "the textures arriving");

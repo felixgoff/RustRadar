@@ -12,8 +12,8 @@
 //!   zoom plus one (1024 texels across a 512 px tile, whatever its distance), the layer's deepest
 //!   tiles at the view's zoom rounded when that is deeper; `makeViewport` caps the side at 2048
 //!   (4096 here on desktop: [`MAX_COVER_SIZE`]). deck fixes a tile's size when its cover is first
-//!   made; here it grows as the view comes closer, one cover a frame, its picture stretched until
-//!   it is drawn again.
+//!   made; here its first picture is a [`CHUNK`] at most, and it grows from there and as the view
+//!   comes closer, one cover a frame, its picture stretched until it is drawn again.
 //! - **What makes a cover draw again** ([`CoverCache::invalidate`], [`CoverCache::invalidate_all`]):
 //!   deck redraws a cover when the list of draped sublayers whose tiles meet it changes
 //!   (`_updateLayers` with `getIntersectingLayers`), and every cover when a draped layer that is
@@ -27,11 +27,10 @@
 //!   when that makes room or uses it, so they settle while the view does.
 //! - **So many dots a frame** ([`CoverCache::next`], plan 1.4.4): at most [`TEXELS_PER_FRAME`] are
 //!   drawn in a frame, a [`CHUNK`] at a time. First the covers with no picture, the nearest first
-//!   (their tiles show the flat ground until then; one larger than a chunk gets a coarse picture of
-//!   all of it, then its chunks), then the chunks out of date (they show their last picture until
-//!   then), the longest undrawn first, so that one that changes all the time holds up no other.
-//!   While the camera moves only one of those is drawn every [`MOVING_TURN`] frames. deck draws
-//!   every cover that needs it in the frame it notices.
+//!   (their tiles show the flat ground until then), then the chunks out of date (they show their
+//!   last picture until then), the longest undrawn first, so that one that changes all the time
+//!   holds up no other. While the camera moves only one of those is drawn every [`MOVING_TURN`]
+//!   frames. deck draws every cover that needs it in the frame it notices.
 
 use std::collections::HashMap;
 
@@ -107,15 +106,6 @@ struct Chunk {
     due: bool,
     /// The plan it was last drawn in (or its picture stretched to a new size), 0 for never.
     drawn: u64,
-}
-
-/// What of a cover one pass draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Part {
-    /// All of it in one chunk's texels, stretched over a larger cover with no picture yet.
-    Coarse,
-    /// One of its chunks, counted row by row from the north-west.
-    Chunk(u32),
 }
 
 /// One terrain tile's cover.
@@ -335,25 +325,28 @@ impl CoverCache {
             total += more;
         }
 
-        // (the largest on the screen first; of those with a picture one grows at a time)
+        // (the largest on the screen first; the first picture is one chunk at most, and of the covers
+        // with a picture one grows at a time)
         targets.sort_by(|a, b| b.2.total_cmp(&a.2));
         self.growing = false;
         let mut may_grow = self.turn();
         for (tile, target, ..) in targets {
             let Some(cover) = self.covers.get_mut(&tile) else { continue };
-            if cover.size == target {
+            let size = if cover.shows() { target } else { target.min(CHUNK) };
+            self.growing |= size < target;
+            if cover.size == size {
                 continue;
             }
-            if cover.shows() && target > cover.size && !std::mem::take(&mut may_grow) {
+            if cover.shows() && size > cover.size && !std::mem::take(&mut may_grow) {
                 self.growing = true;
                 continue;
             }
-            if target > 0 {
-                plan.allocate.push((tile, target));
+            if size > 0 {
+                plan.allocate.push((tile, size));
             } else {
                 plan.free.push(tile);
             }
-            cover.resize(target, clock);
+            cover.resize(size, clock);
         }
         plan
     }
@@ -383,35 +376,29 @@ impl CoverCache {
     }
 
     /// What to draw now, `texels` dots at most, but always something where a cover has no picture (or
-    /// one is out of date and the camera rests): in the module's order. It counts as drawn from here.
-    pub fn next(&mut self, texels: u32) -> Vec<(TileIndex, Part)> {
-        let mut due: Vec<(u64, f64, TileIndex, Part)> = Vec::new();
+    /// one is out of date and the camera rests): chunks of tiles' covers, counted row by row from the
+    /// north-west, in the module's order. They count as drawn from here.
+    pub fn next(&mut self, texels: u32) -> Vec<(TileIndex, u32)> {
+        let mut due: Vec<(u64, f64, TileIndex, u32)> = Vec::new();
         for (&tile, cover) in self.covers.iter().filter(|(_, c)| c.waiting()) {
             // (its weight is its extent over its distance)
             let near = cover.weight * 2f64.powi(tile.z as i32);
-            if !cover.shows() && cover.across() > 1 {
-                due.push((0, near, tile, Part::Coarse));
-            } else {
-                due.extend((0..).zip(&cover.chunks).filter(|(_, c)| c.due).map(|(i, c)| (c.drawn, near, tile, Part::Chunk(i))));
-            }
+            due.extend((0..).zip(&cover.chunks).filter(|(_, c)| c.due).map(|(i, c)| (c.drawn, near, tile, i)));
         }
         due.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp_key(b.2)));
         let mut again = if self.moving { usize::from(self.turn()) } else { usize::MAX };
         let mut left = texels;
         let mut chosen = Vec::new();
-        for (drawn, _, tile, part) in due {
+        for (drawn, _, tile, i) in due {
             let Some(cover) = self.covers.get_mut(&tile) else { continue };
-            let side = if part == Part::Coarse { CHUNK } else { cover.size / cover.across() };
+            let side = cover.size / cover.across();
             if (drawn > 0 && again == 0) || (side * side > left && !chosen.is_empty()) {
                 break;
             }
             again -= usize::from(drawn > 0);
             left = left.saturating_sub(side * side);
-            match part {
-                Part::Coarse => cover.chunks.iter_mut().for_each(|c| c.drawn = self.clock),
-                Part::Chunk(i) => cover.chunks[i as usize] = Chunk { due: false, drawn: self.clock },
-            }
-            chosen.push((tile, part));
+            cover.chunks[i as usize] = Chunk { due: false, drawn: self.clock };
+            chosen.push((tile, i));
         }
         chosen
     }
@@ -597,9 +584,9 @@ mod tests {
         more.push(Want { tile: TileIndex::new(7, 7, 3), size: 1024, weight: 0.5 });
         more.push(Want { tile: TileIndex::new(90, 90, 7), size: 1024, weight: 0.4 });
         cache.plan(&more, |_| true);
-        assert_eq!(cache.next(1), [(TileIndex::new(90, 90, 7), Part::Chunk(0))]);
-        assert_eq!(cache.next(1), [(TileIndex::new(7, 7, 3), Part::Chunk(0))]);
-        assert_eq!(cache.next(1), [(tile(3), Part::Chunk(0))]);
+        assert_eq!(cache.next(1), [(TileIndex::new(90, 90, 7), 0)]);
+        assert_eq!(cache.next(1), [(TileIndex::new(7, 7, 3), 0)]);
+        assert_eq!(cache.next(1), [(tile(3), 0)]);
         cache.invalidate_all();
         assert_eq!(cache.waiting(), 7);
         // a cover whose tile is not drawn waits for it to be drawn again
@@ -611,33 +598,34 @@ mod tests {
         assert!(cache.is_empty() && cache.bytes() == 0);
     }
 
-    /// However large the covers, a frame draws [`TEXELS_PER_FRAME`] dots at most, a large one coarsely
-    /// first; in the end every chunk is drawn, once, though another cover changes all the time. While
-    /// the camera moves one chunk out of date comes every [`MOVING_TURN`] frames.
+    /// However large the covers, a frame draws [`TEXELS_PER_FRAME`] dots at most, a large one in one
+    /// chunk first; in the end every chunk is drawn, once, though another cover changes all the time.
+    /// While the camera moves one chunk out of date comes every [`MOVING_TURN`] frames.
     #[test]
     fn large_covers_are_drawn_in_chunks_so_many_dots_a_frame() {
         let sizes = [4096, 2048, 1024, 512, 512];
         let (tile, busy) = (|x| TileIndex::new(x, 0, 16), TileIndex::new(4, 0, 16));
         let wants: Vec<Want> = (0..).zip(sizes).map(|(x, size)| Want { tile: tile(x), size, weight: 1.0 }).collect();
         let mut cache = CoverCache::new(DESKTOP_BUDGET);
-        // what each frame draws until all but the busy cover are drawn, and their chunks
+        // what each frame draws until all but the busy cover are drawn at their sizes, and their chunks
         let run = |cache: &mut CoverCache| {
             let (mut frames, mut chunks) = (Vec::new(), Vec::new());
-            while frames.is_empty() || cache.iter().any(|(t, c)| t != busy && c.waiting()) {
+            while frames.is_empty() || cache.iter().any(|(t, c)| t != busy && (c.waiting() || c.size < c.wanted)) {
                 cache.plan(&wants, |_| true);
                 cache.invalidate(&[busy]);
-                let parts = cache.next(TEXELS_PER_FRAME);
-                let dots: u32 = parts.iter().map(|&(t, part)| if part == Part::Coarse { CHUNK } else { sizes[t.x as usize].min(CHUNK) }.pow(2)).sum();
+                let drawn = cache.next(TEXELS_PER_FRAME);
+                let dots: u32 = drawn.iter().map(|&(t, _)| sizes[t.x as usize].min(CHUNK).pow(2)).sum();
                 assert!(dots <= TEXELS_PER_FRAME, "{dots} dots");
-                chunks.extend(parts.iter().filter_map(|&(t, part)| if let Part::Chunk(i) = part { Some((t.x, i)) } else { None }).filter(|&(x, _)| x != busy.x));
-                frames.push(parts);
+                assert!(cache.waiting() > 0 || cache.iter().all(|(_, c)| c.size == c.wanted), "one to grow counts as waiting");
+                chunks.extend(drawn.iter().filter(|&&(t, _)| t != busy && cache.get(t).unwrap().size == sizes[t.x as usize]).map(|&(t, i)| (t.x, i)));
+                frames.push(drawn);
             }
             chunks.sort_unstable();
             (frames, chunks)
         };
         let all: Vec<(u32, u32)> = (0..).zip([16, 4, 1, 1]).flat_map(|(x, n)| (0..n).map(move |i| (x, i))).collect();
         let (frames, chunks) = run(&mut cache);
-        assert_eq!(frames[0], [(tile(0), Part::Coarse), (tile(1), Part::Coarse)]);
+        assert_eq!(frames[0], [(tile(0), 0), (tile(1), 0)]);
         assert_eq!(chunks, all);
         cache.invalidate_all();
         cache.moving = true;
@@ -648,7 +636,7 @@ mod tests {
         cache.moving = false;
         cache.next(u32::MAX);
         cache.invalidate(&[TileIndex::new(3, 1, 18), TileIndex::new(5, 0, 17)]);
-        assert_eq!(cache.next(u32::MAX), [(tile(2), Part::Chunk(0)), (tile(0), Part::Chunk(7))]);
+        assert_eq!(cache.next(u32::MAX), [(tile(2), 0), (tile(0), 7)]);
     }
 
     /// A cover is drawn again larger when the camera comes closer, and keeps its size when it goes

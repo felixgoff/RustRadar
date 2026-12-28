@@ -51,8 +51,8 @@
 //!   which only prepares while it waits, has its covers), each into a [`CHUNK`]-sized scratch with
 //!   the map pass's sample count and depth and stencil (the layers' pipelines are the map pass's),
 //!   resolved and copied into the cover; a 2048 cover is four chunks, drawn over several frames:
-//!   it shows a coarse picture of the whole until then, or the one it had. The stencil is cleared
-//!   to 0, so the ground's tile clips and the shadows' rule work as in the map pass.
+//!   it shows the picture it had until then, stretched. The stencil is cleared to 0, so the
+//!   ground's tile clips and the shadows' rule work as in the map pass.
 //! - **The surface** ([`TerrainPipeline`]): `terrain.wgsl`: the cover over `MESH_COLOR` and lit as
 //!   the bare mesh is (Z1: deck's `material: false` lights the draped colour too), with the
 //!   realistic map's air over it (`TERRAIN_AIR`, `fs_air`).
@@ -66,7 +66,8 @@
 //! Deviations, each with its reason:
 //! - Budget and pace: deck keeps a cover for every cached terrain tile and draws all that need it
 //!   at once; here at most [`TEXELS_PER_FRAME`] dots a frame (a tile shows the flat ground, or its
-//!   last picture, a few frames longer) and within the memory budget, the smallest on the screen halved first.
+//!   last picture, a few frames longer) and within the memory budget, the smallest on the screen
+//!   halved first.
 //! - The cover passes draw with the map pass's 4× MSAA (resolved), where deck's framebuffer has
 //!   none: the layers' pipelines are built for the map pass. Edges in the cover are smoother.
 //! - deck's cover framebuffer has no depth or stencil attachment, so its shadows darken twice where
@@ -95,7 +96,7 @@ use rustradar_scene::camera::{ViewState, WORLD_SIZE, lng_lat_to_world, mercator_
 use rustradar_scene::hillshade::HillshadeLayer;
 use rustradar_scene::look::display_rgb;
 pub use rustradar_scene::terrain::cover::{
-    BUDGET, CHUNK, Cover, CoverCache, MAX_COVER_SIZE, MIN_COVER_SIZE, Part, TEXELS_PER_FRAME, Want, cover_bytes, cover_size, cover_zoom,
+    BUDGET, CHUNK, Cover, CoverCache, MAX_COVER_SIZE, MIN_COVER_SIZE, TEXELS_PER_FRAME, Want, cover_bytes, cover_size, cover_zoom,
 };
 use rustradar_scene::tess::vector::true_aeroways;
 
@@ -448,11 +449,9 @@ enum Target {
     Cover(wgpu::TextureView),
     /// Copied from the scratch into the cover at this texel.
     Copy { texture: wgpu::Texture, origin: [u32; 2] },
-    /// Stretched from the scratch over the cover.
-    Stretch(wgpu::TextureView),
 }
 
-/// One pass to draw this frame, a [`Part`] of a cover, made by [`Covers::jobs`].
+/// One pass to draw this frame, a chunk of a cover, made by [`Covers::jobs`].
 pub struct CoverJob {
     /// What it shows: the cover's tile, or a chunk's own part of it.
     pub tile: TileIndex,
@@ -465,9 +464,9 @@ pub struct CoverJob {
 impl CoverJob {
     /// Records the pass: cleared transparent (depth 1, stencil 0), drawn by `draw` with its globals
     /// (bind them as group 0; the stencil reference and the zero frame are the caller's, as in the
-    /// map pass), resolved, copied or stretched into the cover.
+    /// map pass), resolved or copied into the cover.
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder, draw: &mut dyn FnMut(&mut wgpu::RenderPass<'_>, &wgpu::BindGroup)) {
-        let Scratch { device, colour, colour_view, depth, resolve, narrow, stretch } = &self.scratch;
+        let Scratch { device, colour, colour_view, depth, resolve, narrow, .. } = &self.scratch;
         let (view, resolve_target) = match (&self.into, resolve) {
             (Target::Cover(cover), Some(_)) if narrow.is_none() => (colour_view, Some(cover)),
             (Target::Cover(cover), None) if narrow.is_none() => (cover, None),
@@ -497,12 +496,8 @@ impl CoverJob {
             pass.set_viewport(0.0, 0.0, texels, texels, 0.0, 1.0);
             draw(&mut pass, &self.globals);
         }
-        let drawn = resolve.as_ref().map_or(colour_view, |(_, v)| v);
-        if let Target::Stretch(cover) = &self.into {
-            stretch.copy(device, encoder, drawn, cover);
-            return;
-        }
         if let Some(narrow) = narrow {
+            let drawn = resolve.as_ref().map_or(colour_view, |(_, v)| v);
             let into = if let Target::Cover(cover) = &self.into { cover } else { &narrow.view };
             narrow.blitter.copy(device, encoder, drawn, into);
         }
@@ -541,8 +536,10 @@ pub struct Covers {
     camera: Option<ViewState>,
     /// Passes drawn since made (for tests and logs).
     drawn: usize,
-    /// Textures planned and not made yet: made before the covers' next passes ([`Self::jobs`]), so
-    /// covers nobody draws hold none.
+    /// This frame drew some ([`Self::next_at_once`]).
+    drawing: bool,
+    /// Textures planned and not made yet: made with the covers' first passes ([`Self::jobs`]), so
+    /// covers nobody draws hold none and many new ones do not hold up a frame.
     planned: Vec<(TileIndex, u32)>,
     /// A renderer draws these covers (it has said how they look): only then does a tile drawn wait
     /// for its cover ([`Self::waiting`]).
@@ -598,6 +595,7 @@ impl Covers {
             look: None,
             camera: None,
             drawn: 0,
+            drawing: false,
             planned: Vec::new(),
             attached: false,
         }
@@ -639,6 +637,12 @@ impl Covers {
         if self.attached { self.cache.waiting() } else { 0 }
     }
 
+    /// Whether the next frame should come at once: this one drew some of the covers waiting, and not
+    /// all (none are drawn while the textures load).
+    pub fn next_at_once(&self) -> bool {
+        self.drawing && self.waiting() > 0
+    }
+
     /// Lets every cover go (the terrain turned off), and the passes' scratch.
     pub fn clear(&mut self) {
         self.cache.clear();
@@ -653,6 +657,7 @@ impl Covers {
     /// (the tile set says which of the others it still keeps).
     pub fn prepare(&mut self, cx: &PrepareCx<'_>, tiles: &TileSet<super::mesh::SurfaceMesh, SurfaceGpu>) {
         self.cache.moving = self.camera.replace(cx.view.view) != Some(cx.view.view);
+        self.drawing = false;
         let zoom = cx.view.view.zoom;
         let wants: Vec<Want> = tiles
             .visible()
@@ -673,12 +678,14 @@ impl Covers {
         }
     }
 
-    /// Makes the textures planned; the picture of a cover made again at another size is stretched over
-    /// the new one.
-    fn allocate(&mut self, gpu: &Gpu) {
+    /// Makes the textures planned of the covers `drawn` now, and of those made again at another size,
+    /// over which the old picture is stretched.
+    fn allocate(&mut self, gpu: &Gpu, drawn: &[(TileIndex, u32)]) {
         let device = &gpu.device;
         let mut resized = None;
-        for (tile, size) in std::mem::take(&mut self.planned) {
+        let (now, later) = std::mem::take(&mut self.planned).into_iter().partition(|(tile, _)| self.textures.contains_key(tile) || drawn.iter().any(|(t, _)| t == tile));
+        self.planned = later;
+        for (tile, size) in now {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("terrain cover"),
                 size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
@@ -692,9 +699,7 @@ impl Covers {
             let view = texture.create_view(&Default::default());
             let group = cover_group(device, &self.layout, &view, &self.sampler);
             let old = self.textures.insert(tile, CoverTexture { texture, view: view.clone(), group });
-            if let (Some(old), Some(scratch)) = (old, &self.scratch)
-                && self.cache.get(tile).is_some_and(Cover::shows)
-            {
+            if let (Some(old), Some(scratch)) = (old, &self.scratch) {
                 let encoder = resized.get_or_insert_with(|| device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("terrain covers resized") }));
                 scratch.stretch.copy(device, encoder, &old.view, &view);
             }
@@ -731,27 +736,22 @@ impl Covers {
     /// The passes to draw now (at most `texels` dots), with their globals for `view` written; the
     /// textures planned are made first.
     pub fn jobs(&mut self, gpu: &Gpu, view: &ViewFrame, texels: u32) -> Vec<CoverJob> {
-        self.allocate(gpu);
-        let parts = self.cache.next(texels);
-        if parts.is_empty() {
+        let drawn = self.cache.next(texels);
+        self.allocate(gpu, &drawn);
+        self.drawing = !drawn.is_empty();
+        if drawn.is_empty() {
             return Vec::new();
         }
         let scratch = self.scratch.get_or_insert_with(|| Scratch::new(&gpu.device, self.format, self.samples));
         let mut jobs = Vec::new();
-        for (tile, part) in parts {
+        for (tile, chunk) in drawn {
             let (Some(cover), Some(entry)) = (self.textures.get(&tile), self.cache.get(tile)) else { continue };
-            let (n, i, j, texels, into) = match part {
-                Part::Coarse => (1, 0, 0, CHUNK, Target::Stretch(cover.view.clone())),
-                Part::Chunk(k) => {
-                    let n = entry.across();
-                    let (i, j, texels) = (k % n, k / n, entry.size / n);
-                    let into = if n == 1 && texels == CHUNK {
-                        Target::Cover(cover.view.clone())
-                    } else {
-                        Target::Copy { texture: cover.texture.clone(), origin: [i * texels, j * texels] }
-                    };
-                    (n, i, j, texels, into)
-                }
+            let n = entry.across();
+            let (i, j, texels) = (chunk % n, chunk / n, entry.size / n);
+            let into = if n == 1 && texels == CHUNK {
+                Target::Cover(cover.view.clone())
+            } else {
+                Target::Copy { texture: cover.texture.clone(), origin: [i * texels, j * texels] }
             };
             if jobs.len() == self.globals.len() {
                 let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -778,12 +778,12 @@ impl Covers {
 
     /// Whether `tile` has a cover to show (drawn, if out of date).
     pub fn shows(&self, tile: TileIndex) -> bool {
-        self.textures.contains_key(&tile) && self.cache.get(tile).is_some_and(Cover::shows)
+        self.textures.contains_key(&tile)
     }
 
     /// The bind group of `tile`'s cover, or of no cover.
     pub fn group(&self, tile: TileIndex) -> &wgpu::BindGroup {
-        self.textures.get(&tile).filter(|_| self.shows(tile)).map_or(&self.none, |t| &t.group)
+        self.textures.get(&tile).map_or(&self.none, |t| &t.group)
     }
 
     /// `tile`'s cover texture, if it has one (tests).
@@ -2032,8 +2032,12 @@ mod tests {
                     let was = renderer.terrain_covers().expect("covers").drawn();
                     renderer.prepare(&gpu, scene.local_now_ms);
                     gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("polled");
+                    let next = renderer.next_frame_ms(scene.local_now_ms);
                     let covers = renderer.terrain_covers().expect("covers");
                     most = most.max(covers.drawn() - was);
+                    if covers.drawn() > was && covers.waiting() > 0 {
+                        assert_eq!(next, Some(scene.local_now_ms), "more to draw: the next frame at once");
+                    }
                     // (a new scan is meshed on the worker pool first)
                     if covers.waiting() == 0 && covers.drawn() == was && !renderer.pending() {
                         break;

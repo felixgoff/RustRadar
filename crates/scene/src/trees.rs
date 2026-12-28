@@ -1023,15 +1023,19 @@ pub struct CardArrays {
     pub positions: Vec<f32>,
     pub normals: Vec<f32>,
     pub tex_coords: Vec<f32>,
+    /// Each card's two triangles, by its four corners.
+    pub triangles: Vec<u16>,
 }
 
 /// The cards: one across east–west (facing south), one across north–south (facing east).
 pub fn card_arrays() -> CardArrays {
-    let mut a = CardArrays { positions: Vec::new(), normals: Vec::new(), tex_coords: Vec::new() };
+    let mut a = CardArrays { positions: Vec::new(), normals: Vec::new(), tex_coords: Vec::new(), triangles: Vec::new() };
     let cards: [([f64; 3], [f64; 3]); 2] = [([1.0, 0.0, 0.0], [0.0, -1.0, 0.0]), ([0.0, 1.0, 0.0], [1.0, 0.0, 0.0])];
     for (across, facing) in cards {
+        let first = (a.positions.len() / 3) as u16;
+        a.triangles.extend([0, 1, 2, 0, 2, 3].map(|corner| first + corner));
         // (the picture's top row first: v is 0 at the top of the tree)
-        for [u, z] in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+        for [u, z] in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
             a.positions.extend([across[0] * (u - 0.5), across[1] * (u - 0.5), z].map(|v: f64| v as f32));
             a.normals.extend(facing.map(|v| v as f32));
             a.tex_coords.extend([u, 1.0 - z].map(|v: f64| v as f32));
@@ -1169,7 +1173,8 @@ mod tests {
     #[test]
     fn the_cards_two_crossed_quads_a_unit_wide_and_tall_on_the_ground_the_pictures_top_at_the_top() {
         let a = card_arrays();
-        assert_eq!(a.positions.len(), 2 * 6 * 3);
+        assert_eq!(a.positions.len(), 2 * 4 * 3);
+        assert_eq!(a.triangles, [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
         assert_eq!(a.normals.len(), a.positions.len());
         assert_eq!(a.tex_coords.len(), (a.positions.len() / 3) * 2);
         let zs: Vec<f32> = a.positions.iter().skip(2).step_by(3).copied().collect();
@@ -1179,7 +1184,7 @@ mod tests {
         }
         // the second card is the first turned a quarter
         assert_eq!(a.normals[0..3], [0.0, -1.0, 0.0]);
-        assert_eq!(a.normals[18..21], [1.0, 0.0, 0.0]);
+        assert_eq!(a.normals[12..15], [1.0, 0.0, 0.0]);
     }
 
     // --------------------------------------------------------------- `describe("trees from the canopy and the land cover")`

@@ -10,8 +10,9 @@
 //! 1. the first poll only: what the page does on mount (`refreshTop` for the aircraft focus,
 //!    `reference.load()`, `sessionInfo()`, `refresh()`, the 60 s top-flights interval);
 //! 2. the effects, in the page's order: the view-change trigger (3° of arc or 1.5 zoom levels
-//!    from the fetched view, settled for 800 ms), aircraft on or off the map, a change of the
-//!    category filter (`refreshSoon`), a change of focus to aircraft (`refreshTop`);
+//!    from the fetched view, or past the area fetched, settled for 800 ms), aircraft on or off the
+//!    map, a change of the category filter (`refreshSoon`), a change of focus to aircraft
+//!    (`refreshTop`);
 //! 3. what the UI asked since the last poll ([`Aircraft::retry`], [`Aircraft::refresh_soon`],
 //!    [`Aircraft::retry_top`]);
 //! 4. the timers that are due: the view trigger's debounce, the next refresh, the top-flights
@@ -35,14 +36,15 @@
 //! [`Aircraft::rate_limited`], [`Aircraft::partial`], [`Aircraft::top`], and
 //! [`Aircraft::reference`].
 //!
-//! Deviations from the page, all within a frame or invisible:
+//! Deviations from the page, all within a frame or invisible but the first two:
+//! - The flights show part by part, as each strip of longitudes answers; the page waited for all.
+//! - The view trigger fires as well once the screen shows what was not fetched.
 //! - The UI's asks ([`Aircraft::retry`], [`Aircraft::refresh_soon`], [`Aircraft::retry_top`])
 //!   take effect at the next poll, the next frame, not inside the click.
 //! - The view trigger restarts its debounce when the view's values change. The page restarts it
 //!   on every report of the view, even of the same values (a vehicle lock standing still).
 //! - `sessionInfo()` is read at once (it is a lock read in the backend), not on a later tick.
 //! - Top-flights answers that overlap are taken in the order they were asked, as they arrive.
-//! - The flights show part by part, as each strip of longitudes answers; the page waited for all.
 //! - A fixture's snapshot is not cut to the area or the categories asked for (the server did
 //!   that; a `LiveFlight` carries no category).
 //!
@@ -750,7 +752,8 @@ impl Aircraft {
         }
         let came: HashSet<u32> = next.flights.iter().map(|f| f.id).collect();
         let oldest = next.server_time_ms.saturating_sub((MAX_EXTRAPOLATION_S * 1000.0) as u64);
-        let missing = |f: &LiveFlight| next.missing.iter().any(|b| (b.west..=b.east).contains(&f.lon) && (b.south..=b.north).contains(&f.lat));
+        // (half a degree beside too: it may have flown in since)
+        let missing = |f: &LiveFlight| next.missing.iter().any(|b| (b.west - 0.5..=b.east + 0.5).contains(&f.lon) && (b.south..=b.north).contains(&f.lat));
         self.flights().iter().filter(|f| f.timestamp_ms >= oldest && !came.contains(&f.id) && missing(f)).cloned().collect()
     }
 
@@ -1301,16 +1304,17 @@ mod tests {
         let mut world = World::at(V3);
         world.poll(&mut feed, T0);
         let at = |id, lon, age_s: f64| LiveFlight { lon, timestamp_ms: (T0 - age_s * 1000.0) as u64, ..flight(id, 30_000, false) };
-        canned.answer(Ok(LiveSnapshot { flights: vec![at(1, 17.9, 10.0), at(2, 17.9, 595.0), at(3, 50.0, 10.0), at(4, 17.9, 10.0)], ..snapshot(T0, &[]) }));
+        let flights = vec![at(1, 17.9, 10.0), at(2, 17.9, 595.0), at(3, 50.0, 10.0), at(4, 17.9, 10.0), at(5, 30.1, 10.0)];
+        canned.answer(Ok(LiveSnapshot { flights, ..snapshot(T0, &[]) }));
         world.poll(&mut feed, T0 + 100.0);
-        assert_eq!(feed.flights().len(), 4);
-        // the strip with 1, 2 and 4 fails; 4 has flown on into the next one, 3 is gone from its own
+        assert_eq!(feed.flights().len(), 5);
+        // the strip with 1, 2 and 4 fails; 4 has flown out of it and 5 into it, 3 is gone from its own
         let now = feed.next_refresh_at();
         world.poll(&mut feed, now);
         let missing = vec![BoundingBox { south: -90.0, north: 90.0, west: 0.0, east: 30.0 }];
         canned.answer(Ok(LiveSnapshot { flights: vec![at(4, 31.0, 0.0)], missing, ..snapshot(now, &["0..30: deadline exceeded"]) }));
         world.poll(&mut feed, now + 100.0);
-        assert_eq!(feed.flights().iter().map(|f| f.id).collect::<Vec<_>>(), [4, 1], "2 has not reported for ten minutes");
+        assert_eq!(feed.flights().iter().map(|f| f.id).collect::<Vec<_>>(), [4, 1, 5], "2 has not reported for ten minutes");
     }
 
     #[test]

@@ -1143,7 +1143,7 @@ mod tests {
         engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
         engine.draw = false;
         let target = headless::Offscreen::new(&gpu, [810, 500]);
-        let mut frame = |engine: &mut Engine, width: u32, mouse: Option<f32>, now: f64| {
+        let frame = |engine: &mut Engine, width: u32, mouse: Option<f32>, now: f64| {
             let events = mouse.map(|x| egui::Event::PointerMoved(egui::pos2(x, 200.0))).into_iter().collect();
             let (_, next) = engine.frame(&gpu, target.view(), [width, 500], 1.0, egui::RawInput { events, ..Default::default() }, now);
             (next, engine.map.scene().local_now_ms == now)

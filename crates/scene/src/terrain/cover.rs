@@ -12,8 +12,9 @@
 //!   zoom plus one (1024 texels across a 512 px tile, whatever its distance), the layer's deepest
 //!   tiles at the view's zoom rounded when that is deeper; `makeViewport` caps the side at 2048
 //!   (4096 here on desktop: [`MAX_COVER_SIZE`]). deck fixes a tile's size when its cover is first
-//!   made; here its first picture is a [`CHUNK`] at most, and it grows from there and as the view
-//!   comes closer, one cover a frame, its picture stretched until it is drawn again.
+//!   made; here its first picture is a [`CHUNK`] at most (half of one while the camera moves, where
+//!   the screen has no more dots for it), and it grows from there and as the view comes closer, one
+//!   cover a frame, its picture stretched until it is drawn again.
 //! - **What makes a cover draw again** ([`CoverCache::invalidate`], [`CoverCache::invalidate_all`]):
 //!   deck redraws a cover when the list of draped sublayers whose tiles meet it changes
 //!   (`_updateLayers` with `getIntersectingLayers`), and every cover when a draped layer that is
@@ -26,7 +27,8 @@
 //!   [`MIN_COVER_SIZE`]; a cover cut down grows back once there is room again. Sizes change only
 //!   when that makes room or uses it, so they settle while the view does.
 //! - **So many dots a frame** ([`CoverCache::next`], plan 1.4.4): at most [`TEXELS_PER_FRAME`] are
-//!   drawn in a frame, a [`CHUNK`] at a time. First the covers with no picture, the nearest first
+//!   drawn in a frame, a [`CHUNK`] at a time (a small one counts as half of one: its triangles take
+//!   as long). First the covers with no picture, the nearest first
 //!   (their tiles show the flat ground until then), then the chunks out of date (they show their
 //!   last picture until then), the longest undrawn first, so that one that changes all the time
 //!   holds up no other. While the camera moves only one of those is drawn every [`MOVING_TURN`]
@@ -392,11 +394,12 @@ impl CoverCache {
         for (drawn, _, tile, i) in due {
             let Some(cover) = self.covers.get_mut(&tile) else { continue };
             let side = cover.size / cover.across();
-            if (drawn > 0 && again == 0) || (side * side > left && !chosen.is_empty()) {
+            let dots = (side * side).max(CHUNK * CHUNK / 2);
+            if (drawn > 0 && again == 0) || (dots > left && !chosen.is_empty()) {
                 break;
             }
             again -= usize::from(drawn > 0);
-            left = left.saturating_sub(side * side);
+            left = left.saturating_sub(dots);
             cover.chunks[i as usize] = Chunk { due: false, drawn: self.clock };
             chosen.push((tile, i));
         }
@@ -596,6 +599,10 @@ mod tests {
         let freed = cache.clear();
         assert_eq!(freed.len(), 7);
         assert!(cache.is_empty() && cache.bytes() == 0);
+        // of small ones four at a time
+        let small: Vec<Want> = (0..5).map(|x| Want { tile: tile(x), size: 256, weight: 1.0 }).collect();
+        cache.plan(&small, |_| true);
+        assert_eq!((next(&mut cache).len(), next(&mut cache).len()), (4, 1));
     }
 
     /// However large the covers, a frame draws [`TEXELS_PER_FRAME`] dots at most, a large one in one

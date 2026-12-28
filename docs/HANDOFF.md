@@ -114,11 +114,14 @@ filled-in GitHub issue. A new way of ending the app on purpose must call `crash:
   (`layers/terrain/cover.rs`) that outlasts the camera's move. Nothing in it may depend on where the
   camera is, or neighbouring squares stop matching; that goes in `lib/seen_ground.wgsl`, which the
   terrain's surface adds each frame. Squares still loading show the flat ground (`Layer::gaps`), and
-  from 150 km up the terrain is off (`terrain::rise`).
+  from 150 km up the terrain is off (`terrain::rise`). A far square that comes in while the camera
+  moves is painted half as fine, and whole once it rests.
 - A picture is drawn only when something on it has moved half a pixel (`scene_builder::Pacer`). What
   moves by itself in a layer says when it next does (`Layer::next_frame_ms`), or it stands still.
 - The map's workers never wait for the network: a tile is shown with what is there, and loaded again
-  once the rest has come (`layers/roofs.rs`, the crop fields in `layers/ground/city.rs`).
+  once the rest has come (`layers/roofs.rs`, the crop fields in `layers/ground/city.rs`). And the
+  drawing never waits for a worker: what a worker reads for as long as it decodes is behind no lock
+  that the drawing takes every frame (`road_widths::Squares`).
 - A debug build reads the large assets from the folder it was built in; only a release build can be
   moved to another computer or outlive that folder.
 - Lights must not change the day picture or the other two basemaps. Comparing screenshots byte for

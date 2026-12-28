@@ -63,14 +63,16 @@ struct Raised {
 }
 
 impl Raised {
-    /// The same on the ground of `footing`.
-    fn on(&self, tile: TileIndex, footing: &Footing) -> (Vec<Vertex>, [Vec<PathSegment>; 2]) {
+    /// The same on the ground of `footing`, on the GPU.
+    fn on(&self, device: &wgpu::Device, tile: TileIndex, footing: &Footing) -> (Shape, [LineMesh; 2]) {
         let up = |[u, v, h]: [f32; 3]| [u, v, h + footing.at(tile, f64::from(u), f64::from(v)) as f32];
-        let lines = |segments: &[PathSegment]| {
-            segments.iter().map(|s| PathSegment { left: up(s.left), start: up(s.start), end: up(s.end), right: up(s.right), ..*s }).collect()
+        let lines = |label, segments: &[PathSegment]| {
+            let segments: Vec<_> = segments.iter().map(|s| PathSegment { left: up(s.left), start: up(s.start), end: up(s.end), right: up(s.right), ..*s }).collect();
+            LineMesh::new(device, label, &segments)
         };
-        let vertices = self.vertices.iter().map(|v| Vertex { position: up(v.position), ..*v }).collect();
-        (vertices, [lines(&self.edges), lines(&self.lines)])
+        let vertices: Vec<_> = self.vertices.iter().map(|v| Vertex { position: up(v.position), ..*v }).collect();
+        let shape = Shape::new(device, "bridge structures on the terrain", &vertices, Some(&self.indices));
+        (shape, [lines("bridge edges on the terrain", &self.edges), lines("bridge lines on the terrain", &self.lines)])
     }
 }
 
@@ -81,7 +83,7 @@ pub struct StandingBridges {
     stood: Option<(Footing, Shape, [LineMesh; 2])>,
     /// Being raised by a worker, and onto what.
     #[allow(clippy::type_complexity)]
-    rising: Option<(Footing, Job<(Vec<Vertex>, [Vec<PathSegment>; 2])>)>,
+    rising: Option<(Footing, Job<(Shape, [LineMesh; 2])>)>,
 }
 
 impl StandingBridges {
@@ -99,8 +101,9 @@ impl StandingBridges {
         })
     }
 
-    /// Raises them onto `ground` on `pool` where what they stand on changed; they stand as they
-    /// stood until that is in. Whether some is to come.
+    /// Raises them onto `ground` on `pool` where what they stand on changed (and hands them to the
+    /// GPU there: up to 17 ms for Manhattan's tracks); they stand as they stood until that is in.
+    /// Whether some is to come.
     pub fn stand(&mut self, device: &wgpu::Device, pool: &Pool, tile: TileIndex, ground: &Ground) -> bool {
         if let Some((footing, mut job)) = self.rising.take() {
             match job.poll() {
@@ -108,11 +111,7 @@ impl StandingBridges {
                     self.rising = Some((footing, job));
                     return true;
                 }
-                JobPoll::Done((vertices, [edges, lines])) => {
-                    let shape = Shape::new(device, "bridge structures on the terrain", &vertices, Some(&self.raised.indices));
-                    let lines = [LineMesh::new(device, "bridge edges on the terrain", &edges), LineMesh::new(device, "bridge lines on the terrain", &lines)];
-                    self.stood = Some((footing, shape, lines));
-                }
+                JobPoll::Done((shape, lines)) => self.stood = Some((footing, shape, lines)),
                 JobPoll::Cancelled | JobPoll::Lost => {}
             }
         }
@@ -120,8 +119,8 @@ impl StandingBridges {
         if self.stood.as_ref().is_some_and(|(on, ..)| *on == footing) {
             return false;
         }
-        let (raised, under) = (Arc::clone(&self.raised), footing.clone());
-        self.rising = Some((footing, pool.spawn(0.0, move |_| raised.on(tile, &under))));
+        let (raised, under, device) = (Arc::clone(&self.raised), footing.clone(), device.clone());
+        self.rising = Some((footing, pool.spawn(0.0, move |_| raised.on(&device, tile, &under))));
         true
     }
 }

@@ -13,7 +13,8 @@
 //!   to collect it. The wake can be set after the pool is made ([`Pool::set_wake`]: the map's
 //!   renderer makes its pool before the app hands it the event loop's wake).
 //! - The pool has [`default_threads`] workers on the app: `clamp(cores − 2, 2, 6)`, which leaves a
-//!   core to the main thread and one to the tokio runtime.
+//!   core to the main thread and one to the tokio runtime. On a Mac they give way to the
+//!   main thread (`give_way`).
 //!
 //! No `rayon` (plan 1.3): its jobs have neither priorities nor cancellation.
 
@@ -205,7 +206,20 @@ impl Drop for Pool {
     }
 }
 
+/// Puts a worker below the main thread: at its priority the workers crowd it off the fast cores, and
+/// pictures come late while the map moves. (Loading takes as long either way, measured on an M2.)
+#[cfg(target_os = "macos")]
+fn give_way() {
+    unsafe extern "C" {
+        safe fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
+    }
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+}
+
 fn worker(shared: &Shared) {
+    #[cfg(target_os = "macos")]
+    give_way();
     loop {
         let entry = {
             let mut state = shared.lock();
@@ -333,6 +347,16 @@ mod tests {
         assert_eq!(threads_for(64), 6);
         assert!((2..=6).contains(&default_threads()));
         assert_eq!(Pool::new(0).threads(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_workers_give_way_on_a_mac() {
+        unsafe extern "C" {
+            safe fn qos_class_self() -> u32;
+        }
+        assert_eq!(Pool::new(1).spawn(0.0, |_| qos_class_self()).wait(), JobPoll::Done(0x11));
+        assert_ne!(qos_class_self(), 0x11);
     }
 
     #[test]

@@ -220,18 +220,25 @@ struct BuildingOut {
     @location(1) sun: vec3<f32>,
     @location(2) t: vec2<f32>,
     @location(3) c: vec2<f32>,
-    // `rb_uv`, `rb_n`, `rb_tangent`
+    // `rb_uv`, `rb_n`
     @location(4) uv: vec2<f32>,
     @location(5) normal: vec3<f32>,
-    @location(6) tangent: vec3<f32>,
     // the tile units (for the clip) and `rb_z`
-    @location(7) tile: vec3<f32>,
-    // `rb_tint` (with deck's alpha) and the style
-    @location(8) @interpolate(flat) tint: vec4<f32>,
-    @location(9) @interpolate(flat) style: vec4<u32>,
+    @location(6) tile: vec3<f32>,
+    // `rb_tint` (with deck's alpha) and the style, each `packed`: a city's many small triangles cost
+    // by how much each vertex hands on
+    @location(7) @interpolate(flat) look: vec2<u32>,
 }
 
-fn building_out(v: BuildingIn, tangent: vec3<f32>, z: f32) -> BuildingOut {
+// Four bytes in one number, and back.
+fn packed(v: vec4<u32>) -> u32 {
+    return v.x | (v.y << 8u) | (v.z << 16u) | (v.w << 24u);
+}
+fn unpacked(bytes: u32) -> vec4<u32> {
+    return (vec4<u32>(bytes) >> vec4<u32>(0u, 8u, 16u, 24u)) & vec4<u32>(255u);
+}
+
+fn building_out(v: BuildingIn, z: f32) -> BuildingOut {
     // (the height above the building's foot, `rb_z`, stays the vertex's own)
     let p = project_local(v.position + vec3<f32>(0.0, 0.0, v.ground));
     let rl = rl_vertex(p.rel, rl_mercator(local_offset(v.position.xy)));
@@ -243,10 +250,8 @@ fn building_out(v: BuildingIn, tangent: vec3<f32>, z: f32) -> BuildingOut {
     out.c = rl.c;
     out.uv = v.uv;
     out.normal = v.normal;
-    out.tangent = tangent;
     out.tile = vec3<f32>(v.position.xy, z);
-    out.tint = v.tint;
-    out.style = v.style;
+    out.look = vec2<u32>(packed(vec4<u32>(round(v.tint * 255.0))), packed(v.style));
     if (anchored_out(v.anchor)) {
         // (a building an airport model stands in for: out of view, every vertex of it)
         out.clip = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -254,28 +259,22 @@ fn building_out(v: BuildingIn, tangent: vec3<f32>, z: f32) -> BuildingOut {
     return out;
 }
 
-// A wall: along it, against the way round its outline goes (deck's `rb_along`, from the next
-// corner to this one), and its height above the ground; a roof: east, at the roof's height.
-// A wall of a block or a tower of no mapped kind (`KIND_BLOCK`, `KIND_TOWER`) is marked
-// `STYLE_AIRSIDE` near a runway in view.
+// A wall or a flat roof, at its height above the ground. A wall of a block or a tower of no mapped
+// kind (`KIND_BLOCK`, `KIND_TOWER`) is marked `STYLE_AIRSIDE` near a runway in view.
 @vertex
 fn vs_building(v: BuildingIn) -> BuildingOut {
-    var tangent = vec3<f32>(1.0, 0.0, 0.0);
-    if ((v.style.w & STYLE_WALL) != 0u) {
-        tangent = vec3<f32>(-v.normal.y, v.normal.x, 0.0) / max(length(v.normal.xy), 1e-6);
-    }
-    var out = building_out(v, tangent, v.position.z);
+    var out = building_out(v, v.position.z);
     let kind = v.style.z & KIND_BITS;
     if ((v.style.w & STYLE_WALL) != 0u && (kind == KIND_BLOCK || kind == KIND_TOWER) && airside(local_offset(v.position.xy))) {
-        out.style.w = out.style.w | STYLE_AIRSIDE;
+        out.look.y |= STYLE_AIRSIDE << 24u;
     }
     return out;
 }
 
-// A pitched roof's mesh (R6, `roofInject`): its tangent across the slope, no foot shading.
+// A pitched roof's mesh (R6, `roofInject`): no foot shading.
 @vertex
 fn vs_roof(v: BuildingIn) -> BuildingOut {
-    return building_out(v, normalize(cross(UP, v.normal) + vec3<f32>(1e-6, 0.0, 0.0)), 10.0);
+    return building_out(v, 10.0);
 }
 
 // MVTLayer's tile clip: the fragment's place, straight down, within the tile's square (u in
@@ -325,13 +324,15 @@ fn left_out(b: BuildingOut) -> bool {
 // The building shader's colour (`rbuildInject`'s fragment part).
 fn building_colour(b: BuildingOut) -> vec4<f32> {
     let rl = RlVary(b.eye, b.sun, b.t, b.c);
-    let facade = f32(b.style.x);
-    let roof = f32(b.style.y);
-    let wall = (b.style.w & STYLE_WALL) != 0u;
-    let bays = (b.style.w & STYLE_BAYS) != 0u;
+    let style = unpacked(b.look.y);
+    let own = vec3<f32>(unpacked(b.look.x).rgb) / 255.0;
+    let facade = f32(style.x);
+    let roof = f32(style.y);
+    let wall = (style.w & STYLE_WALL) != 0u;
+    let bays = (style.w & STYLE_BAYS) != 0u;
     // the building's own choices from its colour: the same all round it
-    let which = fract(dot(b.tint.rgb, vec3<f32>(71.23, 43.17, 36.19)));
-    var tint = rl_linear(b.tint.rgb);
+    let which = fract(dot(own, vec3<f32>(71.23, 43.17, 36.19)));
+    var tint = rl_linear(own);
     var layer: f32;
     var uv: vec2<f32>;
     if (wall) {
@@ -356,7 +357,7 @@ fn building_colour(b: BuildingOut) -> vec4<f32> {
             metres = 5.0;
         }
         // along its building's walls, a pitched roof's (R6) along its own face, in metres
-        if (b.style.z >= ROOF_FACE) {
+        if (style.z >= ROOF_FACE) {
             uv = b.uv / metres;
         } else {
             uv = rl.t * max(1.0, floor(rlight.period_metres / metres + 0.5));
@@ -382,8 +383,8 @@ fn building_colour(b: BuildingOut) -> vec4<f32> {
             tint = select(tint, vec3<f32>(0.075, 0.075, 0.08), which < 0.4);
         }
         // one with its own colour mapped
-        if (b.style.z >= ROOF_OWN_COLOUR) {
-            tint = rl_linear(b.tint.rgb);
+        if (style.z >= ROOF_OWN_COLOUR) {
+            tint = rl_linear(own);
         }
     }
     // (the images are stored top row first: v runs up them)
@@ -427,7 +428,7 @@ fn building_colour(b: BuildingOut) -> vec4<f32> {
     }
     // the texture's u runs along the wall (or east), its v up the wall (or north)
     let n_face = normalize(b.normal);
-    var tangent = b.tangent;
+    var tangent = cross(UP, n_face);
     if (flat_roof) {
         // (which way its texture runs over the ground, from how both run over the screen)
         tangent = (eye_dy * du.y - eye_dx * dv.y) * sign(du.x * dv.y - du.y * dv.x);
@@ -450,7 +451,7 @@ fn building_colour(b: BuildingOut) -> vec4<f32> {
     // foot (a part on a roof: v under 0), nor on the back of a wall (seen through a gap at a roof's
     // edge), fading out as a wall turns edge on
     let facing = dot(n_face, v);
-    if (rlight.night > 0.0 && wall && bays && facing > 0.0 && b.uv.y >= 0.0 && (b.style.w & STYLE_DARK) == 0u && (b.style.z & KIND_BITS) != KIND_DARK && (b.style.z & KIND_BITS) <= KIND_TOWER) {
+    if (rlight.night > 0.0 && wall && bays && facing > 0.0 && b.uv.y >= 0.0 && (style.w & STYLE_DARK) == 0u && (style.z & KIND_BITS) != KIND_DARK && (style.z & KIND_BITS) <= KIND_TOWER) {
         let glow = textureSampleGrad(building_glow, building_sampler, at, index, gx, gy).r;
         lit += night_light(b, uv, du, dv, glow, facade > 3.5) * (NIGHT_WINDOW * rlight.night * smoothstep(0.0, 0.15, facing));
     }
@@ -499,16 +500,17 @@ struct NightWall {
 fn night_wall(b: BuildingOut, glass: bool) -> NightWall {
     var w: NightWall;
     // a block or a tower by where it stands (`WindowKind::at`)
-    var kind = b.style.z & KIND_BITS;
-    let airside = (b.style.w & STYLE_AIRSIDE) != 0u;
+    let style = unpacked(b.look.y);
+    var kind = style.z & KIND_BITS;
+    let airside = (style.w & STYLE_AIRSIDE) != 0u;
     if (kind == KIND_BLOCK) {
         kind = select(KIND_OFFICE, KIND_HALL, airside);
     } else if (kind == KIND_TOWER) {
         kind = select(KIND_OFFICE, KIND_RESIDENTIAL, airside);
     }
     w.kind = min(kind, KIND_HALL);
-    let rgb = vec3<u32>(round(b.tint.rgb * 255.0));
-    w.seed = (rgb.r << 16u) | (rgb.g << 8u) | rgb.b | ((b.style.z >> SEED_SHIFT) << 24u);
+    let rgb = unpacked(b.look.x);
+    w.seed = (rgb.r << 16u) | (rgb.g << 8u) | rgb.b | ((style.z >> SEED_SHIFT) << 24u);
     // which way the wall faces, in fifths of a radian (`wall_of`)
     let facing = u32(floor(atan2(b.normal.y, b.normal.x) * 5.0) + 16.0);
     w.own = w.seed ^ (facing * 0x632be5abu);

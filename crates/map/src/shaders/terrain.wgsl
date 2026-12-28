@@ -108,14 +108,16 @@ fn fs(in: Varyings) -> @location(0) vec4<f32> {
     return vec4<f32>(mix(color.rgb, rgb, rise.x), color.a * style.opacity);
 }
 
-// How the rig shades ground facing `normal` against flat ground here, without its highlight.
+// How the rig shades ground facing `normal` against flat ground here, without its highlight: `shade`
+// of white, both at once (`shade` works the highlight out even in black, 5 % of a mountain view on
+// an Apple M2).
 fn relief(in: Varyings, normal: vec3<f32>) -> f32 {
-    var matte = style;
-    matte.specular = vec3<f32>(0.0);
-    let white = vec3<f32>(1.0);
-    let here = shade(lights, matte, white, globals.camera_render, in.rel, normal, lights.key_render);
-    let flat_ground = shade(lights, matte, white, globals.camera_render, in.rel, unit(in.up), lights.key_render);
-    return here.g / max(flat_ground.g, 1e-3);
+    let v = unit(globals.camera_render - in.rel);
+    let up = unit(in.up);
+    let camera = max(vec2<f32>(dot(normal, v), dot(up, v)), vec2<f32>(0.0));
+    let key = max(-vec2<f32>(dot(normal, lights.key_render), dot(up, lights.key_render)), vec2<f32>(0.0));
+    let light = style.ambient * lights.ambient.g + style.diffuse * (camera * lights.camera.g + key * lights.key.g);
+    return light.x / max(light.y, 1e-3);
 }
 
 // How much of a draped colour is grass or bare land (not pavement, paint, sand or water).

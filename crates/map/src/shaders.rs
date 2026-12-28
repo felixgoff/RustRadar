@@ -124,7 +124,11 @@ fn expand_into<'a>(
 /// and `all_shaders_validate` checks every file, so this is a programming error.
 pub fn module(device: &wgpu::Device, label: &str, source: &str) -> wgpu::ShaderModule {
     let code = expand(source).unwrap_or_else(|e| panic!("shader {label}: {e}"));
-    device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(code.into()) })
+    let mut checks = wgpu::ShaderRuntimeChecks::checked();
+    checks.force_loop_bounding = false;
+    // SAFETY: the sources are our own and each of their loops ends (`all_shaders_validate` holds
+    // them to it), so none needs the count wgpu adds to every loop: 0.3 to 0.6 ms a picture (M2)
+    unsafe { device.create_shader_module_trusted(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(code.into()) }, checks) }
 }
 
 #[cfg(test)]
@@ -160,9 +164,23 @@ pub(crate) mod tests {
         module
     }
 
+    /// Whether `line` starts no loop, or one that counts by ones to a number.
+    fn loop_ends(line: &str) -> bool {
+        let code = line.split("//").next().unwrap_or(line);
+        let words = || code.split(|c: char| !c.is_alphanumeric() && c != '_');
+        if !words().any(|w| ["for", "while", "loop"].contains(&w)) {
+            return true;
+        }
+        let Some(head) = code.trim().strip_prefix("for (var ") else { return false };
+        let name = head.split(' ').next().unwrap_or_default();
+        let [_, until, step] = head.split("; ").collect::<Vec<_>>()[..] else { return false };
+        let rising = until.starts_with(&format!("{name} <")) && [format!("{name}++"), format!("{name} = {name} + 1")].iter().any(|s| step.starts_with(s));
+        rising || (until.starts_with(&format!("{name} >= ")) && step.starts_with(&format!("{name}--")))
+    }
+
     /// Every `.wgsl` file under `src/shaders`, libraries included, parses and validates with naga
-    /// once its includes are expanded from the files on disk; every library on disk is also the one
-    /// compiled in through [`LIBRARIES`].
+    /// once its includes are expanded from the files on disk, and its loops end ([`module`]); every
+    /// library on disk is also the one compiled in through [`LIBRARIES`].
     #[test]
     fn all_shaders_validate() {
         let dir = shader_dir();
@@ -175,11 +193,13 @@ pub(crate) mod tests {
             let expanded = expand_with(&source, |lib| std::fs::read_to_string(dir.join(lib)).ok().map(Cow::Owned))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             validate(&name, &expanded);
+            assert_eq!(source.lines().find(|l| !loop_ends(l)), None, "{name}: a loop that may never end");
             if name.starts_with("lib/") {
                 let compiled = LIBRARIES.iter().find(|(p, _)| *p == name).unwrap_or_else(|| panic!("{name} is not in LIBRARIES"));
                 assert_eq!(compiled.1, source, "{name}: the compiled-in copy differs from the file");
             }
         }
+        assert!(["while (a) {", "loop {", "for (;;) {", "for (var i = 0; i < 4; i--) {"].iter().all(|l| !loop_ends(l)));
         // and the runtime path agrees with the disk path for the shader compiled in here
         validate("composite.wgsl", &expand(COMPOSITE).expect("libraries known"));
     }

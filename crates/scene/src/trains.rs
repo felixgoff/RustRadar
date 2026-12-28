@@ -81,7 +81,7 @@ use rustradar_core::trains::{Frame, LatLon, TRAIN_STALE_S, heading_along, positi
 
 use crate::aircraft::{instance_matrix, local_frame};
 use crate::blocks::view_bounds;
-use crate::bridges::{GROUND, Level, level_at};
+use crate::bridges::{Level, Measured, level_at, measure_all};
 use crate::camera::{FLAT_ABOVE_ZOOM, ViewState, Viewport};
 use crate::geom::js_max;
 use crate::pick::{DepthTest, OrientedBox, PickList};
@@ -298,6 +298,8 @@ pub struct Drawn {
     /// While it is on that way: how far from its frames it is drawn, `[lon, lat]` (its cars run
     /// along the frames).
     off: Vec<Option<[f64; 2]>>,
+    /// Each train's bridges and tunnels, measured once for the list.
+    structures: Vec<Vec<Measured>>,
 }
 
 impl Drawn {
@@ -329,11 +331,6 @@ impl Drawn {
     fn faded(&self, i: usize, alpha: u8) -> u8 {
         (f64::from(alpha) * self.shown[i]).round() as u8
     }
-}
-
-/// The level of `train` at `[lon, lat]` going `heading`: on the ground without structures.
-fn level_of(train: &Train, at: [f64; 2], heading: Option<f64>) -> Level {
-    if train.structures.is_empty() { GROUND } else { level_at(at, heading, &train.structures) }
 }
 
 /// A train's alpha at `now_ms` by how long ago it was last heard of.
@@ -381,7 +378,9 @@ impl TrainMotion {
             data.headings.push(heading);
             let [r, g, b] = train_color_of(train);
             data.colors.push([r, g, b, alpha_of(train, now_ms)]);
-            data.levels.push(level_of(train, [train.lon, train.lat], heading));
+            let structures = measure_all(&train.structures);
+            data.levels.push(level_at([train.lon, train.lat], heading, &structures));
+            data.structures.push(structures);
             data.by_id.insert(train.id.clone(), i);
             if train.frames.len() > 1 || blend.is_some() || data.shown[i] < 1.0 {
                 data.moving.push(i);
@@ -410,7 +409,7 @@ impl TrainMotion {
             data.positions[i] = [lon, lat, 0.0];
             data.headings[i] = heading;
             if !train.structures.is_empty() {
-                data.levels[i] = level_at([lon, lat], heading, &train.structures);
+                data.levels[i] = level_at([lon, lat], heading, &data.structures[i]);
             }
         }
     }
@@ -568,7 +567,7 @@ pub fn drawn_cars(list: &[&Train], drawn: &Drawn, bounds: Option<[f64; 4]>, mode
             places = car_places(&car_lines_with(&[(lat, lon, now_ms)], &[(lat, lon), behind], count, now_ms, length_of, gap));
         }
         for (k, place) in places.iter().enumerate() {
-            let (level, pitch) = car_level(train, place.at, place.heading, place.length);
+            let (level, pitch) = car_level(&drawn.structures[i], place.at, place.heading, place.length);
             let plain = CarShape::Plain { lead: k == 0, shape: train.shape.unwrap_or(TrainShape::Regional) };
             let mesh = match (model(k), models, &train.model) {
                 // in a tunnel only its footprint is drawn (a plain car's, in the train's colour)
@@ -597,15 +596,15 @@ pub fn drawn_cars(list: &[&Train], drawn: &Drawn, bounds: Option<[f64; 4]>, mode
 
 /// A car's level and pitch from the track's level under its two ends (`at` its middle, pointing
 /// `heading`, `length` metres): its wheels on the deck of a bridge's ramp, not floating over it.
-fn car_level(train: &Train, at: [f64; 2], heading: f64, length: f64) -> (Level, f64) {
-    let middle = level_of(train, at, Some(heading));
-    if train.structures.is_empty() || middle.tunnel {
+fn car_level(structures: &[Measured], at: [f64; 2], heading: f64, length: f64) -> (Level, f64) {
+    let middle = level_at(at, Some(heading), structures);
+    if structures.is_empty() || middle.tunnel {
         return (middle, 0.0);
     }
     let h = heading.to_radians();
     let k = at[1].to_radians().cos().max(1e-6);
     let end = |m: f64| [at[0] + h.sin() * m / (M_PER_DEG * k), at[1] + h.cos() * m / M_PER_DEG];
-    let (front, back) = (level_of(train, end(length / 2.0), Some(heading)), level_of(train, end(-length / 2.0), Some(heading)));
+    let (front, back) = (level_at(end(length / 2.0), Some(heading), structures), level_at(end(-length / 2.0), Some(heading), structures));
     let height = (front.height + back.height) / 2.0;
     let pitch = if length > 0.0 { (front.height - back.height).atan2(length).to_degrees() } else { 0.0 };
     (Level { tunnel: false, height }, pitch)
@@ -880,6 +879,7 @@ mod tests {
     use rustradar_core::model::{Structure, TrainKind, TrainSource};
 
     use super::*;
+    use crate::bridges::GROUND;
 
     /// 2026-06-21 10:00 UTC.
     const NOW: i64 = 1_782_036_000_000;
@@ -1499,6 +1499,27 @@ mod tests {
         assert!(cars.iter().all(|c| c.color == [r, g, b, 90] && matches!(c.mesh, CarShape::Plain { .. }) && c.modelled), "{cars:?}");
         assert!(cars.iter().all(|c| drawn_height(c, 4.1) == TUNNEL_CAR_HEIGHT_M));
         assert_eq!(drawn_height(&cars_of(&[&eastward()], None, NOW)[0], 4.1), 4.1);
+    }
+
+    #[test]
+    fn a_bridge_is_measured_once_a_list_and_again_when_it_changes() {
+        let bridge = |to: f64| vec![Structure { tunnel: false, line: vec![lonlat(STOCKHOLM), lonlat(ahead(STOCKHOLM, 90.0, to))], joined: [false, false] }];
+        let mut t = running("1", STOCKHOLM, 90.0, 20.0, NOW);
+        t.structures = bridge(400.0);
+        let mut motion = TrainMotion::new();
+        motion.set_list(&[&t], NOW);
+        for s in 0..=10 {
+            motion.step(&[&t], NOW + s * 1000);
+            let drawn = motion.drawn();
+            let [lon, lat, _] = drawn.positions[0];
+            assert_eq!(drawn.levels[0], level_at([lon, lat], drawn.headings[0], &measure_all(&t.structures)), "after {s} s");
+        }
+        // 200 m along: up on the deck, until a list in which the bridge ends there
+        assert!((motion.drawn().levels[0].height - 6.0).abs() < 1e-6, "{:?}", motion.drawn().levels[0]);
+        t.structures = bridge(200.0);
+        motion.set_list(&[&t], NOW + 10_000);
+        motion.step(&[&t], NOW + 10_000);
+        assert!(motion.drawn().levels[0].height < 0.1, "{:?}", motion.drawn().levels[0]);
     }
 
     #[test]

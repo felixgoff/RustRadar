@@ -24,9 +24,11 @@ use std::time::Duration;
 
 use rustradar_backend::Wake;
 use rustradar_backend::tiles::{self, Tiles};
+use rustradar_core::mvt;
 use rustradar_map::MapRenderer;
 use rustradar_map::io::{self, DirTiles, FetchError, FetchRequest, FetchResult, TileFetcher};
 use rustradar_map::jobs::Cancel;
+use rustradar_map::layers::ground::city::FIELDS_TO_COME;
 use rustradar_scene::tiles::TileIndex;
 use rustradar_scene::{bridges, crop_fields, landcover, obstacles, pistes, sgl_bridges};
 use tokio::runtime::Handle;
@@ -249,22 +251,30 @@ impl TileFetcher for BackendTiles {
     }
 }
 
-/// A ground tile with Sweden's crop fields in it (as it is where there are none, or none to be had),
-/// and the ski slopes there, if they have come (`layers::objects` asks for them, and has the ground's
-/// tiles asked for again).
+/// A ground tile with Sweden's crop fields in it, those kept on disk, and the ski slopes there, if
+/// they have come (`layers::objects` asks for them, and has the ground's tiles asked for again). It
+/// says so where its fields are still to come ([`FIELDS_TO_COME`]): the ground then asks for their
+/// square itself, which waits for them.
 async fn with_fields(tiles: &Tiles, tile: TileIndex, answer: Result<Option<Vec<u8>>, String>) -> Result<Option<Vec<u8>>, String> {
     let marks = pistes::square(tile).and_then(|s| rustradar_backend::landmarks::kept(tiles.root(), s.x, s.y));
     let answer = match (answer, marks) {
         (Ok(Some(bytes)), Some(marks)) => Ok(Some(pistes::with_pistes(tile, bytes, &marks))),
         (answer, _) => answer,
     };
-    let (Ok(Some(bytes)), Some(square)) = (&answer, crop_fields::square(tile)) else { return answer };
-    match rustradar_backend::fields::square(tiles.root(), square.x, square.y).await {
-        Ok(fields) => Ok(Some(crop_fields::with_fields(tile, bytes.clone(), &fields))),
-        Err(e) => {
-            log::debug!("crop fields: {e}");
-            answer
+    let Some(square) = crop_fields::square(tile) else { return answer };
+    match answer {
+        Ok(Some(mut bytes)) => {
+            let (fields, fresh) = rustradar_backend::fields::kept(tiles.root(), square.x, square.y).unwrap_or_default();
+            if !fresh {
+                bytes = mvt::with_areas(bytes, FIELDS_TO_COME, 4096, &[]);
+            }
+            Ok(Some(crop_fields::with_fields(tile, bytes, &fields)))
         }
+        Ok(None) if tile == square => {
+            let fields = rustradar_backend::fields::square(tiles.root(), square.x, square.y).await?;
+            Ok(Some(crop_fields::with_fields(tile, Vec::new(), &fields)))
+        }
+        answer => answer,
     }
 }
 
@@ -478,10 +488,38 @@ mod tests {
         sources.set_template(io::STREETS_GL, &server.url("/vector/{z}/{x}/{y}"));
         let (tiles, _) = fetcher(&cache, sources);
         let mut near = Fetch::start(&tiles, io::STREETS_GL.into(), TileIndex::new(36057, 19273, 16));
-        assert_eq!(answer(&mut near), Ok(Some(b"/vector/16/36057/19273".to_vec())));
+        // (its crop fields to come after it)
+        assert!(answer(&mut near).unwrap().unwrap().starts_with(b"/vector/16/36057/19273"));
         let mut coarser = Fetch::start(&tiles, io::STREETS_GL.into(), TileIndex::new(9014, 4818, 14));
         assert_eq!(answer(&mut coarser), Ok(None));
         assert_eq!(server.paths(), ["/vector/16/36057/19273"]);
+    }
+
+    /// Sweden's crop fields: a ground tile comes with those kept, and says so when its square's are still
+    /// to come or too old, without asking for them; the square itself, Streets GL's tile there, has them.
+    #[test]
+    fn a_ground_tile_has_the_crop_fields_kept_and_says_when_more_are_to_come() {
+        let server = Server::start(|_| (200, mvt::with_areas(Vec::new(), "water", 4096, &[]), Duration::ZERO));
+        let cache = TempCache::new("fields");
+        let sources = TileSources::default();
+        sources.set_template(io::OPENFREEMAP, &server.url("/{z}/{x}/{y}"));
+        sources.set_template(io::STREETS_GL, &server.url("/vector/{z}/{x}/{y}"));
+        let (tiles, _) = fetcher(&cache, sources);
+        // east of Lund, a field of wheat
+        let (square, tile) = (TileIndex::new(4398, 2563, 13), TileIndex::new(4398 * 2, 2563 * 2 + 1, 14));
+        let layers = |source: &str, tile| {
+            let bytes = answer(&mut Fetch::start(&tiles, source.into(), tile)).unwrap().unwrap();
+            [FIELDS_TO_COME, crop_fields::LAYER].map(|name| mvt::layers_called(&bytes, name).next().is_some())
+        };
+        assert_eq!(layers(io::OPENFREEMAP, tile), [true, false]);
+        let file = cache.0.join("tiles/fields/4398-2563.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, r#"{"features":[{"properties":{"grdkod_mar":4},"geometry":{"type":"Polygon","coordinates":[[[13.28,55.685],[13.29,55.685],[13.29,55.69],[13.28,55.685]]]}}]}"#).unwrap();
+        assert_eq!(layers(io::OPENFREEMAP, tile), [false, true]);
+        assert_eq!(layers(io::STREETS_GL, square), [false, true]);
+        std::fs::File::options().append(true).open(&file).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(layers(io::OPENFREEMAP, tile), [true, true]);
+        assert_eq!(server.paths(), ["/14/8796/5127"]);
     }
 
     /// The 3D surface (Z1, `terrainFetch`): a Mapterhorn tile it has nothing for is Mapzen's

@@ -90,8 +90,8 @@ pub struct TileRuntime {
     /// Whether the tiles round the camera, out of its view, are kept ready ([`Select::round`]): where
     /// it may turn, not for a picture.
     round: Arc<AtomicBool>,
-    /// The squares whose ski slopes have come ([`TileRuntime::slopes`]).
-    slopes: Arc<RwLock<std::collections::HashSet<TileIndex>>>,
+    /// The squares whose ski slopes have come, in the order they did ([`TileRuntime::slopes_since`]).
+    slopes: Arc<RwLock<Vec<TileIndex>>>,
     pub pool: Arc<Pool>,
 }
 
@@ -131,12 +131,21 @@ impl TileRuntime {
 
     /// The ski slopes of `square` are there to be had (`layers::objects`).
     pub fn slopes_came(&self, square: TileIndex) {
-        self.slopes.write().unwrap_or_else(PoisonError::into_inner).insert(square);
+        let mut slopes = self.slopes.write().unwrap_or_else(PoisonError::into_inner);
+        if !slopes.contains(&square) {
+            slopes.push(square);
+        }
     }
 
-    /// How many squares' have: as more come, the ground and the trees ask for their tiles again.
+    /// How many squares' have.
     pub fn slopes(&self) -> usize {
         self.slopes.read().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    /// The squares whose have come after the first `known`: the ground and the trees ask for their
+    /// tiles there again.
+    pub fn slopes_since(&self, known: usize) -> Vec<TileIndex> {
+        self.slopes.read().unwrap_or_else(PoisonError::into_inner).get(known..).unwrap_or_default().to_vec()
     }
 
     /// How many times the fetcher was set.

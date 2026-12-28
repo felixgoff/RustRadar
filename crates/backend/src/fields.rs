@@ -2,10 +2,10 @@
 //! latest year), a map square of [`ZOOM`] at a time: the outlines and crop codes as GeoJSON
 //! (`scene::crop_fields` reads them into the ground's tiles).
 //!
-//! Kept on disk for a season (`{tiles}/fields/{x}-{y}.json`), one request at a time, none for two
-//! minutes after one failed. The service is Jordbruksverket's, published as open data.
+//! Kept on disk for a season (`{tiles}/fields/{x}-{y}.json`), four requests at a time at most, none for
+//! two minutes after one failed. The service is Jordbruksverket's, published as open data.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,7 +17,6 @@ use crate::CmdResult;
 pub const ZOOM: u32 = 13;
 const FOLDER: &str = "fields";
 const MAX_AGE: Duration = Duration::from_secs(90 * 86_400);
-/// (short: a tile of ground waits for its fields)
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const RETRY_AFTER: Duration = Duration::from_secs(2 * 60);
 
@@ -37,30 +36,30 @@ pub fn url(x: u32, y: u32) -> String {
     )
 }
 
-/// The fields of square `x`/`y`, kept under `tiles`.
+fn file(tiles: &Path, x: u32, y: u32) -> PathBuf {
+    tiles.join(FOLDER).join(format!("{x}-{y}.json"))
+}
+
+/// The fields of square `x`/`y` on disk under `tiles`, however old, and whether they are this season's.
+pub fn kept(tiles: &Path, x: u32, y: u32) -> Option<(Vec<u8>, bool)> {
+    let file = file(tiles, x, y);
+    let bytes = std::fs::read(&file).ok()?;
+    let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
+    Some((bytes, age.is_some_and(|a| a < MAX_AGE)))
+}
+
+/// The fields of square `x`/`y`, this season's: asked for unless they are kept under `tiles`.
 pub async fn square(tiles: &Path, x: u32, y: u32) -> CmdResult<Vec<u8>> {
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let file = tiles.join(FOLDER).join(format!("{x}-{y}.json"));
-    let fresh = || {
-        let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| SystemTime::now().duration_since(t).ok());
-        if age.is_some_and(|a| a < MAX_AGE) { std::fs::read(&file).ok() } else { None }
-    };
-    if let Some(kept) = fresh() {
+    // (a square has its lane, the one beside it another)
+    static LANES: [tokio::sync::Mutex<()>; 4] = [const { tokio::sync::Mutex::const_new(()) }; 4];
+    let _lane = LANES[(x as usize + 2 * y as usize) % LANES.len()].lock().await;
+    // (asked for twice at once: the first has it by now)
+    if let Some((kept, true)) = kept(tiles, x, y) {
         return Ok(kept);
     }
-    let _one = ONE.lock().await;
-    // (the tiles over one square ask together: the first has it by now)
-    if let Some(kept) = fresh() {
-        return Ok(kept);
-    }
-    match fetch(x, y).await {
-        Ok(answer) => {
-            let _ = std::fs::create_dir_all(tiles.join(FOLDER));
-            let _ = std::fs::write(&file, &answer);
-            Ok(answer)
-        }
-        Err(e) => std::fs::read(&file).map_err(|_| e),
-    }
+    let answer = fetch(x, y).await?;
+    crate::tiles::write_file(&file(tiles, x, y), &answer).map_err(|e| format!("crop fields {x}/{y} not kept: {e}"))?;
+    Ok(answer)
 }
 
 async fn fetch(x: u32, y: u32) -> CmdResult<Vec<u8>> {
@@ -93,9 +92,13 @@ mod tests {
         // east of Lund
         assert!(url(4398, 2563).contains("&bbox=13.271484,55.677584,13.315430,55.702355,EPSG:4326"), "{}", url(4398, 2563));
         let dir = std::env::temp_dir().join(format!("rustradar-fields-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
-        std::fs::write(dir.join(FOLDER).join("4398-2563.json"), "kept").unwrap();
+        assert_eq!(kept(&dir, 4398, 2563), None);
+        crate::tiles::write_file(&file(&dir, 4398, 2563), b"kept").unwrap();
+        assert_eq!(kept(&dir, 4398, 2563), Some((b"kept".to_vec(), true)));
         assert_eq!(square(&dir, 4398, 2563).await.unwrap(), b"kept");
+        let old = SystemTime::now() - MAX_AGE;
+        std::fs::File::options().append(true).open(file(&dir, 4398, 2563)).unwrap().set_modified(old).unwrap();
+        assert_eq!(kept(&dir, 4398, 2563), Some((b"kept".to_vec(), false)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

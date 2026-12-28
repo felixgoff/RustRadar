@@ -1,5 +1,4 @@
-//! The UI's files (plan 1.6): the fonts and the Lucide icons of `assets/` (vendored by
-//! `cargo xtask vendor-fonts` and `vendor-icons`, plan 1.5).
+//! The UI's files (plan 1.6): the fonts and the Lucide icons of `assets/`.
 //!
 //! - [`FONTS`]: Overpass and Overpass Mono as variable TTFs (`wght` 100–900, default 400; Mono
 //!   300–700, default 300), one file per subset, in the fallback order the fonts' CSS gives them

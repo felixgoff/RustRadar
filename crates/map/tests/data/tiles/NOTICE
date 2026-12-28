@@ -8,14 +8,16 @@ HTTP compression undone; an empty <y>.none marks a tile the server had nothing f
 They hold every tile the map's tile selection asks for at these views (the plan's section 8 and
 the shots of its stages 3 to 10; lat, lon, zoom, pitch, bearing) at the canvas sizes in CSS
 pixels named, of the sources named, and OpenFreeMap's world at zooms 0 to 2:
-  V3 (59.33, 18.07, 9, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap, streets-gl, esri, terrarium, rainviewer
-  V4 (59.6519, 17.9186, 13.5, 45, 30) at 1100x720, 1440x900, 390x844: openfreemap, streets-gl, esri, terrarium, rainviewer
-  V5 (59.3293, 18.0686, 15.5, 60, 20) at 1100x720, 1440x900, 390x844: openfreemap, streets-gl, esri, terrarium, rainviewer
-  V6 (57.7, 11.93, 13, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap, streets-gl, esri, terrarium, rainviewer
+  V3 (59.33, 18.07, 9, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap, streets-gl, terrarium, rainviewer
+  V4 (59.6519, 17.9186, 13.5, 45, 30) at 1100x720, 1440x900, 390x844: openfreemap, streets-gl, terrarium, rainviewer
+  V5 (59.3293, 18.0686, 15.5, 60, 20) at 1100x720, 1440x900, 390x844: openfreemap, streets-gl, terrarium, rainviewer
+  V6 (57.7, 11.93, 13, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap, streets-gl, terrarium, rainviewer
+  V3 (59.33, 18.07, 9, 0, 0) at 1100x720, 1440x900, 390x844: esri
+  V4 (59.6519, 17.9186, 13.5, 45, 30) at 1100x720, 1440x900, 390x844: esri
+  V6 (57.7, 11.93, 13, 0, 0) at 1100x720, 1440x900, 390x844: esri
   V1 (35, 10, 1.9, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap, esri
   V2 (52, 10, 4.5, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap, esri
   V7 (78.2, 15.6, 6, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap, esri
-  V8 (0, 179.5, 3, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap, esri
   V3 at 11.9 (59.33, 18.07, 11.9, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap
   V3 at 12.1 (59.33, 18.07, 12.1, 0, 0) at 1100x720, 1440x900, 390x844: openfreemap
   V4 at 11.9 (59.6519, 17.9186, 11.9, 45, 30) at 1100x720, 1440x900, 390x844: openfreemap

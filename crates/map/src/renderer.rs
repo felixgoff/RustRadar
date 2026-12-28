@@ -23,7 +23,7 @@
 //! [`jobs::default_threads`] and a [`TileFetcher`] (none at first: [`io::offline`]), which every
 //! layer gets in [`Init::tiles`] and [`PrepareCx::tiles`]; the app hands over its fetcher and the
 //! event loop's wake with [`MapRenderer::set_tiles`]. Each frame the layers share one
-//! [`UploadBudget`] ([`MapRenderer::set_upload_budget`]).
+//! [`UploadBudget`].
 //!
 //! Errors and the rebuild path (item B9; doc 01 §9.5, plan 2.2). Once the app has called
 //! [`MapRenderer::catch_errors`], the first thing that goes wrong on the device (a wgpu
@@ -421,8 +421,6 @@ pub struct MapRenderer {
     epoch_ms: Option<f64>,
     /// The fetcher and the worker pool every layer's tiles (and other jobs) use.
     tiles: TileRuntime,
-    /// What a frame may upload, over all layers.
-    upload_budget: UploadBudget,
     /// What stopped the map drawing ([`Self::catch_errors`]).
     errors: ErrorWatch,
     /// The tilt-shift and the rain over the map (R11).
@@ -471,7 +469,6 @@ impl MapRenderer {
             bindings,
             epoch_ms: None,
             tiles,
-            upload_budget: UploadBudget::per_frame(),
             errors: ErrorWatch::default(),
             post: Post::new(&gpu.device, surface_format),
             ground: Default::default(),
@@ -562,12 +559,6 @@ impl MapRenderer {
     /// The tile runtime: the fetcher and the worker pool the layers use.
     pub fn tiles(&self) -> &TileRuntime {
         &self.tiles
-    }
-
-    /// What each frame may upload over all layers: [`UploadBudget::per_frame`] unless set
-    /// ([`UploadBudget::unlimited`] where nobody watches the frames, as a shot).
-    pub fn set_upload_budget(&mut self, budget: UploadBudget) {
-        self.upload_budget = budget;
     }
 
     /// A scene refresh: the input every layer draws from until the next one. The camera jumps to
@@ -714,7 +705,7 @@ impl MapRenderer {
         self.target.ensure_size(&gpu.device, map_size);
         self.frames.clear();
         // (a fresh copy each frame: nothing is taken from the stored one)
-        let mut budget = self.upload_budget;
+        let mut budget = UploadBudget::per_frame();
         let mut frame_look = crate::look::frame_look(&self.scene.sky, &self.view.view, self.view.size, local_now_ms);
         let (v, height) = (&self.view.view, self.view.size[1]);
         if let Some([_, _, up]) = v.position {

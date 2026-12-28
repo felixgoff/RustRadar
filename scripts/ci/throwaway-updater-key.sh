@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# A throwaway updater key for a run of .github/workflows/rust.yml that publishes nothing (a push to
-# rust-port, a pull request, a run by hand): its packages are signed with a key made here, which goes
+# A throwaway updater key for a run of .github/workflows/rust.yml that publishes nothing (a pull
+# request, a run by hand): its packages are signed with a key made here, which goes
 # with the runner, so that `cargo xtask sign` and `cargo xtask latest-json --pubkey` run as they do on
 # a release, without the release's key (TAURI_SIGNING_PRIVATE_KEY reaches only the runs that publish).
 #

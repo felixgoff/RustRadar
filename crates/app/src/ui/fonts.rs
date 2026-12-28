@@ -22,7 +22,7 @@
 //! `FontFamily::Monospace` is `mono-400`, so text that names no family is Overpass.
 //!
 //! `font-variant-numeric: tabular-nums` (item F1): egui's shaper applies no OpenType feature it is
-//! not told to, and it cannot be told. `cargo xtask vendor-fonts` writes Overpass's latin subset a
+//! not told to, and it cannot be told. `assets/fonts` has Overpass's latin subset a
 //! second time with its `tnum` lookup under the tag `rclt`, which shapers apply by default, so that
 //! file draws Overpass's tabular figures (each 0.616 em) as Chromium does with `tnum` on, the rest
 //! as Overpass. The families `ui-tnum-400` … `ui-tnum-750` ([`tabular_family`]) chain it before

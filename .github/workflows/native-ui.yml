@@ -3,7 +3,7 @@
 name: Native UI
 on:
   push:
-    branches: [dev, themes]
+    branches: [dev]
     paths:
       - "platform/apple/**"
       - "platform/ios/**"

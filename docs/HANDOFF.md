@@ -131,8 +131,6 @@ filled-in GitHub issue. A new way of ending the app on purpose must call `crash:
 
 ## Smaller known issues
 
-- Flashing approach lights keep requesting frames at night even when off screen (battery).
-- Airfield lights are generated on the main thread (about 30 ms per airport in a debug build).
 - The densest night view at San Francisco costs about 20 to 25% more GPU time with the airport
   models (software renderer). A distance level of detail would cut it.
 - Map labels and icons bloom faintly at night.

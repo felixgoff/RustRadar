@@ -154,6 +154,9 @@ fn every_tile_the_shot_views_select_is_held() {
         for size in [[1100.0, 720.0], [1440.0, 900.0], [390.0, 844.0]] {
             let viewport = viewport_for(&view_state(view), size);
             for (source, opts) in sources {
+                if (view.0, source) == ("V5", "esri") {
+                    continue; // no shot draws V5 on the satellite map
+                }
                 for tile in tile_indices(&viewport, &opts) {
                     asked += 1;
                     assert_ne!(tiles.held(source, tile), Held::Missing, "{} {size:?}: {source} {}", view.0, tile.id());

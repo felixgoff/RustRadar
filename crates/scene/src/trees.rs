@@ -13,7 +13,7 @@
 //! This is the pure part. The tile runtime of `treeLayers` (at most [`MAX_LOADING`] tiles loading,
 //! [`MAX_CACHED`] planted tiles kept, a failed tile asked again only once forgotten, the shadows
 //! made again when [`shadow_key`] changes) and the drawing (deck.gl's `SimpleMeshLayer` of
-//! [`card_arrays`], with [`TREE_MATERIAL`] and [`SHADOW_MATERIAL`]) are the map's. Dates are
+//! [`card_arrays`]) are the map's. Dates are
 //! milliseconds since the epoch (`Date.getTime()`), never read from a clock here.
 //!
 //! Deviations, all for NaN input: the scanline's crossings are sorted with `total_cmp`, where the
@@ -998,21 +998,6 @@ pub fn tiles_around(lon: f64, lat: f64, radius: f64, zoom: u32) -> Vec<TileAroun
     out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
     out
 }
-
-/// A layer's material (deck.gl's `material`): how much ambient and sun light it takes, and its
-/// highlights.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Material {
-    pub ambient: f64,
-    pub diffuse: f64,
-    pub shininess: f64,
-    pub specular_color: [u8; 3],
-}
-
-/// A shadow's colour as it is given: lit by nothing.
-pub const SHADOW_MATERIAL: Material = Material { ambient: 1.0, diffuse: 0.0, shininess: 1.0, specular_color: [0, 0, 0] };
-/// The trees', unless the map gives its own.
-pub const TREE_MATERIAL: Material = Material { ambient: 0.55, diffuse: 0.55, shininess: 4.0, specular_color: [12, 14, 10] };
 
 // --------------------------------------------------------------- shadows
 

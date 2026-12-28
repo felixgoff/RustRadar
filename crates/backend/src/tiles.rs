@@ -45,7 +45,7 @@ pub const OPENFREEMAP: &str = "openfreemap";
 /// How long a response without `max-age` is fresh.
 pub const DEFAULT_FRESH: Duration = Duration::from_secs(7 * 24 * 3600);
 /// How long a TileJSON without `max-age` is fresh: the planet build changes, a day is soon enough
-/// to notice (as `building_lod` keeps it).
+/// to notice.
 pub const TILEJSON_FRESH: Duration = Duration::from_secs(24 * 3600);
 /// The most the files on disk may take together.
 pub const CAP_BYTES: u64 = if cfg!(any(target_os = "android", target_os = "ios")) { 128 << 20 } else { 512 << 20 };

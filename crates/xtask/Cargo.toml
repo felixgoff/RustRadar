@@ -18,12 +18,8 @@ reqwest = { workspace = true }
 # PMTiles directories are gzip'd (the Overture extract); the macOS updater archive is a .tar.gz.
 flate2 = { workspace = true }
 tar = { workspace = true }
-wuff = { workspace = true }
-resvg = { workspace = true }
 serde_json = { workspace = true }
-# Lucide's iconData attributes, read in their source order.
 serde = { workspace = true }
-indexmap = { workspace = true, features = ["serde"] }
 # Release tooling: the version files' patterns, latest.json's dates, updater signatures in the
 # Tauri CLI's format (the crate it signs with) and App Store Connect's ES256 tokens (the crypto
 # rustls already builds here).
@@ -39,5 +35,6 @@ toml = "1"
 # The vendored fonts and icons are checked with the crates the app reads them with.
 epaint = { workspace = true }
 skrifa = { workspace = true }
+resvg = { workspace = true }
 # Signatures are checked with the crate the app's updater verifies with.
 minisign-verify = { workspace = true }

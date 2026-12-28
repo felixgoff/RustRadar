@@ -1,5 +1,4 @@
 .DS_Store
-# read only by `cargo xtask vendor-fonts` / `vendor-icons`
 node_modules
 .env
 .env.*

@@ -4,7 +4,9 @@ mod android;
 mod android_assets;
 mod bump;
 mod fixtures;
+#[cfg(test)]
 mod fonts;
+#[cfg(test)]
 mod icons;
 mod ios;
 mod manifest;
@@ -17,8 +19,6 @@ use std::process::ExitCode;
 const USAGE: &str = "usage: cargo xtask <command>
 
 commands:
-  vendor-fonts   decode the .woff2 font subsets to assets/fonts
-  vendor-icons   write the Lucide icons of the UI to assets/icons/lucide
   fixtures       download the map's tile and data fixtures to crates/map/tests/data
 
 release (run by CI):
@@ -36,8 +36,6 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let rest = args.get(1..).unwrap_or_default();
     let result = match args.first().map(String::as_str) {
-        Some("vendor-fonts") => fonts::run(rest),
-        Some("vendor-icons") => icons::run(rest),
         Some("fixtures") => fixtures::run(rest),
         Some("bump") => bump::run_bump(rest),
         Some("version") => bump::run_version(rest),

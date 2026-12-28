@@ -109,10 +109,6 @@ impl Icons {
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.pipeline.draw(pass, &self.batch);
     }
-
-    fn len(&self) -> usize {
-        self.batch.len() as usize
-    }
 }
 
 /// Rows 13–17: train route, halo, trains, sightings, ring.
@@ -138,11 +134,6 @@ impl Trains {
     /// The selected train's route, halo and ring as drawn this frame (item T6).
     pub fn route(&self) -> &super::train_route::SelectedTrain {
         &self.route
-    }
-
-    /// How many train icons this frame draws.
-    pub fn icons_drawn(&self) -> usize {
-        self.icons.len()
     }
 }
 

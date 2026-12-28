@@ -438,7 +438,7 @@ impl Glow {
     }
 }
 
-/// A buffer of `instances` for [`Sprites::draw_buffer`] (a layer that keeps its lights by tile).
+/// A buffer of `instances` for [`Sprites::draw_bound`] (a layer that keeps its lights by tile).
 pub fn instance_buffer(device: &wgpu::Device, label: &str, instances: &[Instance]) -> wgpu::Buffer {
     wgpu::util::DeviceExt::create_buffer_init(
         device,
@@ -532,20 +532,6 @@ impl Sprites {
     /// How bright the lights are this frame ([`Params::gain`]).
     pub fn gain(&self) -> f32 {
         self.gain
-    }
-
-    /// Draws `count` lights of `buffer` (an [`instance_buffer`]) with these sprites' [`Params`], in
-    /// the frame `slot`: lights kept apart from the set's own (by tile), lit as the set is.
-    pub fn draw_buffer(&self, pass: &mut wgpu::RenderPass<'_>, glow: &Glow, cx: &DrawCx<'_>, slot: FrameSlot, buffer: &wgpu::Buffer, count: u32) {
-        if count == 0 || self.gain <= 0.0 {
-            return;
-        }
-        if self.reflects() && cx.water {
-            self.bind_reflect(pass, glow);
-            Self::draw_bound(pass, cx, slot, buffer, count);
-        }
-        self.bind(pass, glow);
-        Self::draw_bound(pass, cx, slot, buffer, count);
     }
 
     /// Sets `glow`'s pipeline and these sprites' [`Params`], for several [`Sprites::draw_bound`]s

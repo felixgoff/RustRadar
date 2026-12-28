@@ -90,8 +90,6 @@ pub const BLOCK_LABEL_SIZE: f64 = 11.0;
 pub const BLOCK_LABEL_COLOR: [u8; 4] = [255, 255, 255, 255];
 pub const BLOCK_LABEL_BACKGROUND: [u8; 4] = [150, 30, 24, 230];
 pub const BLOCK_LABEL_PADDING: [f64; 2] = [4.0, 2.0];
-/// The signal tooltip's last line.
-pub const SIGNAL_TIP_NOTE: &str = "From where the trains are, not the signal itself";
 
 /// A signal's aspect, as worked out from the blocks: its own taken, the next one taken, or neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,7 +295,7 @@ pub struct BlockLabel {
 }
 
 /// The signal tooltip's text (`tooltip` for `train-signals`, G:3400-3411): the head line, and the
-/// line under it; [`SIGNAL_TIP_NOTE`] comes last.
+/// line under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignalTip {
     pub head: String,

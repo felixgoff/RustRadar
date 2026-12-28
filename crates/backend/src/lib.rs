@@ -11,7 +11,6 @@ pub mod adsblol;
 pub mod airport_osm;
 pub mod aurora;
 pub mod board;
-pub mod building_lod;
 pub mod canopy;
 pub mod clouds;
 pub mod convert;
@@ -134,10 +133,9 @@ impl Dirs {
     }
 
     /// Tells the modules that keep files between runs where to: the rail network's tiles (and beside
-    /// them the signals'), the far-off buildings and the stations' platforms. Only the first call counts.
+    /// them the signals') and the stations' platforms. Only the first call counts.
     pub fn share_cache(&self) {
         osm_platforms::set_cache_dir(self.cache.clone());
-        building_lod::set_cache_dir(self.cache.clone());
         rail::set_cache_dir(self.cache.clone());
     }
 }

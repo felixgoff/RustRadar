@@ -23,8 +23,8 @@
 //!   that draws next to text (underlines, swatches, two texts on one baseline).
 //! - **Tabular figures**: `font-variant-numeric: tabular-nums` is [`tabular`]: the Overpass
 //!   sections of a job in the `ui-tnum-*` families ([`super::fonts::tabular_family`]), whose latin
-//!   file has Overpass's `tnum` lookup under a feature tag the shaper applies by default (`cargo
-//!   xtask vendor-fonts`). Overpass Mono's figures are tabular already.
+//!   file has Overpass's `tnum` lookup under a feature tag the shaper applies by default.
+//!   Overpass Mono's figures are tabular already.
 //!
 //! [`job`], [`append`], [`wrapped`] and [`truncated`] build jobs; [`label`] lays one out and
 //! paints it in the space it takes.

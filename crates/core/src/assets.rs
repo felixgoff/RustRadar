@@ -18,9 +18,6 @@
 //!   them over with [`install`] (a file the APK lacks stops the app there, with every missing name
 //!   in the log). After that a [`File`] reads as on the other platforms.
 //!
-//! A feature, not `target_os = "android"`: the Tauri shim (`src-tauri`) links this crate through
-//! the backend and builds for Android too; without the app it keeps the files embedded.
-//!
 //! What stays embedded everywhere, being code or a few kilobytes the UI draws at once: the WGSL
 //! shaders (`crates/map/src/shaders`, 0.16 MB), the Lucide icons and the two licence texts
 //! (`crates/app/src/assets.rs`, 0.03 MB). `cargo xtask`'s tests refuse any other
@@ -173,7 +170,7 @@ files! {
         STREET_TREES_UMEA = "street-trees/umea.bin";
         /// The rail overview at low zoom (doc 02 §8).
         RAILROADS = "rail/railroads.bin";
-        /// Overpass, the variable `wght` font, by subset (plan 1.5; `cargo xtask vendor-fonts`).
+        /// Overpass, the variable `wght` font, by subset (plan 1.5).
         OVERPASS_LATIN = "fonts/overpass-latin.ttf";
         OVERPASS_LATIN_EXT = "fonts/overpass-latin-ext.ttf";
         OVERPASS_CYRILLIC = "fonts/overpass-cyrillic.ttf";

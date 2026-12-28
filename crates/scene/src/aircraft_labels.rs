@@ -89,10 +89,6 @@ pub const AIRCRAFT_LABEL_LINE_PX: f64 = 6.0;
 /// How far left of its aircraft a label's claimed box reaches, px at the default size and zoomed
 /// in (`AIRCRAFT_LABEL_RESERVE_PX`): about one callsign wide.
 pub const AIRCRAFT_LABEL_RESERVE_PX: f64 = 60.0;
-/// The labels' collision group (`AIRCRAFT_LABEL_GROUP`); place labels are in `"labels"`.
-pub const AIRCRAFT_LABEL_GROUP: &str = "aircraft-labels";
-/// The callsign layer's background: invisible, it only claims the box (`NO_BACKGROUND`).
-pub const NO_BACKGROUND: [u8; 4] = [0; 4];
 /// Both lines' text layout: anchor `start`, baseline `center`, deck's defaults otherwise.
 pub const LAYOUT: TextLayout = TextLayout::START;
 

@@ -7,7 +7,7 @@ name: Build
 #   `cargo xtask android-release` and `ios-release`), android-publish, ios-publish and testflight.
 #   Each build is published the moment it is done: it waits for no other platform and NOT FOR THE
 #   TESTS, which run beside it and may fail after the release is out (the owner's choice).
-# - Everywhere else (pushes to rust-port, pull requests, runs by hand) the same jobs are a dry run
+# - Everywhere else (pull requests, runs by hand) the same jobs are a dry run
 #   of that release: every package and both phone release builds are made at the version a release
 #   would carry and kept as workflow artifacts, the packages are signed with a throwaway key and
 #   latest.json is written and checked, the AppImage started, the APK's badging read. Nothing is
@@ -17,7 +17,7 @@ name: Build
 
 on:
   push:
-    branches: ["main", "rust-port"]
+    branches: ["main"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
@@ -43,7 +43,7 @@ env:
 jobs:
   # Whether this run publishes. Outputs:
   #   native   the packages and phone release builds are made (always)
-  #   publish  they are published (a push to main; never rust-port)
+  #   publish  they are published (a push to main)
   tree:
     name: Release gate
     runs-on: ubuntu-latest

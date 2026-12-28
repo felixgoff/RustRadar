@@ -159,7 +159,7 @@ set up the rest. Named views V1 to V8 are listed in `docs/port/reference/README.
 Everything is in `.github/workflows/`:
 
 - `rust.yml` ("Build") runs on every push and pull request: tests and clippy, cross checks for
-  Windows, macOS, iOS and Android, and every release package (AppImage, NSIS, `.app`, dmg, APK, IPA). On `rust-port`, pull requests and manual runs it is a dry run: packages are
+  Windows, macOS, iOS and Android, and every release package (AppImage, NSIS, `.app`, dmg, APK, IPA). On pull requests and manual runs it is a dry run: packages are
   workflow artifacts, signed with a throwaway key. **A push to `main` or a `v*` tag publishes**: a
   GitHub release with the packages, signed updater files and `latest.json`, the APK, and the iOS
   build to TestFlight. Each is published the moment it is built (`desktop.yml` for the desktop

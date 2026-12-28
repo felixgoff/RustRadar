@@ -1,47 +1,22 @@
-//! `cargo xtask vendor-fonts`: decode the `.woff2` subsets with `wuff` and write TTFs plus the
-//! OFL licence to `assets/fonts` (S1.30).
-//!
-//! The sources are the files the web build loads (`import "@fontsource-variable/overpass"` and
-//! `"…/overpass-mono"` in `src/routes/+layout.svelte`): the upright `wght` variable fonts of
-//! `node_modules/@fontsource-variable/{overpass,overpass-mono}/files`, one per subset. The
-//! italic files are not vendored, the UI never sets italic. Run `bun install --frozen-lockfile`
-//! first if `node_modules` is missing. woff2 is a lossless container, so the TTFs keep the
-//! `fvar`/`gvar` tables and stay variable: the app sets the `wght` coordinate per egui family
-//! (doc 00 §1.5).
-//!
-//! Output, all generated (re-running gives identical bytes):
-//! - `<family>-<subset>.ttf` for the families of [`FAMILIES`] and the subsets of [`SUBSETS`];
-//! - [`TABULAR`] (`overpass-tnum-latin.ttf`, item F1): Overpass's latin subset with its `tnum`
-//!   feature renamed `rclt` ([`tabular`]). Shapers (egui's harfrust, as HarfBuzz) apply `rclt`
-//!   by default and nothing can switch features on in egui, so this file draws the tabular figures
-//!   that `font-variant-numeric: tabular-nums` asks for, everything else as Overpass. Renaming the
-//!   feature rather than pointing the `cmap` at the `.tf` glyphs (as `pyftfeatfreeze` does) keeps
-//!   the lookup order Chromium shapes with when it turns `tnum` on. Only latin has figures, and
-//!   Overpass Mono's default figures are its tabular ones;
-//! - `OFL.txt`, the SIL Open Font License 1.1 of both packages;
-//! - `README.md`, where the files come from.
+//! Checks of the fonts in `assets/fonts` (its README says how they were made): the axes, scripts and
+//! metrics the UI counts on, and [`TABULAR`], Overpass's latin subset with its `tnum` feature renamed
+//! `rclt`, which shapers apply by default (egui switches no feature on).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The font packages under `node_modules/@fontsource-variable`; each file stem starts with the
-/// package name.
+/// The families; each file's name starts with its family's.
 pub const FAMILIES: [&str; 2] = ["overpass", "overpass-mono"];
 
 /// The subsets, in the fallback order the app registers them in (doc 00 §1.5).
 pub const SUBSETS: [&str; 5] = ["latin", "latin-ext", "cyrillic", "cyrillic-ext", "vietnamese"];
 
-/// The vendored file with Overpass's tabular figures as its default ones ([`tabular`]).
+/// The file with Overpass's tabular figures as its default ones.
 pub const TABULAR: &str = "overpass-tnum-latin.ttf";
 
 /// The repository root: `crates/xtask` is two levels below it.
 fn repo_root() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     manifest.ancestors().nth(2).unwrap_or(manifest).to_path_buf()
-}
-
-fn source_dir() -> PathBuf {
-    repo_root().join("node_modules/@fontsource-variable")
 }
 
 fn out_dir() -> PathBuf {
@@ -51,64 +26,6 @@ fn out_dir() -> PathBuf {
 /// The vendored file name of one subset of one family, e.g. `overpass-mono-latin-ext.ttf`.
 pub fn ttf_name(family: &str, subset: &str) -> String {
     format!("{family}-{subset}.ttf")
-}
-
-pub fn run(args: &[String]) -> Result<(), String> {
-    if !args.is_empty() {
-        return Err(format!("vendor-fonts takes no arguments, got {args:?}"));
-    }
-    let out = out_dir();
-    let files = vendored_files(&source_dir())?;
-    fs::create_dir_all(&out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
-    for (name, bytes) in &files {
-        let path = out.join(name);
-        fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        println!("wrote {} ({} bytes)", path.display(), bytes.len());
-    }
-    Ok(())
-}
-
-fn read(path: &Path) -> Result<Vec<u8>, String> {
-    fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
-}
-
-fn read_text(path: &Path) -> Result<String, String> {
-    fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
-}
-
-/// The package's `version` from its `package.json`.
-fn package_version(package: &Path) -> Result<String, String> {
-    let path = package.join("package.json");
-    let json: serde_json::Value = serde_json::from_str(&read_text(&path)?)
-        .map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
-    json["version"]
-        .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| format!("{} has no version", path.display()))
-}
-
-/// Decodes one subset's `.woff2` file to TTF bytes.
-fn decode(source: &Path, family: &str, subset: &str) -> Result<Vec<u8>, String> {
-    let file = format!("{family}-{subset}-wght-normal.woff2");
-    let path = source.join(family).join("files").join(file);
-    let woff2 = read(&path)?;
-    wuff::decompress_woff2(&woff2).map_err(|e| format!("cannot decode {}: {e}", path.display()))
-}
-
-/// The licence both packages ship. They differ only in the copyright line: Overpass's also names
-/// its italic file, which is not vendored, so Overpass Mono's text (the same copyright holders,
-/// without the italic file) covers all ten TTFs. Fails if anything else differs.
-fn licence(source: &Path) -> Result<String, String> {
-    let overpass = read_text(&source.join("overpass/LICENSE"))?;
-    let mono = read_text(&source.join("overpass-mono/LICENSE"))?;
-    let body = |text: &str| text.split_once('\n').map(|(_, rest)| rest.to_owned());
-    if body(&overpass).is_none() || body(&overpass) != body(&mono) {
-        return Err("the font packages' LICENSE files differ beyond the copyright line".into());
-    }
-    if !mono.contains("SIL Open Font License, Version 1.1") {
-        return Err("the font licence is no longer the SIL Open Font License 1.1".into());
-    }
-    Ok(mono)
 }
 
 fn be16(bytes: &[u8], at: usize) -> Result<usize, String> {
@@ -128,91 +45,6 @@ fn checksum(table: &[u8]) -> u32 {
     })
 }
 
-/// Where table `tag`'s directory record is, and the table's offset and length.
-fn table(ttf: &[u8], tag: &[u8; 4]) -> Result<(usize, usize, usize), String> {
-    let count = be16(ttf, 4)?;
-    (0..count)
-        .map(|i| 12 + 16 * i)
-        .find(|&record| ttf.get(record..record + 4) == Some(tag))
-        .map(|record| Ok((record, be32(ttf, record + 8)? as usize, be32(ttf, record + 12)? as usize)))
-        .unwrap_or_else(|| Err(format!("no {} table", String::from_utf8_lossy(tag))))
-}
-
-/// `ttf` with its `GSUB` feature `tnum` renamed `rclt` (see the module documentation), the
-/// table's checksum and `head.checkSumAdjustment` brought up to date. Fails if the font has no
-/// `tnum` feature or already an `rclt` one.
-pub fn tabular(ttf: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = ttf.to_vec();
-    let (gsub_record, gsub, gsub_len) = table(ttf, b"GSUB")?;
-    let features = gsub + be16(ttf, gsub + 6)?;
-    let count = be16(ttf, features)?;
-    let tags: Vec<usize> = (0..count).map(|i| features + 2 + 6 * i).collect();
-    if tags.iter().any(|&at| ttf.get(at..at + 4) == Some(b"rclt")) {
-        return Err("the font has an rclt feature already".into());
-    }
-    let tnum: Vec<usize> = tags.into_iter().filter(|&at| ttf.get(at..at + 4) == Some(b"tnum")).collect();
-    if tnum.is_empty() {
-        return Err("the font has no tnum feature".into());
-    }
-    for at in tnum {
-        out[at..at + 4].copy_from_slice(b"rclt");
-    }
-    let sum = checksum(&out[gsub..gsub + gsub_len]);
-    out[gsub_record + 4..gsub_record + 8].copy_from_slice(&sum.to_be_bytes());
-    // the whole font sums to 0xB1B0AFBA with the adjustment in `head`
-    let (_, head, _) = table(ttf, b"head")?;
-    out[head + 8..head + 12].copy_from_slice(&[0; 4]);
-    let adjustment = 0xB1B0_AFBAu32.wrapping_sub(checksum(&out));
-    out[head + 8..head + 12].copy_from_slice(&adjustment.to_be_bytes());
-    Ok(out)
-}
-
-fn readme(source: &Path) -> Result<String, String> {
-    let mut packages = Vec::new();
-    for family in FAMILIES {
-        let version = package_version(&source.join(family))?;
-        packages.push(format!("`@fontsource-variable/{family}` {version}"));
-    }
-    Ok(format!(
-        "# Fonts\n\
-         \n\
-         Generated by `cargo xtask vendor-fonts` (`crates/xtask/src/fonts.rs`): do not edit.\n\
-         \n\
-         The TTFs are the `files/*-wght-normal.woff2` files of {}, decoded with `wuff`.\n\
-         They are variable fonts with a `wght` axis: Overpass 100 to 900 (default 400),\n\
-         Overpass Mono 300 to 700 (default 300).\n\
-         Subsets, in fallback order: {}.\n\
-         \n\
-         `{TABULAR}` is `overpass-latin.ttf` with its `tnum` feature renamed `rclt`, which shapers\n\
-         apply by default: Overpass with tabular figures, for `font-variant-numeric: tabular-nums`.\n\
-         \n\
-         Licensed under the SIL Open Font License 1.1, see `OFL.txt`.\n",
-        packages.join(" and "),
-        SUBSETS.join(", "),
-    ))
-}
-
-/// Every file of `assets/fonts` as (name, bytes), built from the packages under `source`.
-fn vendored_files(source: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
-    if !source.is_dir() {
-        return Err(format!(
-            "{} is missing: run `bun install --frozen-lockfile` first",
-            source.display()
-        ));
-    }
-    let mut files = Vec::new();
-    for family in FAMILIES {
-        for subset in SUBSETS {
-            files.push((ttf_name(family, subset), decode(source, family, subset)?));
-        }
-    }
-    let latin = &files.iter().find(|(name, _)| *name == ttf_name("overpass", "latin")).expect("Overpass's latin subset").1;
-    files.push((TABULAR.to_owned(), tabular(latin)?));
-    files.push(("OFL.txt".to_owned(), licence(source)?.into_bytes()));
-    files.push(("README.md".to_owned(), readme(source)?.into_bytes()));
-    Ok(files)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,8 +53,7 @@ mod tests {
 
     fn vendored(name: &str) -> Vec<u8> {
         let path = out_dir().join(name);
-        fs::read(&path)
-            .unwrap_or_else(|e| panic!("{}: {e} (run `cargo xtask vendor-fonts`)", path.display()))
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     }
 
     #[test]
@@ -312,7 +143,6 @@ mod tests {
         use skrifa::raw::TableProvider as _;
         let latin = vendored(&ttf_name("overpass", "latin"));
         let tnum = vendored(TABULAR);
-        assert_eq!(tnum, tabular(&latin).unwrap());
         assert_eq!(latin.len(), tnum.len());
         let changed: Vec<usize> = (0..latin.len()).filter(|&i| latin[i] != tnum[i]).collect();
         // the four tag bytes (fewer where the letters agree), the GSUB record's checksum, head's adjustment
@@ -378,20 +208,5 @@ mod tests {
         let text = String::from_utf8(vendored("OFL.txt")).unwrap();
         assert!(text.starts_with("Copyright 2021 The Overpass Project Authors"));
         assert!(text.contains("SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007"));
-    }
-
-    #[test]
-    fn vendored_files_match_a_fresh_decode() {
-        let source = source_dir();
-        if !source.is_dir() {
-            eprintln!("skipped: {} is missing (bun install --frozen-lockfile)", source.display());
-            return;
-        }
-        let files = vendored_files(&source).unwrap();
-        assert_eq!(files.len(), FAMILIES.len() * SUBSETS.len() + 3);
-        for (name, bytes) in files {
-            let stale = "is stale: run `cargo xtask vendor-fonts`";
-            assert!(vendored(&name) == bytes, "assets/fonts/{name} {stale}");
-        }
     }
 }

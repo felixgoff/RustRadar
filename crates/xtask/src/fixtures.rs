@@ -15,8 +15,8 @@
 //! views, what they hold ([`Cover`]) and the canvas sizes in CSS pixels they are covered at), every
 //! tile the map's own selection asks of the view's sources ([`view_tiles`]); and OpenFreeMap's
 //! whole world at zooms 0 to 2 (V1's globe, B5's night views):
-//! - [`VIEWS`], the views V3 to V6 of plan section 8 ([`Cover::ALL`]).
-//! - [`BASEMAP_VIEWS`], V1, V2, V7 and V8 (the dark and satellite shots of stages 3 and 4: B2, B4,
+//! - [`VIEWS`], the views V3 to V6 of plan section 8 ([`Cover::ALL`], V5 without the imagery).
+//! - [`BASEMAP_VIEWS`], V1, V2 and V7 (the dark and satellite shots of stages 3 and 4: B2, B4,
 //!   B6, A4): OpenFreeMap and Esri imagery ([`Cover::BASEMAPS`]).
 //! - [`DARK_VIEWS`], the dark map's views at the projection swap (B2: V3 at zooms 11.9 and 12.1;
 //!   A5: V4 at the same zooms) and B5's night views: OpenFreeMap only ([`Cover::DARK`]).
@@ -266,12 +266,11 @@ pub const VIEWS: [View; 4] = [
 ];
 
 /// The views the fixtures cover for the dark and satellite maps (plan section 8, stages 3 and
-/// 4): the initial globe, Europe, Svalbard, the antimeridian.
-pub const BASEMAP_VIEWS: [View; 4] = [
+/// 4): the initial globe, Europe, Svalbard.
+pub const BASEMAP_VIEWS: [View; 3] = [
     View::at("V1", 35.0, 10.0, 1.9, 0.0, 0.0),
     View::at("V2", 52.0, 10.0, 4.5, 0.0, 0.0),
     View::at("V7", 78.2, 15.6, 6.0, 0.0, 0.0),
-    View::at("V8", 0.0, 179.5, 3.0, 0.0, 0.0),
 ];
 
 /// The views the fixtures cover for the dark map only: V3 and V4 just either side of the
@@ -460,8 +459,10 @@ pub const TERRAIN_SIZE: [[f64; 2]; 1] = [[800.0, 500.0]];
 pub type Covered = (&'static [View], Cover, &'static [[f64; 2]]);
 
 /// Each list of views with what its fixtures hold and the sizes it is covered at.
-pub const COVERS: [Covered; 10] = [
-    (&VIEWS, Cover::ALL, &SIZES),
+pub const COVERS: [Covered; 11] = [
+    (&VIEWS, Cover { imagery: false, ..Cover::ALL }, &SIZES),
+    // (no shot draws V5 on the satellite map)
+    (&[VIEWS[0], VIEWS[1], VIEWS[3]], Cover { imagery: true, ..NOTHING }, &SIZES),
     (&BASEMAP_VIEWS, Cover::BASEMAPS, &SIZES),
     (&DARK_VIEWS, Cover::DARK, &SIZES),
     (&RADAR_VIEWS, Cover::RADAR, &SIZES),
@@ -2572,17 +2573,16 @@ mod tests {
             for (source, z) in [OPENFREEMAP, ESRI, TERRARIUM, RAINVIEWER].into_iter().zip(zooms) {
                 // the tile under the view's centre, at that zoom
                 let t = tile_at(view.latitude, view.longitude, z);
-                assert!(plan[source].contains(&zxy(t)), "{} {source} {}", view.name, t.id());
+                assert_eq!(plan[source].contains(&zxy(t)), (view.name, source) != ("V5", ESRI), "{} {source} {}", view.name, t.id());
             }
         }
         // the dark and satellite views (JavaScript's round: 4.5 + 1 goes to 6), the dark map's
         // either side of the swap (11.9 and 12.1 both round to 12), the radar's V2 (6), the
         // Alps' hillshade and imagery (9.45 + 1 to 10) and map (9)
-        let expected: [(&str, &[(&str, u32)]); 13] = [
+        let expected: [(&str, &[(&str, u32)]); 12] = [
             ("V1", &[(OPENFREEMAP, 2), (ESRI, 3)]),
             ("V2", &[(OPENFREEMAP, 5), (ESRI, 6), (RAINVIEWER, 6)]),
             ("V7", &[(OPENFREEMAP, 6), (ESRI, 7)]),
-            ("V8", &[(OPENFREEMAP, 3), (ESRI, 4)]),
             ("V3 at 11.9", &[(OPENFREEMAP, 12)]),
             ("V3 at 12.1", &[(OPENFREEMAP, 12)]),
             ("V4 at 11.9", &[(OPENFREEMAP, 12)]),

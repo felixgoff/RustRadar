@@ -132,10 +132,6 @@ impl Icons {
     fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.pipeline.draw(pass, &self.batch);
     }
-
-    fn len(&self) -> usize {
-        self.batch.len() as usize
-    }
 }
 
 /// Rows 9 and 11: the selected ship's halo and ring (item H4).
@@ -189,11 +185,6 @@ impl Ships {
     /// How many halos and rings this frame draws (one each while a ship is selected).
     pub fn rings_drawn(&self) -> [u32; 2] {
         [self.selection.halo.count(), self.selection.ring.count()]
-    }
-
-    /// How many ship icons this frame draws.
-    pub fn icons_drawn(&self) -> usize {
-        self.icons.len()
     }
 }
 

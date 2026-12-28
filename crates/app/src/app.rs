@@ -168,7 +168,7 @@ pub struct Engine {
 }
 
 /// Every picture this long after tiles came while more are due (one takes in only a few), ms.
-const ARRIVING_MS: f64 = 250.0;
+const ARRIVING_MS: f64 = 1000.0;
 
 /// How fast the realistic water's swell runs (`lib/seen_ground.wgsl`), Mercator metres a second.
 const SWELL_M_S: f64 = 16.4;
@@ -810,6 +810,7 @@ impl View {
             wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 surface.configure(&self.gpu.device, &self.config);
+                self.window.request_redraw();
                 return None;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return None,
@@ -1153,7 +1154,7 @@ mod tests {
         engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
         engine.draw = false;
         let target = headless::Offscreen::new(&gpu, [810, 500]);
-        let mut frame = |engine: &mut Engine, width: u32, mouse: Option<f32>, now: f64| {
+        let frame = |engine: &mut Engine, width: u32, mouse: Option<f32>, now: f64| {
             let events = mouse.map(|x| egui::Event::PointerMoved(egui::pos2(x, 200.0))).into_iter().collect();
             let (_, next) = engine.frame(&gpu, target.view(), [width, 500], 1.0, egui::RawInput { events, ..Default::default() }, now);
             (next, engine.map.scene().local_now_ms == now)

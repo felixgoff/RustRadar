@@ -257,8 +257,7 @@ impl SceneBuilder {
             let [x0, y0, _] = viewport.project(was);
             STEP_PX * elapsed / (x - x0).hypot(y - y0)
         };
-        // an aircraft's nose, so a turn on the spot counts, and its shadow, which may cross the view
-        // under one that is not in it
+        // an aircraft's nose (a turn on the spot counts) and its shadow (it may cross the view alone)
         let to_sun = local_sun(sun_direction(feed_ms), view.latitude, view.longitude);
         let seen = |[lon, lat, z]: [f64; 3], pose: &Pose, size_m: f64| {
             let at = |east: f64, north: f64, z: f64| [lon + east / (M_PER_DEG * lat.to_radians().cos()), lat + north / M_PER_DEG, z];

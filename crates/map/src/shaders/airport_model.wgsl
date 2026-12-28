@@ -235,8 +235,9 @@ fn surface(albedo: vec3<f32>, rough: f32, metal: f32) -> Surface {
 }
 
 // `airport_models::signs::GLYPHS`' letters, 5 wide and 7 tall, their rows from the top: the first
-// four rows' bits in `x`, the last three's in `y`.
-var<private> SIGN_GLYPHS: array<vec2<u32>, 50> = array<vec2<u32>, 50>(
+// four rows' bits in `x`, the last three's in `y`. (A constant: a private variable is copied anew for
+// every dot.)
+const SIGN_GLYPHS = array<vec2<u32>, 50>(
     vec2<u32>(0u, 0u), vec2<u32>(714286u, 14899u), vec2<u32>(135364u, 14468u), vec2<u32>(410158u, 31778u), vec2<u32>(410158u, 14896u), vec2<u32>(305544u, 8479u),
     vec2<u32>(539711u, 14896u), vec2<u32>(492620u, 14897u), vec2<u32>(139807u, 2114u), vec2<u32>(476718u, 14897u), vec2<u32>(1001006u, 6416u), vec2<u32>(1033774u, 17969u),
     vec2<u32>(509487u, 15921u), vec2<u32>(34350u, 14881u), vec2<u32>(575023u, 15921u), vec2<u32>(492607u, 31777u), vec2<u32>(492607u, 1057u), vec2<u32>(951854u, 14897u),

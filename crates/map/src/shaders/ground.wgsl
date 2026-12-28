@@ -562,12 +562,12 @@ fn ground_colour(g: GroundOut, line: bool) -> vec4<f32> {
             shade = 0.93 + 0.14 * fract(seed * 3.7);
             crops = smoothstep(0.35, 0.9, 3.0 * cells_t);
             if (id == CROP) {
-                // the crop's own colour this time of the year, however small the field looks
-                var colours = CROPS;
+                // the crop's own colour this time of the year, however small the field looks (the table
+                // read where it is: a copy in a variable takes a GPU's time at every dot of the ground)
                 let month = fract(rlight.tone.y - 1.0 / 24.0) * 6.0;
                 let from_ = min(u32(month), 5u);
                 let kind = 6u * min(g.paint.y, 5u);
-                c3 = mix(colours[kind + from_], colours[kind + (from_ + 1u) % 6u], fract(month)) * shade;
+                c3 = mix(CROPS[kind + from_], CROPS[kind + (from_ + 1u) % 6u], fract(month)) * shade;
                 even = 1.0;
                 shade = 1.0;
             }

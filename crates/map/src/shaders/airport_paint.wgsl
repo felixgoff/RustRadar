@@ -91,7 +91,8 @@ fn dashes(x: f32, w: f32, p: f32, d: f32, a: f32, b: f32) -> f32 {
 // ------------------------------------------------------------------ the designators' glyphs
 
 // Strokes of the digits 0–9 and L, C, R in a cell 1 wide and 2 tall (y up), ten at most each.
-var<private> GLYPHS: array<vec4<f32>, 130> = array<vec4<f32>, 130>(
+// (constants, not private variables: those are copied anew for every dot)
+const GLYPHS = array<vec4<f32>, 130>(
     // 0
     vec4<f32>(0.30, 0.00, 0.70, 0.00), vec4<f32>(0.70, 0.00, 1.00, 0.35), vec4<f32>(1.00, 0.35, 1.00, 1.65), vec4<f32>(1.00, 1.65, 0.70, 2.00), vec4<f32>(0.70, 2.00, 0.30, 2.00), vec4<f32>(0.30, 2.00, 0.00, 1.65), vec4<f32>(0.00, 1.65, 0.00, 0.35), vec4<f32>(0.00, 0.35, 0.30, 0.00), vec4<f32>(0.0), vec4<f32>(0.0),
     // 1
@@ -119,7 +120,7 @@ var<private> GLYPHS: array<vec4<f32>, 130> = array<vec4<f32>, 130>(
     // R
     vec4<f32>(0.00, 0.00, 0.00, 2.00), vec4<f32>(0.00, 2.00, 0.70, 2.00), vec4<f32>(0.70, 2.00, 1.00, 1.70), vec4<f32>(1.00, 1.70, 1.00, 1.30), vec4<f32>(1.00, 1.30, 0.70, 1.00), vec4<f32>(0.70, 1.00, 0.00, 1.00), vec4<f32>(0.45, 1.00, 1.00, 0.00), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0),
 );
-var<private> GLYPH_STROKES: array<u32, 13> = array<u32, 13>(8u, 2u, 6u, 8u, 3u, 7u, 9u, 2u, 9u, 9u, 2u, 7u, 7u);
+const GLYPH_STROKES = array<u32, 13>(8u, 2u, 6u, 8u, 3u, 7u, 9u, 2u, 9u, 9u, 2u, 7u, 7u);
 
 // distance from `p` to the segment a–b
 fn to_segment(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {

@@ -7,7 +7,8 @@
 //! 1 clocks   local now; the feed clock from the motion model
 //! 2 poll     the backend's events, every part's answers and due requests (state::AppState::poll)
 //! 3 camera   the running transition, the follow lock (state::AppState::advance_camera)
-//! 4 scene    when due (scene_builder::Pacer) or forced: scene_builder → SceneInput → MapRenderer
+//! 4 scene    when due (scene_builder::Pacer) the whole of it or what moves in it, whole when
+//!            forced: scene_builder → SceneInput → MapRenderer
 //! 5 ui       the egui pass, its actions applied
 //! 6 render   the map's passes and the composite onto the surface, egui on top; submit
 //! 7 schedule draw again at once while a transition, a gesture or an egui animation runs, else
@@ -19,7 +20,7 @@ use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant};
 
 use rustradar_backend::{Backend, BackendEvent, Dirs, Wake};
-use rustradar_core::geo::{middle, set_middle};
+use rustradar_core::geo::{Basemap, meters_per_pixel, middle, set_middle};
 use rustradar_core::theme::Case;
 use rustradar_map::renderer::{MapError, Retry};
 use rustradar_map::{Gpu, MapRenderer};
@@ -36,8 +37,9 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::input::{self, KeyGate, MapInput};
 use crate::native::Native;
 use crate::requests::{self, Requests, WakeLatch};
-use crate::scene_builder::{Pacer, SceneBuilder};
+use crate::scene_builder::{Pacer, Refresh, SceneBuilder};
 use crate::state::dev::{Drawing, Frame};
+use crate::state::pick::pick_at;
 use crate::state::{Action, AppState, Clock};
 use crate::ui::themed::{self, Themed};
 use crate::ui::{dev_panel, hover_card, keys_dialog, map_error, shell, shortcuts, speed_legend, theme, toast, tooltip};
@@ -133,7 +135,7 @@ pub struct Engine {
     pub egui: egui::Context,
     egui_renderer: egui_wgpu::Renderer,
     /// The scale factor and basemap the last scene was built for.
-    built_for: Option<(f64, rustradar_core::geo::Basemap)>,
+    built_for: Option<(f64, Basemap)>,
     /// The error card's Retry asked for a new device after a loss ([`Self::take_rebuild`], B9).
     rebuild: bool,
     /// A rebuild was already asked for the loss the map has now: a second loss in a row waits
@@ -160,7 +162,16 @@ pub struct Engine {
     middle: Middle,
     /// The last frame's camera, and when it last moved, ms.
     camera: (rustradar_scene::camera::ViewState, f64),
+    /// When the last frame asked for the next, and when one last came sooner (something arrived), ms.
+    asked_ms: f64,
+    arrived_ms: f64,
 }
+
+/// Every picture this long after tiles came while more are due (one takes in only a few), ms.
+const ARRIVING_MS: f64 = 250.0;
+
+/// How fast the realistic water's swell runs (`lib/seen_ground.wgsl`), Mercator metres a second.
+const SWELL_M_S: f64 = 16.4;
 
 /// The map sharpens again this long after the camera stops, ms.
 const SHARPEN_MS: f64 = 150.0;
@@ -230,6 +241,8 @@ impl Engine {
             themed,
             middle: Middle::default(),
             camera,
+            asked_ms: f64::NEG_INFINITY,
+            arrived_ms: f64::NEG_INFINITY,
         }
     }
 
@@ -265,18 +278,12 @@ impl Engine {
     /// egui wants the pointer. Returns whether to draw a frame.
     pub fn window_event(&mut self, event: &WindowEvent, scale_factor: f64, local_ms: f64) -> bool {
         let Some(event) = input::map_event(event, scale_factor) else { return false };
-        let egui_wants_pointer = match event {
-            // a finger coming down: egui's if it lands on one of egui's areas (or egui is dragging
-            // something already). egui's verdict from its last pass is where the last finger was:
-            // a touch has no hover to bring it up to date, so a finger on the sheet or a list would
-            // move the map too, and one on the map just after the sheet would not.
-            input::MapEvent::Touch { phase: input::Phase::Started, at, .. } => {
-                // (not egui's root background, which spans the whole window under the map's UI)
-                let over = self.egui.layer_id_at(egui::pos2(at[0] as f32, at[1] as f32));
-                self.egui.egui_is_using_pointer() || over.is_some_and(|layer| layer.order != egui::Order::Background)
-            }
-            _ => self.egui.egui_wants_pointer_input(),
+        // by where the pointer is now: egui's own verdict is from where it last heard of it
+        let at = match event {
+            input::MapEvent::Touch { phase: input::Phase::Started, at, .. } => Some(at),
+            _ => self.input.pointer(),
         };
+        let egui_wants_pointer = self.egui.egui_is_using_pointer() || at.is_some_and(|at| self.ui_at(at));
         let held = self.input.dragging();
         let draw = self.input.handle(event, egui_wants_pointer, &mut self.state.controller, local_ms);
         // a press the map took: what it is on, for the click that may follow (A9, `_onPointerDown`)
@@ -289,7 +296,28 @@ impl Engine {
                 self.state.pick_press(self.map.scene(), at);
             }
         }
-        draw
+        match event {
+            // (come into the window it needs its cursor)
+            input::MapEvent::PointerMoved(to) => draw || at.is_none() || self.shows_mouse(to),
+            _ => draw,
+        }
+    }
+
+    /// Whether one of egui's areas is at `at` (not egui's root background, which spans the whole
+    /// window under the map's UI).
+    fn ui_at(&self, [x, y]: [f64; 2]) -> bool {
+        self.egui.layer_id_at(egui::pos2(x as f32, y as f32)).is_some_and(|layer| layer.order != egui::Order::Background)
+    }
+
+    /// Whether the mouse moved to `at` changes the picture: something of the UI or of the map's is or
+    /// was under it.
+    fn shows_mouse(&self, at: [f64; 2]) -> bool {
+        if self.ui_at(at) || self.egui.egui_wants_pointer_input() {
+            return true;
+        }
+        let covered = self.native.as_ref().is_some_and(|n| n.covered);
+        let (view, size) = (self.state.controller.view(), self.state.controller.size());
+        !covered && !self.input.dragging() && (self.state.pick.hovering() || pick_at(self.map.scene(), &view, size, at).is_some())
     }
 
     /// One frame onto `surface` (`surface_size` device pixels, `scale_factor` of them per CSS
@@ -301,9 +329,13 @@ impl Engine {
         surface: &wgpu::TextureView,
         surface_size: [u32; 2],
         scale_factor: f64,
-        raw_input: egui::RawInput,
+        mut raw_input: egui::RawInput,
         local_ms: f64,
     ) -> (egui::PlatformOutput, Next) {
+        // (a timer may be a little early)
+        if local_ms + 5.0 < self.asked_ms {
+            self.arrived_ms = local_ms;
+        }
         // the native interface's taps since the last frame, drawn by this one
         if self.native.as_mut().is_some_and(|n| n.take_commands(&mut self.state, local_ms)) {
             self.pacer.force();
@@ -315,6 +347,7 @@ impl Engine {
         let size = [f64::from(surface_size[0].max(1)) / scale_factor, f64::from(surface_size[1].max(1)) / scale_factor];
         if self.state.controller.size() != size {
             self.state.controller.set_size(size);
+            self.pacer.force();
         }
         // the map in the open space beside the panels
         let gliding = self.shell && self.middle.step(&self.state, local_ms);
@@ -329,17 +362,14 @@ impl Engine {
         wants.merge(camera_wants);
         // hover and clicks against the scene the map draws, before the scene refresh (A9): a new
         // highlight or selection refreshes it now
-        let pointer = self.input.pointer().filter(|_| !self.egui.is_pointer_over_egui() && !self.native.as_ref().is_some_and(|n| n.covered));
+        let pointer = self.input.pointer().filter(|&at| !self.ui_at(at) && !self.native.as_ref().is_some_and(|n| n.covered));
         let clicks = self.input.take_clicks();
         let picked = self.state.pick_frame(self.map.scene(), pointer, self.input.dragging(), &clicks, local_ms);
         wants.merge(picked);
 
         let polled = Instant::now();
-        // 4 scene: on its interval, or now when something changed
+        // 4 scene: on its waits, or whole now when something changed
         let view = self.state.controller.view();
-        // every frame close in while the camera follows a vehicle or an aircraft drawn moves
-        // visibly between refreshes: smooth motion
-        let locked = self.state.locked_steady(local_ms) || self.scene.aircraft.moving();
         let built_for = (scale_factor, self.state.basemap());
         if wants.scene || self.built_for != Some(built_for) {
             self.pacer.force();
@@ -352,9 +382,16 @@ impl Engine {
         }
         let moving = cfg!(target_os = "macos") && local_ms - self.camera.1 < SHARPEN_MS;
         self.map.set_moving(moving);
-        if self.pacer.due(local_ms, view.zoom, locked) || self.map.needs_refresh() {
+        if self.map.needs_refresh() {
+            self.pacer.force();
+        }
+        let waits = self.scene.waits(&view, self.state.locked_steady(local_ms));
+        if let Some(refresh) = self.pacer.due(local_ms, waits) {
             let clocks = self.state.clocks(local_ms);
-            let mut scene = self.scene.build(&mut self.state, clocks, scale_factor);
+            let mut scene = match refresh {
+                Refresh::Whole => self.scene.build(&mut self.state, clocks, scale_factor),
+                Refresh::Vehicles => self.scene.step(&mut self.state, clocks),
+            };
             if self.shell {
                 scene.space = self.middle.space;
             }
@@ -374,6 +411,16 @@ impl Engine {
                 layers: self.map.layer_names().len(),
                 pending: self.map.pending_layers(),
             };
+        }
+        // egui draws twice more after any input: of the mouse alone it hears only over its own areas
+        if let Some(at) = self.input.pointer()
+            && raw_input.events.iter().all(|e| matches!(e, egui::Event::PointerMoved(_)))
+        {
+            raw_input.events.clear();
+            let to = egui::pos2(at[0] as f32, at[1] as f32);
+            if (self.ui_at(at) || self.egui.egui_wants_pointer_input()) && self.egui.pointer_latest_pos() != Some(to) {
+                raw_input.events.push(egui::Event::PointerMoved(to));
+            }
         }
         let mut actions = Vec::new();
         let adapter = gpu.adapter.get_info();
@@ -458,8 +505,8 @@ impl Engine {
 
         // 7 schedule
         let view = self.state.controller.view();
-        let locked = self.state.locked_steady(local_ms) || self.scene.aircraft.moving();
-        let mut at_ms = self.pacer.next_due_ms(view.zoom, locked);
+        let waits = self.scene.waits(&view, self.state.locked_steady(local_ms));
+        let mut at_ms = self.pacer.next_due_ms(waits);
         if let Some(t) = wants.wake_at {
             at_ms = at_ms.min(t);
         }
@@ -479,10 +526,15 @@ impl Engine {
         }
         if self.map.pending() {
             // tiles and textures on their way: their answers wake the loop too, but look again soon
-            at_ms = at_ms.min(local_ms + 50.0);
+            let arriving = local_ms - self.arrived_ms < ARRIVING_MS;
+            at_ms = at_ms.min(if arriving { local_ms } else { local_ms + 50.0 });
         }
-        // while the rain over the realistic map falls, every frame (R11)
-        if self.map.animating() || gliding || (self.state.dev.every_frame && self.state.shortcuts.dev_open()) {
+        // the realistic map's water: a picture for each half pixel its swell runs, 20 a second at most
+        if self.state.basemap() == Basemap::Realistic {
+            at_ms = at_ms.min(local_ms + (500.0 * meters_per_pixel(view.zoom, 0.0) / SWELL_M_S).max(50.0));
+        }
+        // every frame while the rain falls (R11) or the camera moves by itself (onto the ground under it)
+        if self.map.animating() || gliding || self.camera.1 == local_ms || (self.state.dev.every_frame && self.state.shortcuts.dev_open()) {
             at_ms = local_ms;
         }
         if self.behind {
@@ -491,6 +543,7 @@ impl Engine {
         // Retry cleared the error: the map draws again in the next frame
         let retried = retry == Some(Retry::Redraw);
         let now = self.state.controller.in_transition() || self.state.controller.is_dragging() || repaint_delay.is_zero() || retried || self.rebuild;
+        self.asked_ms = if now { local_ms } else { at_ms };
         (platform_output, Next { now, at_ms })
     }
 
@@ -535,7 +588,7 @@ impl Engine {
         // egui's own command buffers go first (spike pitfall 5)
         let mut commands = self.egui_renderer.update_buffers(device, queue, &mut encoder, &primitives, &screen);
         self.map.draw(gpu, &mut encoder, surface, surface_size);
-        {
+        if !primitives.is_empty() {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("ui"),
@@ -745,9 +798,9 @@ impl View {
         }
     }
 
-    /// Draws a frame and presents it. `None` when there was nothing to draw onto (suspended,
-    /// occluded, a surface being remade).
-    fn redraw(&mut self, local_ms: f64) -> Option<Next> {
+    /// Draws a frame of `clock`'s time and presents it. `None` when there was nothing to draw onto
+    /// (suspended, occluded, a surface being remade).
+    fn redraw(&mut self, clock: Clock) -> Option<Next> {
         // the map's device lost: a new one before drawing (B9)
         if self.engine.take_rebuild() {
             self.rebuild();
@@ -765,6 +818,8 @@ impl View {
                 return None;
             }
         };
+        // read only now: the wait for the screen's next image differs from picture to picture
+        let local_ms = clock.now_ms();
         let target = frame.texture.create_view(&Default::default());
         #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut input = self.egui_input.take_egui_input(&self.window);
@@ -830,11 +885,10 @@ impl View {
 
 impl App {
     fn redraw(&mut self) {
-        let now = self.clock.now_ms();
         let Some(view) = &mut self.view else { return };
-        self.next = view.redraw(now);
+        self.next = view.redraw(self.clock);
         if self.next.is_none() {
-            view.engine.state.take_streams(now);
+            view.engine.state.take_streams(self.clock.now_ms());
         }
     }
 
@@ -973,7 +1027,8 @@ impl ApplicationHandler<UserEvent> for App {
         let Some(view) = &mut self.view else { return };
         // egui sees every event first
         let response = view.egui_input.on_window_event(&view.window, &event);
-        if response.repaint {
+        // (it asks for one after every picture too, without end, and after every move of the mouse)
+        if response.repaint && !matches!(event, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }) {
             view.window.request_redraw();
         }
         match &event {
@@ -1082,6 +1137,51 @@ mod tests {
         assert_eq!(wait(true, Sky::Sunny), BEHIND_FRAME_MS, "the cars behind");
         assert_eq!(wait(false, Sky::Rain), 0.0, "the rain in front");
         assert_eq!(wait(true, Sky::Rain), BEHIND_FRAME_MS, "the rain behind");
+    }
+
+    /// A map with nothing on it is drawn four times a second, a mouse moving over it draws nothing,
+    /// and a change is in the very next picture.
+    #[test]
+    fn a_map_where_nothing_moves_rests_until_something_changes() {
+        let Ok(gpu) = Gpu::headless() else {
+            println!("skipped: no graphics adapter");
+            return;
+        };
+        let view = ViewState { latitude: 56.2, longitude: 14.2, zoom: 11.0, pitch: 0.0, bearing: 0.0, position: None };
+        let startup = Startup { basemap: Some(Basemap::Dark), ..Default::default() };
+        let mut engine = Engine::new(&gpu, headless::FORMAT, AppState::new(startup, None, None, None, view, [800.0, 500.0]));
+        engine.map.set_tiles(Arc::new(DirTiles::fixtures()), None);
+        engine.draw = false;
+        let target = headless::Offscreen::new(&gpu, [810, 500]);
+        let mut frame = |engine: &mut Engine, width: u32, mouse: Option<f32>, now: f64| {
+            let events = mouse.map(|x| egui::Event::PointerMoved(egui::pos2(x, 200.0))).into_iter().collect();
+            let (_, next) = engine.frame(&gpu, target.view(), [width, 500], 1.0, egui::RawInput { events, ..Default::default() }, now);
+            (next, engine.map.scene().local_now_ms == now)
+        };
+        let mut now = 1_782_036_000_000.0;
+        let tried = Instant::now();
+        while frame(&mut engine, 800, None, now).0 != (Next { now: false, at_ms: now + 250.0 }) || engine.map.pending() {
+            assert!(tried.elapsed() < Duration::from_secs(300), "no rest: {:?}", engine.map.pending_layers());
+            std::thread::sleep(Duration::from_millis(5));
+            now += 1000.0;
+        }
+
+        let to = |x: f64| WindowEvent::CursorMoved { device_id: winit::event::DeviceId::dummy(), position: winit::dpi::PhysicalPosition::new(x, 200.0) };
+        assert!(engine.window_event(&to(300.0), 1.0, now), "come into the window it gets its cursor");
+        assert!(!frame(&mut engine, 800, Some(300.0), now + 1.0).0.now, "and egui no picture more");
+        for x in 301..400 {
+            assert!(!engine.window_event(&to(x.into()), 1.0, now + 2.0), "{x}");
+        }
+        assert_eq!(frame(&mut engine, 800, Some(399.0), now + 3.0), (Next { now: false, at_ms: now + 250.0 }, false));
+
+        engine.state.persisted.settings.labels ^= true;
+        assert!(frame(&mut engine, 800, None, now + 4.0).1, "a setting");
+        engine.state.persisted.settings.basemap = Basemap::Satellite;
+        assert!(frame(&mut engine, 800, None, now + 5.0).1, "the basemap");
+        assert!(frame(&mut engine, 810, None, now + 6.0).1, "the window's size");
+        engine.pacer.force();
+        assert!(frame(&mut engine, 810, None, now + 7.0).1, "whatever forces it");
+        assert!(!frame(&mut engine, 810, None, now + 8.0).1, "once");
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! The scene refresh (plan 1.4.9, 2.2 step 4): the state turned into a [`SceneInput`], one builder
-//! per kind, and how often that happens ([`Pacer`], doc 01 §2.6).
+//! per kind, and how often that happens ([`Pacer`], [`SceneBuilder::waits`], doc 01 §2.6).
 //!
 //! [`SceneBuilder::build`] makes the scene common to all layers (view, canvas, map scale, basemap,
-//! clocks, the earth) and hands it to each builder in turn. Builders read the state and fill their
-//! layers' inputs; each keeps what it needs between refreshes in its own struct. They start as
-//! stubs that add nothing:
+//! clocks, the earth) and hands it to each builder in turn; [`SceneBuilder::step`] makes only what
+//! moves in it again: the vehicles with their labels, rings, routes and trail. Builders read the
+//! state and fill their layers' inputs; each keeps what it needs between refreshes in its own
+//! struct. They start as stubs that add nothing:
 //!
 //! | Builder | Fills | Item |
 //! |---|---|---|
@@ -26,17 +27,21 @@ pub mod realistic;
 pub mod ships;
 pub mod trains;
 
-use rustradar_core::geo::{effective_exaggeration, elevation};
+use std::collections::HashMap;
+
+use rustradar_core::geo::{effective_exaggeration, elevation, meters_per_pixel};
+use rustradar_core::motion::aircraft::Pose;
+use rustradar_core::sun::{local_sun, shadow_opacity, sun_direction};
 use rustradar_map::layers::{earth, rail};
 use rustradar_map::renderer::map_scale;
 use rustradar_map::SceneInput;
-use rustradar_scene::camera::Viewport;
+use rustradar_scene::camera::{ViewState, Viewport};
 
 use crate::state::{AppState, Clocks};
 
-/// How long the scene may go unrefreshed (doc 01 §2.6, G:3232-3243): every frame when the camera is
-/// locked on a vehicle (and no move of the app's runs) close in, else by zoom; motion is invisible
-/// zoomed out.
+/// How long the scene may go unrefreshed while the camera moves (doc 01 §2.6, G:3232-3243): every
+/// frame when it is locked on a vehicle (and no move of the app's runs) close in, else by zoom;
+/// motion is invisible zoomed out.
 pub fn refresh_interval_ms(zoom: f64, locked: bool) -> f64 {
     if locked && zoom > 7.0 {
         0.0
@@ -49,37 +54,82 @@ pub fn refresh_interval_ms(zoom: f64, locked: bool) -> f64 {
     }
 }
 
-/// When the scene is rebuilt: on the interval of [`refresh_interval_ms`], and at once when forced
-/// (a change of settings, selection, hover or data, a finished tile). A forced refresh leaves the
-/// interval's tick where it was, as today's `render()` outside the loop does.
+/// How long the scene goes unrefreshed at most while the camera rests, ms (far out the interval of
+/// [`refresh_interval_ms`] is longer still).
+const STILL_MS: f64 = 250.0;
+/// How far a vehicle may go on the screen between two refreshes before its steps show, px.
+const STEP_PX: f64 = 0.5;
+/// Metres per degree of latitude.
+const M_PER_DEG: f64 = 111_320.0;
+
+/// How long the scene may wait for its next refresh, ms ([`SceneBuilder::waits`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Waits {
+    /// The whole of it.
+    pub whole: f64,
+    /// What moves in it.
+    pub vehicles: f64,
+}
+
+/// What a refresh makes again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refresh {
+    /// Everything ([`SceneBuilder::build`]).
+    Whole,
+    /// What moves ([`SceneBuilder::step`]).
+    Vehicles,
+}
+
+/// When the scene is refreshed: after its [`Waits`], and whole at once when forced (a change of
+/// settings, selection, hover or data, a finished tile).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Pacer {
-    /// `lastTick`: when the interval last refreshed (local ms).
-    last_tick: f64,
+    /// When the whole scene was last made (local ms).
+    whole_at: f64,
+    /// When what moves in it last was.
+    vehicles_at: f64,
     forced: bool,
 }
 
 impl Pacer {
-    /// Rebuild at the next frame whatever the interval.
+    /// Rebuild at the next frame whatever the waits.
     pub fn force(&mut self) {
         self.forced = true;
     }
 
-    /// Whether to rebuild the scene in the frame at `now_ms` (`loop(t)`), and takes the refresh.
-    pub fn due(&mut self, now_ms: f64, zoom: f64, locked: bool) -> bool {
-        let forced = std::mem::take(&mut self.forced);
-        if now_ms - self.last_tick >= refresh_interval_ms(zoom, locked) {
-            self.last_tick = now_ms;
-            return true;
+    /// What to refresh in the frame at `now_ms` (`loop(t)`), if anything, and takes the refresh.
+    pub fn due(&mut self, now_ms: f64, waits: Waits) -> Option<Refresh> {
+        let [whole, step] = [self.whole_at + waits.whole, self.vehicles_at + waits.vehicles];
+        // (a step that the whole would follow before the next step is made whole)
+        if std::mem::take(&mut self.forced) || now_ms >= whole || (now_ms >= step && now_ms + waits.vehicles > whole) {
+            (self.whole_at, self.vehicles_at) = (now_ms, now_ms);
+            return Some(Refresh::Whole);
         }
-        forced
+        (now_ms >= step).then(|| {
+            self.vehicles_at = now_ms;
+            Refresh::Vehicles
+        })
     }
 
-    /// When the interval's next refresh is due (local ms): the event loop sleeps until then when
-    /// nothing else needs a frame.
-    pub fn next_due_ms(&self, zoom: f64, locked: bool) -> f64 {
-        if self.forced { f64::NEG_INFINITY } else { self.last_tick + refresh_interval_ms(zoom, locked) }
+    /// When the next refresh is due (local ms): the event loop sleeps until then when nothing else
+    /// needs a frame.
+    pub fn next_due_ms(&self, waits: Waits) -> f64 {
+        if self.forced { f64::NEG_INFINITY } else { (self.whole_at + waits.whole).min(self.vehicles_at + waits.vehicles) }
     }
+}
+
+/// How fast the vehicles go on the screen, seen from one refresh to the next.
+#[derive(Debug, Default)]
+struct Pace {
+    /// The last refresh's local clock, ms.
+    at_ms: f64,
+    /// Where it drew each aircraft's nose and shadow, `[lon, lat, metres]`.
+    aircraft: HashMap<u32, [[f64; 3]; 2]>,
+    /// Where it drew the trains, then the ships, in the order of these lists (their generations),
+    /// and how strongly (a train fades on its way to a place far off).
+    listed: ([u64; 2], Vec<([f64; 3], u8)>),
+    /// How long until the fastest of them has gone [`STEP_PX`], ms.
+    step_ms: f64,
 }
 
 /// The builders, each with what it keeps between refreshes.
@@ -95,6 +145,9 @@ pub struct SceneBuilder {
     pub airfields: airfields::Airfields,
     /// The ship hovered in the ships list as last handed to [`ships::Ships::hovered`] (U15).
     ship_list_hover: Option<u64>,
+    /// The last whole scene before its vehicles were put in: what [`Self::step`] puts them in again.
+    still: Option<SceneInput>,
+    pace: Pace,
 }
 
 impl SceneBuilder {
@@ -123,6 +176,17 @@ impl SceneBuilder {
         let relief = rustradar_map::layers::terrain::rise(&scene.view, scene.size[1]) > 0.0;
         scene.terrain = rustradar_map::layers::terrain::Input { shown: settings.terrain && relief };
         self.radar.build(state, &mut scene);
+        self.still = Some(scene);
+        self.flight.made = None;
+        self.step(state, clocks)
+    }
+
+    /// The last [`Self::build`]'s scene as the camera sees it now, with only what moves made again:
+    /// the vehicles and what goes with them. `state` is mutable as there.
+    pub fn step(&mut self, state: &mut AppState, clocks: Clocks) -> SceneInput {
+        let mut scene = self.still.clone().expect("a whole scene is built first");
+        (scene.view, scene.size) = (state.controller.view(), state.controller.size());
+        (scene.local_now_ms, scene.feed_now_ms) = (clocks.local_ms, clocks.feed_ms);
         // the ship hovered in the ships list while ships are the focus (U15), handed over when it
         // changes
         let list_hover = state.hovered_ship.filter(|_| state.persisted.settings.mode == rustradar_core::settings::Mode::Ships);
@@ -149,7 +213,78 @@ impl SceneBuilder {
         }
         self.flight.build(state, &mut scene);
         self.aircraft.build(state, &mut scene);
+        self.track(state, clocks);
         scene
+    }
+
+    /// How long the scene may wait for its next refresh with the camera at `view`, `locked` as in
+    /// [`refresh_interval_ms`]: the whole of it that interval while the camera moves and
+    /// [`STILL_MS`] while it rests, what moves in it until the fastest on the screen has gone
+    /// [`STEP_PX`].
+    pub fn waits(&self, view: &ViewState, locked: bool) -> Waits {
+        let interval = refresh_interval_ms(view.zoom, false);
+        let rests = self.still.as_ref().is_some_and(|still| still.view == *view);
+        let whole = if rests { interval.max(STILL_MS) } else { interval };
+        let vehicles = if refresh_interval_ms(view.zoom, locked) == 0.0 { 0.0 } else { self.pace.step_ms };
+        Waits { whole, vehicles: vehicles.min(whole) }
+    }
+
+    /// Works out [`Self::pace`] from where the vehicles just drawn are on the screen and were at the
+    /// refresh before. Zoomed out (7 and below) their motion is invisible and nothing is tracked.
+    fn track(&mut self, state: &AppState, Clocks { local_ms, feed_ms }: Clocks) {
+        let (view, [width, height]) = (state.controller.view(), state.controller.size());
+        let pace = &mut self.pace;
+        if view.zoom <= 7.0 {
+            *pace = Pace { step_ms: f64::INFINITY, ..Pace::default() };
+            return;
+        }
+        let interval = refresh_interval_ms(view.zoom, false);
+        let elapsed = local_ms - std::mem::replace(&mut pace.at_ms, local_ms);
+        let viewport = state.controller.viewport();
+        // (those off the screen too that may show on it: a long train, a label)
+        let margin = width.max(height) + 500.0 / meters_per_pixel(view.zoom, view.latitude);
+        let step_ms = |was: Option<[f64; 3]>, is: [f64; 3]| {
+            if was == Some(is) {
+                return f64::INFINITY;
+            }
+            let [x, y, depth] = viewport.project(is);
+            // (deeper than 1 is behind the camera)
+            if depth > 1.0 || x < -margin || y < -margin || x > width + margin || y > height + margin {
+                return f64::INFINITY;
+            }
+            // just come: how fast it goes shows at the next refresh, after the interval
+            let Some(was) = was.filter(|_| elapsed > 0.0) else { return interval };
+            let [x0, y0, _] = viewport.project(was);
+            STEP_PX * elapsed / (x - x0).hypot(y - y0)
+        };
+        // an aircraft's nose, so a turn on the spot counts, and its shadow, which may cross the view
+        // under one that is not in it
+        let to_sun = local_sun(sun_direction(feed_ms), view.latitude, view.longitude);
+        let seen = |[lon, lat, z]: [f64; 3], pose: &Pose, size_m: f64| {
+            let at = |east: f64, north: f64, z: f64| [lon + east / (M_PER_DEG * lat.to_radians().cos()), lat + north / M_PER_DEG, z];
+            let (sin, cos) = pose.heading.to_radians().sin_cos();
+            let nose = at(size_m / 2.0 * sin, size_m / 2.0 * cos, z);
+            let casts = shadow_opacity(pose.alt_ft, size_m, to_sun[2]) > 0.0;
+            [nose, if casts { at(-z * to_sun[0] / to_sun[2], -z * to_sun[1] / to_sun[2], 0.0) } else { nose }]
+        };
+        let drawn = &self.aircraft.latest;
+        let icons = drawn.icons.iter().map(|i| (i.id, seen(i.position, &i.pose, i.size_m)));
+        let meshes = drawn.groups.iter().flat_map(|g| &g.instances).map(|m| (m.id, seen(m.position, &m.pose, m.size_m)));
+        let was = std::mem::replace(&mut pace.aircraft, icons.chain(meshes).collect());
+        let aircraft_ms = pace.aircraft.iter().flat_map(|(id, is)| {
+            let was = was.get(id);
+            [0, 1].map(|i| step_ms(was.map(|w| w[i]), is[i]))
+        });
+        let aircraft_ms = aircraft_ms.fold(f64::INFINITY, f64::min);
+        // an aircraft whose steps would show on the interval moves in every frame
+        let aircraft_ms = if aircraft_ms < interval { 0.0 } else { aircraft_ms };
+
+        let (trains, ships) = (self.trains.builder().drawn(), self.ships.builder().drawn());
+        let lists = [state.trains.on_map_generation(), state.ships.on_map_generation()];
+        let places = (0..trains.len()).map(|i| (trains.positions[i], trains.color(i)[3])).chain(ships.positions.iter().map(|&at| (at, 0)));
+        let (of, was) = std::mem::replace(&mut pace.listed, (lists, places.collect()));
+        let was = |i: usize, seen: u8| was.get(i).filter(|w| of == lists && w.1 == seen).map(|w| w.0);
+        pace.step_ms = pace.listed.1.iter().enumerate().map(|(i, &(is, seen))| step_ms(was(i, seen), is)).fold(aircraft_ms, f64::min);
     }
 
     /// Where the followed train or ship is drawn now, `[lon, lat]` (`vehicleAt`, G:3142-3153):
@@ -221,22 +356,25 @@ mod tests {
     }
 
     #[test]
-    fn the_pacer_ticks_on_its_interval_and_forcing_keeps_the_tick() {
+    fn the_pacer_refreshes_what_moves_in_between_and_everything_when_forced() {
+        let waits = Waits { whole: 250.0, vehicles: 100.0 };
         let mut p = Pacer::default();
-        assert!(p.due(1000.0, 2.0, false), "the first frame refreshes");
-        assert!(!p.due(1200.0, 2.0, false));
-        assert_eq!(p.next_due_ms(2.0, false), 1500.0);
+        assert_eq!(p.due(1000.0, waits), Some(Refresh::Whole), "the first frame");
+        assert_eq!(p.due(1099.0, waits), None);
+        assert_eq!(p.next_due_ms(waits), 1100.0);
+        assert_eq!(p.due(1100.0, waits), Some(Refresh::Vehicles));
+        assert_eq!(p.due(1200.0, waits), Some(Refresh::Whole), "due before the next step");
+        assert_eq!(p.due(1201.0, Waits { vehicles: 250.0, ..waits }), None);
+        assert_eq!(p.due(1450.0, Waits { vehicles: 250.0, ..waits }), Some(Refresh::Whole));
         p.force();
-        assert_eq!(p.next_due_ms(2.0, false), f64::NEG_INFINITY);
-        assert!(p.due(1300.0, 2.0, false), "forced");
-        assert!(!p.due(1301.0, 2.0, false), "once");
-        // the forced one did not move the tick: still due at 1500
-        assert!(!p.due(1499.0, 2.0, false));
-        assert!(p.due(1500.0, 2.0, false));
-        // close in and locked: every frame
-        assert!(p.due(1500.0, 9.0, true));
-        assert!(p.due(1500.0, 9.0, true));
-        assert_eq!(p.next_due_ms(9.0, true), 1500.0);
+        assert_eq!(p.next_due_ms(waits), f64::NEG_INFINITY);
+        assert_eq!(p.due(1451.0, waits), Some(Refresh::Whole), "forced");
+        assert_eq!(p.due(1452.0, waits), None, "once");
+        // a fast aircraft close in: every frame
+        let fast = Waits { vehicles: 0.0, ..waits };
+        assert_eq!(p.due(1452.0, fast), Some(Refresh::Vehicles));
+        assert_eq!(p.due(1452.0, fast), Some(Refresh::Vehicles));
+        assert_eq!(p.next_due_ms(fast), 1452.0);
     }
 
     #[test]

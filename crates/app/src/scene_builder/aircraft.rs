@@ -27,8 +27,6 @@
 //! The result is [`Aircraft::latest`], handed to the aircraft layers as `SceneInput`'s
 //! `aircraft.scene` (`rustradar_map::layers::aircraft::Input`, item A4).
 
-use std::collections::HashMap;
-
 use rustradar_core::settings::shown_kinds;
 use rustradar_map::SceneInput;
 use rustradar_map::layers::aircraft::assets;
@@ -45,16 +43,7 @@ pub struct Aircraft {
     pub latest: AircraftScene,
     /// The aircraft labels' set across refreshes (item A7).
     labels: Labeller,
-    /// The feed clock of the latest refresh and where each aircraft drawn then was (lon, lat).
-    drawn_at: (f64, HashMap<u32, [f64; 2]>),
-    /// Some aircraft drawn moves visibly between two refreshes on the interval: refresh every frame.
-    moving: bool,
 }
-
-/// How far an aircraft may move on the screen between two refreshes before its steps show, px.
-const SMOOTH_STEP_PX: f64 = 0.5;
-/// Metres per degree of latitude.
-const M_PER_DEG: f64 = 111_320.0;
 
 impl Aircraft {
     /// What the drawing reads of the state and of the scene being built.
@@ -88,7 +77,6 @@ impl Aircraft {
             |f| motion.pose(f, feed_now),
             |f| liveries.for_flight(f, reference, local_now),
         );
-        self.track_motion(inputs.view.zoom, feed_now);
         // the taxiway networks of the airports aircraft are on the ground at, close in (A11)
         taxiways.taxiways_for(&self.latest.taxi_wanted, motion, local_now);
         // and the air pressure at the airports they are low near, so they land at the right height
@@ -99,37 +87,6 @@ impl Aircraft {
         // labelled change
         scene.aircraft.labels = self.labels.build(&self.latest, inputs.labelling, aircraft.generation(), |row| shown.get(row), label_scale);
     }
-
-    /// Whether some aircraft drawn moves visibly between refreshes on the interval, so the scene
-    /// should be refreshed every frame for smooth motion (as when the camera follows one).
-    pub fn moving(&self) -> bool {
-        self.moving
-    }
-
-    /// Works out [`Self::moving`] from how far the aircraft drawn moved since the last refresh.
-    /// Zoomed out (7 and below) their motion is invisible and nothing is tracked.
-    fn track_motion(&mut self, zoom: f64, feed_now: f64) {
-        let (then, before) = &mut self.drawn_at;
-        let elapsed = feed_now - *then;
-        let interval = super::refresh_interval_ms(zoom, false);
-        let mpp = self.latest.frame.mpp;
-        let mut fastest = 0.0f64; // px per ms
-        let mut now = HashMap::with_capacity(before.len());
-        if zoom > 7.0 && mpp > 0.0 {
-            let icons = self.latest.icons.iter().map(|i| (i.id, i.position));
-            let meshes = self.latest.groups.iter().flat_map(|g| g.instances.iter().map(|m| (m.id, m.position)));
-            for (id, [lon, lat, _]) in icons.chain(meshes) {
-                if let (Some(&[lon0, lat0]), true) = (before.get(&id), elapsed > 0.0) {
-                    let dx = (lon - lon0) * M_PER_DEG * lat.to_radians().cos();
-                    let dy = (lat - lat0) * M_PER_DEG;
-                    fastest = fastest.max(dx.hypot(dy) / mpp / elapsed);
-                }
-                now.insert(id, [lon, lat]);
-            }
-        }
-        self.moving = fastest * interval >= SMOOTH_STEP_PX;
-        self.drawn_at = (feed_now, now);
-    }
 }
 
 #[cfg(test)]
@@ -138,7 +95,9 @@ mod fixtures;
 
 #[cfg(test)]
 mod tests {
-    use rustradar_core::model::{BoundingBox, LiveSnapshot, SessionInfo, TopFlight};
+    use std::collections::HashMap;
+
+    use rustradar_core::model::{BoundingBox, FlightDetails, LiveSnapshot, SessionInfo, TopFlight, TrailPoint};
     use rustradar_scene::aircraft::{GroupModel, ICON_FILL};
     use rustradar_scene::aircraft_models::{ModelKind, model_size};
     use rustradar_core::geo::elevation;
@@ -147,8 +106,9 @@ mod tests {
 
     use super::fixtures::{self, ARLANDA, STOCKHOLM, WORLD};
     use super::*;
-    use crate::scene_builder::SceneBuilder;
+    use crate::scene_builder::{Pacer, Refresh, SceneBuilder};
     use crate::state::aircraft::{Answer, Feeds, LoadedReference};
+    use crate::state::flight::{FIXTURE_DETAILS, SelectOptions};
     use crate::state::{Startup, aircraft};
 
     /// The clock of the app's shots (`tests/common`'s `NOW_MS`): 2026-06-21 10:00 UTC.
@@ -200,30 +160,84 @@ mod tests {
         std::mem::take(&mut builder.aircraft.latest)
     }
 
-    /// Whether the aircraft at `at` move visibly between refreshes, from two refreshes 50 ms
-    /// apart on the feed clock, as the pacer reads it after the second.
-    fn moving_at((latitude, longitude, zoom, pitch, bearing): At) -> bool {
+    /// How often the scene at `at` is made whole, and how often only what moves in it, in a second of
+    /// a 60 Hz screen (after the first tenth, where no motion is known yet).
+    fn refreshes_a_second((latitude, longitude, zoom, pitch, bearing): At) -> [usize; 2] {
         let view = ViewState { longitude, latitude, zoom, bearing, pitch, position: None };
         let mut state = AppState::new(Startup::default(), None, None, None, view, [1100.0, 720.0]);
         state.aircraft = aircraft::Aircraft::with_feeds(Some(Box::new(Synthetic(fixtures::synthetic_snapshot(NOW_MS)))));
         state.poll(NOW_MS);
-        let mut builder = SceneBuilder::default();
-        let clocks = state.clocks(NOW_MS);
-        builder.build(&mut state, clocks, 1.0);
-        assert!(!builder.aircraft.moving(), "one refresh shows no motion yet");
-        let clocks = state.clocks(NOW_MS + 50.0);
-        builder.build(&mut state, clocks, 1.0);
-        builder.aircraft.moving()
+        let (mut builder, mut pacer) = (SceneBuilder::default(), Pacer::default());
+        let mut made = [0; 2];
+        for frame in 0..66 {
+            let now = NOW_MS + f64::from(frame) * 1000.0 / 60.0;
+            let clocks = state.clocks(now);
+            let Some(refresh) = pacer.due(now, builder.waits(&view, false)) else { continue };
+            match refresh {
+                Refresh::Whole => builder.build(&mut state, clocks, 1.0),
+                Refresh::Vehicles => builder.step(&mut state, clocks),
+            };
+            made[refresh as usize] += usize::from(frame >= 6);
+        }
+        made
     }
 
     #[test]
-    fn close_in_moving_aircraft_ask_for_every_frame() {
-        // Arlanda at zoom 13.5: the arrival overhead moves pixels per refresh on the interval
-        assert!(moving_at(V4));
-        // zoom 9 over Stockholm: airliners move a tenth of a pixel or so per 50 ms
-        assert!(!moving_at(V3));
-        // zoomed out nothing is tracked
-        assert!(!moving_at(V1));
+    fn slow_or_far_out_traffic_asks_for_few_refreshes_and_a_fast_aircraft_for_every_frame() {
+        // zoomed out, and at zoom 9, where an airliner needs a tenth of a second for half a pixel
+        assert_eq!(refreshes_a_second(V1), [2, 0]);
+        assert_eq!(refreshes_a_second(V3), [5, 5]);
+        // over one that flies low
+        let snapshot = fixtures::synthetic_snapshot(NOW_MS);
+        let low = snapshot.flights[WORLD..].iter().filter(|f| !f.on_ground).min_by_key(|f| f.alt).unwrap();
+        assert_eq!(refreshes_a_second((low.lat.into(), low.lon.into(), 13.0, 0.0, 0.0)), [4, 56]);
+    }
+
+    /// Between two whole builds the vehicles and the picked flight's label, ring, trail and route are
+    /// made just as a whole build at that moment makes them.
+    #[test]
+    fn a_step_draws_what_moves_as_a_whole_build_does() {
+        let (latitude, longitude, zoom, pitch, bearing) = V4;
+        let view = ViewState { longitude, latitude, zoom, bearing, pitch, position: None };
+        let dir = std::env::temp_dir().join(format!("rustradar-step-fixture-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(FIXTURE_DETAILS)).unwrap();
+        let snapshot = fixtures::synthetic_snapshot(NOW_MS);
+        fixtures::write_fixture(&dir, &snapshot).unwrap();
+        // one that flies near the airport, and where it came from
+        let picked = snapshot.flights.iter().rfind(|f| !f.on_ground).unwrap();
+        let point = |i: u64| TrailPoint {
+            timestamp: NOW_MS as u64 / 1000 - 60 * (3 - i),
+            latitude: picked.lat - 0.03 * (3 - i) as f32,
+            longitude: picked.lon,
+            altitude: picked.alt,
+            ground_speed: 200,
+            track: 0,
+            vertical_speed: 0,
+            source: 0,
+        };
+        let details = FlightDetails { trail: (0..3).map(point).collect(), ..Default::default() };
+        std::fs::write(dir.join(FIXTURE_DETAILS).join(format!("{}.json", picked.id)), serde_json::to_vec(&details).unwrap()).unwrap();
+        let [stepped, whole] = [Refresh::Vehicles, Refresh::Whole].map(|refresh| {
+            let startup = Startup { fixture: Some(dir.clone()), ..Default::default() };
+            let mut state = AppState::new(startup, None, None, None, view, [1100.0, 720.0]);
+            state.persisted.settings.aircraft_labels = true;
+            state.poll(NOW_MS);
+            state.select_flight(Some(picked.id), SelectOptions::default(), NOW_MS);
+            state.poll(NOW_MS);
+            let mut builder = SceneBuilder::default();
+            let clocks = state.clocks(NOW_MS);
+            let before = builder.build(&mut state, clocks, 1.0);
+            let clocks = state.clocks(NOW_MS + 100.0);
+            let scene = match refresh {
+                Refresh::Whole => builder.build(&mut state, clocks, 1.0),
+                Refresh::Vehicles => builder.step(&mut state, clocks),
+            };
+            let [was, is] = [&before, &scene].map(|s| s.route.trail.as_ref().unwrap().path.clone());
+            assert!(is.len() == 4 && is[..3] == was[..3] && is[3] != was[3], "the trail's end goes with the aircraft");
+            (scene.aircraft.scene, scene.aircraft.labels, scene.route, scene.markers, scene.labels.marked)
+        });
+        assert!(stepped == whole);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `(group id, instances, gear)` of each mesh group, in order.

@@ -1,6 +1,6 @@
 //! The 3D terrain's cover textures, CPU side (item Z2; doc 04 §14.3, §14.5; plan 1.4.12): how big
 //! each terrain tile's cover is, which covers are kept within the memory budget, which are drawn
-//! again when what is draped over them changes, and in what order, a few each frame.
+//! again when what is draped over them changes, and in what order, so many dots each frame.
 //!
 //! Today's app drapes the map's flat layers over the 3D surface with deck.gl's `TerrainExtension`:
 //! `TerrainEffect` keeps one `TerrainCover` (a framebuffer) per terrain tile, into which every
@@ -12,21 +12,26 @@
 //!   zoom plus one (1024 texels across a 512 px tile, whatever its distance), the layer's deepest
 //!   tiles at the view's zoom rounded when that is deeper; `makeViewport` caps the side at 2048
 //!   (4096 here on desktop: [`MAX_COVER_SIZE`]). deck fixes a tile's size when its cover is first
-//!   made; here it grows as the view comes closer, [`COVERS_PER_FRAME`] covers a frame.
+//!   made; here it grows as the view comes closer, one cover a frame, its picture stretched until
+//!   it is drawn again.
 //! - **What makes a cover draw again** ([`CoverCache::invalidate`], [`CoverCache::invalidate_all`]):
 //!   deck redraws a cover when the list of draped sublayers whose tiles meet it changes
 //!   (`_updateLayers` with `getIntersectingLayers`), and every cover when a draped layer that is
-//!   not tiled changes (`layerNeedsRedraw`). Two tiles' squares meet when one holds the other.
+//!   not tiled changes (`layerNeedsRedraw`). Two tiles' squares meet when one holds the other. Here
+//!   only the [`CHUNK`]s of a cover that show the change are drawn again.
 //! - **The budget** ([`CoverCache::plan`], plan 1.4.12): deck has none and keeps a cover for every
 //!   terrain tile it caches. Here the covers' texels stay within [`BUDGET`] (256 MB on desktop, 96
 //!   MB on phones): covers of tiles no longer drawn go first, the longest unseen first; then the
 //!   covers drawn the finest for their size on the screen ([`Want::weight`]) are halved, down to
 //!   [`MIN_COVER_SIZE`]; a cover cut down grows back once there is room again. Sizes change only
 //!   when that makes room or uses it, so they settle while the view does.
-//! - **A few a frame** ([`CoverCache::next`], plan 1.4.4): at most [`COVERS_PER_FRAME`] covers are
-//!   drawn in a frame, those never drawn first (their tiles show the bare mesh colour until then),
-//!   then those out of date (they show their last picture until then), the largest on the screen
-//!   first. deck draws every cover that needs it in the frame it notices.
+//! - **So many dots a frame** ([`CoverCache::next`], plan 1.4.4): at most [`TEXELS_PER_FRAME`] are
+//!   drawn in a frame, a [`CHUNK`] at a time. First the covers with no picture, the nearest first
+//!   (their tiles show the flat ground until then; one larger than a chunk gets a coarse picture of
+//!   all of it, then its chunks), then the chunks out of date (they show their last picture until
+//!   then), the longest undrawn first, so that one that changes all the time holds up no other.
+//!   While the camera moves only one of those is drawn every [`MOVING_TURN`] frames. deck draws
+//!   every cover that needs it in the frame it notices.
 
 use std::collections::HashMap;
 
@@ -39,10 +44,12 @@ use crate::tiles::TileIndex;
 pub const MAX_COVER_SIZE: u32 = if cfg!(any(target_os = "android", target_os = "ios")) { 2048 } else { 4096 };
 /// The smallest side a cover is cut down to for the budget, texels.
 pub const MIN_COVER_SIZE: u32 = 64;
-/// Covers drawn (or drawn again) in one frame (plan 1.4.4).
-pub const COVERS_PER_FRAME: usize = 2;
-/// Covers never drawn yet may take a frame up to this many: without one a tile is near black.
-pub const FRESH_COVERS_PER_FRAME: usize = 8;
+/// A cover is drawn in squares of this side, texels (one no larger in one go).
+pub const CHUNK: u32 = 1024;
+/// The dots drawn into covers in one frame (plan 1.4.4): two chunks.
+pub const TEXELS_PER_FRAME: u32 = 2 * CHUNK * CHUNK;
+/// While the camera moves, a chunk out of date is drawn (and a cover grows) every so many frames.
+pub const MOVING_TURN: u64 = 4;
 /// The covers' texels on desktop, bytes (plan 1.4.12).
 pub const DESKTOP_BUDGET: usize = 256 * 1024 * 1024;
 /// The covers' texels on a phone, bytes (plan 1.4.12).
@@ -93,15 +100,22 @@ pub struct Want {
     pub weight: f64,
 }
 
-/// Where a cover's picture stands.
+/// A square of a cover, [`CHUNK`] texels a side at most.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Chunk {
+    /// To be drawn: not drawn yet at this size, or something draped over it has changed since.
+    due: bool,
+    /// The plan it was last drawn in (or its picture stretched to a new size), 0 for never.
+    drawn: u64,
+}
+
+/// What of a cover one pass draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CoverState {
-    /// Not drawn yet (made, or made again at another size): the tile shows the mesh colour.
-    Fresh,
-    /// Drawn and up to date.
-    Drawn,
-    /// Drawn, but something draped over it has changed since.
-    Stale,
+pub enum Part {
+    /// All of it in one chunk's texels, stretched over a larger cover with no picture yet.
+    Coarse,
+    /// One of its chunks, counted row by row from the north-west.
+    Chunk(u32),
 }
 
 /// One terrain tile's cover.
@@ -111,7 +125,7 @@ pub struct Cover {
     pub wanted: u32,
     /// The side it has: `wanted`, or less for the budget; 0 for none.
     pub size: u32,
-    pub state: CoverState,
+    chunks: Vec<Chunk>,
     /// Its tile's [`Want::weight`] the last time it was drawn.
     pub weight: f64,
     /// The plan it was last drawn in.
@@ -126,18 +140,35 @@ impl Cover {
         self.visible
     }
 
-    /// Whether it waits to be drawn: its tile is drawn, it has texels, its picture is not current.
+    /// How many chunks it is across.
+    pub fn across(&self) -> u32 {
+        self.size.div_ceil(CHUNK)
+    }
+
+    /// Whether it has a picture to show, out of date or not.
+    pub fn shows(&self) -> bool {
+        self.chunks.first().is_some_and(|c| c.drawn > 0)
+    }
+
+    /// Whether it waits to be drawn: its tile is drawn, some of its picture is not current.
     pub fn waiting(&self) -> bool {
-        self.visible && self.size > 0 && self.state != CoverState::Drawn
+        self.visible && self.chunks.iter().any(|c| c.due)
+    }
+
+    /// Makes it `size` texels a side: all to be drawn, its picture (if any) stretched until then.
+    fn resize(&mut self, size: u32, clock: u64) {
+        let drawn = if self.shows() { clock } else { 0 };
+        self.size = size;
+        self.chunks = vec![Chunk { due: true, drawn }; self.across().pow(2) as usize];
     }
 }
 
-/// What the GPU side does after a [`CoverCache::plan`]: textures to let go and textures to make
-/// (a tile in both is made again at its new size).
+/// What the GPU side does after a [`CoverCache::plan`]: textures to let go and textures to make.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
     pub free: Vec<TileIndex>,
-    /// Tiles and the sides to make their textures at.
+    /// Tiles and the sides to make their textures at (in place of the one it has, whose picture it
+    /// takes over if [`Cover::shows`]).
     pub allocate: Vec<(TileIndex, u32)>,
 }
 
@@ -149,12 +180,19 @@ pub struct CoverCache {
     clock: u64,
     /// The last plan left drawn covers to grow in the next ones.
     growing: bool,
+    /// The camera is on the move: what is out of date waits for a turn ([`MOVING_TURN`]).
+    pub moving: bool,
 }
 
 impl CoverCache {
     /// No covers, within `budget` bytes ([`BUDGET`] in the app).
     pub fn new(budget: usize) -> Self {
-        CoverCache { covers: HashMap::new(), budget, clock: 0, growing: false }
+        CoverCache { covers: HashMap::new(), budget, clock: 0, growing: false, moving: false }
+    }
+
+    /// Whether what is out of date is drawn in this frame.
+    fn turn(&self) -> bool {
+        !self.moving || self.clock.is_multiple_of(MOVING_TURN)
     }
 
     pub fn budget(&self) -> usize {
@@ -217,7 +255,7 @@ impl CoverCache {
             let cover = self.covers.entry(want.tile).or_insert(Cover {
                 wanted: want.size,
                 size: 0,
-                state: CoverState::Fresh,
+                chunks: Vec::new(),
                 weight: want.weight,
                 seen: clock,
                 visible: true,
@@ -297,31 +335,25 @@ impl CoverCache {
             total += more;
         }
 
-        // (the largest on the screen first; one with a picture keeps it until its turn to grow comes, or
-        // its tile would be bare for a frame)
+        // (the largest on the screen first; of those with a picture one grows at a time)
         targets.sort_by(|a, b| b.2.total_cmp(&a.2));
         self.growing = false;
-        let mut grown = 0;
+        let mut may_grow = self.turn();
         for (tile, target, ..) in targets {
             let Some(cover) = self.covers.get_mut(&tile) else { continue };
             if cover.size == target {
                 continue;
             }
-            if cover.size > 0 && target > cover.size && cover.state != CoverState::Fresh {
-                if grown == COVERS_PER_FRAME {
-                    self.growing = true;
-                    continue;
-                }
-                grown += 1;
-            }
-            if cover.size > 0 {
-                plan.free.push(tile);
+            if cover.shows() && target > cover.size && !std::mem::take(&mut may_grow) {
+                self.growing = true;
+                continue;
             }
             if target > 0 {
                 plan.allocate.push((tile, target));
+            } else {
+                plan.free.push(tile);
             }
-            cover.size = target;
-            cover.state = CoverState::Fresh;
+            cover.resize(target, clock);
         }
         plan
     }
@@ -329,40 +361,57 @@ impl CoverCache {
     /// Something draped over the squares of `changed` tiles (of any layer) changed: the covers they
     /// meet are out of date.
     pub fn invalidate(&mut self, changed: &[TileIndex]) {
-        if changed.is_empty() {
-            return;
-        }
-        for (&tile, cover) in &mut self.covers {
-            if cover.state == CoverState::Drawn && changed.iter().any(|&c| tiles_meet(tile, c)) {
-                cover.state = CoverState::Stale;
-            }
+        if !changed.is_empty() {
+            self.invalidate_where(|chunk, _| changed.iter().any(|&c| tiles_meet(chunk, c)));
         }
     }
 
     /// Something draped everywhere changed: every cover is out of date.
     pub fn invalidate_all(&mut self) {
-        for cover in self.covers.values_mut() {
-            if cover.state == CoverState::Drawn {
-                cover.state = CoverState::Stale;
+        self.invalidate_where(|_, _| true);
+    }
+
+    /// Something draped over the chunks that `changed` says (each handed over as the tile of its
+    /// square, with its texels a side) changed: they are out of date.
+    pub fn invalidate_where(&mut self, changed: impl Fn(TileIndex, u32) -> bool) {
+        for (tile, cover) in &mut self.covers {
+            let n = cover.across();
+            for (i, chunk) in (0..).zip(&mut cover.chunks) {
+                chunk.due |= changed(TileIndex::new(tile.x * n + i % n, tile.y * n + i / n, tile.z + n.ilog2()), cover.size / n);
             }
         }
     }
 
-    /// The covers to draw now: the drawn tiles' covers never drawn (up to
-    /// [`FRESH_COVERS_PER_FRAME`], or `max` if larger), then those out of date to make up `max`,
-    /// the largest on the screen first. They count as drawn from here.
-    pub fn next(&mut self, max: usize) -> Vec<TileIndex> {
-        let mut waiting: Vec<(TileIndex, &Cover)> = self.covers.iter().filter(|(_, c)| c.waiting()).map(|(&t, c)| (t, c)).collect();
-        waiting.sort_by(|(ta, a), (tb, b)| {
-            (a.state != CoverState::Fresh).cmp(&(b.state != CoverState::Fresh)).then(b.weight.total_cmp(&a.weight)).then(ta.cmp_key(*tb))
-        });
-        let fresh = waiting.iter().filter(|(_, c)| c.state == CoverState::Fresh).count();
-        let take = max.max(fresh.min(FRESH_COVERS_PER_FRAME));
-        let chosen: Vec<TileIndex> = waiting.into_iter().take(take).map(|(t, _)| t).collect();
-        for tile in &chosen {
-            if let Some(cover) = self.covers.get_mut(tile) {
-                cover.state = CoverState::Drawn;
+    /// What to draw now, `texels` dots at most, but always something where a cover has no picture (or
+    /// one is out of date and the camera rests): in the module's order. It counts as drawn from here.
+    pub fn next(&mut self, texels: u32) -> Vec<(TileIndex, Part)> {
+        let mut due: Vec<(u64, f64, TileIndex, Part)> = Vec::new();
+        for (&tile, cover) in self.covers.iter().filter(|(_, c)| c.waiting()) {
+            // (its weight is its extent over its distance)
+            let near = cover.weight * 2f64.powi(tile.z as i32);
+            if !cover.shows() && cover.across() > 1 {
+                due.push((0, near, tile, Part::Coarse));
+            } else {
+                due.extend((0..).zip(&cover.chunks).filter(|(_, c)| c.due).map(|(i, c)| (c.drawn, near, tile, Part::Chunk(i))));
             }
+        }
+        due.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp_key(b.2)));
+        let mut again = if self.moving { usize::from(self.turn()) } else { usize::MAX };
+        let mut left = texels;
+        let mut chosen = Vec::new();
+        for (drawn, _, tile, part) in due {
+            let Some(cover) = self.covers.get_mut(&tile) else { continue };
+            let side = if part == Part::Coarse { CHUNK } else { cover.size / cover.across() };
+            if (drawn > 0 && again == 0) || (side * side > left && !chosen.is_empty()) {
+                break;
+            }
+            again -= usize::from(drawn > 0);
+            left = left.saturating_sub(side * side);
+            match part {
+                Part::Coarse => cover.chunks.iter_mut().for_each(|c| c.drawn = self.clock),
+                Part::Chunk(i) => cover.chunks[i as usize] = Chunk { due: false, drawn: self.clock },
+            }
+            chosen.push((tile, part));
         }
         chosen
     }
@@ -430,7 +479,7 @@ mod tests {
     fn the_budgets_are_the_plans() {
         assert_eq!((DESKTOP_BUDGET, PHONE_BUDGET), (256 * MIB, 96 * MIB));
         assert_eq!(BUDGET, if cfg!(any(target_os = "android", target_os = "ios")) { PHONE_BUDGET } else { DESKTOP_BUDGET });
-        assert_eq!(COVERS_PER_FRAME, 2);
+        assert_eq!(TEXELS_PER_FRAME, 2 * 1024 * 1024);
     }
 
     /// Only tiles one inside the other meet.
@@ -487,15 +536,15 @@ mod tests {
         assert!(!small.is_empty() && small.iter().all(|&x| x < 4), "{small:?}");
         // a second plan of the same view keeps the sizes
         assert_eq!(cache.plan(&twelve, |_| true), Plan::default());
-        assert_eq!(cache.next(usize::MAX).len(), 12);
-        // the terrain lets go of four tiles: their covers go, and the cut ones grow back, a few a frame
+        assert_eq!(cache.next(u32::MAX).len(), 12);
+        // the terrain lets go of four tiles: their covers go, and the cut ones grow back, one a frame
         let eight: Vec<Want> = (0..8).map(|x| want(x, 1.0 + f64::from(x))).collect();
         let plan = cache.plan(&eight, |t| t.x < 8);
         assert!(plan.free.contains(&TileIndex::new(11, 0, 14)));
         let mut grown = plan.allocate;
-        assert_eq!(grown.len(), COVERS_PER_FRAME);
+        assert_eq!(grown.len(), 1);
         while cache.waiting() > 0 {
-            cache.next(usize::MAX);
+            cache.next(u32::MAX);
             grown.extend(cache.plan(&eight, |t| t.x < 8).allocate);
         }
         assert!((0..8).all(|x| cache.get(TileIndex::new(x, 0, 14)).unwrap().size == 1024));
@@ -519,41 +568,87 @@ mod tests {
         assert_eq!(cache.waiting(), 3);
     }
 
-    /// Never drawn first (more of those at a time), then out of date, the largest on the screen first; a
-    /// change draped over a tile's square (or one holding it, or inside it) puts its cover out of
-    /// date, others not.
+    /// The covers with no picture come first, the nearest first, then those out of date, the longest
+    /// undrawn first; a change draped over a tile's square (or one holding it, or inside it) puts its
+    /// cover out of date, others not.
     #[test]
     fn covers_are_drawn_a_few_at_a_time_and_again_when_what_is_draped_changes() {
         let mut cache = CoverCache::new(DESKTOP_BUDGET);
-        let wants: Vec<Want> = (0..5).map(|x| Want { tile: TileIndex::new(x, 0, 3), size: 1024, weight: f64::from(x) }).collect();
+        let tile = |x| TileIndex::new(x, 0, 3);
+        let wants: Vec<Want> = (0..5).map(|x| Want { tile: tile(x), size: 1024, weight: f64::from(x) }).collect();
         cache.plan(&wants, |_| true);
         assert_eq!(cache.waiting(), 5);
-        // never drawn: not held to the two a frame, so no tile waits bare
-        assert_eq!(cache.next(2), [4, 3, 2, 1, 0].map(|x| TileIndex::new(x, 0, 3)));
-        assert!(cache.next(2).is_empty());
+        let next = |cache: &mut CoverCache| cache.next(TEXELS_PER_FRAME).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+        assert_eq!(next(&mut cache), [tile(4), tile(3)]);
+        cache.plan(&wants, |_| true);
+        assert_eq!(next(&mut cache), [tile(2), tile(1)]);
+        assert_eq!(next(&mut cache), [tile(0)]);
+        assert!(next(&mut cache).is_empty());
         // a z5 ground tile inside tile 1's square, and a z1 tile holding tiles 0 to 3
         cache.invalidate(&[TileIndex::new(5, 1, 5)]);
-        assert_eq!(cache.get(TileIndex::new(1, 0, 3)).unwrap().state, CoverState::Stale);
+        assert!(cache.get(tile(1)).unwrap().waiting());
         assert_eq!(cache.waiting(), 1);
         cache.invalidate(&[TileIndex::new(0, 0, 1)]);
         assert_eq!(cache.waiting(), 4);
-        assert_eq!(cache.get(TileIndex::new(4, 0, 3)).unwrap().state, CoverState::Drawn);
-        // a new tile comes before those out of date, whatever its size on the screen
+        assert!(!cache.get(tile(4)).unwrap().waiting());
+        // a new tile comes before those out of date, and the nearer of two before the larger on the
+        // screen; one at least is drawn, however few dots a frame may take
         let mut more = wants.clone();
         more.push(Want { tile: TileIndex::new(7, 7, 3), size: 1024, weight: 0.5 });
+        more.push(Want { tile: TileIndex::new(90, 90, 7), size: 1024, weight: 0.4 });
         cache.plan(&more, |_| true);
-        assert_eq!(cache.next(1), [TileIndex::new(7, 7, 3)]);
-        assert_eq!(cache.next(1), [TileIndex::new(3, 0, 3)]);
-        assert_eq!(FRESH_COVERS_PER_FRAME, 8);
+        assert_eq!(cache.next(1), [(TileIndex::new(90, 90, 7), Part::Chunk(0))]);
+        assert_eq!(cache.next(1), [(TileIndex::new(7, 7, 3), Part::Chunk(0))]);
+        assert_eq!(cache.next(1), [(tile(3), Part::Chunk(0))]);
         cache.invalidate_all();
-        assert_eq!(cache.waiting(), 6);
+        assert_eq!(cache.waiting(), 7);
         // a cover whose tile is not drawn waits for it to be drawn again
         cache.plan(&wants[..2], |_| true);
         assert_eq!(cache.waiting(), 2);
         // and turned off, every texture goes
         let freed = cache.clear();
-        assert_eq!(freed.len(), 6);
+        assert_eq!(freed.len(), 7);
         assert!(cache.is_empty() && cache.bytes() == 0);
+    }
+
+    /// However large the covers, a frame draws [`TEXELS_PER_FRAME`] dots at most, a large one coarsely
+    /// first; in the end every chunk is drawn, once, though another cover changes all the time. While
+    /// the camera moves one chunk out of date comes every [`MOVING_TURN`] frames.
+    #[test]
+    fn large_covers_are_drawn_in_chunks_so_many_dots_a_frame() {
+        let sizes = [4096, 2048, 1024, 512, 512];
+        let (tile, busy) = (|x| TileIndex::new(x, 0, 16), TileIndex::new(4, 0, 16));
+        let wants: Vec<Want> = (0..).zip(sizes).map(|(x, size)| Want { tile: tile(x), size, weight: 1.0 }).collect();
+        let mut cache = CoverCache::new(DESKTOP_BUDGET);
+        // what each frame draws until all but the busy cover are drawn, and their chunks
+        let run = |cache: &mut CoverCache| {
+            let (mut frames, mut chunks) = (Vec::new(), Vec::new());
+            while frames.is_empty() || cache.iter().any(|(t, c)| t != busy && c.waiting()) {
+                cache.plan(&wants, |_| true);
+                cache.invalidate(&[busy]);
+                let parts = cache.next(TEXELS_PER_FRAME);
+                let dots: u32 = parts.iter().map(|&(t, part)| if part == Part::Coarse { CHUNK } else { sizes[t.x as usize].min(CHUNK) }.pow(2)).sum();
+                assert!(dots <= TEXELS_PER_FRAME, "{dots} dots");
+                chunks.extend(parts.iter().filter_map(|&(t, part)| if let Part::Chunk(i) = part { Some((t.x, i)) } else { None }).filter(|&(x, _)| x != busy.x));
+                frames.push(parts);
+            }
+            chunks.sort_unstable();
+            (frames, chunks)
+        };
+        let all: Vec<(u32, u32)> = (0..).zip([16, 4, 1, 1]).flat_map(|(x, n)| (0..n).map(move |i| (x, i))).collect();
+        let (frames, chunks) = run(&mut cache);
+        assert_eq!(frames[0], [(tile(0), Part::Coarse), (tile(1), Part::Coarse)]);
+        assert_eq!(chunks, all);
+        cache.invalidate_all();
+        cache.moving = true;
+        let (frames, chunks) = run(&mut cache);
+        assert_eq!(chunks, all);
+        assert!(frames.windows(MOVING_TURN as usize).all(|f| f.iter().map(Vec::len).sum::<usize>() == 1), "{frames:?}");
+        // (only the chunks that show a change are drawn again)
+        cache.moving = false;
+        cache.next(u32::MAX);
+        cache.invalidate(&[TileIndex::new(3, 1, 18), TileIndex::new(5, 0, 17)]);
+        assert_eq!(cache.next(u32::MAX), [(tile(2), Part::Chunk(0)), (tile(0), Part::Chunk(7))]);
     }
 
     /// A cover is drawn again larger when the camera comes closer, and keeps its size when it goes
@@ -566,9 +661,10 @@ mod tests {
         cache.plan(&at(16.2), |_| true);
         cache.next(1);
         assert_eq!(cache.get(tile).unwrap().size, 1024);
-        assert_eq!(cache.plan(&at(18.4), |_| true).allocate.len(), 1);
+        assert_eq!(cache.plan(&at(18.4), |_| true), Plan { free: vec![], allocate: vec![(tile, 2048)] });
         assert_eq!(cache.get(tile).unwrap().size, 2048);
-        cache.next(1);
+        assert!(cache.get(tile).unwrap().shows(), "its picture until it is drawn again");
+        assert_eq!(cache.next(u32::MAX).len(), 4);
         assert_eq!(cache.plan(&at(16.2), |_| true), Plan::default());
         assert_eq!(cache.get(tile).unwrap().size, 2048);
     }

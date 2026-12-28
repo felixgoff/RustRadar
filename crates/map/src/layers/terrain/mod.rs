@@ -317,6 +317,11 @@ impl Layer for Terrain {
     fn pending(&self) -> bool {
         self.shown && (self.reselect || self.tiles.loading() || self.covers.waiting() > 0)
     }
+
+    /// (each frame draws a few of the covers due: one after the other, not at a waiting map's pace)
+    fn next_frame_ms(&self, now_ms: f64) -> Option<f64> {
+        (self.shown && self.covers.waiting() > 0).then_some(now_ms)
+    }
 }
 
 #[cfg(test)]

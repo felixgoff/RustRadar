@@ -11,6 +11,7 @@
 //! same height, no depth written: painted in layer order, so no z-fighting), under the buildings,
 //! trees and aircraft; on the 3D terrain draped into its covers as the ground is.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use rustradar_core::geo::Basemap;
@@ -18,7 +19,7 @@ use rustradar_core::model::{AirportFeature, Runway, TaxiLine};
 use rustradar_scene::airport_paint::{PaintMesh, PaintVertex, build};
 use rustradar_scene::geom::path::LocalMercator;
 
-use super::terrain::cover::DrawnArea;
+use super::terrain::cover::{DrawnArea, MIN_COVER_SIZE};
 use super::{DrawCx, Drape, Init, Layer, PrepareCx, note_drawn_area};
 use crate::frame::FrameSlot;
 use crate::look::LightUniform;
@@ -58,8 +59,8 @@ pub struct AirportPaint {
     local: LocalMercator,
     /// The input the mesh was made from.
     built: Option<Built>,
-    /// Where it draws into the terrain's covers (while drawn).
-    area: Option<DrawnArea>,
+    /// The mesh's indices in [`runs`], each with where it draws into the terrain's covers.
+    runs: Vec<(Range<u32>, DrawnArea)>,
     slot: Option<FrameSlot>,
 }
 
@@ -87,9 +88,14 @@ impl AirportPaint {
             mesh: Mesh::new(device, "airport paint", &[], &[]),
             local: LocalMercator::new(glam::DVec2::ZERO, 1.0),
             built: None,
-            area: None,
+            runs: Vec::new(),
             slot: None,
         }
+    }
+
+    /// The covers it draws into are out of date.
+    fn note_covers(&self) {
+        self.runs.iter().for_each(|(_, area)| note_drawn_area(*area));
     }
 
     /// Triangles drawn this frame (tests).
@@ -98,8 +104,22 @@ impl AirportPaint {
     }
 }
 
-fn area_of(mesh: &PaintMesh) -> Option<DrawnArea> {
-    mesh.bounds.and_then(|b| DrawnArea::round(b, 2.0))
+/// Quads in one of the [`runs`].
+const RUN: usize = 64;
+
+/// `mesh`'s indices, cut into runs in the order they are painted, each with the box round its quads:
+/// the mesh holds every airport near the view, a cover draws only what it shows of it.
+fn runs(mesh: &PaintMesh) -> Vec<(Range<u32>, DrawnArea)> {
+    // (a line's corners as the shader widens them)
+    let corner = |v: &PaintVertex| mesh.local.to_world([0, 1].map(|i| f64::from(v.pos[i] + v.across[i] * v.st[1] * v.dims[0]))).to_array();
+    (0..)
+        .step_by(6 * RUN)
+        .zip(mesh.vertices.chunks(4 * RUN))
+        .filter_map(|(first, quads)| {
+            let area = quads.iter().map(corner).map(|p| DrawnArea::world(p, p, 2.0)).reduce(DrawnArea::join)?;
+            Some((first..first + quads.len() as u32 / 4 * 6, area))
+        })
+        .collect()
 }
 
 impl Layer for AirportPaint {
@@ -119,27 +139,18 @@ impl Layer for AirportPaint {
             self.local = made.local;
             self.built = Some((input.runways.clone(), input.taxi_lines.clone(), features.clone()));
             // the covers it was in, and those it is in now, are drawn again
-            if let Some(was) = self.area.take() {
-                note_drawn_area(was);
-            }
-            self.area = area_of(&made);
-            if let Some(now) = self.area {
-                note_drawn_area(now);
-            }
+            self.note_covers();
+            self.runs = runs(&made);
+            self.note_covers();
         }
         if !shown {
-            if self.slot.take().is_some()
-                && let Some(was) = self.area
-            {
-                note_drawn_area(was);
+            if self.slot.take().is_some() {
+                self.note_covers();
             }
             return;
         }
-        if self.slot.is_none()
-            && fresh
-            && let Some(now) = self.area
-        {
-            note_drawn_area(now);
+        if self.slot.is_none() && fresh {
+            self.note_covers();
         }
         self.light.prepare(cx);
         self.slot = Some(cx.frames.push(&cx.view.local(self.local.anchor, self.local.scale, 0.0)));
@@ -153,7 +164,11 @@ impl Layer for AirportPaint {
         pass.set_pipeline(&self.pipeline);
         self.light.bind(pass);
         cx.bind_frame(pass, slot);
-        self.mesh.draw(pass);
+        let Some(cover) = cx.cover else { return self.mesh.draw(pass) };
+        self.mesh.bind(pass);
+        for (indices, _) in self.runs.iter().filter(|(_, area)| area.meets(cover, MIN_COVER_SIZE)) {
+            pass.draw_indexed(indices.clone(), 0, 0..1);
+        }
     }
 
     fn drape(&self) -> Drape {
@@ -171,11 +186,11 @@ mod tests {
     use rustradar_scene::camera::{ViewState, world_to_lng_lat};
 
     use super::*;
-    use crate::frame::ViewFrame;
+    use crate::frame::{ViewFrame, tile_extent};
     use crate::gpu::testing::gpu;
     use crate::headless::{FORMAT, Image, render_with};
     use crate::io::DirTiles;
-    use crate::layers::{earth, ground, sky};
+    use crate::layers::{TileIndex, earth, ground, sky};
     use crate::renderer::{MapRenderer, SceneInput};
 
     /// 2026-06-21 10:00 UTC: noon in Stockholm.
@@ -219,6 +234,30 @@ mod tests {
     fn taxi_lines() -> Vec<TaxiLine> {
         let line = |pts: &[(f64, f64)]| TaxiLine { kind: TaxiKind::Taxiway, r#ref: None, points: pts.iter().map(|&(a, r)| on_01l(a, r)).collect() };
         vec![line(&[(150.0, 0.0), (150.0, 120.0), (300.0, 180.0)]), line(&[(300.0, 180.0), (1500.0, 180.0), (1650.0, 0.0)]), line(&[(900.0, 180.0), (950.0, 0.0)])]
+    }
+
+    /// The runs hold the whole mesh as it is painted, and a cover draws only those it shows: at one
+    /// of two airports not the other's lines, between the two nothing.
+    #[test]
+    fn a_cover_draws_only_the_paint_it_shows() {
+        let zigzag = |lon: f64| TaxiLine {
+            kind: TaxiKind::Taxiway,
+            r#ref: None,
+            points: (0..=2 * RUN).map(|i| [lon + 1e-5 * i as f64, 59.65 + 1e-4 * (i % 2) as f64]).collect(),
+        };
+        let mesh = build(&[], &[zigzag(17.93), zigzag(18.43)], &[]);
+        let runs = runs(&mesh);
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs.iter().flat_map(|(r, _)| r.clone()).collect::<Vec<_>>(), (0..mesh.indices.len() as u32).collect::<Vec<_>>());
+        let drawn = |lon: f64| {
+            let extent = tile_extent(14);
+            let [x, y] = rustradar_scene::camera::lng_lat_to_world([lon, 59.65]);
+            let cover = TileIndex { x: (x / extent) as u32, y: ((512.0 - y) / extent) as u32, z: 14 };
+            runs.iter().map(|(_, area)| area.meets(cover, MIN_COVER_SIZE)).collect::<Vec<_>>()
+        };
+        assert_eq!(drawn(17.9305), [true, true, false, false]);
+        assert_eq!(drawn(18.4305), [false, false, true, true]);
+        assert_eq!(drawn(18.18), [false; 4]);
     }
 
     fn scene(view: ViewState, painted: bool) -> SceneInput {

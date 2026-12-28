@@ -16,8 +16,8 @@
 //! tiles each of them draws differently this frame
 //! ([`layers::drawn_changes`]), hands the terrain's covers those and what they draw everywhere
 //! ([`cover::cover_look`]), and records and submits the passes of the covers due (at most
-//! [`cover::COVERS_PER_FRAME`]) in a command buffer of their own, so a shot, which only prepares
-//! while it waits, has its covers too.
+//! [`cover::TEXELS_PER_FRAME`] dots) in a command buffer of their own, so a shot, which only
+//! prepares while it waits, has its covers too.
 //!
 //! Tiles (plan 1.4.8, item T1): the renderer owns the tile runtime, a worker pool of
 //! [`jobs::default_threads`] and a [`TileFetcher`] (none at first: [`io::offline`]), which every
@@ -768,7 +768,7 @@ impl MapRenderer {
 
     /// The terrain's covers due this frame (stage 9): out of date where `changed` tiles of the cover
     /// layers lie and everywhere when what they draw everywhere changed, then at most
-    /// [`cover::COVERS_PER_FRAME`] drawn (the cover layers in order, each pass with the cover's
+    /// [`cover::TEXELS_PER_FRAME`] dots drawn (the cover layers in order, each pass with the cover's
     /// globals and the map pass's stencil reference), submitted now.
     fn draw_covers(&mut self, gpu: &Gpu, changed: &[TileIndex], areas: &[cover::DrawnArea], arrived: bool) {
         let look = cover::cover_look(&self.scene, &self.view, &self.look, !self.textures.ready);
@@ -783,7 +783,7 @@ impl MapRenderer {
         if arrived || loading {
             return;
         }
-        let jobs = covers.jobs(gpu, &self.view, cover::COVERS_PER_FRAME);
+        let jobs = covers.jobs(gpu, &self.view, cover::TEXELS_PER_FRAME);
         if jobs.is_empty() {
             return;
         }

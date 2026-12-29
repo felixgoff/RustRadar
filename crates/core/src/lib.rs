@@ -22,6 +22,7 @@ pub mod motion;
 pub mod mvt;
 pub mod num;
 pub mod places;
+pub mod rail_lines;
 pub mod readings;
 pub mod reference;
 pub mod routes;

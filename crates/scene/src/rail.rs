@@ -69,6 +69,7 @@ use std::f64::consts::PI;
 use glam::DVec2;
 use rustradar_core::mvt::{self, GeomType};
 use rustradar_core::num::{js_round, js_string};
+use rustradar_core::rail_lines::smooth_lines;
 use rustradar_core::settings::RailShows;
 use serde_json::Value;
 
@@ -935,9 +936,10 @@ pub fn network_tile(tile: TileIndex, bytes: &[u8], cancelled: &dyn Fn() -> bool)
 }
 
 /// The speed map of one backend rail tile (OpenRailwayMap's `railway_line_high`) at `tile`
-/// (`railSpeedLayer`): each track drawn as [`speed_kind`] says, coloured by its limit, tunnels
-/// faint and dashed, and the tile's speed labels. Tracks that are not drawn (abandoned, razed,
-/// other railways) are left out. `cancelled` is asked between features.
+/// (`railSpeedLayer`): each track drawn as [`speed_kind`] says, on the line the trains have too
+/// ([`smooth_lines`]), coloured by its limit, tunnels faint and dashed, and the tile's speed
+/// labels. Tracks that are not drawn (abandoned, razed, other railways) are left out. `cancelled`
+/// is asked between features.
 pub fn speed_tile(tile: TileIndex, bytes: &[u8], cancelled: &dyn Fn() -> bool) -> Result<RailTile, Cancelled> {
     let globe = tile.z <= GLOBE_MAX_Z;
     let mut paths = Split::new();
@@ -945,15 +947,11 @@ pub fn speed_tile(tile: TileIndex, bytes: &[u8], cancelled: &dyn Fn() -> bool) -
     let mut features: Vec<LineFeature> = Vec::new();
     for layer in mvt::layers_named(bytes, &[SPEED_TILE_LAYER]) {
         let geo = TileGeo::new(tile, layer.extent);
-        for feature in layer.features() {
+        for (feature, lines) in smooth_lines(&layer, tile.z, tile.y) {
             if cancelled() {
                 return Err(Cancelled);
             }
-            if feature.kind != GeomType::LineString {
-                continue;
-            }
             let p = properties_of(&feature, layer.name);
-            let lines = feature.lines();
             let color = rail_speed_color(&p);
             if color[3] > 0 {
                 // GeoJSON features (`binary: false`): a line whose last point is its first is a loop
@@ -1642,6 +1640,31 @@ mod tests {
         let tile = TileIndex::new(9013, 4818, 14);
         let st = station_tile(tile, &fixture(tile), &never).unwrap();
         assert!(st.iter().any(|s| s.radius == 3.5 && (s.lng_lat[0] - 18.0575).abs() < 0.001 && (s.lng_lat[1] - 59.3299).abs() < 0.001), "{st:?}");
+    }
+
+    #[test]
+    fn both_maps_draw_the_smoothed_lines_the_trains_run_on() {
+        // (the backend's `rail` holds the trains to the same lines of the same tile)
+        let path = format!("{}/../map/tests/data/tiles/openrailwaymap/12/2253/1204.pbf", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let tile = TileIndex::new(2253, 1204, 12);
+        let ground = |flat: bool| crate::ground_rails::rails_tile(tile, &bytes, flat, &|| false).unwrap().lines;
+        let drawn = [speed_tile(tile, &bytes, &|| false).unwrap().lines, ground(true), ground(false)]
+            .map(|lines| lines.iter().flat_map(|s| [s.start, s.end]).map(|p| p.map(f32::to_bits)).collect::<std::collections::HashSet<_>>());
+        let mut n = 0;
+        for (f, lines) in smooth_lines(&mvt::layer(&bytes, SPEED_TILE_LAYER).unwrap(), 12, 1204) {
+            // the railways in use on the ground (a bridge may be laid otherwise, a tunnel isn't drawn)
+            let p = properties_of(&f, SPEED_TILE_LAYER);
+            if !matches!(speed_kind(&p), Some(SpeedKind::Line | SpeedKind::Service)) || truthy(p.get("bridge")) || truthy(p.get("tunnel")) {
+                continue;
+            }
+            for &(x, y) in lines.iter().flatten() {
+                let at = [(x / 4096.0) as f32, (y / 4096.0) as f32, 0.0].map(f32::to_bits);
+                assert!(drawn.iter().all(|d| d.contains(&at)), "{x} {y}: {:?}", drawn.each_ref().map(|d| d.contains(&at)));
+                n += 1;
+            }
+        }
+        assert!(n > 3_000, "{n}");
     }
 
     #[test]

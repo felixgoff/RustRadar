@@ -6,9 +6,9 @@
 //! track as mapped in OpenStreetMap, with its `maxspeed` and its `track_ref`
 //! (the platform track's number). The same tiles are what the map draws the
 //! rail network from (through the `railtiles:` protocol, see `serve`), at the
-//! zoom routing uses, so a train on the track is on the line drawn. The
-//! protocol also serves stations' platforms, at their own zoom, for the
-//! realistic map's ground.
+//! zoom routing uses and smoothed the same way (`rustradar_core::rail_lines`),
+//! so a train on the track is on the line drawn. The protocol also serves
+//! stations' platforms, at their own zoom, for the realistic map's ground.
 //!
 //! Tiles are fetched in the background and kept, in memory and on disk; a
 //! route is only made from tiles already here, so asking never waits on the
@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustradar_core::mvt;
+use rustradar_core::rail_lines::smooth_lines;
 
 use crate::rail_motion::{ahead, course, distance};
 use crate::tiles::{BACKOFF, MAX_BACKOFF};
@@ -258,12 +259,9 @@ fn clip(points: &[(f64, f64)], e: f64) -> Vec<Line> {
 pub fn decode(pbf: &[u8], z: u32, x: u32, y: u32) -> Vec<Track> {
     let mut out = Vec::new();
     for layer in mvt::layers_called(pbf, "railway_line_high") {
-        for f in layer.features() {
+        for (f, lines) in smooth_lines(&layer, z, y) {
             // only railways in use: no trams or metros, nor lines abandoned, razed or being built
-            if f.kind != mvt::GeomType::LineString
-                || f.text("feature") != Some("rail")
-                || f.text("state").is_some_and(|s| s != "present")
-            {
+            if f.text("feature") != Some("rail") || f.text("state").is_some_and(|s| s != "present") {
                 continue;
             }
             let maxspeed = match f.get("maxspeed") {
@@ -273,7 +271,7 @@ pub fn decode(pbf: &[u8], z: u32, x: u32, y: u32) -> Vec<Track> {
             let track_ref = f.text("track_ref").map(str::to_owned);
             let service = f.text("service").is_some();
             let yard = matches!(f.text("service"), Some("yard" | "spur"));
-            for piece in f.lines().iter().flat_map(|l| clip(l, layer.extent)) {
+            for piece in lines.iter().flat_map(|l| clip(l, layer.extent)) {
                 out.push(Track {
                     points: piece.iter().map(|&(px, py)| to_lat_lon(z, x, y, layer.extent, px, py)).collect(),
                     maxspeed,
@@ -547,6 +545,8 @@ fn tiles_for(points: &[(f64, f64)], pad: f64) -> Vec<Key> {
 #[derive(Clone, Copy, Debug)]
 struct Edge {
     to: usize,
+    /// Which of the tiles' lines it is a piece of.
+    line: u32,
     len: f64,
     /// m/s.
     speed: Option<f32>,
@@ -584,6 +584,7 @@ struct Graph {
 
 #[derive(Clone, Copy)]
 struct Attr {
+    line: u32,
     speed: Option<f32>,
     service: bool,
     yard: bool,
@@ -627,7 +628,7 @@ impl Graph {
         let mut g = Graph { nodes: Vec::new(), adj: Vec::new(), refs: Vec::new() };
         let mut index: HashMap<(i64, i64), usize> = HashMap::new();
         let mut refs: HashMap<String, u32> = HashMap::new();
-        for track in sets.iter().flat_map(|s| s.iter()) {
+        for (line, track) in sets.iter().flat_map(|s| s.iter()).enumerate() {
             let track_index = track.track_ref.as_deref().map(|r| {
                 let r = track_name(r);
                 *refs.entry(r.clone()).or_insert_with(|| {
@@ -636,6 +637,7 @@ impl Graph {
                 })
             });
             let attr = Attr {
+                line: line as u32,
                 speed: track.maxspeed.map(|k| (k / 3.6) as f32),
                 service: track.service,
                 yard: track.yard,
@@ -675,12 +677,18 @@ impl Graph {
         }
         for a in 0..self.nodes.len() {
             for i in 0..self.adj[a].len() {
-                let (pa, pb) = (self.nodes[a], self.nodes[self.adj[a][i].to]);
+                let b = self.adj[a][i].to;
+                let (pa, pb) = (self.nodes[a], self.nodes[b]);
                 if limits {
                     self.adj[a][i].sth = crate::sth::along(pa, pb);
                 }
-                if flow {
-                    self.adj[a][i].flow = crate::flow::with_flow(pa, pb);
+                // (looked up once for both ways: the way back it is the other)
+                if flow && a < b {
+                    let with = crate::flow::with_flow(pa, pb);
+                    self.adj[a][i].flow = with;
+                    if let Some(back) = self.adj[b].iter_mut().find(|e| e.to == a) {
+                        back.flow = with.map(|w| !w);
+                    }
                 }
             }
         }
@@ -745,13 +753,13 @@ impl Graph {
         }
         let len = distance(self.nodes[a], self.nodes[b]);
         let edge =
-            |to| Edge { to, len, speed: attr.speed, service: attr.service, yard: attr.yard, track: attr.track, sth: None, flow: None };
+            |to| Edge { to, line: attr.line, len, speed: attr.speed, service: attr.service, yard: attr.yard, track: attr.track, sth: None, flow: None };
         self.adj[a].push(edge(b));
         self.adj[b].push(edge(a));
     }
 
     fn attr(e: &Edge) -> Attr {
-        Attr { speed: e.speed, service: e.service, yard: e.yard, track: e.track }
+        Attr { line: e.line, speed: e.speed, service: e.service, yard: e.yard, track: e.track }
     }
 
     fn edge(&self, a: usize, b: usize) -> Option<&Edge> {
@@ -1117,14 +1125,15 @@ fn route_from<'a>(
     Some(b)
 }
 
-/// The ways a train at `start` could be on the track: the nearest segment
-/// and those just as likely (up to `spread` metres further), each way along
-/// it the heading allows.
+/// The ways a train at `start` could be on the track: the nearest line, at its
+/// nearest place, and those just as likely (up to `spread` metres further),
+/// each way along it the heading allows.
 fn places(g: &Graph, start: (f64, f64), heading: Option<f64>, spread: f64) -> Vec<(Place, f64)> {
     let snaps = g.snaps(start, SNAP_M);
     let Some(nearest) = snaps.first().map(|s| s.3) else { return Vec::new() };
-    let mut out = Vec::new();
-    for (a, b, on, d) in snaps.into_iter().take_while(|s| s.3 <= nearest + spread).take(6) {
+    let (mut out, mut seen) = (Vec::new(), HashSet::new());
+    let near = snaps.into_iter().take_while(|s| s.3 <= nearest + spread);
+    for (a, b, on, d) in near.filter(|s| seen.insert(g.edge(s.0, s.1).map(|e| e.line))).take(6) {
         out.push((Place { on, behind: a, front: b }, d));
         out.push((Place { on, behind: b, front: a }, d));
     }
@@ -1517,11 +1526,13 @@ fn platforms_in(
             }
         }
     }
-    // then the running lines through the station, those running its way
-    // first (on double track, never the one for trains the other way while
-    // its own is there), nearest first; sidings; never a yard
+    // then the running lines through the station, one place on each, those
+    // running its way first (on double track, never the one for trains the
+    // other way while its own is there), nearest first; sidings; never a yard
     let mut lines: Vec<&(usize, usize, (f64, f64), f64)> = near.iter().filter(|s| s.3 <= STATION_SNAP_M).collect();
     lines.sort_by(|a, b| way(a).cmp(&way(b)).then(a.3.total_cmp(&b.3)));
+    let mut seen = HashSet::new();
+    lines.retain(|s| seen.insert(g.edge(s.0, s.1).map(|e| e.line)));
     for running in [true, false] {
         for s in &lines {
             if g.edge(s.0, s.1).is_some_and(|e| !e.yard && e.service != running) {
@@ -2373,6 +2384,77 @@ mod tests {
         let (nw, se) = (tracks[0].points[0], tracks[0].points[1]);
         assert_eq!(tile_of(nw.0 - 1e-9, nw.1 + 1e-9), (2198, 1281));
         assert!(se.0 < nw.0 && se.1 > nw.1, "south-east of the corner");
+    }
+
+    /// OpenRailwayMap's tile of Stockholm C, as the map's tests have it.
+    fn stockholm_c() -> Vec<u8> {
+        std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../map/tests/data/tiles/openrailwaymap/12/2253/1204.pbf")).unwrap()
+    }
+
+    #[test]
+    fn trains_run_on_the_smoothed_lines() {
+        // (as they are drawn: `ground_rails`' and `rail`'s tests in the scene crate)
+        let pbf = stockholm_c();
+        let bits = |p: (f64, f64)| [p.0.to_bits(), p.1.to_bits()];
+        let run: HashSet<[u64; 2]> = decode(&pbf, ZOOM, 2253, 1204).iter().flat_map(|t| &t.points).map(|p| bits(*p)).collect();
+        let mut n = 0;
+        for (f, lines) in smooth_lines(&mvt::layer(&pbf, "railway_line_high").unwrap(), ZOOM, 1204) {
+            if f.text("feature") != Some("rail") || f.text("state") != Some("present") {
+                continue;
+            }
+            for &(x, y) in lines.iter().flatten().filter(|p| (0.0..=4096.0).contains(&p.0) && (0.0..=4096.0).contains(&p.1)) {
+                assert!(run.contains(&bits(to_lat_lon(ZOOM, 2253, 1204, 4096.0, x, y))), "{x} {y}");
+                n += 1;
+            }
+        }
+        assert!(n > 3_000, "{n}");
+    }
+
+    #[test]
+    fn a_track_is_one_place_however_many_pieces_it_is_in() {
+        // three tracks 4.5 m apart, in pieces of 2 m
+        let a = (57.0, 12.0);
+        let point = |i: i32, k: i32| ahead(ahead(a, 0.0, 4.5 * f64::from(i)), 90.0, 2.0 * f64::from(k));
+        let g = graph((0..3).map(|i| track((0..100).map(|k| point(i, k)).collect())).collect());
+        let on = |p: (f64, f64)| (distance((p.0, a.1), a) / 4.5).round() as i32;
+        let here = ahead(a, 90.0, 99.0);
+        let places: Vec<i32> = places(&g, here, None, 10.0).iter().map(|(p, _)| on(p.on)).collect();
+        assert_eq!(places, [0, 0, 1, 1, 2, 2], "each track, both ways along it");
+        let platforms: Vec<i32> = platforms_in(&g, here, None, None, &[]).into_iter().map(on).collect();
+        assert_eq!(platforms, [0, 1, 2]);
+    }
+
+    #[test]
+    fn no_train_turns_round_at_a_tile_s_edge() {
+        // (on a piece too short to tell its direction it could: cut at the edge, only the tile's own points may leave one)
+        let g = Graph::build(&[Arc::new(decode(&stockholm_c(), ZOOM, 2253, 1204))]);
+        let mut short = 0;
+        for n in (0..g.nodes.len()).filter(|n| on_tile_edge(g.nodes[*n])) {
+            for from in &g.adj[n] {
+                short += usize::from(from.len < SHORT_M);
+                for to in g.adj[n].iter().filter(|to| to.to != from.to) {
+                    let turn = turn(course(g.nodes[from.to], g.nodes[n]), course(g.nodes[n], g.nodes[to.to]));
+                    assert!(turn <= MAX_TURN || !g.turnable(from.to, n, to.to), "{turn}° at {:?}", g.nodes[n]);
+                }
+            }
+        }
+        assert!(short < 3, "{short}");
+    }
+
+    #[test]
+    fn the_way_trains_run_is_the_same_from_both_ends_of_a_piece() {
+        let g = Graph::build(&[Arc::new(decode(&stockholm_c(), ZOOM, 2253, 1204))]);
+        let mut known = 0;
+        for a in 0..g.nodes.len() {
+            for e in &g.adj[a] {
+                assert_eq!(g.edge(e.to, a).unwrap().flow, e.flow.map(|with| !with));
+                if let Some(with) = crate::flow::with_flow(g.nodes[a], g.nodes[e.to]) {
+                    assert_eq!(e.flow, Some(with));
+                    known += 1;
+                }
+            }
+        }
+        assert!(known > 1_000, "{known}");
     }
 
     /// A real tile (Lund, `RAIL_TILE` naming the file): tracks with speeds

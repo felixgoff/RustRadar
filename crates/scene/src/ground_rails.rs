@@ -66,6 +66,7 @@
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 use rustradar_core::mvt::{self, GeomType};
+use rustradar_core::rail_lines::smooth_lines;
 use serde_json::Value;
 
 use crate::bridges::{self, Lines, Properties, Structures, bridge_parts, omt_deck, orm_deck};
@@ -297,17 +298,16 @@ impl Passes {
     /// The line features of one layer of `tile`.
     fn layer_lines(&mut self, tile: TileIndex, layer: &mvt::Layer<'_>, flat: bool, cancelled: &dyn Fn() -> bool) -> Result<(), Cancelled> {
         let geo = TileGeo::new(tile, layer.extent);
+        // (OpenRailwayMap's without their rounding, as the trains have them)
+        let features = smooth_lines(layer, tile.z, tile.y);
         if !flat {
             // GeoJSON: each part of each line its own row, in longitude and latitude, on the ground
-            for feature in layer.features() {
+            for (feature, parts) in features {
                 if cancelled() {
                     return Err(Cancelled);
                 }
-                if feature.kind != GeomType::LineString {
-                    continue;
-                }
                 let p = properties_of(&feature, layer.name);
-                for line in feature.lines() {
+                for line in parts {
                     self.ground(&p, &geo.globe_path(&line), PathType::Auto);
                 }
             }
@@ -315,16 +315,13 @@ impl Passes {
         }
         // loaders.gl's binary lines, split by their decks
         let mut lines = Lines { kind: "LineString".into(), size: 2, path_indices: vec![0], ..Lines::default() };
-        for feature in layer.features() {
+        for (feature, parts) in features {
             if cancelled() {
                 return Err(Cancelled);
             }
-            if feature.kind != GeomType::LineString {
-                continue;
-            }
             let id = lines.properties.len() as u32;
             lines.properties.push(properties_of(&feature, layer.name));
-            for line in feature.lines() {
+            for line in parts {
                 for &q in &line {
                     lines.positions.extend(geo.unit(q));
                     lines.feature_ids.push(id);

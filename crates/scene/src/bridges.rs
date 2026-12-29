@@ -505,21 +505,45 @@ impl Spans {
         [along_m, p.metres - along_m].iter().zip(p.nodes).any(|(off, n)| off.abs() < 0.01 && self.nodes[n].meets)
     }
 
-    /// Between two places on pieces, of which one leads up to a bridge and the other is on it: where the
-    /// bridge starts, as a share of the way from the first to the second, and as a place on its piece.
-    pub(crate) fn end_between(&self, a: Option<OnPiece>, b: Option<OnPiece>) -> Option<(f64, OnPiece)> {
-        let (a, b) = (a?, b?);
-        if self.on_bridge(a.0) == self.on_bridge(b.0) {
-            return None;
-        }
-        let ends = |(p, along): OnPiece| {
-            let p = &self.pieces[p];
-            [(p.nodes[0], 0.0, along.abs()), (p.nodes[1], p.metres, (p.metres - along).abs())]
+    /// Where bridges start and end between two points of a road `metres` apart, each on a piece or (`None`) on
+    /// the ground: as shares of the way from the first to the second, and as places on the bridges' pieces.
+    /// (The shortest way along the pieces from one to the other: a short one may lie whole between them.)
+    pub(crate) fn ends_between(&self, a: Option<OnPiece>, b: Option<OnPiece>, metres: f64) -> Vec<(f64, OnPiece)> {
+        // how far a place on a piece is from the piece's ends, and these
+        let off = |(p, along): OnPiece| [along.abs(), (self.pieces[p].metres - along).abs()];
+        let end = |p: usize, k: usize| (p, [0.0, self.pieces[p].metres][k]);
+        let (a, b) = match (a, b) {
+            (Some(a), Some(b)) if a.0 != b.0 => (a, b),
+            // (a road that turns away where a bridge ends is on the ground from there)
+            (Some(on), None) | (None, Some(on)) if self.on_bridge(on.0) => {
+                let [from, to] = off(on);
+                let t = from.min(to) / metres;
+                return if t < 1.0 { vec![(if a.is_some() { t } else { 1.0 - t }, end(on.0, usize::from(to < from)))] } else { Vec::new() };
+            }
+            _ => return Vec::new(),
         };
-        let both = ends(a).into_iter().flat_map(|x| ends(b).map(|y| (x, y))).filter(|(x, y)| x.0 == y.0);
-        let (x, y) = both.min_by(|p, q| (p.0.2 + p.1.2).total_cmp(&(q.0.2 + q.1.2)))?;
-        let end = if self.on_bridge(a.0) { (a.0, x.1) } else { (b.0, y.1) };
-        Some((x.2 / (x.2 + y.2).max(1e-9), end))
+        // the nodes to go on from: how far they are, out of which piece, and the ends up to there
+        let mut next: Vec<_> = [0, 1].map(|k| (off(a)[k], self.pieces[a.0].nodes[k], a.0, Vec::new())).into();
+        let (mut been, mut best) = (HashSet::new(), (2.0 * PIECE_M, Vec::new()));
+        while let Some(i) = (0..next.len()).min_by(|&i, &j| next[i].0.total_cmp(&next[j].0)) {
+            let (far, node, from, ends) = next.swap_remove(i);
+            if far > best.0 || !been.insert(node) {
+                continue;
+            }
+            for (p, piece) in self.pieces.iter().enumerate().filter(|(p, piece)| *p != from && piece.nodes.contains(&node)) {
+                let k = usize::from(piece.nodes[1] == node);
+                let mut ends = ends.clone();
+                if self.on_bridge(from) != self.on_bridge(p) {
+                    ends.push((far, if self.on_bridge(p) { end(p, k) } else { end(from, usize::from(self.pieces[from].nodes[1] == node)) }));
+                }
+                if p != b.0 {
+                    next.push((far + piece.metres, piece.nodes[1 - k], p, ends));
+                } else if far + off(b)[k] < best.0 {
+                    best = (far + off(b)[k], ends);
+                }
+            }
+        }
+        best.1.into_iter().map(|(far, on)| (far / best.0.max(1e-9), on)).collect()
     }
 
     /// These, `tile`'s, with the rest of each bridge its edge cuts, out of the spans of the tiles `beside`
@@ -1095,9 +1119,10 @@ pub fn sgl_bridge_parts(lines: &Lines, tile: TileIndex, decks: &crate::sgl_bridg
                 let p = &points[k];
                 standing.push(start + p.vertex, p.at[0] / m, p.at[1] / m, None);
                 on.push(p.on);
-                if k < to && let Some((t, end)) = decks.spans.end_between(p.on, points[k + 1].on) {
-                    let [x, y] = [0, 1].map(|i| p.at[i] + (points[k + 1].at[i] - p.at[i]) * t);
-                    standing.push(start + p.vertex, x / m, y / m, None);
+                let Some(q) = points.get(k + 1).filter(|_| k < to) else { continue };
+                let d = [q.at[0] - p.at[0], q.at[1] - p.at[1]];
+                for (t, end) in decks.spans.ends_between(p.on, q.on, js_hypot2(d[0], d[1])) {
+                    standing.push(start + p.vertex, (p.at[0] + d[0] * t) / m, (p.at[1] + d[1] * t) / m, None);
                     on.push(Some(end));
                 }
             }
@@ -1185,6 +1210,8 @@ const PIER_ACROSS: f64 = 0.7;
 const FOOT_M: f64 = 0.5;
 /// A line up to a bridge is drawn again, raised, from where it is this far over the 3D terrain, metres.
 const CLEAR_M: f64 = 0.1;
+/// Lines that end at one place are equally high there if they are within this of each other, metres.
+const STEP_M: f64 = 0.5;
 
 /// Concrete: the slab's sides, its underside, the parapets and the piers (sRGB 0–1, lit by the
 /// mesh pipeline).
@@ -1229,6 +1256,16 @@ pub struct BridgeLine {
     pub rail: bool,
 }
 
+/// A stretch of a line over the 3D terrain, as its structure is built: on a bridge, or the road up to one.
+struct Built<'a> {
+    strip: Strip,
+    line: &'a BridgeLine,
+    bridge: bool,
+    /// The places of its ends, and whether the bridge meets the ground there.
+    ends: [[f64; 2]; 2],
+    meets: [bool; 2],
+}
+
 impl Bridges {
     /// The bridges of `tile` on the `ground` (metres at a place in its units; NaN where it is not known),
     /// their pieces' `decks` on it ([`Spans::on`]): their structures, and their edging and their lines.
@@ -1237,43 +1274,125 @@ impl Bridges {
     pub fn on(&self, tile: crate::tiles::TileIndex, decks: &[Span], ground: &dyn Fn([f64; 2]) -> f64) -> (Structures, [Vec<PathSegment>; 2]) {
         let m = tile_metres(TileIndex { x: tile.x, y: tile.y, z: tile.z });
         let mut structures = Structures { metres_per_unit: m, ..Structures::default() };
-        let mut painted = [0, 1].map(|_| PathBuilder::new(LocalMercator::tile(tile)));
-        for line in &self.lines {
+        let mut painted = [Vec::new(), Vec::new()];
+        let around = self.around(m);
+        // how high the lines that end at a place are there: they are equally high (a zoom 16 road's points are a
+        // little off the lines its deck is of)
+        let mut met: HashMap<[u64; 2], f64> = HashMap::new();
+        for (place, on) in self.lines.iter().flat_map(|l| [l.points.first(), l.points.last()]).flatten() {
+            if let Some((piece, along)) = *on {
+                let high = met.entry(place.map(f64::to_bits)).or_insert(f64::NEG_INFINITY);
+                *high = high.max(decks[piece].height(along));
+            }
+        }
+        let mut built: Vec<Built> = Vec::new();
+        for (line, around) in self.lines.iter().zip(&around) {
             let on_bridge = |k: usize| line.points[k].1.is_some_and(|(piece, _)| self.spans.on_bridge(piece));
             let meets = |k: usize| line.points[k].1.is_some_and(|(piece, along)| self.spans.meets_at(piece, along));
-            let mut path = Vec::with_capacity(line.points.len());
+            let mut path: Vec<[f64; 3]> = Vec::with_capacity(line.points.len());
             let mut up = Vec::with_capacity(line.points.len());
             for (k, &([u, v], on)) in line.points.iter().enumerate() {
                 let under = ground([u, v]);
                 let deck = on.map(|(piece, along)| (decks[piece].height(along), decks[piece].lift > 0.0));
                 let (h, raised) = deck.unwrap_or((under, false));
+                let end = (k == 0 || k + 1 == line.points.len()).then(|| met.get(&[u, v].map(f64::to_bits)).copied()).flatten();
+                let h = end.filter(|high| high - h < STEP_M).unwrap_or(h);
+                // (two points in one place, as where the road goes over into the bridge)
+                let same = path.last().filter(|p| js_hypot2(p[0] - u, p[1] - v) * m <= SAME_M);
+                let [u, v] = same.map_or([u, v], |p| [p[0], p[1]]);
                 path.push([u, v, h]);
                 up.push((raised || on_bridge(k)) && h > under + CLEAR_M);
             }
             // (the rest of a line up to a bridge lies on the ground already)
             let known = |k: usize| path[k][2].is_finite();
             let stands = |k: usize| known(k) && known(k + 1) && (up[k] || up[k + 1] || (on_bridge(k) && on_bridge(k + 1)));
+            // the places the line comes from and goes on to at a stretch's ends
+            let place = |k: usize| [path[k][0], path[k][1]];
+            let beside = |a: usize, b: usize| [away(place(a), (0..a).rev().map(place), m).unwrap_or(around[0]), away(place(b), (b + 1..path.len()).map(place), m).unwrap_or(around[1])];
             for (from, to, _) in stretches(path.len(), stands).filter(|s| s.2) {
+                let [before, after] = beside(from, to);
+                let mut row: Vec<[f64; 3]> = std::iter::once([before[0], before[1], path[from][2]]).chain(path[from..=to].iter().copied()).chain([[after[0], after[1], path[to][2]]]).collect();
+                row.dedup_by(|b, a| b[..2] == a[..2]);
                 for (out, &(color, width)) in painted.iter_mut().zip(&line.paints).filter(|(_, (color, _))| color[3] != u8::MAX) {
-                    out.push(&path[from..=to], &Paint { path_type: PathType::Open, ..Paint::solid(color, width) });
+                    let mut segments = PathBuilder::new(LocalMercator::tile(tile));
+                    segments.push(&row, &Paint { path_type: PathType::Open, ..Paint::solid(color, width) });
+                    // (without those from and to the places beside it, which would end round)
+                    let drawn = segments.segments();
+                    out.extend(drawn.get(1..drawn.len().saturating_sub(1)).unwrap_or_default());
                 }
                 for (a, b, bridge) in stretches(to - from + 1, |k| on_bridge(from + k) && on_bridge(from + k + 1)) {
                     let (a, b) = (from + a, from + b);
-                    if bridge {
-                        structures.stand(&path[a..=b], line.width, line.rail, [meets(a), meets(b)], m, ground);
-                    } else {
-                        structures.bank(&path[a..=b], line.width, m, ground);
-                    }
+                    let strip = Strip::new(path[a..=b].iter().copied(), Some(beside(a, b)), line.width, m);
+                    built.extend(strip.map(|strip| Built { strip, line, bridge, ends: [a, b].map(place), meets: [a, b].map(meets) }));
                 }
             }
         }
-        (structures, painted.map(PathBuilder::finish))
+        // what ends at each place: which of them, and which of its ends
+        let mut ending: HashMap<[u64; 2], Vec<(usize, usize)>> = HashMap::new();
+        for (i, b) in built.iter().enumerate() {
+            b.ends.iter().enumerate().for_each(|(k, place)| ending.entry(place.map(f64::to_bits)).or_default().push((i, k)));
+        }
+        for (i, b) in built.iter().enumerate() {
+            // whether a bridge or the road goes on from an end, as wide (past the tile's edge that is in the tile
+            // beside): there it is not closed, or a thin line of that shows across the deck
+            let on = [0, 1].map(|k| {
+                let (place, [x, y]) = (b.ends[k], b.strip.inward(k));
+                if place.iter().any(|c| !(0.0..=1.0).contains(c)) {
+                    return Some(b.bridge);
+                }
+                let others = ending[&place.map(f64::to_bits)].iter().filter(|&&o| o != (i, k)).map(|&(o, k)| (&built[o], built[o].strip.inward(k)));
+                others.filter(|(o, n)| o.line.width >= b.line.width && x * n[0] + y * n[1] < 0.0).map(|(o, _)| o.bridge).max()
+            });
+            if b.bridge {
+                structures.stand(&b.strip, b.line.width, b.line.rail, b.meets, on, ground);
+            } else {
+                structures.bank(&b.strip, b.line.width, on, ground);
+            }
+        }
+        (structures, painted)
+    }
+
+    /// Where each line comes from and goes on to at its ends (`m` metres a unit): the next place of the line
+    /// that turns the least there, less than a right angle, else straight on.
+    fn around(&self, m: f64) -> Vec<[[f64; 2]; 2]> {
+        let key = |p: [f64; 2]| p.map(f64::to_bits);
+        // each line's ends, each with its first place away from there, and which come to each place
+        let ends: Vec<[([f64; 2], [f64; 2]); 2]> = self.lines.iter().map(|l| {
+            let places = || l.points.iter().map(|p| p.0);
+            let (first, last) = (places().next().unwrap_or_default(), places().next_back().unwrap_or_default());
+            [(first, away(first, places(), m).unwrap_or(first)), (last, away(last, places().rev(), m).unwrap_or(last))]
+        }).collect();
+        let mut meeting: HashMap<[u64; 2], Vec<(usize, [f64; 2])>> = HashMap::new();
+        for (e, &(end, from)) in ends.iter().flatten().enumerate() {
+            meeting.entry(key(end)).or_default().push((e, from));
+        }
+        let to = |a: [f64; 2], b: [f64; 2]| {
+            let d = [b[0] - a[0], b[1] - a[1]];
+            d.map(|c| c / js_hypot2(d[0], d[1]).max(1e-12))
+        };
+        let onward = |e: usize, (end, from): ([f64; 2], [f64; 2])| {
+            let back = to(end, from);
+            let others = meeting[&key(end)].iter().filter(|o| o.0 != e).map(|&(_, next)| {
+                let on = to(end, next);
+                (-(back[0] * on[0] + back[1] * on[1]), next)
+            });
+            others.filter(|o| o.0 > 0.0).max_by(|a, b| a.0.total_cmp(&b.0)).map_or([2.0 * end[0] - from[0], 2.0 * end[1] - from[1]], |o| o.1)
+        };
+        ends.iter().enumerate().map(|(i, &[first, last])| [onward(2 * i, first), onward(2 * i + 1, last)]).collect()
     }
 
     fn byte_size(&self) -> usize {
         self.lines.iter().map(|l| size_of_val(l.points.as_slice())).sum()
     }
 }
+
+/// The first of the `places` that is away from `p` (`m` metres a unit).
+fn away(p: [f64; 2], mut places: impl Iterator<Item = [f64; 2]>, m: f64) -> Option<[f64; 2]> {
+    places.find(|q| js_hypot2(q[0] - p[0], q[1] - p[1]) * m > SAME_M)
+}
+
+/// Points nearer each other than this are one, metres.
+const SAME_M: f64 = 0.01;
 
 /// A path in metres east, north and up, no two points in one place, with the left of each of its segments
 /// (a unit normal) and of each of its points (mitred).
@@ -1286,8 +1405,9 @@ struct Strip {
 }
 
 impl Strip {
-    /// `path` in tile units and metres up; `None` for one of no length or `width`.
-    fn new(path: impl Iterator<Item = [f64; 3]>, width: f64, m: f64) -> Option<Strip> {
+    /// `path` in tile units and metres up, mitred at its ends too where it comes from and goes on to the
+    /// places `beside` it; `None` for one of no length or `width`.
+    fn new(path: impl Iterator<Item = [f64; 3]>, beside: Option<[[f64; 2]; 2]>, width: f64, m: f64) -> Option<Strip> {
         if width.is_nan() || width <= 0.0 || m.is_nan() || m <= 0.0 {
             return None;
         }
@@ -1298,7 +1418,7 @@ impl Strip {
             if !(q[0].is_finite() && q[1].is_finite()) {
                 return None;
             }
-            if p.last().is_none_or(|l: &[f64; 3]| (l[0] - q[0]).hypot(l[1] - q[1]) > 0.01) {
+            if p.last().is_none_or(|l: &[f64; 3]| (l[0] - q[0]).hypot(l[1] - q[1]) > SAME_M) {
                 p.push(q);
             }
         }
@@ -1306,18 +1426,21 @@ impl Strip {
             return None;
         }
         // each vertex's left (a unit normal per segment, mitred at the joints)
-        let seg: Vec<[f64; 2]> = p
-            .windows(2)
-            .map(|w| {
-                let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
-                let l = dx.hypot(dy);
-                [-dy / l, dx / l]
-            })
-            .collect();
-        let left: Vec<[f64; 2]> = (0..p.len())
+        let normal = |a: [f64; 3], b: [f64; 3]| {
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l = dx.hypot(dy);
+            [-dy / l, dx / l]
+        };
+        let seg: Vec<[f64; 2]> = p.windows(2).map(|w| normal(w[0], w[1])).collect();
+        let last = seg.len();
+        let [before, after] = beside.map_or([seg[0], seg[last - 1]], |b| {
+            let [from, to] = b.map(|[u, v]| [u * m, -v * m, 0.0]);
+            [normal(from, p[0]), normal(p[last], to)]
+        });
+        let left: Vec<[f64; 2]> = (0..=last)
             .map(|i| {
-                let a = seg[i.saturating_sub(1).min(seg.len() - 1)];
-                let b = seg[i.min(seg.len() - 1)];
+                let a = if i > 0 { seg[i - 1] } else { before };
+                let b = if i < last { seg[i] } else { after };
                 let (x, y) = (a[0] + b[0], a[1] + b[1]);
                 let l = x.hypot(y);
                 if l < 1e-6 {
@@ -1330,6 +1453,11 @@ impl Strip {
             })
             .collect();
         Some(Strip { points: p, seg, left, m })
+    }
+
+    /// The left of the way into it from its start (0) or its end (1).
+    fn inward(&self, end: usize) -> [f64; 2] {
+        if end == 0 { self.seg[0] } else { self.seg[self.seg.len() - 1].map(|c| -c) }
     }
 
     /// `off` metres to the left of its point `i` and `z` metres up, in tile units.
@@ -1370,7 +1498,7 @@ impl Structures {
     /// (parapets), `m` metres per tile unit ([`metres_per_unit`]).
     pub fn push(&mut self, path: &[[f64; 3]], width: f64, rail: bool, m: f64) {
         let path = path.iter().map(|&[u, v, h]| [u, v, if h.is_finite() { h.max(0.0) } else { 0.0 }]);
-        let Some(s) = Strip::new(path, width, m).filter(|s| s.points.iter().any(|q| q[2] > 0.0)) else { return };
+        let Some(s) = Strip::new(path, None, width, m).filter(|s| s.points.iter().any(|q| q[2] > 0.0)) else { return };
         let half = width / 2.0;
         self.metres_per_unit = m;
         self.decks.push(s.points.iter().enumerate().map(|(i, q)| [s.at(i, half, q[2]), s.at(i, -half, q[2])].map(|q| q.map(|c| c as f32))).collect());
@@ -1379,54 +1507,56 @@ impl Structures {
             let h = [s.points[i][2], s.points[i + 1][2]];
             if h.iter().any(|&h| h > 0.0) {
                 // (the walls along the edges grow out of the deck as it leaves the ground)
-                self.deck(&s, i, half, rail, h.map(|h| (h - SLAB_M).max(0.0)), h.map(|h| h + wall.min(h)));
+                self.deck(&s, i, [half; 2], rail, h.map(|h| (h - SLAB_M).max(0.0)), h.map(|h| h + wall.min(h)));
             }
         }
         self.piers(&s, half, 0.0, |_| 0.0);
     }
 
-    /// A bridge's structure on the 3D terrain, its deck along `path`: a slab as thick and walls as high from
-    /// end to end, closed at its ends, on piers down to the `ground` (metres at a place in tile units) and
-    /// on an abutment at an end that `meets` it.
-    fn stand(&mut self, path: &[[f64; 3]], width: f64, rail: bool, meets: [bool; 2], m: f64, ground: &dyn Fn([f64; 2]) -> f64) {
-        let Some(s) = Strip::new(path.iter().copied(), width, m) else { return };
-        let (half, (wall, thick), last) = (width / 2.0, walls(rail), s.seg.len());
+    /// A bridge's structure on the 3D terrain, its deck along `s`: a slab as thick and walls as high from end
+    /// to end, on piers down to the `ground` (metres at a place in tile units) and on an abutment at an end
+    /// that `meets` it, and closed at its ends but where it goes `on`: as a bridge, or (`false`) as the road.
+    fn stand(&mut self, s: &Strip, width: f64, rail: bool, meets: [bool; 2], on: [Option<bool>; 2], ground: &dyn Fn([f64; 2]) -> f64) {
+        // (a hair wider than the road and the slab's top, whose edges would show through the walls)
+        let (half, (wall, thick), last) = (width / 2.0 + 0.02, walls(rail), s.seg.len());
         for i in 0..last {
             let h = [s.points[i][2], s.points[i + 1][2]];
-            self.deck(&s, i, half, rail, h.map(|h| h - SLAB_M), h.map(|h| h + wall));
+            self.deck(s, i, [half, width / 2.0], rail, h.map(|h| h - SLAB_M), h.map(|h| h + wall));
         }
         // the ground under a block round a place, along a segment
         let foot = |c: [f64; 2], [nx, ny]: [f64; 2], a: f64, w: f64| {
             let corners = [(a, w), (a, -w), (-a, w), (-a, -w)].map(|(a, w)| s.local([c[0] + ny * a + nx * w, c[1] - nx * a + ny * w, 0.0]));
             corners.iter().map(|&[u, v, _]| ground([u, v])).fold(f64::INFINITY, f64::min)
         };
-        for (i, seg, out, meets) in [(0, s.seg[0], -1.0, meets[0]), (last, s.seg[last - 1], 1.0, meets[1])] {
+        for (i, seg, out, meets, on) in [(0, s.seg[0], -1.0, meets[0], on[0]), (last, s.seg[last - 1], 1.0, meets[1], on[1])] {
             let [x, y, h] = s.points[i];
             let ([nx, ny], inner) = (seg, half - thick);
-            for (right, left, low, high) in [(-half, half, h - SLAB_M, h - UNDER_PAINT_M), (inner, half, h - UNDER_PAINT_M, h + wall), (-half, -inner, h - UNDER_PAINT_M, h + wall)] {
+            let faces = [(-half, half, h - SLAB_M, h - UNDER_PAINT_M), (inner, half, h - UNDER_PAINT_M, h + wall), (-half, -inner, h - UNDER_PAINT_M, h + wall)];
+            // (the road has no walls)
+            for &(right, left, low, high) in &faces[on.map_or(0, |bridge| if bridge { 3 } else { 1 })..] {
                 let (a, b) = if out > 0.0 { (right, left) } else { (left, right) };
                 self.quad([s.at(i, a, low), s.at(i, b, low), s.at(i, b, high), s.at(i, a, high)], [ny * out, -nx * out, 0.0], SIDE);
             }
-            // (a hair inside the slab's faces, and up into it)
-            let (a, w) = (PIER_LONG_M / 2.0, half - 0.05);
-            let c = [x - ny * out * (a + 0.05), y + nx * out * (a + 0.05)];
+            // (a hair inside the slab's faces, but right up to the road's end, and up into the slab)
+            let (a, w, inside) = (PIER_LONG_M / 2.0, half - 0.05, if on.is_some() { 0.0 } else { 0.05 });
+            let c = [x - ny * out * (a + inside), y + nx * out * (a + inside)];
             let low = foot(c, seg, a, w);
             if meets && low.is_finite() {
-                self.block(&s, c, seg, a, w, low - FOOT_M, h - SLAB_M / 2.0);
+                self.block(s, c, seg, a, w, low - FOOT_M, h - SLAB_M / 2.0);
             }
         }
-        self.piers(&s, half, FOOT_M, |(c, seg)| foot(c, seg, PIER_LONG_M / 2.0, half * PIER_ACROSS));
+        self.piers(s, half, FOOT_M, |(c, seg)| foot(c, seg, PIER_LONG_M / 2.0, half * PIER_ACROSS));
     }
 
-    /// A line up to a bridge on the 3D terrain where it is over the `ground`: solid down to it.
-    fn bank(&mut self, path: &[[f64; 3]], width: f64, m: f64, ground: &dyn Fn([f64; 2]) -> f64) {
-        let Some(s) = Strip::new(path.iter().copied(), width, m) else { return };
+    /// A line `s` up to a bridge on the 3D terrain where it is over the `ground`: solid down to it, and closed at
+    /// its ends but where it goes `on` ([`Self::stand`]): under the bridge's slab, and not at all.
+    fn bank(&mut self, s: &Strip, width: f64, on: [Option<bool>; 2], ground: &dyn Fn([f64; 2]) -> f64) {
         let (half, last) = (width / 2.0, s.seg.len());
         // each point's top and foot, on its right and on its left
         let edges: Vec<[[f64; 3]; 4]> = (0..=last)
             .map(|i| {
                 let [right, left] = [-half, half].map(|off| {
-                    let [u, v, top] = s.at(i, off, s.points[i][2] - UNDER_PAINT_M);
+                    let [u, v, top] = s.at(i, off, s.points[i][2]);
                     [[u, v, top], [u, v, ground([u, v]).min(top) - FOOT_M]]
                 });
                 [right[0], right[1], left[0], left[1]]
@@ -1434,25 +1564,29 @@ impl Structures {
             .collect();
         for (w, &[nx, ny]) in edges.windows(2).zip(&s.seg) {
             let ([ra, rb, la, lb], [rc, rd, lc, ld]) = (w[0], w[1]);
-            self.quad([ra, rc, lc, la], [0.0, 0.0, 1.0], TOP);
+            self.quad([ra, rc, lc, la].map(|[u, v, top]| [u, v, top - UNDER_PAINT_M]), [0.0, 0.0, 1.0], TOP);
             self.quad([lb, la, lc, ld], [nx, ny, 0.0], SIDE);
             self.quad([rd, rc, ra, rb], [-nx, -ny, 0.0], SIDE);
         }
-        for ([rt, rf, lt, lf], [nx, ny], out) in [(edges[0], s.seg[0], -1.0), (edges[last], s.seg[last - 1], 1.0)] {
-            self.quad(if out > 0.0 { [rf, lf, lt, rt] } else { [lf, rf, rt, lt] }, [ny * out, -nx * out, 0.0], SIDE);
+        for ([rt, rf, lt, lf], [nx, ny], out, on) in [(edges[0], s.seg[0], -1.0, on[0]), (edges[last], s.seg[last - 1], 1.0, on[1])] {
+            let under = if on.is_some() { SLAB_M } else { UNDER_PAINT_M };
+            let [rt, lt] = [(rt, rf), (lt, lf)].map(|([u, v, top], foot)| [u, v, (top - under).max(foot[2])]);
+            if on != Some(false) {
+                self.quad(if out > 0.0 { [rf, lf, lt, rt] } else { [lf, rf, rt, lt] }, [ny * out, -nx * out, 0.0], SIDE);
+            }
         }
     }
 
-    /// The deck over segment `i` of `s`, `half` its width either side: its slab from its surface down to
-    /// `low` and its walls up to `high`, metres where the segment starts and ends.
-    fn deck(&mut self, s: &Strip, i: usize, half: f64, rail: bool, low: [f64; 2], high: [f64; 2]) {
+    /// The deck over segment `i` of `s`, `half` its width either side and its slab's top `top_half`: its slab
+    /// from its surface down to `low` and its walls up to `high`, metres where the segment starts and ends.
+    fn deck(&mut self, s: &Strip, i: usize, [half, top_half]: [f64; 2], rail: bool, low: [f64; 2], high: [f64; 2]) {
         let j = i + 1;
         let at = |i: usize, off: f64, z: f64| s.at(i, off, z);
         let [nx, ny] = s.seg[i];
         let (top_i, top_j) = (s.points[i][2] - UNDER_PAINT_M, s.points[j][2] - UNDER_PAINT_M);
         let ([bot_i, bot_j], [wall_i, wall_j]) = (low, high);
         // the deck's top (under the paint), for the depth of what passes under it
-        self.quad([at(i, -half, top_i), at(j, -half, top_j), at(j, half, top_j), at(i, half, top_i)], [0.0, 0.0, 1.0], TOP);
+        self.quad([at(i, -top_half, top_i), at(j, -top_half, top_j), at(j, top_half, top_j), at(i, top_half, top_i)], [0.0, 0.0, 1.0], TOP);
         // the outer faces, from the slab's bottom to the wall's top
         self.quad([at(i, half, bot_i), at(i, half, wall_i), at(j, half, wall_j), at(j, half, bot_j)], [nx, ny, 0.0], SIDE);
         self.quad([at(j, -half, bot_j), at(j, -half, wall_j), at(i, -half, wall_i), at(i, -half, bot_i)], [-nx, -ny, 0.0], SIDE);
@@ -2080,6 +2214,66 @@ mod tests {
         assert_eq!(spans.on(|_| f64::NAN), spans.on(|_| 0.0));
     }
 
+    /// A zoom 16 road's points are up to 6 m apart: what lies whole between two of them, a short piece of road or a
+    /// short bridge, is not missed, nor is where a bridge ends from which the road turns away.
+    #[test]
+    fn a_road_misses_no_end_of_a_bridge_between_its_points() {
+        // metres along: road up to 32 m, a bridge up to 73 m in two pieces, a metre of road, and one of 3 m
+        let [bridges, roads] = [vec![[32.0, 33.0], [33.0, 73.0], [74.0, 77.0]], vec![[0.0, 30.0], [30.0, 32.0], [73.0, 74.0], [77.0, 120.0]]]
+            .map(|l| l.into_iter().map(|l| l.map(|d| [d, 0.0])).collect::<Vec<[[f64; 2]; 2]>>());
+        let pieces: Vec<(&[[f64; 2]], f64)> = bridges.iter().map(|l| (l.as_slice(), DECK_M)).collect();
+        let spans = Spans::new(&pieces, &roads.iter().map(|l| l.as_slice()).collect::<Vec<_>>(), 1.0, |_| false);
+        let on = |d: f64| spans.pieces.iter().enumerate().map(|(p, piece)| (p, nearest(piece.line.iter().copied(), [d, 0.0], 1.0))).find(|(_, n)| n.0 < 1e-9).map(|(p, n)| (p, n.1));
+        let found = |a: f64, b: f64| spans.ends_between(on(a), on(b), b - a).iter().map(|&(t, (piece, along))| {
+            assert!((along - spans.pieces[piece].metres * f64::from(u8::from(along > 0.0))).abs() < 1e-9 && spans.on_bridge(piece));
+            assert_close!(a + (b - a) * t, spans.pieces[piece].line[0].0[0] + along, 6);
+            a + (b - a) * t
+        }).map(|d| d.round()).collect::<Vec<_>>();
+        assert_eq!((found(29.0, 34.5), found(34.5, 29.0)), (vec![32.0], vec![32.0]));
+        assert_eq!((found(31.0, 32.5), found(72.0, 78.0), found(32.5, 38.0)), (vec![32.0], vec![73.0, 74.0, 77.0], vec![]));
+        let turned = |a: Option<f64>, b: Option<f64>| spans.ends_between(a.and_then(on), b.and_then(on), 5.0);
+        assert_eq!(turned(None, on(75.0).map(|_| 75.0)), [(0.8, (2, 0.0))]);
+        assert_eq!(turned(Some(72.0), None), [(0.2, (1, 40.0))]);
+        assert_eq!((turned(None, Some(50.0)), turned(None, Some(79.0)), turned(None, None)), (vec![], vec![], vec![]));
+    }
+
+    /// The bridges of some lines for the 3D terrain, each road painted 8 m wide, 9 m with its edging, on a
+    /// structure of 10 m.
+    fn roads(l: &Lines) -> Bridges {
+        let parts = bridge_parts(l, TILE, &omt_deck).unwrap();
+        let points: Vec<_> = parts.standing.positions.chunks(2).map(|p| [p[0], p[1]]).zip(parts.on).collect();
+        let paints = [([1, 2, 3, 4], 9.0), ([1, 2, 3, 4], 8.0)];
+        let lines = parts.standing.path_indices.windows(2).map(|w| BridgeLine { points: points[w[0] as usize..w[1] as usize].to_vec(), paints, width: 10.0, rail: false });
+        Bridges { lines: lines.collect(), spans: parts.spans }
+    }
+
+    /// Where the road turns as it comes to a bridge, 25° here, the two are one: their structures have the same
+    /// corners there, and their paint runs on, as high; no line ends round, on the bridge or before it.
+    #[test]
+    fn the_road_up_to_a_bridge_meets_it_at_a_bend() {
+        let m = tile_metres(TILE);
+        let (bridge, road) = (json!({ "brunnel": "bridge", "class": "minor" }), json!({ "class": "minor" }));
+        let at = |d: f64, left: f64| [0.3 + d / m, 0.5 - left / m];
+        let [[a, b], [c, d], [e, f]] = [at(0.0, 0.0), at(100.0, 0.0), at(190.0, 90.0 * 25_f64.to_radians().tan())];
+        let mut bridges = roads(&lines(&[(&[a, b, c, d], bridge), (&[c, d, e, f], road)]));
+        // (a zoom 16 road's points are a little off the lines its deck is of)
+        bridges.lines[1].points[0].1 = Some((1, 0.3));
+        // (the road comes down to 100 m, 1 m in 10, and the ground falls 5 m lower from 10 m before the bridge)
+        let ground = |[u, _]: [f64; 2]| if (u - 0.3) * m < 110.0 { 95.0 } else { 100.0 + ((u - 0.3) * m - 110.0) / 10.0 };
+        let (s, painted) = bridges.on(crate::tiles::TileIndex { x: TILE.x, y: TILE.y, z: TILE.z }, &bridges.spans.on(ground), &ground);
+        let mut corners: Vec<[i64; 2]> = s.vertices.iter().filter(|v| v.color == TOP)
+            .map(|v| [(f64::from(v.position[0]) - 0.3) * m, (0.5 - f64::from(v.position[1])) * m].map(|c| (c * 20.0).round() as i64))
+            .filter(|[d, left]| (d - 2000).abs() < 60 && left.abs() < 120).collect();
+        corners.sort_unstable();
+        corners.dedup();
+        assert_eq!(corners.len(), 2, "one on the left, one on the right: {corners:?}");
+        for segments in &painted {
+            assert!(segments.iter().all(|s| s.types == 0));
+            let [on, off] = [segments.iter().find(|s| f64::from(s.end[0]) == f64::from(c as f32)).unwrap(), segments.iter().find(|s| f64::from(s.start[0]) == f64::from(c as f32)).unwrap()];
+            assert_eq!((on.end, on.right[0], off.left[0]), (off.start, off.end[0], on.start[0]));
+        }
+    }
+
     /// On the 3D terrain a deck is level across on a side slope, its slab as thick and its walls as high from
     /// end to end and closed there, on abutments and piers that go into the ground; the road is painted over
     /// it, and up to it where the ground falls away before it.
@@ -2089,11 +2283,7 @@ mod tests {
         let x = |d: f64| 0.3 + d / m;
         let (bridge, road) = (json!({ "brunnel": "bridge", "class": "minor" }), json!({ "class": "minor" }));
         let l = lines(&[(&[x(-90.0), 0.5, x(0.0), 0.5], road.clone()), (&[x(0.0), 0.5, x(100.0), 0.5], bridge), (&[x(100.0), 0.5, x(190.0), 0.5], road)]);
-        let parts = bridge_parts(&l, TILE, &omt_deck).unwrap();
-        let points: Vec<_> = parts.standing.positions.chunks(2).map(|p| [p[0], p[1]]).zip(parts.on).collect();
-        let paints = [([1, 2, 3, 4], 9.0), ([1, 2, 3, 4], 8.0)];
-        let lines = parts.standing.path_indices.windows(2).map(|w| BridgeLine { points: points[w[0] as usize..w[1] as usize].to_vec(), paints, width: 10.0, rail: false });
-        let bridges = Bridges { lines: lines.collect(), spans: parts.spans };
+        let bridges = roads(&l);
         // metres along the bridge, to its left (north) and up
         let place = |[u, v, h]: [f32; 3]| [(f64::from(u) - 0.3) * m, (0.5 - f64::from(v)) * m, f64::from(h)];
         let on = |ground: &dyn Fn(f64, f64) -> f64| {
@@ -2105,15 +2295,20 @@ mod tests {
         let ground = |d: f64, left: f64| left / 4.0 + if (0.5..99.5).contains(&d) { 80.0 } else { 95.0 + f64::max(-d, d - 100.0).clamp(0.0, 10.0) / 2.0 };
         let (s, [edges, lines]) = on(&ground);
         let of = |color: [f32; 3]| s.vertices.iter().filter(move |v| v.color == color).map(|v| (place(v.position), v.normal));
-        let near = |a: f64, b: f64| (a - b).abs() < 0.02;
+        let near = |a: f64, b: f64| (a - b).abs() < 0.03;
         assert!(of(TOP).all(|([_, left, h], _)| near(left.abs(), 5.0) && near(h, 100.0 - UNDER_PAINT_M)));
         assert!(of(UNDERSIDE).all(|([.., h], _)| near(h, 100.0 - SLAB_M)));
-        for (end, out) in [(0.0, -1.0), (100.0, 1.0)] {
+        // (its walls closed at both ends; its slab too on level ground, where nothing leads up to it: as many pieces
+        // of road as the bridge has)
+        let (level, [_, road]) = on(&|_, _| 100.0);
+        assert_eq!(road.len(), (100.0 / PIECE_M).ceil() as usize);
+        let closed = |s: &Structures, end: f64, h: f64| [-5.0, 5.0].iter().all(|&left| s.vertices.iter().any(|v| {
+            let p = place(v.position);
+            v.color == SIDE && f64::from(v.normal[0]) == (end - 50.0).signum() && near(p[0], end) && near(p[1], left) && near(p[2], 100.0 + h)
+        }));
+        for end in [0.0, 100.0] {
             assert!(of(PARAPET).any(|([d, _, h], _)| near(d, end) && near(h, 100.0 + PARAPET_M)));
-            let face: Vec<_> = of(SIDE).filter(|([d, ..], n)| near(*d, end) && f64::from(n[0]) == out).map(|(p, _)| p).collect();
-            for corner in [[5.0, -SLAB_M], [-5.0, -SLAB_M], [5.0, PARAPET_M], [-5.0, PARAPET_M]] {
-                assert!(face.iter().any(|&[_, left, h]| near(left, corner[0]) && near(h, 100.0 + corner[1])), "{end} {corner:?}");
-            }
+            assert_eq!([&s, &level].map(|s| [PARAPET_M, -SLAB_M].map(|h| closed(s, end, h))), [[true, false], [true, true]]);
         }
         // (two abutments and two piers, each one's foot in the ground under all its corners, its top in the slab)
         let blocks: Vec<[f64; 3]> = of(PIER).map(|b| b.0).collect();
@@ -2131,8 +2326,42 @@ mod tests {
             assert!((-20.0..-9.0).contains(&from) && (109.0..120.0).contains(&to), "{from} {to}");
         }
         assert!(of(SIDE).filter(|([d, ..], n)| *d < -0.5 && n[1] != 0.0).any(|([d, left, h], _)| h < ground(d, left)));
-        // on level ground nothing leads up to it: as many pieces of road as the bridge has
-        assert_eq!(on(&|_, _| 100.0).1[1].len(), (100.0 / PIECE_M).ceil() as usize);
+    }
+
+    /// Nothing is drawn across a deck that goes on, where a thin line of it would show at the joint: not between a
+    /// bridge's pieces nor the road's, nor past the tile's edge. Where the bridge starts, its walls' ends show
+    /// over the road and the road's end under the deck.
+    #[test]
+    fn a_deck_that_goes_on_has_nothing_across_it() {
+        let m = tile_metres(TILE);
+        let x = |d: f64| 0.3 + d / m;
+        let (bridge, road) = (json!({ "brunnel": "bridge", "class": "minor" }), json!({ "class": "minor" }));
+        let edge = 1.0 + 64.0 / 4096.0;
+        let bridges = roads(&lines(&[
+            (&[x(-90.0), 0.5, x(-8.0), 0.5], road.clone()),
+            (&[x(-8.0), 0.5, x(0.0), 0.5], road),
+            (&[x(0.0), 0.5, x(40.0), 0.5], bridge.clone()),
+            (&[x(40.0), 0.5, x(100.0), 0.5], bridge.clone()),
+            (&[0.98, 0.5, edge, 0.5], bridge.clone()),
+            // two that part where they start, and one of no length
+            (&[x(0.0), 0.7, x(100.0), 0.7], bridge.clone()),
+            (&[x(0.0), 0.7, x(100.0), 0.7 + 25.0 / m], bridge.clone()),
+            (&[0.5, 0.9, 0.5, 0.9], bridge),
+        ]));
+        // at 100 m at both ends, but the bank falls away from 15 m before the bridge to 7.5 m under it
+        let ground = |[u, _]: [f64; 2]| 100.0 - if u > x(99.0) { 0.0 } else { f64::clamp((u - 0.3) * m + 15.0, 0.0, 15.0) / 2.0 };
+        let (s, _) = bridges.on(crate::tiles::TileIndex { x: TILE.x, y: TILE.y, z: TILE.z }, &bridges.spans.on(ground), &ground);
+        // what faces along the road at a place: metres to its left and over 100 m
+        let across = |u: f64, v: f64| -> Vec<[f64; 2]> {
+            let faces = s.vertices.iter().filter(|c| c.color == SIDE && c.normal[0].abs() > 0.9).map(|c| c.position.map(f64::from));
+            faces.filter(|c| (c[0] - u).abs() * m < 1.5 && (c[1] - v).abs() * m < 6.0).map(|c| [(v - c[1]) * m, c[2] - 100.0]).collect()
+        };
+        assert_eq!([x(-8.0), x(40.0), edge].map(|u| across(u, 0.5).len()), [0; 3]);
+        let (walls, under): (Vec<[f64; 2]>, Vec<[f64; 2]>) = across(x(0.0), 0.5).iter().partition(|p| p[1] > -UNDER_PAINT_M - 0.01);
+        assert!(walls.len() == 8 && walls.iter().all(|p| p[0].abs() > 5.0 - PARAPET_THICK_M - 0.01 && p[1] < PARAPET_M + 0.01), "{walls:?}");
+        assert!(under.len() == 4 && under.iter().all(|p| p[1] < 0.01 - SLAB_M), "{under:?}");
+        // where nothing goes on they are closed, the slab and both walls
+        assert_eq!([(x(100.0), 0.5), (x(0.0), 0.7)].map(|(u, v)| across(u, v).len()), [12, 24]);
     }
 
     #[test]

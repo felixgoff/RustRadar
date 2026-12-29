@@ -1230,9 +1230,10 @@ pub struct BridgeLine {
 }
 
 impl Bridges {
-    /// The bridges of `tile` on the `ground` (metres at a place in its units), their pieces' `decks` on it
-    /// ([`Spans::on`]): their structures, and their edging and their lines. Everything on a deck takes its
-    /// height from how far along it is, so it is level across and nothing sinks into anything else.
+    /// The bridges of `tile` on the `ground` (metres at a place in its units; NaN where it is not known),
+    /// their pieces' `decks` on it ([`Spans::on`]): their structures, and their edging and their lines.
+    /// Everything on a deck takes its height from how far along it is, so it is level across and nothing
+    /// sinks into anything else.
     pub fn on(&self, tile: crate::tiles::TileIndex, decks: &[Span], ground: &dyn Fn([f64; 2]) -> f64) -> (Structures, [Vec<PathSegment>; 2]) {
         let m = tile_metres(TileIndex { x: tile.x, y: tile.y, z: tile.z });
         let mut structures = Structures { metres_per_unit: m, ..Structures::default() };
@@ -1250,7 +1251,9 @@ impl Bridges {
                 up.push((raised || on_bridge(k)) && h > under + CLEAR_M);
             }
             // (the rest of a line up to a bridge lies on the ground already)
-            for (from, to, _) in stretches(path.len(), |k| up[k] || up[k + 1] || (on_bridge(k) && on_bridge(k + 1))).filter(|s| s.2) {
+            let known = |k: usize| path[k][2].is_finite();
+            let stands = |k: usize| known(k) && known(k + 1) && (up[k] || up[k + 1] || (on_bridge(k) && on_bridge(k + 1)));
+            for (from, to, _) in stretches(path.len(), stands).filter(|s| s.2) {
                 for (out, &(color, width)) in painted.iter_mut().zip(&line.paints).filter(|(_, (color, _))| color[3] != u8::MAX) {
                     out.push(&path[from..=to], &Paint { path_type: PathType::Open, ..Paint::solid(color, width) });
                 }
@@ -1404,11 +1407,12 @@ impl Structures {
                 let (a, b) = if out > 0.0 { (right, left) } else { (left, right) };
                 self.quad([s.at(i, a, low), s.at(i, b, low), s.at(i, b, high), s.at(i, a, high)], [ny * out, -nx * out, 0.0], SIDE);
             }
-            if meets {
-                // (a hair inside the slab's faces, and up into it)
-                let (a, w) = (PIER_LONG_M / 2.0, half - 0.05);
-                let c = [x - ny * out * (a + 0.05), y + nx * out * (a + 0.05)];
-                self.block(&s, c, seg, a, w, foot(c, seg, a, w) - FOOT_M, h - SLAB_M / 2.0);
+            // (a hair inside the slab's faces, and up into it)
+            let (a, w) = (PIER_LONG_M / 2.0, half - 0.05);
+            let c = [x - ny * out * (a + 0.05), y + nx * out * (a + 0.05)];
+            let low = foot(c, seg, a, w);
+            if meets && low.is_finite() {
+                self.block(&s, c, seg, a, w, low - FOOT_M, h - SLAB_M / 2.0);
             }
         }
         self.piers(&s, half, FOOT_M, |(c, seg)| foot(c, seg, PIER_LONG_M / 2.0, half * PIER_ACROSS));

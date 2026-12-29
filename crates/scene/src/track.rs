@@ -15,7 +15,7 @@
 //! goes where that is steeper; averaged over some 30 m. The bed's sides reach down into the ground, which
 //! dips under it. Tracks in one bed, as at a switch, lie as high as the highest of them; two tiles have one
 //! height where a line crosses the edge between them; and on a bridge the track lies on its deck
-//! (`crate::bridges::Spans`).
+//! (`crate::bridges::Spans`), which begins no lower than the ground there.
 //!
 //! Lines are clipped to the tile's square here (the flat track is clipped by the stencil; a solid
 //! drawn twice by two tiles would fight itself), and both the mesh's triangles and the sleepers
@@ -561,7 +561,7 @@ impl TrackBuilder {
 
 // --- on the 3D terrain -------------------------------------------------------
 
-/// The ground is read every this many metres along a track.
+/// The ground is read about every this many metres along a track, and at its ends.
 const STEP_M: f64 = 4.0;
 /// What stands this far over the ground and is no longer than twice this many steps is not the railway's
 /// ground: a bridge over it, a house, a tree.
@@ -623,18 +623,21 @@ pub struct Profile {
     decks: Vec<Deck>,
 }
 
-/// Samples one after the other, [`STEP_M`] apart: which, and how far along the line the first is.
+/// Samples one after the other, as far apart (about [`STEP_M`]): which, how far along the line the first is and
+/// from there to the next, and at which of its two ends a bridge begins.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Row {
     samples: Range<usize>,
     first: f64,
+    step: f64,
+    bridges: [bool; 2],
 }
 
 impl Row {
     /// What `heights` (one a sample) have at a place along the line (at the nearest end past them).
     fn at(&self, heights: &[f32], along: f64) -> f64 {
         let own = &heights[self.samples.clone()];
-        let x = ((along - self.first) / STEP_M).clamp(0.0, (own.len() - 1) as f64);
+        let x = ((along - self.first) / self.step).clamp(0.0, (own.len() - 1) as f64);
         let [a, b] = [own[x as usize], own[(x as usize + 1).min(own.len() - 1)]].map(f64::from);
         a + (b - a) * x.fract()
     }
@@ -763,6 +766,11 @@ impl Profile {
         self.decks.sort_by_key(|d| d.line);
     }
 
+    /// Whether a bridge begins (or ends) at a place on it.
+    fn is_bridge_s_end(&self, n: &Near) -> bool {
+        self.raised[n.line] && n.off <= JOIN_M && (n.along < JOIN_M || n.along > self.long(n.line) - JOIN_M)
+    }
+
     /// The bridges' piece a line is on at a place along it, and how far along that.
     fn deck(&self, line: usize, along: f64) -> Option<(usize, f64)> {
         let first = self.decks.partition_point(|d| d.line < line);
@@ -788,7 +796,7 @@ impl Profile {
             for n in self.lines_by(line, i, BESIDE_M) {
                 if !self.raised[n.line] {
                     self.beside.push((i, n.on));
-                } else if n.off <= JOIN_M && (n.along < JOIN_M || n.along > self.long(n.line) - JOIN_M) {
+                } else if self.is_bridge_s_end(&n) {
                     self.ends.push((i, n.on));
                 }
             }
@@ -858,11 +866,11 @@ impl Profile {
         let mut path: Vec<(DVec2, f64)> = self.onward(line, false).into_iter().rev().map(|(p, off)| (p, -off)).collect();
         path.extend(&own);
         path.extend(self.onward(line, true).into_iter().map(|(p, off)| (p, long + off)));
-        let ([from, to], reach) = ([path[0].1, path[path.len() - 1].1], REACH as f64);
-        let first = (from / STEP_M).ceil().max(-reach);
-        let last = (to / STEP_M).floor().min((long / STEP_M).floor() + 1.0 + reach);
-        let row = self.row(&path, first * STEP_M, (last - first) as usize + 1);
-        self.rows.push(row);
+        let reach = STEP_M * (REACH + 1) as f64;
+        let ends = [path[0].1.max(-reach), path[path.len() - 1].1.min(long + reach)];
+        let row = self.row(&path, ends);
+        let bridges = ends.map(|along| self.lines_at(place_at(&path, along).0, JOIN_M).iter().any(|n| self.is_bridge_s_end(n)));
+        self.rows.push(Row { bridges, ..row });
         for i in self.lines[line].clone() {
             let Some(edge) = self.edge(i) else { continue };
             let cut = |n: &Near| !self.raised[n.line] && self.lines[n.line].clone().any(|j| self.edge(j) == Some(edge));
@@ -881,23 +889,27 @@ impl Profile {
     }
 
     /// Samples round a place along a line near the tile's `edge`: of all that lies past that the tile beside
-    /// has the lines it cuts alone, and those no farther than [`MARGIN`].
+    /// has the lines it cuts alone, and those no farther than [`MARGIN`] (so not a bridge that begins there).
     fn strip(&mut self, line: usize, along: f64, (k, edge): (usize, f64)) -> Row {
         let own: Vec<(DVec2, f64)> = self.places(line, 0.0, true).collect();
-        let there = |s: f64| (0.0..=own[own.len() - 1].1).contains(&s) && (place_at(&own, s).0[k] - edge).abs() <= MARGIN;
-        let [back, forth] = [-STEP_M, STEP_M].map(|step| (1..=REACH).take_while(|&n| there(along + n as f64 * step)).count());
-        self.row(&own, along - back as f64 * STEP_M, back + forth + 1)
+        let long = self.long(line);
+        let there = |s: &f64| (place_at(&own, *s).0[k] - edge).abs() <= MARGIN;
+        let ends = [-STEP_M, STEP_M].map(|step| (1..=REACH).map(|n| (along + n as f64 * step).clamp(0.0, long)).take_while(there).last().unwrap_or(along));
+        self.row(&own, ends)
     }
 
-    /// `count` samples along a `path`, the first there.
-    fn row(&mut self, path: &[(DVec2, f64)], first: f64, count: usize) -> Row {
+    /// Samples along a `path` from one place on it to another, at both of them too: the same whichever way it
+    /// runs.
+    fn row(&mut self, path: &[(DVec2, f64)], [from, to]: [f64; 2]) -> Row {
         let start = self.samples.len();
-        for k in 0..count {
-            let (at, way) = place_at(path, first + k as f64 * STEP_M);
+        let steps = ((to - from) / STEP_M).round().max(1.0);
+        let step = (to - from) / steps;
+        for k in 0..=steps as usize {
+            let (at, way) = place_at(path, from + k as f64 * step);
             let side = way.perp() * BED_TOP_HALF_M / self.metres_per_unit;
             self.samples.push([at, side].map(|p| p.as_vec2().to_array()));
         }
-        Row { samples: start..self.samples.len(), first }
+        Row { samples: start..self.samples.len(), first: from, step, bridges: [false; 2] }
     }
 
     /// The `ground` at each of its samples, metres: the highest under the bed's middle and its edges (NaN
@@ -921,8 +933,8 @@ impl Profile {
     /// The track's height at each of its samples, from the ground there ([`Self::read`]).
     pub fn smooth(&self, ground: &[f32]) -> Vec<f32> {
         let mut out = vec![0.0; ground.len()];
-        for Row { samples, .. } in self.rows.iter().chain(self.cuts.iter().flat_map(|c| c.1.iter().map(|r| &r.0))) {
-            out[samples.clone()].copy_from_slice(&smooth(&ground[samples.clone()]));
+        for row in self.rows.iter().chain(self.cuts.iter().flat_map(|c| c.1.iter().map(|r| &r.0))) {
+            out[row.samples.clone()].copy_from_slice(&smooth(row, &ground[row.samples.clone()]));
         }
         out
     }
@@ -933,14 +945,15 @@ impl Profile {
         let lines = self.lines_at(DVec2::from(at), JOIN_M).into_iter().filter(|n| !self.raised[n.line]);
         let height = |n: Near| {
             // (from the samples that can tell there)
-            let Row { samples, first } = self.rows[n.line].clone();
-            let i = samples.start + ((n.along - first) / STEP_M) as usize;
-            let some = i.saturating_sub(REACH).max(samples.start)..(i + REACH + 2).min(samples.end);
+            let row = &self.rows[n.line];
+            let i = row.samples.start + ((n.along - row.first) / row.step) as usize;
+            let some = i.saturating_sub(REACH).max(row.samples.start)..(i + REACH + 2).min(row.samples.end);
             let read = self.read_some(some.clone(), &ground, was);
             if read.iter().all(|h| h.is_nan()) {
                 return f64::NAN;
             }
-            Row { samples: 0..read.len(), first: first + (some.start - samples.start) as f64 * STEP_M }.at(&smooth(&read), n.along)
+            let part = Row { samples: 0..read.len(), first: row.first + (some.start - row.samples.start) as f64 * row.step, ..row.clone() };
+            part.at(&smooth(&part, &read), n.along)
         };
         lines.map(height).reduce(f64::max)
     }
@@ -1049,9 +1062,9 @@ fn place_at(path: &[(DVec2, f64)], along: f64) -> (DVec2, DVec2) {
     (a.lerp(b, clamp01((along - from) / (to - from).max(1e-9))), (b - a).normalize_or_zero())
 }
 
-/// A track's heights over the `ground` along it, both every [`STEP_M`] (see the module notes). Where it ends
-/// the average is as short on the other side.
-fn smooth(ground: &[f32]) -> Vec<f32> {
+/// A track's heights over the `ground` along it, both at the samples of a `row` (see the module notes). Where it
+/// ends the average is as short on the other side.
+fn smooth(row: &Row, ground: &[f32]) -> Vec<f32> {
     let n = ground.len();
     // (where it is not known as at the nearest place it is; the sea with none)
     let known: Vec<usize> = (0..n).filter(|&i| !ground[i].is_nan()).collect();
@@ -1060,15 +1073,18 @@ fn smooth(ground: &[f32]) -> Vec<f32> {
         [k.checked_sub(1), Some(k)].into_iter().flatten().filter_map(|k| known.get(k)).min_by_key(|k| k.abs_diff(i))
     };
     let ground: Vec<f32> = (0..n).map(|i| nearest(i).map_or(0.0, |&k| ground[k])).collect();
-    let round = |i: usize, reach: usize| i.saturating_sub(reach)..(i + reach + 1).min(n);
-    // without the humps
-    let low: Vec<f32> = (0..n).map(|i| ground[round(i, HUMP)].iter().copied().fold(f32::INFINITY, f32::min)).collect();
-    let bare = |i: usize| low[round(i, HUMP)].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let round = |i: usize, reach: usize, n: usize| i.saturating_sub(reach)..(i + reach + 1).min(n);
+    // without the humps (the climb to where a bridge begins is none: as if the ground went on as high as there)
+    let [before, after] = row.bridges.map(|begins| if begins { HUMP } else { 0 });
+    let long = before + n + after;
+    let there = |i: usize| ground[i.clamp(before, before + n - 1) - before];
+    let low: Vec<f32> = (0..long).map(|i| round(i, HUMP, long).map(there).fold(f32::INFINITY, f32::min)).collect();
+    let bare = |i: usize| low[round(before + i, HUMP, long)].iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let ground: Vec<f32> = (0..n).map(|i| if ground[i] - bare(i) > HUMP_M as f32 { bare(i) } else { ground[i] }).collect();
     // up to what is higher near by
-    let climb = (GRADE * STEP_M) as f32;
+    let climb = (GRADE * row.step) as f32;
     let over = |i: usize| {
-        let near = round(i, CLIMB);
+        let near = round(i, CLIMB, n);
         let slope = (ground[near.end - 1] - ground[near.start]) / (near.len() - 1).max(1) as f32;
         let steep = slope - slope.clamp(-climb, climb);
         near.map(|k| ground[k] - steep * (k as f32 - i as f32) - climb * k.abs_diff(i) as f32).fold(f32::NEG_INFINITY, f32::max)
@@ -1182,6 +1198,52 @@ mod tests {
         }
         let climb = along(&|x| 20.0 + 0.08 * x);
         assert!(climb.iter().all(|&(x, h)| (h - 20.0 - 0.08 * x).abs() < 1e-3), "{climb:?}");
+        // (nor up the hill that a tunnel goes into from its end)
+        assert!(along(&|x| 20.0 + (x - 790.0).max(0.0)).iter().all(|&(_, h)| h == 20.0));
+    }
+
+    /// Where a bridge begins a track ends on the ground there, as high as that is across its bed, however far
+    /// the ground climbs in the last metres (at Sege å, twice) and however long the track is; and a track
+    /// pushed the other way round lies the same.
+    #[test]
+    fn a_track_ends_on_the_ground_where_its_bridge_begins() {
+        // the ground so many metres before the bridge, and how much higher it is at one edge of the bed
+        type Climb = (&'static [[f64; 2]], f64);
+        let climbs: [Climb; 2] = [
+            (&[[0.0, 4.06], [7.0, 3.19], [15.0, 2.32], [22.0, 2.03], [30.0, 3.65], [37.0, 3.73], [44.0, 3.48]], 0.0),
+            (&[[0.0, 3.52], [8.0, 2.57], [15.0, 1.72], [22.0, 2.44], [30.0, 2.98]], 0.21),
+        ];
+        for ((climb, edge), k) in climbs.into_iter().flat_map(|c| (0..9).map(move |k| (c, k))) {
+            let bridge = 0.3 + f64::from(k) * 0.5 / M;
+            let ground = |[u, v]: [f64; 2]| {
+                let off = (bridge - u) * M;
+                let i = climb.partition_point(|c| c[0] <= off).clamp(1, climb.len() - 1);
+                let ([a, from], [b, to]) = (climb[i - 1], climb[i]);
+                from + (to - from) * clamp01((off - a) / (b - a)) + if v > 0.501 { edge } else { 0.0 }
+            };
+            let lie = |back: bool| {
+                let mut path = [[0.1, 0.5, 0.0], [bridge, 0.5, 0.0]];
+                if back {
+                    path.reverse();
+                }
+                let mut b = TrackBuilder::new(M);
+                b.push(&path, STANDARD_GAUGE_M);
+                b.push(&[[bridge, 0.5, 1.0], [0.6, 0.5, 1.0]], STANDARD_GAUGE_M);
+                let p = Profile::new(&b.finish(), &Bridges::default());
+                let mut heights = p.heights(&p.smooth(&p.read(ground, &[])), &[], &[]);
+                heights.truncate(p.lines[0].len());
+                if back {
+                    heights.reverse();
+                }
+                (heights, p.under(ground, &[], [bridge, 0.5]).expect("a track there"))
+            };
+            let ((forth, under), (back, other)) = (lie(false), lie(true));
+            let there = ground([bridge, 0.502]);
+            for end in [under, other, f64::from(forth[forth.len() - 1])] {
+                assert!((end - there).abs() < 0.01, "{end} m on ground at {there} m, {} m along", (bridge - 0.1) * M);
+            }
+            assert!(forth.iter().zip(&back).all(|(a, b)| (a - b).abs() < 1e-3), "{forth:?} {back:?}");
+        }
     }
 
     /// Tracks that meet lie at one height there, and a siding at its main line's as long as it lies in the

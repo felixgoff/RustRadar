@@ -1327,6 +1327,26 @@ mod tests {
         assert!(steps.clone().all(|s| s < 0.5), "{:?}", steps.fold(0.0, f32::max));
     }
 
+    /// Where a bridge begins no track that leads up to it ends under the ground.
+    #[test]
+    fn no_track_ends_under_the_ground_where_its_bridge_begins() {
+        let (tiles, ground) = (stockholm(), bumps());
+        let heights = ground.heights().expect("bumps");
+        let mut over = Vec::new();
+        for (i, Rails(lines, railway)) in tiles.iter().enumerate() {
+            let (railway, track) = (railway.as_ref().expect("a deepest tile's"), &lines.track);
+            let (lie, ..) = railway.lay(STOCKHOLM[i], heights, &Lie::default(), &beside(&tiles, i));
+            // the ends of the lines on the ground, and of those on bridges
+            let place = |k: usize| DVec2::from(track.sections[k].at.map(f64::from));
+            let (sunk, raised): (Vec<_>, Vec<_>) = track.lines.iter().flat_map(|l| [l.start, l.end - 1]).partition(|&k| railway.profile.is_sunk(k));
+            let meets = |k: &usize| raised.iter().any(|&r| place(r).distance(place(*k)) * track.metres_per_unit < 0.5);
+            let under = |k: usize| heights.at_world(LocalMercator::tile(STOCKHOLM[i]).to_world(place(k).to_array()).to_array());
+            over.extend(sunk.into_iter().filter(meets).filter_map(|k| Some(f64::from(lie.heights[k]) - under(k)?)));
+        }
+        let low: Vec<_> = over.iter().filter(|&&o| o < -0.01).collect();
+        assert!(over.len() > 70 && low.is_empty(), "of {} tracks up to a bridge these end under the ground: {low:.2?} m", over.len());
+    }
+
     // ------------------------------------------------------------------ on the GPU
 
     /// The fixtures, with the rail tiles there or not.

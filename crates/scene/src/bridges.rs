@@ -1507,7 +1507,7 @@ impl Structures {
             let h = [s.points[i][2], s.points[i + 1][2]];
             if h.iter().any(|&h| h > 0.0) {
                 // (the walls along the edges grow out of the deck as it leaves the ground)
-                self.deck(&s, i, half, rail, h.map(|h| (h - SLAB_M).max(0.0)), h.map(|h| h + wall.min(h)));
+                self.deck(&s, i, [half; 2], rail, h.map(|h| (h - SLAB_M).max(0.0)), h.map(|h| h + wall.min(h)));
             }
         }
         self.piers(&s, half, 0.0, |_| 0.0);
@@ -1517,11 +1517,11 @@ impl Structures {
     /// to end, on piers down to the `ground` (metres at a place in tile units) and on an abutment at an end
     /// that `meets` it, and closed at its ends but where it goes `on`: as a bridge, or (`false`) as the road.
     fn stand(&mut self, s: &Strip, width: f64, rail: bool, meets: [bool; 2], on: [Option<bool>; 2], ground: &dyn Fn([f64; 2]) -> f64) {
-        // (a hair wider than the road, whose edge would show through the walls)
+        // (a hair wider than the road and the slab's top, whose edges would show through the walls)
         let (half, (wall, thick), last) = (width / 2.0 + 0.02, walls(rail), s.seg.len());
         for i in 0..last {
             let h = [s.points[i][2], s.points[i + 1][2]];
-            self.deck(s, i, half, rail, h.map(|h| h - SLAB_M), h.map(|h| h + wall));
+            self.deck(s, i, [half, width / 2.0], rail, h.map(|h| h - SLAB_M), h.map(|h| h + wall));
         }
         // the ground under a block round a place, along a segment
         let foot = |c: [f64; 2], [nx, ny]: [f64; 2], a: f64, w: f64| {
@@ -1577,16 +1577,16 @@ impl Structures {
         }
     }
 
-    /// The deck over segment `i` of `s`, `half` its width either side: its slab from its surface down to
-    /// `low` and its walls up to `high`, metres where the segment starts and ends.
-    fn deck(&mut self, s: &Strip, i: usize, half: f64, rail: bool, low: [f64; 2], high: [f64; 2]) {
+    /// The deck over segment `i` of `s`, `half` its width either side and its slab's top `top_half`: its slab
+    /// from its surface down to `low` and its walls up to `high`, metres where the segment starts and ends.
+    fn deck(&mut self, s: &Strip, i: usize, [half, top_half]: [f64; 2], rail: bool, low: [f64; 2], high: [f64; 2]) {
         let j = i + 1;
         let at = |i: usize, off: f64, z: f64| s.at(i, off, z);
         let [nx, ny] = s.seg[i];
         let (top_i, top_j) = (s.points[i][2] - UNDER_PAINT_M, s.points[j][2] - UNDER_PAINT_M);
         let ([bot_i, bot_j], [wall_i, wall_j]) = (low, high);
         // the deck's top (under the paint), for the depth of what passes under it
-        self.quad([at(i, -half, top_i), at(j, -half, top_j), at(j, half, top_j), at(i, half, top_i)], [0.0, 0.0, 1.0], TOP);
+        self.quad([at(i, -top_half, top_i), at(j, -top_half, top_j), at(j, top_half, top_j), at(i, top_half, top_i)], [0.0, 0.0, 1.0], TOP);
         // the outer faces, from the slab's bottom to the wall's top
         self.quad([at(i, half, bot_i), at(i, half, wall_i), at(j, half, wall_j), at(j, half, bot_j)], [nx, ny, 0.0], SIDE);
         self.quad([at(j, -half, bot_j), at(j, -half, wall_j), at(i, -half, wall_i), at(i, -half, bot_i)], [-nx, -ny, 0.0], SIDE);

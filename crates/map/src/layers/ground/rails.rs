@@ -1414,7 +1414,7 @@ mod tests {
     /// The acceptance shot (plan R9): Stockholm C from the fixtures, the plan's station view.
     /// Against the same view without the rail tiles: the pixels on OpenRailwayMap's tracks (as the
     /// CPU puts their middles, within 0.6 m) and on their ballast (1.5 to 2.1 m out, no other track
-    /// nearer) change, the ballast's colour the tracks' own; the pixels on the platforms' tops (the
+    /// nearer) change, the tracks a little lighter than it; the pixels on the platforms' tops (the
     /// CPU's outlines 0.6 m up) change, lighter than the tracks; and the ground far from both is
     /// left as it was.
     #[test]
@@ -1500,11 +1500,11 @@ mod tests {
             elsewhere.1,
             elsewhere.0
         );
-        // the tracks and their ballast, in one colour (but where a road's bridge hides them)
+        // the tracks and their ballast, in one colour but for the sleepers, a little lighter (and but where a
+        // road's bridge hides them)
         assert!(track.len() > 1000 && share(&track) > 0.9, "tracks");
         assert!(ballast.len() > 500 && share(&ballast) > 0.88, "ballast");
-        let apart = (0..3).map(|i| (f64::from(t[i]) - f64::from(b[i])).powi(2)).sum::<f64>().sqrt();
-        assert!(apart < 10.0, "the ballast {b:?} against the tracks {t:?}");
+        assert!((0.0..20.0).contains(&(luma(t) - luma(b))), "the ballast {b:?} against the tracks {t:?}");
         // the platforms standing over the ground, paved, lighter than the tracks
         assert!(tops_seen.len() > 3000 && share(&tops_seen) > 0.75, "platforms");
         assert!(luma(p) > luma(t) + 10.0, "the platforms {p:?} against the tracks {t:?}");

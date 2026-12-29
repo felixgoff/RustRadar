@@ -10,7 +10,7 @@
 //! shadow: their structures and painted lines on decks that are straight from where each bridge starts
 //! to where it ends (`rustradar_scene::bridges::Spans`), worked out once for each tile and again when
 //! the ground they stand on or the rest of a bridge in the tile beside comes ([`Near`]). The far ones'
-//! lines are draped into the covers with the ground.
+//! lines are draped into the covers with the ground, and so are the roads under the near ones' ends.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -27,7 +27,7 @@ use super::city::SQUARE;
 use super::{GroundShader, LineMesh, LineWidth, Lines};
 use crate::jobs::{Job, JobPoll, Pool};
 use crate::layers::terrain::ground::Ground;
-use crate::layers::{DrawCx, Init, Pass, PrepareCx, TileIndex};
+use crate::layers::{DrawCx, Init, Pass, PrepareCx, TileIndex, note_drawn_changes};
 use crate::pipelines::fill::{self, Fill};
 use crate::pipelines::path::Segment as PathSegment;
 use crate::pipelines::mesh::{Material, MeshPipeline, Shape, Style, StyleUniform, Vertex};
@@ -149,25 +149,33 @@ pub struct StandingBridges {
     right: Option<(u64, u64)>,
     stood: Option<Stood>,
     drawn: Option<Drawn>,
+    /// The roads on the ground under their ends, the edging and the lines (`Bridges::feet`), as `drawn` has them.
+    feet: Painted,
     /// Being worked out by a worker.
-    rising: Option<Job<(Stood, Drawn)>>,
+    rising: Option<Job<(Stood, Drawn, Painted)>>,
 }
 
-/// Bridges standing on the terrain, on the GPU: their structures, and their edging and their lines.
-type Drawn = (Shape, [LineMesh; 2]);
+/// Bridges standing on the terrain, on the GPU: their structures, their edging and their lines, and those of the
+/// roads under their ends.
+type Drawn = (Shape, [LineMesh; 2], [LineMesh; 2]);
+/// The same as a worker makes them, and what they stand on.
+type Made = (Stood, Structures, [Painted; 2]);
+/// Lines' edging and themselves.
+type Painted = [Vec<PathSegment>; 2];
 
 impl StandingBridges {
     /// The bridges of a tile, their edging and their lines, `None` for a tile without.
     pub fn new(structures: &Structures, edges: &[PathSegment], lines: &[PathSegment]) -> Option<Self> {
         (!edges.is_empty() || !lines.is_empty()).then(|| {
             let bridges = Arc::new(structures.standing.clone());
-            StandingBridges { bridges, near: None, right: None, stood: None, drawn: None, rising: None }
+            StandingBridges { bridges, near: None, right: None, stood: None, drawn: None, feet: Default::default(), rising: None }
         })
     }
 
     /// Works them out again on `pool` where the ground under them came or changed, or the rest of a
     /// bridge did (and hands them to the GPU there); they stand as they stood until that is in. Where no
-    /// ground is drawn any more it is the last known. Whether some is to come.
+    /// ground is drawn any more it is the last known. Whether some is to come. The terrain's covers are drawn
+    /// again where the roads under them changed.
     pub fn stand(&mut self, device: &wgpu::Device, pool: &Pool, tile: TileIndex, ground: &Ground) -> bool {
         if let Some(mut job) = self.rising.take() {
             match job.poll() {
@@ -175,23 +183,34 @@ impl StandingBridges {
                     self.rising = Some(job);
                     return true;
                 }
-                JobPoll::Done((stood, drawn)) => (self.stood, self.drawn) = (Some(stood), Some(drawn)),
+                JobPoll::Done((stood, drawn, feet)) => {
+                    (self.stood, self.drawn) = (Some(stood), Some(drawn));
+                    if self.feet != feet {
+                        note_drawn_changes([tile]);
+                        self.feet = feet;
+                    }
+                }
                 JobPoll::Cancelled | JobPoll::Lost => {}
             }
         }
         let Some(work_out) = self.due(tile, ground) else { return false };
         let device = device.clone();
         self.rising = Some(pool.spawn(0.0, move |_| {
-            let (stood, structures, [edges, lines]) = work_out();
+            let (stood, structures, [lines, feet]) = work_out();
             let shape = Shape::new(&device, "bridge structures on the terrain", bytemuck::cast_slice(&structures.vertices), Some(&structures.indices));
-            let lines = [LineMesh::new(&device, "bridge edges on the terrain", &edges), LineMesh::new(&device, "bridge lines on the terrain", &lines)];
-            (stood, (shape, lines))
+            let [lines, under] = [&lines, &feet].map(|l| l.each_ref().map(|l| LineMesh::new(&device, "bridge lines on the terrain", l)));
+            (stood, (shape, lines, under), feet)
         }));
         true
     }
 
+    /// The roads on the ground under their ends, for the terrain's covers: their edging and themselves.
+    pub fn feet(&self) -> Option<&[LineMesh; 2]> {
+        self.drawn.as_ref().map(|d| &d.2)
+    }
+
     /// What works them out for the `ground` drawn now, `None` where they stand right.
-    fn due(&mut self, tile: TileIndex, ground: &Ground) -> Option<impl FnOnce() -> (Stood, Structures, [Vec<PathSegment>; 2]) + Send + use<>> {
+    fn due(&mut self, tile: TileIndex, ground: &Ground) -> Option<impl FnOnce() -> Made + Send + use<>> {
         let index = |t: TileIndex| bridges::TileIndex { x: t.x, y: t.y, z: t.z };
         // (a zoom 16 tile's are out of the zoom 14 tile over it)
         let over = sgl_bridges::parent(index(tile));
@@ -223,7 +242,9 @@ impl StandingBridges {
             };
             let spans: Vec<_> = beside.iter().map(|(t, b)| (index(*t), &b.spans)).collect();
             let (whole, used, lost) = bridges.spans.whole(index(over), &spans);
-            let (mut structures, lines) = bridges.on(tile, &whole.on(|p| ground(over, p)), &|p| ground(tile, p));
+            let decks = whole.on(|p| ground(over, p));
+            let (mut structures, lines) = bridges.on(tile, &decks, &|p| ground(tile, p));
+            let feet = bridges.feet(tile, &decks, &|p| ground(tile, p));
             if heights.is_empty() {
                 // (without any terrain the ground hides nothing of them that is under it)
                 structures.vertices.iter_mut().for_each(|v| v.position[2] = v.position[2].max(-bridges::UNDER_PAINT_M as f32));
@@ -233,7 +254,7 @@ impl StandingBridges {
             let at = |c: f64, of: u32| (f64::from(of) + c).floor() as u32;
             let missing = lost.iter().map(|p| TileIndex::new(at(p[0], over.x), at(p[1], over.y), over.z)).collect();
             let rest = used.iter().map(|&i| Arc::clone(&beside[i].1)).collect();
-            (Stood { under, grids, _rest: rest, missing, of }, structures, lines)
+            (Stood { under, grids, _rest: rest, missing, of }, structures, [lines, feet])
         })
     }
 }
@@ -327,7 +348,7 @@ impl BridgeStructures {
 
     /// One tile's bridges on the 3D terrain (the map pass), their lines at least `width` wide.
     pub fn draw_standing(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, at: (FrameSlot, TileIndex), bridges: &StandingBridges, width: LineWidth) {
-        if let Some((shape, [edges, lines])) = &bridges.drawn {
+        if let Some((shape, [edges, lines], _)) = &bridges.drawn {
             self.draw_raised(pass, cx, shader, at, shape, [edges, lines], width);
         }
     }
@@ -353,7 +374,7 @@ mod tests {
     /// The lines of a tile's bridges worked out for a ground (once is enough), `None` where they stood
     /// right on it.
     fn settle(b: &mut StandingBridges, tile: TileIndex, ground: &Ground) -> Option<Vec<PathSegment>> {
-        let (stood, _, [_, lines]) = b.due(tile, ground)?();
+        let (stood, _, [[_, lines], _]) = b.due(tile, ground)?();
         b.stood = Some(stood);
         assert!(b.due(tile, ground).is_none(), "{} is not settled", tile.id());
         Some(lines)
@@ -423,7 +444,7 @@ mod tests {
             let points = (0..=20).map(|k| f64::from(k) / 20.0 * (to - from)).map(|d| ([from + d, 0.5], Some((0, d * m)))).collect();
             let lines = vec![BridgeLine { points, paints: [([90, 90, 90, 0], 9.0), ([60, 60, 60, 0], 8.0)], width: 9.0, rail: false }];
             let bridges = Arc::new(Bridges { spans, lines });
-            StandingBridges { bridges, near: None, right: None, stood: None, drawn: None, rising: None }
+            StandingBridges { bridges, near: None, right: None, stood: None, drawn: None, feet: Default::default(), rising: None }
         };
         let grid = |metres: fn(f64) -> f64| Arc::new(HeightGrid::from_fn(GRID_SIDE, move |u, _| metres(u)));
         let (banks, far) = (grid(|u| if u < 0.9 { 100.0 } else { 50.0 }), grid(|u| if u > 0.1 { 130.0 } else { 50.0 }));

@@ -1241,8 +1241,9 @@ const FOOT_M: f64 = 0.5;
 const CLEAR_M: f64 = 0.1;
 /// Lines that end at one place are equally high there if they are within this of each other, metres.
 const STEP_M: f64 = 0.5;
-/// How far the road on the ground runs on under its deck, metres.
-const FEET_M: f64 = 5.0;
+/// How far the road on the ground runs on under its deck, metres: as far as the abutment stands on it, and at most
+/// so far while the slab reaches the ground.
+const FEET_M: [f64; 2] = [PIER_LONG_M - 0.1, 5.0];
 
 /// Concrete: the slab's sides, its underside, the parapets and the piers (sRGB 0–1, lit by the
 /// mesh pipeline).
@@ -1392,30 +1393,39 @@ impl Bridges {
     }
 
     /// The road on the ground of `tile` where it comes to each deck, its edging and itself, for the 3D terrain's
-    /// covers. It runs on for [`FEET_M`] under the deck: a bridge seldom starts square to its bank, and where the
-    /// ground stands a little over an edge of the deck the road shows and not the grass. And it comes from its
-    /// last point before the bridge, where a zoom 16 road's own line on the ground ends.
-    // shortcut: under every deck, also where the ground is well below it; ask the decks' heights if a road is
-    // ever seen on the bank under its bridge
-    pub fn feet(&self, tile: crate::tiles::TileIndex) -> [Vec<PathSegment>; 2] {
+    /// covers (as [`Self::on`]). It runs on a little under the deck ([`FEET_M`]): a bridge seldom starts square to its
+    /// bank, and where the ground stands a little over an edge of the deck the road shows and not the grass; but not
+    /// so far that it shows on the bank under the bridge. And it comes from its last point before the bridge, where a
+    /// zoom 16 road's own line on the ground ends.
+    pub fn feet(&self, tile: crate::tiles::TileIndex, decks: &[Span], ground: &dyn Fn([f64; 2]) -> f64) -> [Vec<PathSegment>; 2] {
         let m = tile_metres(TileIndex { x: tile.x, y: tile.y, z: tile.z });
         let mut painted = [Vec::new(), Vec::new()];
         for line in self.lines.iter().filter(|l| !l.rail) {
             let on = |k: usize| line.points[k].1.filter(|&(piece, _)| self.spans.on_bridge(piece));
             for k in 0..line.points.len() {
-                let Some((piece, _)) = on(k).filter(|&(piece, along)| self.spans.meets_at(piece, along)) else { continue };
+                let Some((piece, along)) = on(k).filter(|&(piece, along)| self.spans.meets_at(piece, along)) else { continue };
                 // where it goes from there, by its points: under the deck, else to the next one
-                let way = |points: Vec<usize>| {
+                let onward = |points: Vec<usize>| {
                     let under = points.iter().take_while(|&&i| on(i).is_some()).count();
-                    let mut way = measured(&points.iter().take(under.max(2)).map(|&i| line.points[i].0).collect::<Vec<_>>(), m);
+                    let mut road = measured(&points.iter().take(under.max(2)).map(|&i| line.points[i].0).collect::<Vec<_>>(), m);
                     if under > 1 {
-                        shorten(&mut way, FEET_M.min(self.spans.pieces[piece].metres / 4.0));
+                        // (whether the slab reaches the ground on both sides)
+                        let [x, y] = way(road.iter(), m).map(|c| c * line.width / 2.0 / m);
+                        let hidden = |d: f64| {
+                            let ([u, v], low) = (place_at(&road, d), decks[piece].height((along - d).abs()) - SLAB_M);
+                            [[u - y, v + x], [u + y, v - x]].into_iter().all(|edge| ground(edge) >= low)
+                        };
+                        let mut long = FEET_M[0];
+                        while long < FEET_M[1] && hidden(long + 0.5) {
+                            long += 0.5;
+                        }
+                        shorten(&mut road, long.min(self.spans.pieces[piece].metres / 4.0));
                     }
-                    way.into_iter().map(|p| p.0)
+                    road.into_iter().map(|p| p.0)
                 };
-                let mut road: Vec<[f64; 2]> = way((0..=k).rev().collect()).collect();
+                let mut road: Vec<[f64; 2]> = onward((0..=k).rev().collect()).collect();
                 road.reverse();
-                road.extend(way((k..line.points.len()).collect()));
+                road.extend(onward((k..line.points.len()).collect()));
                 road.dedup();
                 let n = road.len();
                 if n > 1 {
@@ -2476,7 +2486,8 @@ mod tests {
     }
 
     /// On the ground the road goes up to where its deck starts and runs on under it for a few metres, with square
-    /// ends: no further than a quarter of a short bridge, and not at a joint nor where the tile's edge cuts it.
+    /// ends: no further than a quarter of a short bridge or, past the abutment, than the ground is within the slab,
+    /// and not at a joint nor where the tile's edge cuts it.
     #[test]
     fn the_road_runs_on_a_little_under_its_deck() {
         let m = tile_metres(TILE);
@@ -2490,11 +2501,18 @@ mod tests {
             (&[x(300.0), 0.9, 1.0 + 64.0 / 4096.0, 0.9], bridge.clone()),
             (&[x(0.0), 0.2, x(0.0), 0.2], bridge),
         ]));
-        let feet = |b: &Bridges| b.feet(crate::tiles::TileIndex { x: TILE.x, y: TILE.y, z: TILE.z }).map(|painted| {
+        let on = |b: &Bridges, ground: &dyn Fn([f64; 2]) -> f64| b.feet(crate::tiles::TileIndex { x: TILE.x, y: TILE.y, z: TILE.z }, &b.spans.on(ground), ground).map(|painted| {
             assert!(painted.iter().all(|s| s.types == 0 && s.start[2] == 0.0 && s.end[2] == 0.0));
             painted.iter().map(|s| [s.start, s.end].map(|p| ((f64::from(p[0]) - 0.3) * m * 100.0).round() / 100.0)).collect::<Vec<_>>()
         });
+        let feet = |b: &Bridges| on(b, &|_| 0.0);
         assert_eq!(feet(&bridges), [(); 2].map(|_| [[0.0, 2.0], [2.0, 5.0], [95.0, 100.0], [0.0, 3.0], [9.0, 12.0], [300.0, 305.0]]));
+        // where the bank falls away under the deck (0.4 m a metre), or on one side of it, the road would show there
+        let bank = |[u, v]: [f64; 2]| {
+            let (d, side) = ((u - 0.3) * m, (v - 0.5) * m);
+            if d < 50.0 { -0.4 * d.max(0.0) } else if side > 2.0 { -3.0 } else { 0.0 }
+        };
+        assert_eq!(on(&bridges, &bank)[1][..3], [[0.0, 2.0], [2.0, 2.5], [98.5, 100.0]]);
         // (what a zoom 16 road has on the ground ends at its last point before the bridge, also where it ends there)
         let BridgeLine { paints, width, .. } = bridges.lines[0];
         let line = |points: &[(f64, Option<OnPiece>)]| BridgeLine { points: points.iter().map(|&(d, on)| ([x(d), 0.5], on)).collect(), paints, width, rail: false };

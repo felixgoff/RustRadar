@@ -223,10 +223,8 @@ pub struct CityMeshes {
     pub bridge_edges: LineMesh,
     pub bridge_lines: LineMesh,
     pub structures: Option<TileBridges>,
-    /// The bridges for the 3D terrain, from [`STANDING_ZOOM`], and the roads' first metres under them: their
-    /// edging and themselves, for its covers.
+    /// The bridges for the 3D terrain, from [`STANDING_ZOOM`].
     pub standing: Option<StandingBridges>,
-    pub feet: [LineMesh; 2],
 }
 
 /// A tile's water's triangles (those of a surface whose layer is −1, as `vs_water` keeps them), as
@@ -254,8 +252,6 @@ pub fn water_areas(decoded: &GroundTile) -> (Vec<GroundVertex>, Vec<u32>) {
 /// The upload step, on the main thread.
 pub fn upload(device: &wgpu::Device, tile: TileIndex, decoded: &GroundTile) -> CityMeshes {
     let (water_vertices, water_indices) = water_areas(decoded);
-    let standing = (tile.z >= STANDING_ZOOM).then(|| StandingBridges::new(&decoded.structures, &decoded.bridge_edges, &decoded.bridge_lines)).flatten();
-    let feet = if standing.is_some() { decoded.structures.standing.feet(tile) } else { Default::default() };
     CityMeshes {
         areas: fill::Mesh::new(device, "city ground areas", &decoded.vertices, &decoded.indices),
         water: fill::Mesh::new(device, "city ground water", &water_vertices, &water_indices),
@@ -264,8 +260,7 @@ pub fn upload(device: &wgpu::Device, tile: TileIndex, decoded: &GroundTile) -> C
         bridge_edges: LineMesh::new(device, "city ground bridge edges", &decoded.bridge_edges),
         bridge_lines: LineMesh::new(device, "city ground bridge lines", &decoded.bridge_lines),
         structures: bridges::upload(device, &decoded.structures),
-        standing,
-        feet: feet.map(|lines| LineMesh::new(device, "city ground under bridges", &lines)),
+        standing: (tile.z >= STANDING_ZOOM).then(|| StandingBridges::new(&decoded.structures, &decoded.bridge_edges, &decoded.bridge_lines)).flatten(),
     }
 }
 
@@ -510,10 +505,10 @@ impl GroundCity {
                 shader.begin(pass, &self.water, width);
                 shader.draw_areas(pass, cx, slot, &m.water);
             }
-            if cx.scene.terrain.shown {
+            if let Some([edges, lines]) = m.standing.as_ref().filter(|_| cx.scene.terrain.shown).and_then(StandingBridges::feet) {
                 // (a road runs on a little under its deck: over its own round end, under a road that passes there)
-                shader.draw_edged(pass, cx, &self.lines, (slot, tile), [&m.edges, &m.feet[0]], width);
-                shader.draw_edged(pass, cx, &self.lines, (slot, tile), [&m.feet[1], &m.lines], width);
+                shader.draw_edged(pass, cx, &self.lines, (slot, tile), [&m.edges, edges], width);
+                shader.draw_edged(pass, cx, &self.lines, (slot, tile), [lines, &m.lines], width);
             } else {
                 shader.draw_edged(pass, cx, &self.lines, (slot, tile), [&m.edges, &m.lines], width);
             }

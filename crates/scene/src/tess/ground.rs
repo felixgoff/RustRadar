@@ -914,12 +914,13 @@ mod tests {
             let standing = &t.structures.standing;
             let m = crate::bridges::metres_per_unit(bridges_index(near));
             assert!(standing.lines.iter().flat_map(|l| l.points.windows(2)).all(|w| (w[1].0[0] - w[0].0[0]).abs() * m > 0.45), "{ends:?}");
-            let (built, [_, stood]) = standing.on(near, &standing.spans.on(|_| 7.0), &|_| 7.0);
+            let decks = standing.spans.on(|_| 7.0);
+            let (built, [_, stood]) = standing.on(near, &decks, &|_| 7.0);
             for end in [304.0, 3504.0] {
                 let abutment = |v: &crate::bridges::StructureVertex| v.color == [0.66, 0.65, 0.62] && (f64::from(v.position[0]) - end / 4096.0).abs() * m < 2.0;
                 assert!(built.vertices.iter().any(abutment), "{ends:?}: none at {end}");
             }
-            let [_, feet] = standing.feet(near);
+            let [_, feet] = standing.feet(near, &decks, &|_| 7.0);
             let mut painted: Vec<[f32; 2]> = t.lines.iter().chain(&stood).chain(&feet).map(|s| [s.start[0].min(s.end[0]), s.start[0].max(s.end[0])]).collect();
             painted.sort_by(|a, b| a[0].total_cmp(&b[0]));
             let end = painted.iter().fold(-384.0 / 4096.0, |to: f32, &[a, b]| if a < to + 1e-5 { to.max(b) } else { to });

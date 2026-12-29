@@ -122,9 +122,9 @@ const SURFACES: [(usize, Surface); 33] = [
     (17, ground("farmland0", 50.0, 0.95, 1.0)),
     // the 3D track's (`crate::track`): its ballast, gravel fixed to the world; its rails, steel;
     // its sleepers, concrete
-    (18, ground("gravel", 2.5, 0.95, 1.0)),
+    (18, Surface { flat: Some([0.16, 0.145, 0.125]), ..ground("gravel", 2.5, 0.95, 1.0) }),
     (19, Surface { flat: Some([0.11, 0.105, 0.1]), ..ground("gravel", 0.0, 0.3, 0.0) }),
-    (20, Surface { flat: Some([0.15, 0.145, 0.135]), ..ground("pavement", 0.0, 0.85, 1.0) }),
+    (20, Surface { flat: Some([0.25, 0.24, 0.22]), ..ground("pavement", 0.0, 0.85, 1.0) }),
     // a field of Jordbruksverket's (`crate::crop_fields`): the same, coloured by its crop
     (21, ground("farmland0", 50.0, 0.95, 1.0)),
     // a ski slope (`crate::pistes`): grass, white in the winter half of the year
@@ -466,7 +466,9 @@ impl Line {
 
 const PAVEMENT: Rgba = paint(36, WHITE);
 const SHOULDER: Rgba = paint(37, [210, 210, 210]);
-const BALLAST: Rgba = paint(38, WHITE);
+/// The painted railways: their ballast, and their track on its own, as the 3D track's (surface 18).
+const BALLAST: Rgba = paint(38, [186, 186, 186]);
+const TRACK: Rgba = paint(35, [236, 234, 237]);
 
 const fn road(width: f64, marked: bool, edge: f64, edge_paint: Rgba) -> Line {
     Line { width, paint: paint(if marked { 32 } else { 33 }, WHITE), edge, edge_paint }
@@ -497,8 +499,8 @@ fn road_line(class: &str) -> Option<Line> {
     })
 }
 
-const RAIL: Line = Line { width: 2.6, paint: paint(35, WHITE), edge: 1.0, edge_paint: BALLAST };
-const TRANSIT: Line = Line { width: 2.2, paint: paint(35, WHITE), edge: 0.6, edge_paint: BALLAST };
+const RAIL: Line = Line { width: 2.6, paint: TRACK, edge: 1.0, edge_paint: BALLAST };
+const TRANSIT: Line = Line { width: 2.2, paint: TRACK, edge: 0.6, edge_paint: BALLAST };
 const PEDESTRIAN: Line = plain(5.0, paint(36, WHITE));
 
 /// The paths' subclasses (`PATHS`).
@@ -888,7 +890,8 @@ mod tests {
         }
     }
 
-    /// The TypeScript's answers (bun, outside the app) for the same tags: width, paint, edge, edge paint.
+    /// The TypeScript's answers (bun, outside the app) for the same tags: width, paint, edge, edge paint (but
+    /// for the railways' tints, which are the port's: one ballast colour).
     #[test]
     fn lines_match_the_typescript() {
         let cases = [
@@ -914,7 +917,7 @@ mod tests {
             (json!({"layerName": "transportation", "class": "path", "subclass": "bridleway"}), (1.6, [236, 226, 206, 217], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "transportation", "class": "path", "subclass": "pedestrian"}), (5.0, [255, 255, 255, 219], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "transportation", "class": "path"}), (1.6, [236, 226, 206, 217], 0.0, [0, 0, 0, 0])),
-            (json!({"layerName": "transportation", "class": "transit", "subclass": "subway"}), (2.2, [255, 255, 255, 220], 0.6, [255, 255, 255, 217])),
+            (json!({"layerName": "transportation", "class": "transit", "subclass": "subway"}), (2.2, [236, 234, 237, 220], 0.6, [186, 186, 186, 217])),
             (json!({"layerName": "waterway", "class": "river"}), (18.0, [255, 255, 255, 244], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "waterway", "class": "canal"}), (12.0, [255, 255, 255, 244], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "waterway", "class": "unknown"}), (2.0, [255, 255, 255, 244], 0.0, [0, 0, 0, 0])),
@@ -923,7 +926,7 @@ mod tests {
             (json!({"layerName": "aeroway", "class": "taxiway"}), (18.0, [214, 214, 218, 218], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "aeroway", "class": "apron"}), (0.0, [0, 0, 0, 0], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "highways", "type": "railway", "railwayType": "tram"}), (2.2, [255, 255, 255, 216], 0.0, [0, 0, 0, 0])),
-            (json!({"layerName": "highways", "type": "railway", "railwayType": "rail"}), (2.6, [255, 255, 255, 220], 1.0, [255, 255, 255, 217])),
+            (json!({"layerName": "highways", "type": "railway", "railwayType": "rail"}), (2.6, [236, 234, 237, 220], 1.0, [186, 186, 186, 217])),
             (json!({"layerName": "highways", "pathType": "primary"}), (6.0, [255, 255, 255, 223], 2.0, [255, 255, 255, 219])),
             (json!({"layerName": "highways", "pathType": "primary", "lanes": 4}), (12.0, [255, 255, 255, 223], 2.0, [255, 255, 255, 219])),
             (json!({"layerName": "highways", "pathType": "primary", "width": 14}), (14.0, [255, 255, 255, 223], 2.0, [255, 255, 255, 219])),
@@ -946,10 +949,10 @@ mod tests {
             (json!({"layerName": "water", "type": "waterway", "width": 7}), (7.0, [255, 255, 255, 244], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "water", "type": "waterway", "width": "x", "waterwayType": "nothing"}), (2.0, [255, 255, 255, 244], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "water", "type": "water"}), (0.0, [0, 0, 0, 0], 0.0, [0, 0, 0, 0])),
-            (json!({"layerName": "railway_line_high", "state": "present", "feature": "rail"}), (2.6, [255, 255, 255, 220], 1.0, [255, 255, 255, 217])),
-            (json!({"layerName": "railway_line_high", "feature": "narrow_gauge", "service": "yard"}), (2.6, [255, 255, 255, 220], 1.0, [255, 255, 255, 217])),
-            (json!({"layerName": "railway_line_high", "feature": "subway"}), (2.2, [255, 255, 255, 220], 0.6, [255, 255, 255, 217])),
-            (json!({"layerName": "railway_line_high", "feature": "monorail", "tunnel": false}), (2.2, [255, 255, 255, 220], 0.6, [255, 255, 255, 217])),
+            (json!({"layerName": "railway_line_high", "state": "present", "feature": "rail"}), (2.6, [236, 234, 237, 220], 1.0, [186, 186, 186, 217])),
+            (json!({"layerName": "railway_line_high", "feature": "narrow_gauge", "service": "yard"}), (2.6, [236, 234, 237, 220], 1.0, [186, 186, 186, 217])),
+            (json!({"layerName": "railway_line_high", "feature": "subway"}), (2.2, [236, 234, 237, 220], 0.6, [186, 186, 186, 217])),
+            (json!({"layerName": "railway_line_high", "feature": "monorail", "tunnel": false}), (2.2, [236, 234, 237, 220], 0.6, [186, 186, 186, 217])),
             (json!({"layerName": "railway_line_high", "feature": "rail", "tunnel": 1}), (0.0, [0, 0, 0, 0], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "railway_line_high", "feature": "rail", "state": null}), (0.0, [0, 0, 0, 0], 0.0, [0, 0, 0, 0])),
             (json!({"layerName": "railway_line_high", "feature": "funicular"}), (0.0, [0, 0, 0, 0], 0.0, [0, 0, 0, 0])),

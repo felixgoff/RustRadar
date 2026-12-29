@@ -607,8 +607,8 @@ mod tests {
         out
     }
 
-    const TRACK: Rgba = ground_paint(35, [255, 255, 255]);
-    const BALLAST: Rgba = ground_paint(38, [255, 255, 255]);
+    const TRACK: Rgba = ground_paint(35, [236, 234, 237]);
+    const BALLAST: Rgba = ground_paint(38, [186, 186, 186]);
     const PEDESTRIAN: Rgba = ground_paint(36, [255, 255, 255]);
 
     /// Every kind of OpenRailwayMap track, each a straight line across the tile at its own height,

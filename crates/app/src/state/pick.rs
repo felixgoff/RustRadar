@@ -131,9 +131,9 @@ pub enum Target {
 /// the labels layer last drew them (row 18), then the aircraft's airframes and icons (rows 26, 28).
 pub fn picks(scene: &SceneInput, viewport: &Viewport) -> PickList<Target> {
     let mut list: PickList<Target> = scene.ships.scene.picks(viewport).into_iter().map(|item| item.map_key(Target::Ship)).collect();
-    // the signals where they are drawn, on the 3D terrain raised by the ground under them (G3)
+    // the signals where they are drawn, on the 3D terrain as high as their track (G3)
     let ground = &scene.stands_on;
-    list.extend(scene.blocks.scene.picks_on(viewport, |at| ground.at(at)).into_iter().map(|item| item.map_key(Target::Signal)));
+    list.extend(scene.blocks.scene.picks_on(viewport, |at, height| ground.on_rails(at, height)).into_iter().map(|item| item.map_key(Target::Signal)));
     let models = rustradar_map::layers::train_cars::models();
     list.extend(scene.trains.scene.picks(viewport, models).into_iter().map(|item| item.map_key(Target::Train)));
     list.extend(scene.labels.drawn.picks().into_iter().map(|item| item.map_key(Target::Label)));

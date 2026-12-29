@@ -339,12 +339,12 @@ impl Layer for Blocks {
         self.slot = Some(cx.frames.push(&cx.view.local(self.local.anchor, self.local.scale, lift)));
 
         // each block's signal at its start, lit as the blocks say (the signals and the texts on the
-        // 3D terrain raised by the ground under them, Z3; the lines draped, G3)
+        // 3D terrain as high as their track, Z3; the lines draped, G3)
         let discs: Vec<circle::Instance> = scene
             .runs
             .signals
             .iter()
-            .map(|s| circle::Instance::at(cx.view, s.at, cx.scene.stands_on.at(s.at) + s.height).radius(SIGNAL_RADIUS_PX).fill(scene.aspect(s).color()).line(BLOCK_CASING, SIGNAL_LINE_PX))
+            .map(|s| circle::Instance::at(cx.view, s.at, cx.scene.stands_on.on_rails(s.at, s.height)).radius(SIGNAL_RADIUS_PX).fill(scene.aspect(s).color()).line(BLOCK_CASING, SIGNAL_LINE_PX))
             .collect();
         self.signal_instances.write(device, queue, &discs);
 
@@ -356,7 +356,7 @@ impl Layer for Blocks {
             for (i, laid) in &self.laid.names {
                 let signal = &scene.runs.signals[*i];
                 let [lon, lat] = signal.at;
-                let label = Label::at(cx.view, [lon, lat, cx.scene.stands_on.at([lon, lat]) + signal.height], SIGNAL_NAME_SIZE, SIGNAL_NAME_COLOR).with_pixel_offset(SIGNAL_NAME_OFFSET);
+                let label = Label::at(cx.view, [lon, lat, cx.scene.stands_on.on_rails(signal.at, signal.height)], SIGNAL_NAME_SIZE, SIGNAL_NAME_COLOR).with_pixel_offset(SIGNAL_NAME_OFFSET);
                 boxes.push(label.background(laid, SIGNAL_NAME_BACKGROUND));
                 glyphs.extend(label.glyphs(laid));
             }
@@ -369,7 +369,7 @@ impl Layer for Blocks {
         let (mut glyphs, mut boxes): (Vec<Glyph>, Vec<Background>) = (Vec::new(), Vec::new());
         for (block, laid) in scene.labels.iter().zip(&self.laid.label_texts) {
             let [lon, lat] = block.at;
-            let label = Label::at(cx.view, [lon, lat, cx.scene.stands_on.at([lon, lat]) + block.height], BLOCK_LABEL_SIZE, BLOCK_LABEL_COLOR);
+            let label = Label::at(cx.view, [lon, lat, cx.scene.stands_on.on_rails(block.at, block.height)], BLOCK_LABEL_SIZE, BLOCK_LABEL_COLOR);
             boxes.push(label.background(laid, BLOCK_LABEL_BACKGROUND));
             glyphs.extend(label.glyphs(laid));
         }

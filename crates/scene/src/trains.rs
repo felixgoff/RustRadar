@@ -601,13 +601,32 @@ fn car_level(structures: &[Measured], at: [f64; 2], heading: f64, length: f64) -
     if structures.is_empty() || middle.tunnel {
         return (middle, 0.0);
     }
+    let (height, pitch) = on_ends(car_ends(at, heading, length).map(|end| level_at(end, Some(heading), structures).height), length);
+    (Level { tunnel: false, height }, pitch)
+}
+
+/// The places of a car's front and back end.
+fn car_ends(at: [f64; 2], heading: f64, length: f64) -> [[f64; 2]; 2] {
     let h = heading.to_radians();
     let k = at[1].to_radians().cos().max(1e-6);
-    let end = |m: f64| [at[0] + h.sin() * m / (M_PER_DEG * k), at[1] + h.cos() * m / M_PER_DEG];
-    let (front, back) = (level_at(end(length / 2.0), Some(heading), structures), level_at(end(-length / 2.0), Some(heading), structures));
-    let height = (front.height + back.height) / 2.0;
-    let pitch = if length > 0.0 { (front.height - back.height).atan2(length).to_degrees() } else { 0.0 };
-    (Level { tunnel: false, height }, pitch)
+    [length / 2.0, -length / 2.0].map(|m| [at[0] + h.sin() * m / (M_PER_DEG * k), at[1] + h.cos() * m / M_PER_DEG])
+}
+
+/// The height and pitch of a car with its front and back end so high.
+fn on_ends([front, back]: [f64; 2], length: f64) -> (f64, f64) {
+    ((front + back) / 2.0, if length > 0.0 { (front - back).atan2(length).to_degrees() } else { 0.0 })
+}
+
+impl DrawnCar {
+    /// Stands it on the 3D terrain: on the `track` under its ends (metres at a place, `None` where there is
+    /// none), else as it is over the `ground` under its middle.
+    pub fn stand(&mut self, track: impl Fn([f64; 2]) -> Option<f64>, ground: f64) {
+        let [front, back] = if self.level.tunnel { [None; 2] } else { car_ends(self.at, self.heading, self.length).map(track) };
+        match front.or(back).zip(back.or(front)) {
+            Some((front, back)) => (self.level.height, self.pitch) = on_ends([front, back], self.length),
+            None => self.level.height += ground,
+        }
+    }
 }
 
 /// One of the cars' mesh layers (`train-car-meshes-<key>` and `train-car-meshes-<key>-tunnel`):

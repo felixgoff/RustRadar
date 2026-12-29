@@ -45,11 +45,12 @@
 //! than the tracks beside them; only the realistic map asks for the tiles, the platforms only on
 //! the flat map from zoom 15.
 //!
-//! On the 3D terrain (item G3; deck's `TerrainExtension`): the bridges of the deepest tiles stand
-//! (`layers::ground::bridges`), the trains on them; the tracks, their ballast, the far bridges
-//! and the platforms' lines (PathLayers) are draped into the terrain's covers
-//! ([`crate::layers::Drape::Part`]); the platforms' areas (an extruded layer: deck's offset mode)
-//! stand on it in the map pass, each vertex raised by the ground under it ([`Standing`], as the
+//! On the 3D terrain (item G3; deck's `TerrainExtension`): the deepest tiles' tracks in 3D lie on it
+//! as smooth lines, on straight bridges where there are any ([`Laid`]: one worker's job for both, so
+//! that bed, sleepers and decks are at one height), and the trains and signals on them; the tracks,
+//! their ballast, the far bridges and the platforms' lines (PathLayers) are draped into the terrain's
+//! covers ([`crate::layers::Drape::Part`]); the platforms' areas (an extruded layer: deck's offset
+//! mode) stand on it in the map pass, each vertex raised by the ground under it ([`Standing`], as the
 //! buildings), through `vs_platform`'s ground attribute.
 //!
 //! Deviations, invisible: as the city ground's (the stencil clips where the tile's square is
@@ -58,21 +59,29 @@
 //! terrain the standing platforms are not clipped (the stencil's square lies at sea level; deck
 //! clips by position): a platform over a tile's edge is in both tiles and drawn the same twice.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Weak};
+
 use bytemuck::{Pod, Zeroable};
 use rustradar_core::geo::Basemap;
+use rustradar_scene::bridges::{self as deck, Bridges, Span, Structures};
+use rustradar_scene::geom::path::LocalMercator;
 use rustradar_scene::ground_rails::{self as scene, GroundLines, PlatformsTile};
+use rustradar_scene::hillshade::terrain_surface;
+use rustradar_scene::terrain::heights::{HeightGrid, Heights};
 use rustradar_scene::tess::ground::explicit;
-use rustradar_scene::track::{BoxVertex, Sleeper, TrackCell, TrackMesh, TrackVertex, sleeper_box};
+use rustradar_scene::track::{BoxVertex, Profile, Sleeper, Stands, TrackCell, TrackMesh, TrackVertex, sleeper_box};
 
 pub use rustradar_scene::ground_rails::{PLATFORM_TILES, PLATFORMS_MIN_PIXELS, RAIL_TILES as RAIL_TILESET, RAILS_MIN_PIXELS, platform_lod};
 
-use super::bridges::{self, BridgeStructures, StandingBridges, TileBridges};
+use super::bridges::{self, BridgeStructures, TileBridges};
 use super::city::DECKS;
 use super::{GroundShader, LineMesh, LineWidth, Lines, load_textures};
 use crate::frame::FrameSlot;
-use crate::jobs::Cancel;
+use crate::jobs::{Cancel, Job, JobPoll, Pool};
 use crate::layers::vector_map::{CLIP_MARK, CLIP_RESET, CLIPPED, MAX_REQUESTS};
-use crate::layers::terrain::ground::{StandBudget, Standing};
+use crate::layers::terrain::ground::{Ground, StandBudget, Standing, lay_tracks};
 use crate::layers::{ByteSize, DrawCx, Init, Layer, LodSelect, Pass, PrepareCx, Refinement, Source, TileIndex, TileSet, TileSetOptions};
 use crate::pipelines::fill;
 use crate::pipelines::path::Segment as PathSegment;
@@ -91,12 +100,13 @@ pub const PLATFORMS_WIDTH: LineWidth = LineWidth::Exact;
 
 // ------------------------------------------------------------------ decoding
 
-/// A rail tile's passes, the ground's in explicit paints (for the cache's budget).
-pub struct Rails(pub GroundLines);
+/// A rail tile's passes, the ground's in explicit paints, and a deepest one's for the 3D terrain (for
+/// the cache's budget).
+pub struct Rails(pub GroundLines, pub Option<Arc<Railway>>);
 
 impl ByteSize for Rails {
     fn byte_size(&self) -> usize {
-        self.0.byte_size()
+        self.0.byte_size() + self.1.as_ref().map_or(0, |r| r.profile.byte_size() + r.stands.byte_size())
     }
 }
 
@@ -127,7 +137,7 @@ pub const PLATFORM_GROUND_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::Vert
 };
 
 /// The 3D track's vertices (`scene::track::TrackVertex`, its paint made explicit): position at
-/// location 0, normal at 2, paint at 1; its base is the [`Standing`] buffer ([`BASE_LAYOUT`]).
+/// location 0, normal at 2, paint at 1; its base is in a buffer of its own ([`BASE_LAYOUT`]).
 pub const TRACK_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: size_of::<TrackVertex>() as u64,
     step_mode: wgpu::VertexStepMode::Vertex,
@@ -203,7 +213,13 @@ pub fn explicit_platforms(tile: PlatformsTile) -> Platforms {
 pub fn decode_rails(tile: TileIndex, bytes: &[u8], flat: bool, cancel: &Cancel) -> Result<Option<Rails>, String> {
     match scene::rails_tile(tile, bytes, flat, &|| cancel.is_cancelled()) {
         Ok(lines) if lines.is_empty() => Ok(None),
-        Ok(lines) => Ok(Some(Rails(explicit_lines(lines)))),
+        Ok(lines) => {
+            let mut lines = explicit_lines(lines);
+            let deepest = flat && Some(f64::from(tile.z)) == RAIL_TILESET.max_zoom;
+            let bridges = std::mem::take(&mut lines.structures.standing);
+            let railway = deepest.then(|| Arc::new(Railway::new(&lines.track, bridges)));
+            Ok(Some(Rails(lines, railway)))
+        }
         Err(scene::Cancelled) => Err("cancelled".into()),
     }
 }
@@ -226,19 +242,32 @@ pub struct LineMeshes {
     pub bridge_edges: LineMesh,
     pub bridge_lines: LineMesh,
     pub structures: Option<TileBridges>,
-    /// The bridges for the 3D terrain, where they stand on it.
-    pub standing: Option<StandingBridges>,
+    /// The tracks and bridges on the 3D terrain, where they lie on it.
+    pub laid: Option<Laid>,
     pub track: Option<TrackMeshes>,
 }
 
-/// A tile's track in 3D on the GPU: the bed and rails, the sleepers, what each stands on, the
-/// cells to pick what is near, and the beds' shadow for the light it was cast from.
+/// A buffer with these `contents` (wgpu refuses an empty one).
+fn buffer(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    let mut padded = contents.to_vec();
+    padded.resize(contents.len().max(16), 0);
+    wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some(label), contents: &padded, usage })
+}
+
+/// What each of a track's vertices and each of its sleepers stands on.
+type Bases = [wgpu::Buffer; 2];
+
+fn base_buffers(device: &wgpu::Device, bases: [Vec<f32>; 2]) -> Bases {
+    bases.map(|b| buffer(device, "what the track stands on", bytemuck::cast_slice(&b), wgpu::BufferUsages::VERTEX))
+}
+
+/// A tile's track in 3D on the GPU: the bed and rails, the sleepers, what each stands on off the 3D
+/// terrain, the cells to pick what is near, and the beds' shadow for the light it was cast from.
 pub struct TrackMeshes {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
-    bases: Standing,
+    bases: Bases,
     sleepers: wgpu::Buffer,
-    sleeper_bases: Standing,
     cells: Vec<TrackCell>,
     outlines: Vec<Vec<([[f32; 3]; 2], f32)>>,
     metres_per_unit: f64,
@@ -252,21 +281,12 @@ impl TrackMeshes {
         if t.is_empty() {
             return None;
         }
-        let buffer = |label: &str, contents: &[u8], usage| {
-            let mut padded = contents.to_vec();
-            padded.resize(contents.len().max(16), 0);
-            wgpu::util::DeviceExt::create_buffer_init(device, &wgpu::util::BufferInitDescriptor { label: Some(label), contents: &padded, usage })
-        };
-        let places = t.vertices.iter().map(|v| [v.position[0], v.position[1]]).collect();
-        let bases = t.vertices.iter().map(|v| v.base).collect();
-        let sleeper_places = t.sleepers.iter().map(|s| s.at).collect();
-        let sleeper_bases = t.sleepers.iter().map(|s| s.base).collect();
+        let level: Vec<f32> = t.sections.iter().map(|s| s.base).collect();
         Some(TrackMeshes {
-            vertices: buffer("track", bytemuck::cast_slice(&t.vertices), wgpu::BufferUsages::VERTEX),
-            indices: buffer("track", bytemuck::cast_slice(&t.indices), wgpu::BufferUsages::INDEX),
-            bases: Standing::on_bases(device, places, bases),
-            sleepers: buffer("sleepers", bytemuck::cast_slice(&t.sleepers), wgpu::BufferUsages::VERTEX),
-            sleeper_bases: Standing::on_bases(device, sleeper_places, sleeper_bases),
+            vertices: buffer(device, "track", bytemuck::cast_slice(&t.vertices), wgpu::BufferUsages::VERTEX),
+            indices: buffer(device, "track", bytemuck::cast_slice(&t.indices), wgpu::BufferUsages::INDEX),
+            bases: base_buffers(device, t.stands().bases(&level, |_| false)),
+            sleepers: buffer(device, "sleepers", bytemuck::cast_slice(&t.sleepers), wgpu::BufferUsages::VERTEX),
             cells: t.cells.clone(),
             outlines: t.outlines.clone(),
             metres_per_unit: t.metres_per_unit,
@@ -276,19 +296,10 @@ impl TrackMeshes {
     }
 
     /// Picks the cells within [`TRACK_DRAWN_M`] of the camera (`camera` in common units, `scale`
-    /// common units per metre) for `tile`.
-    fn pick_near(&mut self, tile: TileIndex, camera: [f64; 3], scale: f64) {
-        let extent = 512.0 / f64::from(1u32 << tile.z);
+    /// common units per metre) for `tile`, on `ground` so high at its lowest and highest, metres.
+    fn pick_near(&mut self, tile: TileIndex, camera: [f64; 3], scale: f64, ground: [f64; 2]) {
         self.near.clear();
-        for (i, c) in self.cells.iter().enumerate() {
-            let x = (f64::from(tile.x) + f64::from(c.centre[0])) * extent;
-            let y = 512.0 - (f64::from(tile.y) + f64::from(c.centre[1])) * extent;
-            let level = ((x - camera[0]).hypot(y - camera[1]) / scale - f64::from(c.radius_m)).max(0.0);
-            let metres = level.hypot(camera[2] / scale);
-            if metres < TRACK_DRAWN_M {
-                self.near.push(i);
-            }
-        }
+        self.near.extend((0..self.cells.len()).filter(|&i| metres_off(&self.cells[i], tile, camera, scale, ground) < TRACK_DRAWN_M));
     }
 
     /// The beds' shadows on what they stand on, cast toward `-light` (east, north, up), as the
@@ -319,12 +330,16 @@ impl TrackMeshes {
         }
         self.shadow = Some((key, fill::Mesh::new(device, "track shadows", &vertices, &indices)));
     }
+}
 
-    /// The ground under each vertex and sleeper on the 3D terrain (or their bases off it), worked out
-    /// on `pool`. Whether some of it is to come.
-    fn stand(&mut self, queue: &wgpu::Queue, pool: &crate::jobs::Pool, tile: TileIndex, ground: &crate::layers::terrain::ground::Ground) -> bool {
-        self.bases.stand_on(queue, pool, tile, ground) | self.sleeper_bases.stand_on(queue, pool, tile, ground)
-    }
+/// How far off the camera a cell of `tile`'s track is at least, metres ([`TrackMeshes::pick_near`]).
+fn metres_off(cell: &TrackCell, tile: TileIndex, camera: [f64; 3], scale: f64, [low, high]: [f64; 2]) -> f64 {
+    let extent = 512.0 / f64::from(1u32 << tile.z);
+    let x = (f64::from(tile.x) + f64::from(cell.centre[0])) * extent;
+    let y = 512.0 - (f64::from(tile.y) + f64::from(cell.centre[1])) * extent;
+    let level = ((x - camera[0]).hypot(y - camera[1]) / scale - f64::from(cell.radius_m)).max(0.0);
+    let up = camera[2] / scale;
+    level.hypot((up - high).max(low - up).max(0.0))
 }
 
 /// The track beds' shadow: the bridges' blue-black, lighter.
@@ -338,9 +353,224 @@ impl LineMeshes {
             bridge_edges: LineMesh::new(device, label, &l.bridge_edges),
             bridge_lines: LineMesh::new(device, label, &l.bridge_lines),
             structures: bridges::upload(device, &l.structures),
-            standing: None,
+            laid: None,
             track: TrackMeshes::new(device, &l.track),
         }
+    }
+}
+
+// ------------------------------------------------------------------ on the 3D terrain
+
+/// A deepest tile's tracks and bridges for the 3D terrain, before the ground is known: made with the
+/// tile.
+pub struct Railway {
+    profile: Arc<Profile>,
+    stands: Stands,
+    bridges: Bridges,
+}
+
+/// Another deepest tile's, and the ground last read for its tracks.
+type Beside = (TileIndex, Arc<Railway>, Arc<Vec<f32>>);
+
+/// How a tile's tracks lie, and on what.
+#[derive(Default)]
+struct Lie {
+    /// How high each section of the tracks is, metres.
+    heights: Arc<Vec<f32>>,
+    /// The ground as last known, for where it is not drawn any more: at the tracks' samples, and at the
+    /// places the bridges' decks were worked out from.
+    read: Arc<Vec<f32>>,
+    known: HashMap<[u64; 2], f64>,
+    /// The other tiles its bridges go on in, kept as long.
+    rest: Vec<Beside>,
+    /// The terrain's tiles over all those places, down to its deepest, and the grids there; the rail tiles
+    /// that would tell more and were not there.
+    under: HashSet<TileIndex>,
+    grids: Vec<Weak<HeightGrid>>,
+    missing: HashSet<TileIndex>,
+}
+
+impl Lie {
+    /// Whether no terrain has come under it since (it stays where some went).
+    fn is_right(&self, ground: &Ground) -> bool {
+        let known = |grid: &Arc<HeightGrid>| self.grids.iter().any(|g| std::ptr::eq(g.as_ptr(), Arc::as_ptr(grid)));
+        ground.heights().into_iter().flat_map(Heights::grids).all(|(t, grid)| !self.under.contains(&t) || known(grid))
+    }
+}
+
+/// What a tile's tracks and bridges are laid on: the terrain, and the deepest tiles there are, its own
+/// first; and what of that was asked for ([`Lie`]).
+struct Site<'a> {
+    heights: &'a Heights,
+    tiles: Vec<Beside>,
+    known: RefCell<HashMap<[u64; 2], f64>>,
+    under: RefCell<HashSet<TileIndex>>,
+    used: RefCell<HashSet<usize>>,
+    missing: RefCell<HashSet<TileIndex>>,
+}
+
+/// The tile that holds a place in units of `tile`.
+fn holder(tile: TileIndex, place: [f64; 2]) -> TileIndex {
+    TileIndex::new((f64::from(tile.x) + place[0]).floor() as u32, (f64::from(tile.y) + place[1]).floor() as u32, tile.z)
+}
+
+/// A place in units of `tile` in those of another.
+fn seen_from(of: TileIndex, tile: TileIndex, [u, v]: [f64; 2]) -> [f64; 2] {
+    [u + f64::from(tile.x) - f64::from(of.x), v + f64::from(tile.y) - f64::from(of.y)]
+}
+
+impl Site<'_> {
+    /// The terrain's height at a place in units of `tile`, NaN where it is not drawn.
+    fn terrain(&self, tile: TileIndex, place: [f64; 2]) -> f64 {
+        let deepest = terrain_surface(&[]).max_zoom;
+        let world = LocalMercator::tile(tile).to_world(place);
+        let [u, v] = LocalMercator::tile(TileIndex::ROOT).from_world(world).map(|c| (c * f64::from(1u32 << deepest)).floor() as u32);
+        let mut over = Some(TileIndex::new(u, v, deepest));
+        while let Some(t) = over.filter(|t| self.under.borrow_mut().insert(*t)) {
+            over = t.parent();
+        }
+        self.heights.at_world(world.to_array()).unwrap_or(f64::NAN)
+    }
+
+    /// Which of the tiles that is, where it is there.
+    fn there(&self, tile: TileIndex) -> Option<usize> {
+        let k = self.tiles.iter().position(|t| t.0 == tile);
+        self.missing.borrow_mut().extend(k.is_none().then_some(tile));
+        k
+    }
+
+    /// What a bridge stands on at a place in units of `tile`: the tracks on the ground there as the tile has
+    /// them that holds it, so that the bridge is the same in every tile, else the terrain.
+    fn under(&self, tile: TileIndex, place: [f64; 2]) -> f64 {
+        let k = self.there(holder(tile, place)).or_else(|| self.there(tile)).unwrap_or(0);
+        self.used.borrow_mut().insert(k);
+        let (of, railway, read) = &self.tiles[k];
+        let at = seen_from(*of, tile, place);
+        let high = railway.profile.under(|p| self.terrain(*of, p), read, at).unwrap_or_else(|| self.terrain(*of, at));
+        let key = LocalMercator::tile(tile).to_world(place).to_array().map(f64::to_bits);
+        let mut known = self.known.borrow_mut();
+        if high.is_nan() {
+            return known.get(&key).copied().unwrap_or(high);
+        }
+        known.insert(key, high);
+        high
+    }
+
+    /// The decks of the `k`th tile's bridges, the rest of those that its edge cuts out of the others.
+    fn decks(&self, k: usize) -> Vec<Span> {
+        let index = |t: TileIndex| deck::TileIndex { x: t.x, y: t.y, z: t.z };
+        let others: Vec<usize> = (0..self.tiles.len()).filter(|&o| o != k).collect();
+        let spans: Vec<_> = others.iter().map(|&o| (index(self.tiles[o].0), &self.tiles[o].1.bridges.spans)).collect();
+        let (tile, railway, _) = &self.tiles[k];
+        let (whole, used, lost) = railway.bridges.spans.whole(index(*tile), &spans);
+        self.used.borrow_mut().extend(used.into_iter().map(|i| others[i]));
+        self.missing.borrow_mut().extend(lost.into_iter().map(|p| holder(*tile, p)));
+        whole.on(|p| self.under(*tile, p))
+    }
+
+    /// How high the first tile's tracks are where its edge cuts them, if they lead up to a bridge that starts
+    /// past it: the tile there may have that alone.
+    fn edge(&self) -> Vec<Option<f64>> {
+        let (tile, railway, _) = &self.tiles[0];
+        let mut decks: HashMap<usize, Vec<Span>> = HashMap::new();
+        let edge = |place: [f64; 2]| {
+            let k = self.there(holder(*tile, place.map(|c| c + (c - 0.5) * 1e-3)))?;
+            let (of, beside, _) = &self.tiles[k];
+            let (piece, along) = beside.profile.deck_at(seen_from(*of, *tile, place))?;
+            self.used.borrow_mut().insert(k);
+            Some(decks.entry(k).or_insert_with(|| self.decks(k))[piece].height(along))
+        };
+        railway.profile.cuts().map(edge).collect()
+    }
+}
+
+impl Railway {
+    fn new(track: &TrackMesh, bridges: Bridges) -> Self {
+        Railway { profile: Arc::new(Profile::new(track, &bridges)), stands: track.stands(), bridges }
+    }
+
+    /// The tracks and bridges of `tile` on the terrain's `heights`, with the tiles `beside`, from how they
+    /// lay: how the tracks lie, and the bridges' structures and their edging and lines.
+    fn lay(self: &Arc<Self>, tile: TileIndex, heights: &Heights, was: &Lie, beside: &[Beside]) -> (Lie, Structures, [Vec<PathSegment>; 2]) {
+        let known = RefCell::new(was.known.clone());
+        let mut site = Site { heights, tiles: Vec::new(), known, under: RefCell::default(), used: RefCell::default(), missing: RefCell::default() };
+        let read = Arc::new(self.profile.read(|p| site.terrain(tile, p), &was.read));
+        site.tiles = std::iter::once((tile, Arc::clone(self), Arc::clone(&read))).chain(beside.iter().cloned()).collect();
+        let decks = site.decks(0);
+        let lie = self.profile.heights(&self.profile.smooth(&read), &decks, &site.edge());
+        let (structures, lines) = self.bridges.on(tile, &decks, &|p| site.terrain(tile, p));
+        let Site { tiles, known, under, used, missing, .. } = site;
+        let under = under.into_inner();
+        let lie = Lie {
+            heights: Arc::new(lie),
+            read,
+            known: known.into_inner(),
+            rest: used.into_inner().into_iter().filter(|&k| k > 0).map(|k| tiles[k].clone()).collect(),
+            grids: heights.grids().filter(|(t, _)| under.contains(t)).map(|(_, grid)| Arc::downgrade(grid)).collect(),
+            under,
+            missing: missing.into_inner(),
+        };
+        (lie, structures, lines)
+    }
+}
+
+/// A deepest tile's tracks and bridges lying on the 3D terrain.
+pub struct Laid {
+    railway: Arc<Railway>,
+    lie: Option<Arc<Lie>>,
+    /// The ground they were last found to lie right on ([`Ground::version`]).
+    right_on: u64,
+    drawn: Option<Lying>,
+    /// Being laid by a worker.
+    laying: Option<Job<(Lie, Lying)>>,
+}
+
+/// Tracks and bridges lying on the terrain, on the GPU: what the tracks stand on, the bridges'
+/// structures, and their edging and lines.
+struct Lying {
+    bases: Bases,
+    structures: Option<TileBridges>,
+    lines: [LineMesh; 2],
+}
+
+impl Laid {
+    fn new(railway: Arc<Railway>) -> Self {
+        Laid { railway, lie: None, right_on: 0, drawn: None, laying: None }
+    }
+
+    /// Lays them again on `pool` where the ground under them came or changed, or a tile they want of those
+    /// `beside` did (and hands them to the GPU there); they lie as they lay until that is in. Whether some
+    /// is to come.
+    fn lay_on(&mut self, device: &wgpu::Device, pool: &Pool, tile: TileIndex, ground: &Ground, beside: &[Beside]) -> bool {
+        if let Some(mut job) = self.laying.take() {
+            match job.poll() {
+                JobPoll::Pending => {
+                    self.laying = Some(job);
+                    return true;
+                }
+                JobPoll::Done((lie, drawn)) => (self.lie, self.drawn) = (Some(Arc::new(lie)), Some(drawn)),
+                JobPoll::Cancelled | JobPoll::Lost => {}
+            }
+        }
+        let version = ground.version();
+        let is_right = |lie: &Arc<Lie>| !beside.iter().any(|b| lie.missing.contains(&b.0)) && (self.right_on == version || lie.is_right(ground));
+        if ground.is_none() || self.lie.as_ref().is_some_and(is_right) {
+            self.right_on = version;
+            return false;
+        }
+        let was = self.lie.clone().unwrap_or_default();
+        let gone = was.rest.iter().filter(|r| !beside.iter().any(|b| b.0 == r.0));
+        let beside: Vec<Beside> = beside.iter().chain(gone).filter(|b| b.0 != tile).cloned().collect();
+        let (railway, ground, device) = (Arc::clone(&self.railway), ground.clone(), device.clone());
+        self.laying = Some(pool.spawn(0.0, move |_| {
+            let none = Heights::default();
+            let (lie, structures, [edges, lines]) = railway.lay(tile, ground.heights().unwrap_or(&none), &was, &beside);
+            let bases = railway.stands.bases(&lie.heights, |section| railway.profile.is_sunk(section));
+            let lines = [LineMesh::new(&device, "bridge edges on the terrain", &edges), LineMesh::new(&device, "bridge lines on the terrain", &lines)];
+            let drawn = Lying { bases: base_buffers(&device, bases), structures: bridges::upload(&device, &structures), lines };
+            (lie, drawn)
+        }));
+        true
     }
 }
 
@@ -364,7 +594,7 @@ struct LinePipelines<'a> {
 fn draw_passes(pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>, shader: &GroundShader, (slot, tile): (FrameSlot, TileIndex), m: &LineMeshes, p: &LinePipelines<'_>) {
     shader.draw_edged(pass, cx, p.lines, (slot, tile), [&m.edges, &m.lines], p.width);
     p.structures.draw_shadows(pass, cx, slot, m.structures.as_ref());
-    let stands = if cx.scene.terrain.shown { m.standing.is_some() } else { m.structures.is_some() };
+    let stands = if cx.scene.terrain.shown { m.laid.is_some() } else { m.structures.is_some() };
     if !stands && (!m.bridge_edges.is_empty() || !m.bridge_lines.is_empty()) {
         shader.begin(pass, &p.lines.whole, p.width);
         shader.draw_lines(pass, cx, slot, &m.bridge_edges);
@@ -516,19 +746,27 @@ impl GroundRails {
     /// The 3D track of the cells near the camera (the map pass, flat map): the beds' shadows (off
     /// the 3D terrain), then the beds and rails, then the sleepers.
     fn draw_track(&self, pass: &mut wgpu::RenderPass<'_>, cx: &DrawCx<'_>) {
-        let tracks = || self.rails_drawn.iter().filter_map(|&(slot, tile)| Some((slot, self.flat.get(tile)?.track.as_ref()?))).filter(|(_, t)| !t.near.is_empty());
-        if !cx.scene.terrain.shown {
-            for (slot, t) in tracks() {
+        let terrain = cx.scene.terrain.shown;
+        let tracks = || {
+            self.rails_drawn.iter().filter_map(|&(slot, tile)| {
+                let m = self.flat.get(tile)?;
+                let t = m.track.as_ref().filter(|t| !t.near.is_empty())?;
+                let bases = if terrain { &m.laid.as_ref()?.drawn.as_ref()?.bases } else { &t.bases };
+                Some((slot, t, bases))
+            })
+        };
+        if !terrain {
+            for (slot, t, _) in tracks() {
                 if let Some((_, shadow)) = &t.shadow {
                     self.track_shadows.draw(pass, cx, slot, &self.track_shadow_style, shadow);
                 }
             }
         }
         self.shader.begin(pass, &self.track, RAILS_WIDTH);
-        for (slot, t) in tracks() {
+        for (slot, t, [bases, _]) in tracks() {
             cx.bind_frame(pass, slot);
             pass.set_vertex_buffer(0, t.vertices.slice(..));
-            t.bases.bind(pass, 1);
+            pass.set_vertex_buffer(1, bases.slice(..));
             pass.set_index_buffer(t.indices.slice(..), wgpu::IndexFormat::Uint32);
             for &i in &t.near {
                 let r = &t.cells[i].indices;
@@ -538,11 +776,11 @@ impl GroundRails {
             }
         }
         self.shader.begin(pass, &self.sleepers, RAILS_WIDTH);
-        for (slot, t) in tracks() {
+        for (slot, t, [_, bases]) in tracks() {
             cx.bind_frame(pass, slot);
             self.sleeper_box.bind(pass);
             pass.set_vertex_buffer(1, t.sleepers.slice(..));
-            t.sleeper_bases.bind(pass, 2);
+            pass.set_vertex_buffer(2, bases.slice(..));
             for &i in &t.near {
                 let r = &t.cells[i].sleepers;
                 if !r.is_empty() {
@@ -569,6 +807,7 @@ impl Layer for GroundRails {
                 drop_tiles(&mut self.flat);
                 drop_tiles(&mut self.globe);
                 drop_tiles(&mut self.platforms);
+                lay_tracks(Vec::new());
                 return;
             }
             Some(Shown::Globe) => {
@@ -582,42 +821,40 @@ impl Layer for GroundRails {
         self.structures.prepare(cx);
         let flat = self.shown == Some(Shown::Flat);
         let rails = if flat { &mut self.flat } else { &mut self.globe };
-        cx.update_tiles(rails, |gpu, tile, decoded| {
-            let l = &decoded.0;
-            let deepest = Some(f64::from(tile.z)) == RAIL_TILESET.max_zoom;
-            LineMeshes {
-                standing: deepest.then(|| StandingBridges::new(&l.structures, &l.bridge_edges, &l.bridge_lines)).flatten(),
-                ..LineMeshes::new(&gpu.device, "ground rails", l)
-            }
-        });
+        cx.update_tiles(rails, |gpu, _tile, Rails(l, railway)| LineMeshes { laid: railway.map(Laid::new), ..LineMeshes::new(&gpu.device, "ground rails", &l) });
         for (tile, _) in rails.visible() {
             self.rails_drawn.push((cx.tile_frame(tile, 0.0), tile));
         }
+        // on the 3D terrain the tracks and bridges lie on it, and what stands on them learns where
+        let terrain = cx.scene.terrain.shown;
+        let lying = |t: TileIndex| rails.get(t)?.laid.as_ref().map(|l| (t, Arc::clone(&l.railway), l.lie.as_ref().map(|l| Arc::clone(&l.read)).unwrap_or_default()));
+        let beside: Vec<Beside> = rails.cached().filter(|_| terrain).filter_map(lying).collect();
+        let mut tracks = Vec::new();
         for &(_, tile) in &self.rails_drawn {
             let Some(m) = rails.get_mut(tile) else { continue };
-            if !cx.scene.terrain.shown {
+            if !terrain {
                 self.structures.shade(&cx.gpu.device, m.structures.as_mut());
-            } else if let Some(standing) = &mut m.standing {
-                self.unstood += usize::from(standing.stand(&cx.gpu.device, &cx.tiles.pool, tile, &cx.scene.stands_on));
+            } else if let Some(laid) = &mut m.laid {
+                self.unstood += usize::from(laid.lay_on(&cx.gpu.device, &cx.tiles.pool, tile, &cx.scene.stands_on, &beside));
+                tracks.extend(laid.lie.as_ref().map(|lie| (tile, Arc::clone(&laid.railway.profile), Arc::clone(&lie.heights))));
             }
         }
-        // the 3D track close in on the flat map: the cells near the camera, standing on what is
-        // under them, their shadows for this light
+        lay_tracks(tracks);
+        // the 3D track close in on the flat map: the cells near the camera, and off the 3D terrain their
+        // shadows for this light
         self.track_drawn = false;
         if flat {
             let viewport = &cx.view.viewport;
             let camera = viewport.camera_position.to_array();
             let scale = viewport.distance_scales.units_per_meter[2];
             let light = cx.scene.lights.key_direction;
-            let terrain = cx.scene.terrain.shown;
             for &(_, tile) in &self.rails_drawn {
                 let Some(t) = rails.get_mut(tile).and_then(|m| m.track.as_mut()) else { continue };
-                t.pick_near(tile, camera, scale);
+                t.pick_near(tile, camera, scale, cx.ground_under(tile));
                 if t.near.is_empty() {
                     continue;
                 }
                 self.track_drawn = true;
-                self.unstood += usize::from(t.stand(&cx.gpu.queue, &cx.tiles.pool, tile, &cx.scene.stands_on));
                 if !terrain {
                     t.shade(&cx.gpu.device, light);
                 }
@@ -682,8 +919,8 @@ impl Layer for GroundRails {
                     let Some(m) = self.flat.get(tile) else { continue };
                     if !cx.scene.terrain.shown {
                         self.structures.draw_flat(pass, cx, shader, (slot, tile), m.structures.as_ref(), [&m.bridge_edges, &m.bridge_lines], RAILS_WIDTH);
-                    } else if let Some(bridges) = &m.standing {
-                        self.structures.draw_standing(pass, cx, shader, (slot, tile), bridges, RAILS_WIDTH);
+                    } else if let Some(Lying { structures, lines: [edges, lines], .. }) = m.laid.as_ref().and_then(|l| l.drawn.as_ref()) {
+                        self.structures.draw_flat(pass, cx, shader, (slot, tile), structures.as_ref(), [edges, lines], RAILS_WIDTH);
                     }
                 }
                 if standing && self.track_drawn {
@@ -730,19 +967,23 @@ impl Layer for GroundRails {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     use glam::DVec2;
+    use rustradar_core::mvt;
     use rustradar_core::weather::PRESETS;
+    use rustradar_scene::bridges::metres_per_unit;
     use rustradar_scene::camera::ViewState;
-    use rustradar_scene::geom::path::LocalMercator;
     use rustradar_scene::ground::PLATFORM_M;
+    use rustradar_scene::terrain::heights::GRID_SIDE;
+    use rustradar_scene::track::{BED_M, SLEEPER_TOP_M, STANDARD_GAUGE_M, TrackBuilder};
 
     use super::*;
     use crate::frame::ViewFrame;
     use crate::gpu::testing::gpu;
     use crate::headless::{FORMAT, Image, render_with};
     use crate::io::{DirTiles, FetchResult, FnFetcher, TileFetcher};
+    use crate::layers::terrain::mesh;
     use crate::layers::{earth, ground, hillshade, sky};
     use crate::renderer::{MapRenderer, SceneInput};
 
@@ -805,8 +1046,8 @@ mod tests {
         let globe = decode_rails(RAILS_AT_C, &bytes, false, &never).unwrap().expect("tracks").0;
         for lines in [&flat, &globe] {
             assert!(lines.lines.len() > 500, "{}", lines.lines.len());
-            assert!(lines.lines.iter().all(|s| id(s.color) == 35 && s.color[..3] == [255; 3]), "tracks");
-            assert!(lines.edges.iter().all(|s| id(s.color) == 38 && s.color[..3] == [255; 3]), "ballast");
+            assert!(lines.lines.iter().all(|s| id(s.color) == 35 && s.color[..3] == [236, 234, 237]), "tracks");
+            assert!(lines.edges.iter().all(|s| id(s.color) == 38 && s.color[..3] == [186; 3]), "ballast");
             assert!(lines.lines.iter().all(|s| s.width == 2.6 || s.width == 2.2));
             assert!(lines.edges.iter().all(|s| s.width == 4.6 || s.width == 3.4));
         }
@@ -889,6 +1130,201 @@ mod tests {
             }
         }
         assert!(checked > 20 && out as f64 >= 0.9 * checked as f64, "{out} of {checked} sides face out");
+    }
+
+    // ------------------------------------------------------------------ on the 3D terrain
+
+    /// What each vertex and each sleeper of a tile's track stands on over `ground`.
+    fn laid(tile: TileIndex, railway: &Arc<Railway>, ground: &Ground, beside: &[Beside]) -> [Vec<f32>; 2] {
+        let (lie, ..) = railway.lay(tile, ground.heights().expect("some ground"), &Lie::default(), beside);
+        railway.stands.bases(&lie.heights, |s| railway.profile.is_sunk(s))
+    }
+
+    /// The terrain of the fixtures under `tiles`, as it is drawn.
+    fn terrain(source: &str, tiles: impl IntoIterator<Item = TileIndex>) -> Ground {
+        let options = mesh::loader_options(&terrain_surface(&[]));
+        let heights = |t: TileIndex| {
+            let held = DirTiles::fixtures().read(source, t).expect("read")?;
+            Some((t, mesh::decode(t, &held, &Cancel::new(), &options).expect("decoded").expect("a mesh").heights))
+        };
+        Ground::new(Heights::new(tiles.into_iter().filter_map(heights)))
+    }
+
+    /// The railways round Zermatt out of OpenFreeMap's tiles (OpenRailwayMap's are not among the
+    /// fixtures), but those in tunnels and on bridges.
+    fn zermatt() -> Vec<(TileIndex, TrackMesh)> {
+        let tiles = (8544..=8546).flat_map(|x| (5822..=5827).map(move |y| TileIndex::new(x, y, 14)));
+        let track = |t: TileIndex| {
+            let bytes = DirTiles::fixtures().read(crate::io::OPENFREEMAP, t).expect("read")?;
+            let mut b = TrackBuilder::new(metres_per_unit(deck::TileIndex { x: t.x, y: t.y, z: t.z }));
+            for layer in mvt::layers_named(&bytes, &["transportation"]) {
+                for f in layer.features() {
+                    let p = f.json_properties();
+                    if f.kind == mvt::GeomType::LineString && p.get("class").is_some_and(|c| c == "rail" || c == "transit") && !p.contains_key("brunnel") {
+                        for line in f.lines() {
+                            let path: Vec<[f64; 3]> = line.iter().map(|&(x, y)| [x / layer.extent, y / layer.extent, 0.0]).collect();
+                            b.push(&path, STANDARD_GAUGE_M);
+                        }
+                    }
+                }
+            }
+            Some((t, b.finish())).filter(|(_, t)| !t.is_empty())
+        };
+        tiles.filter_map(track).collect()
+    }
+
+    /// Of a tile's sleepers: how many the ballast bed over them hides, how many lie where the ground
+    /// comes over their bed, and all of them; none where `ground` is not known.
+    fn hidden_and_buried(tile: TileIndex, t: &TrackMesh, ground: &Ground) -> [usize; 3] {
+        let [bases, sleepers] = laid(tile, &Arc::new(Railway::new(t, Bridges::default())), ground, &[]);
+        // the bed's top as it is drawn: its triangles by the squares of a 200th of the tile they are in
+        const CELLS: f32 = 200.0;
+        let square = |p: [f32; 2]| p.map(|c| (c * CELLS).floor() as i32);
+        let mut tops: std::collections::HashMap<[i32; 2], Vec<[[f32; 3]; 3]>> = Default::default();
+        for k in t.indices.chunks_exact(3) {
+            let corners = [k[0], k[1], k[2]].map(|i| (t.vertices[i as usize], bases[i as usize]));
+            if corners.iter().all(|(v, _)| v.position[2] == BED_M as f32 && v.normal[2] == 1.0) {
+                let at = corners.map(|(v, base)| [v.position[0], v.position[1], base + v.position[2]]);
+                let [low, high] = [f32::min as fn(f32, f32) -> f32, f32::max].map(|f| square([0, 1].map(|i| at.iter().map(|p| p[i]).reduce(f).expect("three"))));
+                (low[0]..=high[0]).flat_map(|i| (low[1]..=high[1]).map(move |j| [i, j])).for_each(|c| tops.entry(c).or_default().push(at));
+            }
+        }
+        let mut out = [0; 3];
+        for (s, base) in t.sleepers.iter().zip(sleepers) {
+            let world = LocalMercator::tile(tile).to_world(s.at.map(f64::from));
+            let Some(under) = ground.heights().and_then(|h| h.at_world(world.to_array())) else { continue };
+            let [x, y] = s.at;
+            let bed = tops.get(&square(s.at)).into_iter().flatten().filter_map(|&[a, b, c]| {
+                let twice = |p: [f32; 3], q: [f32; 3]| (p[0] - x) * (q[1] - y) - (p[1] - y) * (q[0] - x);
+                let w = [twice(b, c), twice(c, a), twice(a, b)];
+                let all: f32 = w.iter().sum();
+                (all != 0.0 && w.iter().all(|w| w / all >= 0.0)).then(|| (w[0] * a[2] + w[1] * b[2] + w[2] * c[2]) / all)
+            });
+            let bed = bed.fold(f32::NEG_INFINITY, f32::max);
+            assert!(bed.is_finite(), "a sleeper off its bed");
+            out[0] += usize::from(base + (SLEEPER_TOP_M as f32) < bed);
+            out[1] += usize::from(under as f32 > bed);
+            out[2] += 1;
+        }
+        out
+    }
+
+    /// On the steep and bumpy ground round Zermatt every sleeper shows on its bed, and the ground comes
+    /// over next to none of it.
+    #[test]
+    fn on_bumpy_ground_every_sleeper_shows_on_its_bed_and_the_bed_on_the_ground() {
+        let tracks = zermatt();
+        let mut total = [0; 3];
+        for z in 13..=16 {
+            let under = tracks.iter().flat_map(|(t, _)| {
+                let k = |c: u32| if z < 14 { c >> (14 - z)..(c >> (14 - z)) + 1 } else { c << (z - 14)..(c + 1) << (z - 14) };
+                k(t.x).flat_map(move |x| k(t.y).map(move |y| TileIndex::new(x, y, z)))
+            });
+            let ground = terrain(crate::io::MAPTERHORN, under);
+            for (tile, t) in &tracks {
+                total = std::array::from_fn(|i| total[i] + hidden_and_buried(*tile, t, &ground)[i]);
+            }
+        }
+        let [hidden, buried, sleepers] = total;
+        eprintln!("of {sleepers} sleepers {hidden} are under the bed, and {buried} where the ground is over it");
+        assert!(sleepers > 20_000, "{sleepers}");
+        // (a few centimetres where two tracks run into each other on a slope)
+        assert!(1000 * hidden < sleepers && 100 * buried < sleepers, "of {sleepers} sleepers {hidden} are under the bed, and {buried} where the ground is over it");
+    }
+
+    /// Close in over high ground the track is as near as over the sea: the camera's height over the ground
+    /// counts, not over the sea.
+    #[test]
+    fn on_high_ground_the_track_is_as_near_as_by_the_sea() {
+        let tile = zermatt().remove(0).0;
+        let cell = TrackCell { centre: [0.5; 2], radius_m: 200.0, indices: 0..0, sleepers: 0..0 };
+        let off = |high: f64| {
+            let world = LocalMercator::tile(tile).to_world([0.5; 2]);
+            let scale = 512.0 / (rustradar_core::geo::EARTH_CIRCUMFERENCE_M * 46f64.to_radians().cos());
+            metres_off(&cell, tile, [world.x + 500.0 * scale, world.y, (high + 400.0) * scale], scale, [high - 50.0, high])
+        };
+        assert!((off(0.0) - 500.0).abs() < 1.0 && (off(1600.0) - 500.0).abs() < 1.0, "{} m by the sea, {} m on high ground", off(0.0), off(1600.0));
+    }
+
+    /// Stockholm's rail tiles, two of them beside the first, and their tracks.
+    const STOCKHOLM: [TileIndex; 3] = [RAILS_AT_C, TileIndex::new(2253, 1203, 12), TileIndex::new(2254, 1204, 12)];
+
+    fn stockholm() -> [Rails; 3] {
+        STOCKHOLM.map(|t| decode_rails(t, &fixture(RAIL_SOURCE, t), true, &Cancel::new()).unwrap().expect("tracks"))
+    }
+
+    /// Bumps a few metres high under them.
+    fn bumps() -> Ground {
+        let under = STOCKHOLM.iter().flat_map(|t| (0..64).map(|k| TileIndex::new(t.x * 8 + k % 8, t.y * 8 + k / 8, 15)));
+        Ground::new(Heights::new(under.map(|t| {
+            let at = move |u: f64, v: f64| {
+                let [x, y] = [(f64::from(t.x) + u) * 620.0, (f64::from(t.y) + v) * 620.0];
+                40.0 + (x / 7.0).sin() * (y / 9.0).cos() + 1.5 * ((x + y) / 23.0).sin() + 3.0 * (x / 90.0).cos() * (y / 110.0).sin()
+            };
+            (t, Arc::new(HeightGrid::from_fn(GRID_SIDE, at)))
+        })))
+    }
+
+    /// Those beside the `i`th.
+    fn beside(tiles: &[Rails; 3], i: usize) -> Vec<Beside> {
+        (0..3).filter(|&k| k != i).map(|k| (STOCKHOLM[k], tiles[k].1.clone().expect("a deepest tile's"), Arc::default())).collect()
+    }
+
+    /// Two tiles meet at one height where a track crosses the edge between them, on their own ground and
+    /// on bumps a few metres high.
+    #[test]
+    fn tracks_meet_at_one_height_at_a_tile_s_edge() {
+        let tiles = stockholm();
+        for ground in [terrain(crate::io::TERRARIUM, STOCKHOLM), bumps()] {
+            // the places on the bed's edges where it crosses a tile's, in units of the first tile
+            let on_edge = |i: usize, [p, q]: [f32; 2]| {
+                let Rails(lines, railway) = &tiles[i];
+                let [bases, _] = laid(STOCKHOLM[i], railway.as_ref().expect("a deepest tile's"), &ground, &beside(&tiles, i));
+                let shift = [STOCKHOLM[i].x as f32 - STOCKHOLM[0].x as f32, STOCKHOLM[i].y as f32 - STOCKHOLM[0].y as f32];
+                let at = move |v: &TrackVertex| [v.position[0] + shift[0], v.position[1] + shift[1]];
+                let near = move |[u, v]: [f32; 2]| if p.is_nan() { (v - q).abs() < 6e-4 } else { (u - p).abs() < 6e-4 };
+                let tops = lines.track.vertices.iter().zip(bases).filter(|(v, _)| v.normal[2] == 1.0 && v.position[2] == BED_M as f32);
+                tops.map(move |(v, base)| (at(v), base)).filter(move |(at, _)| near(*at)).collect::<Vec<_>>()
+            };
+            for (other, edge) in [(1, [f32::NAN, 0.0]), (2, [1.0, f32::NAN])] {
+                let (here, there) = (on_edge(0, edge), on_edge(other, edge));
+                let mut met = 0;
+                for (at, base) in &here {
+                    for (_, other) in there.iter().filter(|(p, _)| (p[0] - at[0]).hypot(p[1] - at[1]) < 1e-6) {
+                        assert!((base - other).abs() < 0.01, "{base} m and {other} m at {at:?}");
+                        met += 1;
+                    }
+                }
+                assert!(met >= 4, "{met} of {} places on the edge to {:?}", here.len(), STOCKHOLM[other]);
+            }
+        }
+    }
+
+    /// On a bridge the track in 3D lies on the deck, where the flat track is painted on it, and leads off it
+    /// without a step.
+    #[test]
+    fn on_a_bridge_the_track_lies_on_its_deck() {
+        let (tiles, ground) = (stockholm(), bumps());
+        let railway = tiles[0].1.as_ref().expect("a deepest tile's");
+        let (lie, _, [_, painted]) = railway.lay(RAILS_AT_C, ground.heights().expect("bumps"), &Lie::default(), &beside(&tiles, 0));
+        let (mut up, mut low) = (Vec::new(), Vec::new());
+        for s in &painted {
+            // (its middle: at a switch on a bridge two lines have one end)
+            let [a, b] = [s.start, s.end].map(|p| p.map(f64::from));
+            let [u, v, deck] = std::array::from_fn(|i| (a[i] + b[i]) / 2.0);
+            let way = DVec2::new(b[0] - a[0], b[1] - a[1]).normalize_or_zero().to_array();
+            let Some(track) = railway.profile.at(&lie.heights, [u, v], Some(way)) else { continue };
+            let world = LocalMercator::tile(RAILS_AT_C).to_world([u, v]);
+            let Some(ground) = ground.heights().and_then(|h| h.at_world(world.to_array())) else { continue };
+            if track > ground + 4.0 { &mut up } else { &mut low }.push((track - deck).abs());
+        }
+        let most = |off: &[f64]| off.iter().copied().fold(0.0, f64::max);
+        // (on the ground up to one the bed covers what is between two sections)
+        assert!(up.len() > 100 && most(&up) < 0.02 && most(&low) < BED_M, "{} pieces high up, the track {} m off them, {} m by the ground", up.len(), most(&up), most(&low));
+        // (no step along any line, from the ground up to a deck and on)
+        let sections = &tiles[0].0.track.sections;
+        let steps = tiles[0].0.track.lines.iter().flat_map(|l| l.clone().zip(l.start + 1..l.end)).map(|(i, j)| (lie.heights[j] - lie.heights[i]).abs() / (sections[j].along - sections[i].along).max(1.0));
+        assert!(steps.clone().all(|s| s < 0.5), "{:?}", steps.fold(0.0, f32::max));
     }
 
     // ------------------------------------------------------------------ on the GPU
@@ -978,7 +1414,7 @@ mod tests {
     /// The acceptance shot (plan R9): Stockholm C from the fixtures, the plan's station view.
     /// Against the same view without the rail tiles: the pixels on OpenRailwayMap's tracks (as the
     /// CPU puts their middles, within 0.6 m) and on their ballast (1.5 to 2.1 m out, no other track
-    /// nearer) change, the ballast's colour not the tracks'; the pixels on the platforms' tops (the
+    /// nearer) change, the ballast's colour the tracks' own; the pixels on the platforms' tops (the
     /// CPU's outlines 0.6 m up) change, lighter than the tracks; and the ground far from both is
     /// left as it was.
     #[test]
@@ -1064,11 +1500,11 @@ mod tests {
             elsewhere.1,
             elsewhere.0
         );
-        // the tracks and their ballast, in surfaces of their own (but where a road's bridge hides them)
+        // the tracks and their ballast, in one colour (but where a road's bridge hides them)
         assert!(track.len() > 1000 && share(&track) > 0.9, "tracks");
         assert!(ballast.len() > 500 && share(&ballast) > 0.88, "ballast");
         let apart = (0..3).map(|i| (f64::from(t[i]) - f64::from(b[i])).powi(2)).sum::<f64>().sqrt();
-        assert!(apart > 20.0, "the ballast {b:?} against the tracks {t:?}");
+        assert!(apart < 10.0, "the ballast {b:?} against the tracks {t:?}");
         // the platforms standing over the ground, paved, lighter than the tracks
         assert!(tops_seen.len() > 3000 && share(&tops_seen) > 0.75, "platforms");
         assert!(luma(p) > luma(t) + 10.0, "the platforms {p:?} against the tracks {t:?}");

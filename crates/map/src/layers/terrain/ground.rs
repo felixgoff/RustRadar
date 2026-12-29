@@ -12,8 +12,9 @@
 //!
 //! | Raised | How, here |
 //! |---|---|
-//! | aircraft (models, gear, icons, labels, the selection ring), ships (icons, models), trains (icons, cars) | [`stand`]: the scene's positions are raised as the renderer takes the scene in, so the pick records read the same places |
-//! | ship and train halos and rings, the train route's stops, signals and their names, the markers, sightings, the filed plan's waypoints (G3) | their layers, by [`Ground::at`] where they place them; the signals' picks too (G3) |
+//! | aircraft (models, gear, icons, labels, the selection ring), ships (icons, models), trains (icons, cars) | [`stand`]: the scene's positions are raised as the renderer takes the scene in, so the pick records read the same places; the cars onto the tracks laid there ([`Ground::track`]) |
+//! | ship and train halos and rings, the train route's stops, the markers, sightings, the filed plan's waypoints (G3) | their layers, by [`Ground::at`] where they place them |
+//! | signals and their names, the blocks' labels, the signals' picks (G3) | by [`Ground::on_rails`] |
 //! | aircraft shadows | on the ground under the aircraft, cast from its height above it |
 //! | place labels, the rail map's stations and speed labels | their layers, by [`Ground::at`] |
 //! | buildings' walls and roofs (both maps), pitched roofs, the realistic map's platforms (G3) | per vertex, [`Standing`] |
@@ -34,10 +35,14 @@
 //!   every radar layer, which flattens the stack onto the ground or loses it beyond the cover's
 //!   near plane); the radar's ground layers are draped (G3).
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rustradar_scene::camera::lng_lat_to_world;
+use rustradar_scene::geom::path::LocalMercator;
 use rustradar_scene::terrain::heights::{HeightGrid, Heights};
+use rustradar_scene::track::Profile;
 
 use crate::jobs::{Job, JobPoll, Pool};
 use crate::layers::TileIndex;
@@ -46,6 +51,24 @@ use crate::renderer::SceneInput;
 /// The versions handed out ([`Ground::new`]): every ground made anywhere has its own.
 static VERSIONS: AtomicU64 = AtomicU64::new(1);
 
+/// The railway tracks lying on the terrain: of each rail tile its lines, and how high their sections are
+/// ([`Profile::heights`]).
+pub type Tracks = Vec<(TileIndex, Arc<Profile>, Arc<Vec<f32>>)>;
+
+thread_local! {
+    /// Those of the map this thread draws, as its rails' layer laid them last.
+    static TRACKS: RefCell<Arc<Tracks>> = RefCell::default();
+}
+
+/// Has what is on the rails stand on these from now on.
+pub fn lay_tracks(tracks: Tracks) {
+    TRACKS.with_borrow_mut(|now| {
+        if now.len() != tracks.len() || now.iter().zip(&tracks).any(|(a, b)| a.0 != b.0 || !Arc::ptr_eq(&a.2, &b.2)) {
+            *now = Arc::new(tracks);
+        }
+    });
+}
+
 /// The ground the 3D layers stand on: the heights of the terrain drawn, or none (the terrain off,
 /// or none of its tiles in yet), which is sea level everywhere.
 #[derive(Debug, Clone, Default)]
@@ -53,11 +76,14 @@ pub struct Ground {
     heights: Option<Arc<Heights>>,
     /// 0 for none; else this ground's own.
     version: u64,
+    /// The tracks on it as a scene was stood on them ([`stand`]), else those there are now.
+    tracks: Option<Arc<Tracks>>,
 }
 
+/// The same heights with the same tracks on them.
 impl PartialEq for Ground {
     fn eq(&self, other: &Self) -> bool {
-        self.version == other.version
+        self.version == other.version && (self.is_none() || Arc::ptr_eq(&self.tracks(), &other.tracks()))
     }
 }
 
@@ -67,7 +93,7 @@ impl Ground {
         if heights.is_empty() {
             return Ground::default();
         }
-        Ground { heights: Some(Arc::new(heights)), version: VERSIONS.fetch_add(1, Ordering::Relaxed) }
+        Ground { heights: Some(Arc::new(heights)), version: VERSIONS.fetch_add(1, Ordering::Relaxed), tracks: None }
     }
 
     /// Sea level everywhere.
@@ -97,6 +123,30 @@ impl Ground {
     /// `[lon, lat, metres]` raised by the ground under it.
     pub fn lift(&self, [lon, lat, h]: [f64; 3]) -> [f64; 3] {
         [lon, lat, h + self.at([lon, lat])]
+    }
+
+    fn tracks(&self) -> Arc<Tracks> {
+        self.tracks.clone().unwrap_or_else(|| TRACKS.with_borrow(Arc::clone))
+    }
+
+    /// How high the track at `[lon, lat]` lies, metres, on its bridge where it is on one: the nearest, of
+    /// those that run along `heading` (degrees) where that is given. `None` where none does.
+    pub fn track(&self, lon_lat: [f64; 2], heading: Option<f64>) -> Option<f64> {
+        if self.is_none() {
+            return None;
+        }
+        let world = lng_lat_to_world(lon_lat).into();
+        let way = heading.map(|h| h.to_radians().sin_cos()).map(|(east, north)| [east, -north]);
+        self.tracks().iter().find_map(|(tile, lines, heights)| {
+            let at = LocalMercator::tile(*tile).from_world(world);
+            at.iter().all(|c| (0.0..=1.0).contains(c)).then(|| lines.at(heights, at, way)).flatten()
+        })
+    }
+
+    /// How high what is `height` metres up beside the rails on level ground stands: on the track there, else
+    /// so far over the ground.
+    pub fn on_rails(&self, lon_lat: [f64; 2], height: f64) -> f64 {
+        self.track(lon_lat, None).unwrap_or_else(|| self.at(lon_lat) + height)
     }
 
     /// The ground's tiles that `tile`'s square meets (it holds them or they hold it), deepest
@@ -157,9 +207,10 @@ impl Footing {
 /// The scene as it stands on `ground` (the renderer calls it as it takes a scene in, and again
 /// from what the app handed it when the ground changes): the positions the app's builders worked
 /// out at sea level raised by the ground under them, so that what is drawn and what is picked agree.
-/// `scene.stands_on` becomes `ground`, which the layers read for what they place themselves.
+/// `scene.stands_on` becomes `ground` with the tracks on it, which the layers read for what they place
+/// themselves.
 pub fn stand(scene: &mut SceneInput, ground: &Ground) {
-    scene.stands_on = ground.clone();
+    scene.stands_on = Ground { tracks: Some(ground.tracks()), ..ground.clone() };
     if ground.is_none() {
         return;
     }
@@ -180,11 +231,12 @@ pub fn stand(scene: &mut SceneInput, ground: &Ground) {
     let ships = &mut scene.ships.scene;
     ships.icons.iter_mut().for_each(|i| lift(&mut i.position));
     ships.models.iter_mut().flat_map(|g| g.models.iter_mut()).for_each(|m| lift(&mut m.position));
-    // trains: icons, and the cars on their levels
+    // trains: icons, and the cars on their tracks
     let trains = &mut scene.trains.scene;
     trains.icons.iter_mut().for_each(|i| lift(&mut i.position));
     for car in &mut trains.car_layers.cars {
-        car.level.height += ground.at(car.at);
+        let heading = car.heading;
+        car.stand(|at| ground.track(at, Some(heading)), ground.at(car.at));
     }
 }
 
@@ -204,16 +256,13 @@ pub struct Standing {
     buffer: wgpu::Buffer,
     /// What the buffer was raised from (empty: at sea level).
     footing: Footing,
-    /// What each vertex stands on over the ground (metres: a bridge's deck); empty: 0.
-    base: Arc<Vec<f32>>,
     /// The heights a worker works out, and what from ([`Self::stand_on`]).
     rising: Option<(Footing, Job<Vec<f32>>)>,
 }
 
-/// The ground under each of `places` in `tile` on `footing` (none: 0), and its `base` (none: 0).
-fn heights_under(tile: TileIndex, footing: &Footing, places: &[[f32; 2]], base: &[f32]) -> Vec<f32> {
-    let base = |i: usize| base.get(i).copied().unwrap_or(0.0);
-    places.iter().enumerate().map(|(i, &[u, v])| footing.at(tile, f64::from(u), f64::from(v)) as f32 + base(i)).collect()
+/// The ground under each of `places` in `tile` on `footing` (none: 0).
+fn heights_under(tile: TileIndex, footing: &Footing, places: &[[f32; 2]]) -> Vec<f32> {
+    places.iter().map(|&[u, v]| footing.at(tile, f64::from(u), f64::from(v)) as f32).collect()
 }
 
 impl Standing {
@@ -230,22 +279,7 @@ impl Standing {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Standing { places: Arc::new(places), buffer, footing: Footing::default(), base: Arc::default(), rising: None }
-    }
-
-    /// Vertices at `(u, v)` each standing on its `base` (metres over the ground: a bridge's deck).
-    pub fn on_bases(device: &wgpu::Device, places: Vec<[f32; 2]>, base: Vec<f32>) -> Self {
-        let mut contents: Vec<u8> = bytemuck::cast_slice(&base).to_vec();
-        contents.resize(contents.len().max(16), 0);
-        let buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("bases under the vertices"),
-                contents: &contents,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            },
-        );
-        Standing { places: Arc::new(places), buffer, footing: Footing::default(), base: Arc::new(base), rising: None }
+        Standing { places: Arc::new(places), buffer, footing: Footing::default(), rising: None }
     }
 
     /// A mesh of `vertices` vertices that stays at sea level (a far tile drawn flat, which is
@@ -257,7 +291,7 @@ impl Standing {
             usage: wgpu::BufferUsages::VERTEX,
             mapped_at_creation: false,
         });
-        Standing { places: Arc::default(), buffer, footing: Footing::default(), base: Arc::default(), rising: None }
+        Standing { places: Arc::default(), buffer, footing: Footing::default(), rising: None }
     }
 
     /// Whether the mesh of `tile` needs raising again for `ground`.
@@ -273,7 +307,7 @@ impl Standing {
             return false;
         }
         if !self.places.is_empty() {
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&heights_under(tile, &footing, &self.places, &self.base)));
+            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&heights_under(tile, &footing, &self.places)));
         }
         self.footing = footing;
         true
@@ -299,8 +333,8 @@ impl Standing {
         if self.places.is_empty() || footing == self.footing {
             return false;
         }
-        let (under, places, base) = (footing.clone(), Arc::clone(&self.places), Arc::clone(&self.base));
-        self.rising = Some((footing, pool.spawn(0.0, move |_| heights_under(tile, &under, &places, &base))));
+        let (under, places) = (footing.clone(), Arc::clone(&self.places));
+        self.rising = Some((footing, pool.spawn(0.0, move |_| heights_under(tile, &under, &places))));
         true
     }
 
@@ -316,7 +350,7 @@ impl Standing {
 
     /// The bytes it keeps on the CPU.
     pub fn byte_size(&self) -> usize {
-        size_of_val(self.places.as_slice()) + size_of_val(self.base.as_slice())
+        size_of_val(self.places.as_slice())
     }
 }
 
@@ -354,12 +388,13 @@ mod tests {
 
     use rustradar_core::geo::Basemap;
     use rustradar_core::model::TrainShape;
-    use rustradar_scene::bridges::Level;
+    use rustradar_scene::bridges::{Bridges, Level, metres_per_unit};
     use rustradar_scene::camera::{ViewState, WORLD_SIZE, lng_lat_to_world, viewport_for};
     use rustradar_scene::ship_models::ShipClass;
     use rustradar_scene::ships::{ModelGroup, ShipIcon, ShipModel};
     use rustradar_scene::terrain::heights::GRID_SIDE;
     use rustradar_scene::tiles::osm_tile_to_lng_lat;
+    use rustradar_scene::track::TrackBuilder;
     use rustradar_scene::trains::{CarShape, DrawnCar, TrainIcon};
 
     use super::*;
@@ -391,18 +426,18 @@ mod tests {
         assert_eq!(Ground::default().lift([7.0, 46.0, 12.0]), [7.0, 46.0, 12.0]);
     }
 
-    /// A mesh raised by a worker says so while its heights are to come, then stands its bases
-    /// over the ground asked for, on the terrain and back at sea level.
+    /// A mesh raised by a worker says so while its heights are to come, then stands on the ground asked
+    /// for, on the terrain and back at sea level.
     #[test]
     fn a_mesh_raised_by_a_worker_stands_once_its_heights_are_in() {
         let Some(gpu) = gpu() else { return };
         let (tile, pool) = (TileIndex::new(4265, 2894, 13), Pool::new(1));
-        let mut mesh = Standing::on_bases(&gpu.device, vec![[0.25, 0.5], [0.75, 0.5]], vec![6.0, 7.0]);
-        for (ground, heights) in [(Ground::new(Heights::new([(tile, sloped(1500.0))])), [1536.0, 1587.0]), (Ground::default(), [6.0, 7.0])] {
+        let mut mesh = Standing::new(&gpu.device, &[[0.25, 0.5, 0.0], [0.75, 0.5, 0.0]], |&v| v);
+        for (ground, heights) in [(Ground::new(Heights::new([(tile, sloped(1500.0))])), [1530.0, 1580.0]), (Ground::default(), [0.0; 2])] {
             assert!(mesh.stand_on(&gpu.queue, &pool, tile, &ground) && mesh.stale(tile, &ground));
             pool.wait_idle();
             assert!(!mesh.stand_on(&gpu.queue, &pool, tile, &ground) && !mesh.stale(tile, &ground));
-            assert_eq!(heights_under(tile, &mesh.footing, &mesh.places, &mesh.base), heights);
+            assert_eq!(heights_under(tile, &mesh.footing, &mesh.places), heights);
         }
     }
 
@@ -489,6 +524,61 @@ mod tests {
         assert_eq!(flat.ships.scene, handed.ships.scene);
         assert_eq!(flat.trains.scene, handed.trains.scene);
         assert_eq!(flat.markers, handed.markers);
+    }
+
+    /// What is on the rails stands on the track as that lies on the terrain, whatever the ground under it
+    /// does: a car between its ends, tilted as the track is there, and a signal. Off the track, across it and
+    /// in a tunnel they stand on the ground as before. Tracks laid anew ask for the scene to be stood again.
+    #[test]
+    fn what_is_on_the_rails_stands_on_the_track() {
+        let tile = TileIndex::new(2253, 1204, 12);
+        let ground = Ground::new(Heights::new([(tile, Arc::new(HeightGrid::from_fn(GRID_SIDE, |u, _| 40.0 + 3.0 * (400.0 * u).sin())))]));
+        // a kilometre of track due east that climbs 2 %
+        let mut track = TrackBuilder::new(metres_per_unit(rustradar_scene::bridges::TileIndex { x: tile.x, y: tile.y, z: tile.z }));
+        track.push(&[[0.2, 0.5, 0.0], [0.4, 0.5, 0.0]], 1.435);
+        let track = track.finish();
+        let climb = |along: f64| 50.0 + 0.02 * along;
+        let heights: Vec<f32> = track.sections.iter().map(|s| climb(f64::from(s.along)) as f32).collect();
+        lay_tracks(vec![(tile, Arc::new(Profile::new(&track, &Bridges::default())), Arc::new(heights))]);
+        assert_eq!(ground, ground.clone());
+
+        let at = |u: f64, v: f64| osm_tile_to_lng_lat(f64::from(tile.x) + u, f64::from(tile.y) + v, tile.z);
+        let car = |at, heading, tunnel| DrawnCar {
+            at,
+            heading,
+            length: 25.4,
+            train: 0,
+            mesh: CarShape::Plain { lead: true, shape: TrainShape::Regional },
+            modelled: false,
+            level: Level { tunnel, height: if tunnel { 0.0 } else { 6.0 } },
+            pitch: 0.0,
+            color: [255; 4],
+            highlighted: false,
+        };
+        let (on, off) = (at(0.3, 0.5), at(0.3, 0.51));
+        let view = ViewState { latitude: on[1], longitude: on[0], zoom: 16.0, pitch: 45.0, bearing: 0.0, position: None };
+        let mut scene = SceneInput::new(view, [400.0, 300.0], 1.0, Basemap::Realistic);
+        scene.trains.scene.car_layers.cars = vec![car(on, 90.0, false), car(on, 270.0, false), car(off, 90.0, false), car(on, 0.0, false), car(on, 90.0, true)];
+        stand(&mut scene, &ground);
+        let half = f64::from(track.sections.last().expect("a line").along) / 2.0;
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 2e-2, "{got} not {want}");
+        let cars = &scene.trains.scene.car_layers.cars;
+        for (car, tilt) in cars.iter().zip([1.0, -1.0]) {
+            near(car.level.height, climb(half));
+            near(car.pitch, tilt * 0.02f64.atan().to_degrees());
+        }
+        for (car, bridge) in cars[2..].iter().zip([6.0, 6.0, 0.0]) {
+            near(car.level.height, ground.at(car.at) + bridge);
+            assert_eq!(car.pitch, 0.0);
+        }
+        near(scene.stands_on.on_rails(on, 6.0), climb(half));
+        near(scene.stands_on.on_rails(off, 6.0), ground.at(off) + 6.0);
+        assert!((climb(half) - ground.at(on)).abs() > 10.0);
+
+        assert_eq!(scene.stands_on, ground);
+        lay_tracks(Vec::new());
+        assert_ne!(scene.stands_on, ground);
+        near(ground.on_rails(on, 6.0), ground.at(on) + 6.0);
     }
 
     // ------------------------------------------------------------------ on the GPU

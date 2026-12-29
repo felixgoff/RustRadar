@@ -746,13 +746,19 @@ impl Profile {
     fn lay_on(&mut self, bridges: &Bridges) {
         for line in &bridges.lines {
             let (Some(&(a, Some((piece, from)))), Some(&(b, Some((_, to))))) = (line.points.first(), line.points.last()) else { continue };
-            let ends = [a, b].map(|p| self.lines_at(DVec2::from(p), JOIN_M));
+            // (a ring starts and ends at one place)
+            let ends = [a, b].map(|p| self.segments(DVec2::from(p)).filter(|n| n.off <= JOIN_M).collect::<Vec<_>>());
             let both = ends[0].iter().flat_map(|a| ends[1].iter().filter(|b| b.line == a.line).map(move |b| (a, b)));
-            // (of two that have both the one as long as it)
-            let off = |(a, b): &(&Near, &Near)| ((a.along - b.along).abs() - (from - to).abs()).abs();
-            let Some((a, b)) = both.min_by(|p, q| off(p).total_cmp(&off(q))).filter(|p| off(p) < JOIN_M.max(0.05 * (from - to).abs())) else { continue };
-            let (along, on) = if a.along <= b.along { ([a.along, b.along], [from, to]) } else { ([b.along, a.along], [to, from]) };
-            self.decks.push(Deck { line: a.line, along, piece, on });
+            let stretch = |(a, b): (&Near, &Near)| {
+                let (along, on) = if a.along <= b.along { ([a.along, b.along], [from, to]) } else { ([b.along, a.along], [to, from]) };
+                Deck { line: a.line, along, piece, on }
+            };
+            // (of lines that have both the one as long as it; of two in one place one each)
+            let off = |d: &Deck| (d.along[1] - d.along[0] - (from - to).abs()).abs();
+            let free = |d: &Deck| !self.decks.iter().any(|o| o.line == d.line && o.along == d.along);
+            let found = both.map(stretch).filter(|d| off(d) < JOIN_M.max(0.05 * (from - to).abs()) && free(d));
+            let best = found.min_by(|p, q| off(p).total_cmp(&off(q)));
+            self.decks.extend(best);
         }
         self.decks.sort_by_key(|d| d.line);
     }
@@ -1078,6 +1084,7 @@ fn smooth(ground: &[f32]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridges::{BridgeLine, Spans};
 
     const M: f64 = 1000.0;
 
@@ -1199,6 +1206,26 @@ mod tests {
         }
         assert!((siding[siding.len() - 1].1 - 21.67).abs() < 0.6 && main(200.0) < 20.6, "{siding:?} {east:?}");
         assert!([west, east, siding].iter().all(|l| steepest(l) < 0.07), "{:?}", [west, east, siding].map(|l| steepest(l)));
+    }
+
+    /// Every bridge's track is up on its deck: also a ring's, and each of two in one place.
+    #[test]
+    fn every_bridge_s_track_finds_its_deck() {
+        let (ring, twice) = ([[0.4, 0.4], [0.6, 0.4], [0.6, 0.6], [0.4, 0.4]], [[0.1, 0.1], [0.3, 0.1]]);
+        let paths: [&[[f64; 2]]; 3] = [&ring, &twice, &twice];
+        let mut b = TrackBuilder::new(M);
+        paths.iter().for_each(|p| b.push(&p.iter().map(|&[u, v]| [u, v, 1.0]).collect::<Vec<_>>(), STANDARD_GAUGE_M));
+        let mesh = b.finish();
+        let line = |(piece, l): (usize, &Range<usize>)| BridgeLine {
+            points: mesh.sections[l.clone()].iter().map(|s| (s.at.map(f64::from), Some((piece, f64::from(s.along))))).collect(),
+            paints: [([0; 4], 0.0); 2],
+            width: 0.0,
+            rail: true,
+        };
+        let bridges = Bridges { spans: Spans::new(&paths.map(|p| (p, 6.0)), &[], M, |_| false), lines: mesh.lines.iter().enumerate().map(line).collect() };
+        let heights = Profile::new(&mesh, &bridges).heights(&[], &bridges.spans.on(|_| 40.0), &[]);
+        let low = mesh.lines.iter().map(|l| heights[l.clone()].iter().copied().fold(f32::INFINITY, f32::min));
+        assert!(low.clone().all(|h| h >= 40.0), "{:?} m on ground at 40 m", low.collect::<Vec<_>>());
     }
 
     #[test]

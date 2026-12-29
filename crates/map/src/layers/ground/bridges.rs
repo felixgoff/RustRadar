@@ -223,7 +223,11 @@ impl StandingBridges {
             };
             let spans: Vec<_> = beside.iter().map(|(t, b)| (index(*t), &b.spans)).collect();
             let (whole, used, lost) = bridges.spans.whole(index(over), &spans);
-            let (structures, lines) = bridges.on(tile, &whole.on(|p| ground(over, p)), &|p| ground(tile, p));
+            let (mut structures, lines) = bridges.on(tile, &whole.on(|p| ground(over, p)), &|p| ground(tile, p));
+            if heights.is_empty() {
+                // (without any terrain the ground hides nothing of them that is under it)
+                structures.vertices.iter_mut().for_each(|v| v.position[2] = v.position[2].max(-bridges::UNDER_PAINT_M as f32));
+            }
             let under = under.into_inner();
             grids.retain(|(t, _)| under.contains(t));
             let at = |c: f64, of: u32| (f64::from(of) + c).floor() as u32;
@@ -384,6 +388,24 @@ mod tests {
             }
         }
         assert!(lengths.len() > 15 && lengths.iter().any(|l| (28.0..29.0).contains(l)), "{lengths:?}");
+    }
+
+    /// Before any terrain is in, or where there is none, the ground is flat and hides nothing: no more of a bridge
+    /// is under it than of the flat map's (the slab's top, a hair under the paint). On the terrain its feet are.
+    #[test]
+    fn nothing_of_a_bridge_shows_under_the_ground_without_terrain() {
+        let t = TileIndex::new(8546, 5824, 14);
+        let bytes = std::fs::read(fixture_tiles_dir().join(format!("openfreemap/14/{}/{}.pbf", t.x, t.y))).expect("a fixture");
+        let decoded = city::decode(t, &bytes, &Cancel::default()).expect("decoded").expect("some ground").0;
+        let deepest = |ground: &Ground| {
+            let mut bridges = StandingBridges::new(&decoded.structures, &decoded.bridge_edges, &decoded.bridge_lines).expect("a bridge");
+            let (_, structures, _) = bridges.due(t, ground).expect("to be worked out")();
+            structures.vertices.iter().map(|v| v.position[2]).fold(f32::INFINITY, f32::min)
+        };
+        let flat = decoded.structures.vertices.iter().map(|v| v.position[2]).fold(f32::INFINITY, f32::min);
+        assert_eq!(deepest(&Ground::default()), flat);
+        let level = Ground::new(Heights::new([(t, Arc::new(HeightGrid::from_fn(GRID_SIDE, |_, _| 0.0)))]));
+        assert!(deepest(&level) < -0.5);
     }
 
     /// A road bridge over the edge between two tiles, from 100 m up to 130 m over a valley: the same in

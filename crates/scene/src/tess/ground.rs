@@ -898,6 +898,35 @@ mod tests {
         assert!(level.iter().flatten().all(|p| (1100.0 - 0.1..1900.1).contains(&p[0])));
     }
 
+    /// A road of Streets GL's that starts and ends centimetres beside its bridge, or runs over it in one, is at the
+    /// bridge's ends on the 3D terrain, with no piece of it too short to draw; and on level ground it is painted all
+    /// along: on the ground up to the deck and a little under it, and on the deck.
+    #[test]
+    fn a_zoom_16_road_ends_where_its_bridge_does() {
+        let road = |from: i64, to: i64, bridge: &[(&'static str, V)]| line(&[&[("class", V::S("primary"))], bridge].concat(), &[&[(from, 1536), (to, 1536)]]);
+        let over = encode(&[("transportation", vec![road(600, 1100, &[]), road(1100, 1900, &[("brunnel", V::S("bridge"))]), road(1900, 2400, &[])])]);
+        let near = TileIndex { x: Z14.x * 4 + 1, y: Z14.y * 4 + 1, z: 16 };
+        // (the bridge is from 304 to 3504 of this tile)
+        for ends in [&[-384, 4480][..], &[-384, 303, 3506, 4480], &[-384, 306, 3503, 4480]] {
+            let ways = ends.windows(2).map(|w| line(&[("type", V::S("path")), ("pathType", V::S("primary"))], &[&[(w[0], 2048), (w[1], 2048)]])).collect();
+            let bytes = crate::sgl_bridges::with_bridges(encode(&[("highways", ways)]), &over);
+            let t = tessellate(near, &bytes, &SGL_GROUND_LAYERS, true, &never).expect("not cancelled");
+            let standing = &t.structures.standing;
+            let m = crate::bridges::metres_per_unit(bridges_index(near));
+            assert!(standing.lines.iter().flat_map(|l| l.points.windows(2)).all(|w| (w[1].0[0] - w[0].0[0]).abs() * m > 0.45), "{ends:?}");
+            let (built, [_, stood]) = standing.on(near, &standing.spans.on(|_| 7.0), &|_| 7.0);
+            for end in [304.0, 3504.0] {
+                let abutment = |v: &crate::bridges::StructureVertex| v.color == [0.66, 0.65, 0.62] && (f64::from(v.position[0]) - end / 4096.0).abs() * m < 2.0;
+                assert!(built.vertices.iter().any(abutment), "{ends:?}: none at {end}");
+            }
+            let [_, feet] = standing.feet(near);
+            let mut painted: Vec<[f32; 2]> = t.lines.iter().chain(&stood).chain(&feet).map(|s| [s.start[0].min(s.end[0]), s.start[0].max(s.end[0])]).collect();
+            painted.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let end = painted.iter().fold(-384.0 / 4096.0, |to: f32, &[a, b]| if a < to + 1e-5 { to.max(b) } else { to });
+            assert!(end > 1.09, "{ends:?}: a hole at {}", end * 4096.0);
+        }
+    }
+
     /// Streets GL's layers: fields with their rows, crop and shade in their colour, gardens as
     /// residential, highways as wide as their lanes.
     #[test]

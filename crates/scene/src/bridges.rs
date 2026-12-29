@@ -270,6 +270,9 @@ const WAY_M: f64 = 5.0;
 /// How far out from a bridge's end the line that goes on from it leads up to it, metres: the mapped end
 /// often lies where the ground already falls away.
 const APPROACH_M: f64 = 20.0;
+/// Where the ground is read along that line, shares of those metres: up to them, and as far again for how it
+/// slopes.
+const OUT: [f64; 5] = [0.25, 0.5, 0.75, 1.0, 2.0];
 
 /// A line's places, each with how far along it is, metres.
 type MeasuredLine = Vec<([f64; 2], f64)>;
@@ -298,9 +301,8 @@ struct Node {
     stands: bool,
     /// The tile's edge cuts the bridge here, or what leads up to it ([`Spans::whole`]).
     cut: bool,
-    /// Where a line leads up to a bridge: the places [`APPROACH_M`] out along it and as far again, and how
-    /// far out they are, metres.
-    out: Option<[([f64; 2], f64); 2]>,
+    /// Where a line leads up to a bridge: the places [`OUT`] along it, and how far out the last is, metres.
+    out: Option<([[f64; 2]; OUT.len()], f64)>,
 }
 
 impl Node {
@@ -309,13 +311,14 @@ impl Node {
     }
 
     /// How high the `ground` has it. A bridge's mapped end often lies where the ground already falls away
-    /// under it: that is at least as high as the line up to it is a little way out, less what that falls
-    /// on its way down to the bridge.
+    /// under it: that is at least as high as the line up to it is anywhere a little way out, less what that
+    /// falls on its way down to the bridge.
     fn under(&self, ground: &impl Fn([f64; 2]) -> f64) -> f64 {
         let here = ground(self.place);
-        let Some([(near, d), (far, e)]) = self.out else { return here };
-        let (near, far) = (ground(near), ground(far));
-        here.max(near + (near - far).min(0.0) * d / (e - d).max(d))
+        let Some((places, _)) = self.out else { return here };
+        let heights @ [.., near, far] = places.map(ground);
+        let fall = (near - far).min(0.0);
+        heights.iter().zip(OUT).filter(|h| h.1 <= 1.0).map(|(h, share)| h + fall * share).fold(here, f64::max)
     }
 }
 
@@ -445,12 +448,16 @@ impl Spans {
                 let short = long <= 2.0 * APPROACH_M;
                 let edge = short && other.is_none() && cut(last);
                 let link = other.filter(|_| short && i == 0);
-                if let Some(k) = link {
-                    // (a few metres of road between two bridges are part of them)
-                    (out.nodes[n].stands, out.nodes[k].stands) = (false, false);
-                } else if i == 0 {
-                    out.nodes[n].out = Some([1.0, 2.0].map(|k| long.min(k * APPROACH_M)).map(|d| (place_at(&line, d), d)));
+                if i == 0 {
+                    let far = long.min(2.0 * APPROACH_M);
+                    let read = |line: &MeasuredLine| Some((OUT.map(|k| place_at(line, k * far / 2.0)), far));
+                    out.nodes[n].out = read(&line);
                     out.nodes[n].cut |= edge;
+                    if let Some(k) = link {
+                        // (a few metres of road between two bridges are part of them, over the land there)
+                        (out.nodes[n].stands, out.nodes[k].stands) = (false, false);
+                        out.nodes[k].out = out.nodes[k].out.or_else(|| read(&turned(line.clone())));
+                    }
                 }
                 let mut left = if link.is_some() { long } else { long.min(APPROACH_M) };
                 if edge && left < APPROACH_M {
@@ -577,7 +584,7 @@ impl Spans {
             *index.entry((t, k)).or_insert_with(|| {
                 reached.push((t, k));
                 let node = tiles[t].1.nodes[k];
-                out.node(Node { place: here(t, node.place), out: node.out.map(|o| o.map(|(p, d)| (here(t, p), d))), ..node })
+                out.node(Node { place: here(t, node.place), out: node.out.map(|(o, far)| (o.map(|p| here(t, p)), far)), ..node })
             })
         };
         let line = |t: usize, p: usize| tiles[t].1.pieces[p].line.iter().map(move |&(q, along)| (here(t, q), along));
@@ -613,19 +620,19 @@ impl Spans {
                 let others = || (0..tiles.len()).filter(|&o| o != t);
                 if out.nodes[n].meets {
                     // a tile beside may hold more of the line up to the bridge
-                    let far = |n: &Node| n.out.map_or(0.0, |o| o[1].1);
+                    let far = |n: &Node| n.out.map_or(0.0, |o| o.1);
                     let mut there = false;
                     for o in others() {
                         let at = |q: &&Node| q.meets && js_hypot2(here(o, q.place)[0] - place[0], here(o, q.place)[1] - place[1]) * m <= near;
                         let Some(q) = tiles[o].1.nodes.iter().find(at) else { continue };
                         there = true;
                         if far(q) > far(&out.nodes[n]) {
-                            out.nodes[n].out = q.out.map(|p| p.map(|(p, d)| (here(o, p), d)));
+                            out.nodes[n].out = q.out.map(|(p, far)| (p.map(|p| here(o, p)), far));
                             used.insert(o);
                         }
                     }
                     if !there {
-                        lost.push(out.nodes[n].out.filter(|_| holds(t, place)).map_or(place, |o| o[1].0));
+                        lost.push(out.nodes[n].out.filter(|_| holds(t, place)).map_or(place, |o| o.0[OUT.len() - 1]));
                     }
                     continue;
                 }
@@ -1569,11 +1576,14 @@ impl Structures {
             self.quad([rd, rc, ra, rb], [-nx, -ny, 0.0], SIDE);
         }
         for ([rt, rf, lt, lf], [nx, ny], out, on) in [(edges[0], s.seg[0], -1.0, on[0]), (edges[last], s.seg[last - 1], 1.0, on[1])] {
+            // (nor where it comes down to the ground)
+            let down = [(rt, rf), (lt, lf)].iter().all(|(top, foot)| top[2] - foot[2] < FOOT_M + 2.0 * CLEAR_M);
+            if on.map_or(down, |bridge| !bridge) {
+                continue;
+            }
             let under = if on.is_some() { SLAB_M } else { UNDER_PAINT_M };
             let [rt, lt] = [(rt, rf), (lt, lf)].map(|([u, v, top], foot)| [u, v, (top - under).max(foot[2])]);
-            if on != Some(false) {
-                self.quad(if out > 0.0 { [rf, lf, lt, rt] } else { [lf, rf, rt, lt] }, [ny * out, -nx * out, 0.0], SIDE);
-            }
+            self.quad(if out > 0.0 { [rf, lf, lt, rt] } else { [lf, rf, rt, lt] }, [ny * out, -nx * out, 0.0], SIDE);
         }
     }
 
@@ -2148,6 +2158,34 @@ mod tests {
         assert!(parts(&[([-90.0, 0.0], tunnel), ([0.0, 40.0], bridge)]).spans.approaches.is_empty());
     }
 
+    /// The E6 over the railway at Burlöv, as measured there: 40 m of land between two bridges hold the ends of
+    /// both up, higher than the line over them, and so does the road before the first one, highest 5.6 m out.
+    #[test]
+    fn the_land_between_two_bridges_and_just_before_one_holds_them_up() {
+        let m = tile_metres(TILE);
+        // metres along and up; the bridges are from −16 m to 0 and from 40 m to 140 m
+        let measured = [
+            (-56.0, 13.16), (-36.0, 12.87), (-33.0, 12.91), (-27.0, 13.17), (-21.6, 13.19), (-16.0, 12.15), (-15.0, 5.0), (-1.0, 5.0),
+            (0.0, 8.98), (6.0, 13.26), (12.0, 13.17), (18.0, 13.23), (24.0, 13.24), (30.0, 13.3), (35.0, 13.3), (40.0, 12.3), (41.0, 5.0), (139.0, 5.0), (140.0, 13.98), (240.0, 13.98),
+        ];
+        let ground = |d: f64| {
+            let k = measured.partition_point(|p| p.0 < d - 1e-6).clamp(1, measured.len() - 1);
+            let ((a, from), (b, to)) = (measured[k - 1], measured[k]);
+            from + (to - from) * ((d - a) / (b - a)).clamp(0.0, 1.0)
+        };
+        let (bridge, road) = (json!({ "brunnel": "bridge", "class": "minor" }), json!({ "class": "minor" }));
+        let paths = [(-106.0, -16.0, &road), (-16.0, 0.0, &bridge), (0.0, 40.0, &road), (40.0, 140.0, &bridge), (140.0, 240.0, &road)].map(|(a, b, p)| ([0.3 + a / m, 0.5, 0.3 + b / m, 0.5], p.clone()));
+        let parts = bridge_parts(&lines(&paths.iter().map(|(p, v)| (p.as_slice(), v.clone())).collect::<Vec<_>>()), TILE, &omt_deck).unwrap();
+        let decks = parts.spans.on(|[u, _]| ground((u - 0.3) * m));
+        let ends = [decks[0].height(0.0), decks[0].height(16.0), decks[1].height(0.0), decks[1].height(100.0)];
+        // (they were at 12.58, 12.72 and 13.08 m; the third is on the line from the second, over the land)
+        assert!((12.95..13.2).contains(&ends[0]) && (13.2..13.3).contains(&ends[1]) && (13.3..13.5).contains(&ends[2]) && (ends[3] - 13.98).abs() < 0.01, "{ends:?}");
+        for d in 5..36 {
+            let road = ends[1] + (ends[2] - ends[1]) * f64::from(d) / 40.0;
+            assert!(road > ground(f64::from(d)) - 0.05, "{d} m along at {road} under {}", ground(f64::from(d)));
+        }
+    }
+
     /// A bridge over three tiles is on one straight line from each of them, the rest of it out of the tiles
     /// beside; and so are two carriageways that join past a tile's edge.
     #[test]
@@ -2360,6 +2398,8 @@ mod tests {
         let (walls, under): (Vec<[f64; 2]>, Vec<[f64; 2]>) = across(x(0.0), 0.5).iter().partition(|p| p[1] > -UNDER_PAINT_M - 0.01);
         assert!(walls.len() == 8 && walls.iter().all(|p| p[0].abs() > 5.0 - PARAPET_THICK_M - 0.01 && p[1] < PARAPET_M + 0.01), "{walls:?}");
         assert!(under.len() == 4 && under.iter().all(|p| p[1] < 0.01 - SLAB_M), "{under:?}");
+        // the raised road's outer end lies on the ground: nothing shows there either
+        assert!(s.vertices.iter().any(|c| (f64::from(c.position[0]) - x(-16.0)).abs() * m < 0.1) && across(x(-16.0), 0.5).is_empty());
         // where nothing goes on they are closed, the slab and both walls
         assert_eq!([(x(100.0), 0.5), (x(0.0), 0.7)].map(|(u, v)| across(u, v).len()), [12, 24]);
     }

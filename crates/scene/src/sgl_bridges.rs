@@ -132,9 +132,10 @@ impl Decks {
     }
 
     /// How high the road (or path, `foot`) at `p`, running along the unit vector `way`, is, and where on
-    /// the bridges' pieces: as the nearest of its kind running its way has it, `None` with none near.
+    /// the bridges' pieces: as the nearest of its kind running its way has it, `None` with none near. (The
+    /// last metres up to a bridge lie where their line on the ground does, but for a rounding: on them.)
     fn at(&self, p: [f64; 2], way: [f64; 2], foot: bool) -> Option<(f64, Option<OnPiece>)> {
-        let mut best: Option<(f64, f64, Option<OnPiece>)> = None;
+        let (mut best, mut raised) = (None::<(f64, f64)>, None::<(f64, OnPiece)>);
         for deck in &self.lines {
             if deck.foot != foot || (0..2).any(|i| p[i] < deck.low[i] - NEAR_M || p[i] > deck.high[i] + NEAR_M) {
                 continue;
@@ -148,13 +149,18 @@ impl Decks {
                 }
                 let t = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / (len * len)).clamp(0.0, 1.0);
                 let off = (a[0] + d[0] * t - p[0]).hypot(a[1] + d[1] * t - p[1]);
-                if off <= NEAR_M && best.is_none_or(|(o, ..)| off < o) {
-                    let on = deck.on.as_ref().map(|(piece, along)| (*piece, along[k] + (along[k + 1] - along[k]) * t));
-                    best = Some((off, a[2] + (b[2] - a[2]) * t, on));
+                if off > NEAR_M {
+                    continue;
+                }
+                if best.is_none_or(|b| off < b.0) {
+                    best = Some((off, a[2] + (b[2] - a[2]) * t));
+                }
+                if let Some((piece, along)) = &deck.on && raised.is_none_or(|r| off < r.0) {
+                    raised = Some((off, (*piece, along[k] + (along[k + 1] - along[k]) * t)));
                 }
             }
         }
-        best.map(|(_, h, on)| (h, on))
+        best.map(|(off, h)| (h, raised.filter(|r| r.0 < off + 0.01).map(|r| r.1)))
     }
 
     /// The road (or path, `foot`) `path` (the tile's metres, east and south) cut into pieces of at most [`PIECE_M`]:
@@ -201,6 +207,14 @@ impl Decks {
                 (points[i].0.height, points[i].1) = (points[i + 1].0.height, true);
             }
         }
+        // on the 3D terrain a road stays on its bridge also where one that passes under it at a sharp angle
+        // is nearer
+        for i in 1..points.len().saturating_sub(1) {
+            if let (Some((piece, from)), None, Some((next, to))) = (points[i - 1].0.on, points[i].0.on, points[i + 1].0.on) && piece == next {
+                let [a, b] = [i - 1, i + 1].map(|k| (points[k].0.at[0] - points[i].0.at[0]).hypot(points[k].0.at[1] - points[i].0.at[1]));
+                points[i].0.on = Some((piece, (from * b + to * a) / (a + b)));
+            }
+        }
         points.into_iter().map(|p| p.0).collect()
     }
 }
@@ -222,5 +236,40 @@ mod tests {
         // a road across it is on the ground
         assert!(decks.heights(&[[50.0, 0.0], [50.0, 100.0]], false).is_none());
         assert!(on_foot("footway") && !on_foot("motorway"));
+    }
+
+    /// The road's last metres up to a bridge lie where its line on the ground does: a point there is on them,
+    /// whichever is nearer by a rounding.
+    #[test]
+    fn a_road_is_on_the_last_metres_up_to_its_bridge_not_on_the_ground_under_them() {
+        let line = |from: f64, to: f64, y: f64, h: f64, piece: Option<usize>| {
+            Deck { points: vec![[from, y, h], [to, y, h]], on: piece.map(|p| (p, vec![0.0, to - from])), low: [from, y], high: [to, y], foot: false }
+        };
+        for off in [-1e-9, 1e-9] {
+            let lines = vec![line(50.0, 100.0, 50.0 + off, 6.0, Some(0)), line(30.0, 50.0, 50.0 + off, 0.0, Some(1)), line(0.0, 50.0, 50.0, 0.0, None)];
+            let decks = Decks { lines, size_m: 100.0, spans: Spans::default() };
+            let points = decks.points(&[[0.0, 50.0], [100.0, 50.0]], false);
+            assert!(points.iter().all(|p| p.on.map(|on| on.0) == if p.at[0] < 30.0 - 1e-6 { None } else { Some(usize::from(p.at[0] < 50.0 - 1e-6)) }), "{off}");
+            assert_eq!(points.iter().filter(|p| p.height > 0.0).count(), points.iter().filter(|p| p.at[0] > 50.0 - 1e-6).count());
+        }
+    }
+
+    /// A road that passes under a bridge at a sharp angle is nearer than the bridge where they cross: the road on
+    /// the bridge stays up there on the 3D terrain (the flat map has it as it was).
+    #[test]
+    fn a_road_stays_on_its_bridge_over_one_at_a_sharp_angle() {
+        let line = |a: [f64; 2], b: [f64; 2], h: f64, on: bool| {
+            let [low, high] = [f64::min, f64::max].map(|f| [f(a[0], b[0]), f(a[1], b[1])]);
+            Deck { points: vec![[a[0], a[1], h], [b[0], b[1], h]], on: on.then(|| (3, vec![0.0, 100.0])), low, high, foot: false }
+        };
+        // (the zoom 16 road lies half a metre beside the bridge's line)
+        let lines = vec![line([0.0, 50.0], [100.0, 50.0], 6.0, true), line([0.0, 34.2], [100.0, 69.2], 0.0, false)];
+        let decks = Decks { lines, size_m: 100.0, spans: Spans::default() };
+        let points = decks.points(&[[1.0, 50.5], [98.0, 50.5]], false);
+        assert!(points.iter().any(|p| p.height == 0.0));
+        for p in &points {
+            let (piece, along) = p.on.expect("on the bridge");
+            assert!(piece == 3 && (along - p.at[0]).abs() < 1e-6, "{along} at {:?}", p.at);
+        }
     }
 }

@@ -2,11 +2,12 @@
 //! with the road layer of OpenMapTiles' tile over it ([`with_bridges`], where the tiles are
 //! fetched), and a road that lies along one of its bridges takes that bridge's height
 //! ([`Decks::heights`]): the ground, the traffic and the lamps close in all read it here, and it is
-//! the height they have further off, on OpenMapTiles' own tiles (`bridges::bridge_parts`).
+//! the height they have further off, on OpenMapTiles' own tiles (`bridges::bridge_parts`). On the 3D
+//! terrain it takes that bridge's deck the same way ([`Decks::points`], `bridges::Spans`).
 
 use rustradar_core::mvt::{self, GeomType};
 
-use crate::bridges::{self, Lines, PIECE_M, TileIndex, bridge_parts, omt_deck};
+use crate::bridges::{self, Lines, OnPiece, PIECE_M, Spans, TileIndex, bridge_parts, omt_deck};
 use crate::street_lights::OMT_ROADS;
 
 /// The zoom of OpenMapTiles' finest tiles, whose roads are handed over.
@@ -38,6 +39,8 @@ pub fn with_bridges(sgl: Vec<u8>, omt: &[u8]) -> Vec<u8> {
 /// A line of the parent tile in the tile's metres (east, south, up), and its bounds.
 struct Deck {
     points: Vec<[f64; 3]>,
+    /// On the 3D terrain: the piece of the bridges it is on, and how far along each point is, metres.
+    on: Option<(usize, Vec<f64>)>,
     low: [f64; 2],
     high: [f64; 2],
     /// A path's, not a road's ([`on_foot`]).
@@ -50,6 +53,22 @@ pub struct Decks {
     lines: Vec<Deck>,
     /// The tile's side, metres.
     size_m: f64,
+    /// The parent tile's bridges for the 3D terrain, in its units.
+    pub(crate) spans: Spans,
+}
+
+/// A point of a road that [`Decks`] raise ([`Decks::points`]).
+pub(crate) struct Point {
+    /// The vertex of the road it is at, or the last before it.
+    pub vertex: usize,
+    /// The tile's metres, east and south.
+    pub at: [f64; 2],
+    /// How high it is on the flat map, metres.
+    pub height: f64,
+    /// On the 3D terrain: the piece of [`Decks::spans`] it is on and how far along, `None` on the ground.
+    pub on: Option<OnPiece>,
+    /// Past the tile's edge.
+    pub outside: bool,
 }
 
 impl Decks {
@@ -80,9 +99,11 @@ impl Decks {
         let size_m = bridges::metres_per_unit(tile);
         let k = f64::from(1u32 << (tile.z - over.z));
         let place = |[u, v]: [f64; 2]| [(u * k - (f64::from(tile.x) - f64::from(over.x) * k)) * size_m, (v * k - (f64::from(tile.y) - f64::from(over.y) * k)) * size_m];
-        let near = |lines: &Lines| -> Vec<Deck> {
+        // the lines whose first point is `on` the bridges' pieces or not, near the tile
+        let near = |lines: &Lines, on: &dyn Fn(usize) -> Option<OnPiece>| -> Vec<Deck> {
             let paths = lines.path_indices.windows(2).map(|w| {
-                let points: Vec<[f64; 3]> = lines.positions[w[0] as usize * lines.size..w[1] as usize * lines.size]
+                let vertices = w[0] as usize..w[1] as usize;
+                let points: Vec<[f64; 3]> = lines.positions[vertices.start * lines.size..vertices.end * lines.size]
                     .chunks_exact(lines.size)
                     .map(|p| {
                         let [x, y] = place([p[0], p[1]]);
@@ -90,32 +111,35 @@ impl Decks {
                     })
                     .collect();
                 let bound = |f: fn(f64, f64) -> f64, start: f64| points.iter().fold([start; 2], |b, p| [f(b[0], p[0]), f(b[1], p[1])]);
-                let foot = lines.feature_ids.get(w[0] as usize).and_then(|&f| lines.properties.get(f as usize)).is_some_and(|p| p.get("class").and_then(|c| c.as_str()) == Some("path"));
-                Deck { low: bound(f64::min, f64::INFINITY), high: bound(f64::max, f64::NEG_INFINITY), foot, points }
+                let foot = lines.feature_ids.get(vertices.start).and_then(|&f| lines.properties.get(f as usize)).is_some_and(|p| p.get("class").and_then(|c| c.as_str()) == Some("path"));
+                let on = on(vertices.start).map(|(piece, _)| (piece, vertices.filter_map(|i| Some(on(i)?.1)).collect()));
+                Deck { low: bound(f64::min, f64::INFINITY), high: bound(f64::max, f64::NEG_INFINITY), foot, points, on }
             });
             // (the tile's own lines reach a tenth of it past its edges)
             paths.filter(|d| (0..2).all(|i| d.low[i] <= 1.2 * size_m && d.high[i] >= -0.2 * size_m)).collect()
         };
-        let mut found = near(&parts.raised);
+        let mut found = near(&parts.raised, &|i| parts.on[i]);
         if !found.is_empty() {
-            found.extend(near(&parts.ground));
+            // (the last metres up to a bridge before the lines on the ground they are of)
+            found.extend(near(&parts.standing, &|i| parts.on[i]).into_iter().filter(|d| d.on.as_ref().is_some_and(|(p, _)| *p >= parts.pieces.len())));
+            found.extend(near(&parts.ground, &|_| None));
         }
-        Decks { lines: found, size_m }
+        Decks { lines: found, size_m, spans: parts.spans }
     }
 
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
 
-    /// How high the road (or path, `foot`) at `p`, running along the unit vector `way`, is: as the
-    /// nearest of its kind running its way has it, `None` with none near.
-    fn at(&self, p: [f64; 2], way: [f64; 2], foot: bool) -> Option<f64> {
-        let mut best: Option<(f64, f64)> = None;
+    /// How high the road (or path, `foot`) at `p`, running along the unit vector `way`, is, and where on
+    /// the bridges' pieces: as the nearest of its kind running its way has it, `None` with none near.
+    fn at(&self, p: [f64; 2], way: [f64; 2], foot: bool) -> Option<(f64, Option<OnPiece>)> {
+        let mut best: Option<(f64, f64, Option<OnPiece>)> = None;
         for deck in &self.lines {
             if deck.foot != foot || (0..2).any(|i| p[i] < deck.low[i] - NEAR_M || p[i] > deck.high[i] + NEAR_M) {
                 continue;
             }
-            for w in deck.points.windows(2) {
+            for (k, w) in deck.points.windows(2).enumerate() {
                 let (a, b) = (w[0], w[1]);
                 let d = [b[0] - a[0], b[1] - a[1]];
                 let len = d[0].hypot(d[1]);
@@ -124,22 +148,30 @@ impl Decks {
                 }
                 let t = (((p[0] - a[0]) * d[0] + (p[1] - a[1]) * d[1]) / (len * len)).clamp(0.0, 1.0);
                 let off = (a[0] + d[0] * t - p[0]).hypot(a[1] + d[1] * t - p[1]);
-                if off <= NEAR_M && best.is_none_or(|(o, _)| off < o) {
-                    best = Some((off, a[2] + (b[2] - a[2]) * t));
+                if off <= NEAR_M && best.is_none_or(|(o, ..)| off < o) {
+                    let on = deck.on.as_ref().map(|(piece, along)| (*piece, along[k] + (along[k + 1] - along[k]) * t));
+                    best = Some((off, a[2] + (b[2] - a[2]) * t, on));
                 }
             }
         }
-        best.map(|(_, h)| h)
+        best.map(|(_, h, on)| (h, on))
     }
 
     /// The road (or path, `foot`) `path` (the tile's metres, east and south) cut into pieces of at most [`PIECE_M`]:
     /// each point with its height, and the vertex of `path` it follows. `None` for a road on the
     /// ground all along.
     pub fn heights(&self, path: &[[f64; 2]], foot: bool) -> Option<Vec<(usize, [f64; 3])>> {
+        let points = self.points(path, foot);
+        points.iter().any(|p| p.height > 0.0).then(|| points.into_iter().map(|p| (p.vertex, [p.at[0], p.at[1], p.height])).collect())
+    }
+
+    /// The same points, with where they are on the 3D terrain; none for a tile without bridges.
+    pub(crate) fn points(&self, path: &[[f64; 2]], foot: bool) -> Vec<Point> {
         if self.is_empty() {
-            return None;
+            return Vec::new();
         }
-        let mut points: Vec<(usize, [f64; 2], Option<f64>)> = Vec::new();
+        let outside = |[x, y]: [f64; 2]| x < 0.0 || y < 0.0 || x > self.size_m || y > self.size_m;
+        let mut points: Vec<(Point, bool)> = Vec::new();
         for (i, w) in path.windows(2).enumerate() {
             let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
             let len = d[0].hypot(d[1]);
@@ -151,27 +183,25 @@ impl Decks {
             let last = i + 2 == path.len();
             for k in 0..n + usize::from(last) {
                 let t = k as f64 / n as f64;
-                let p = [w[0][0] + d[0] * t, w[0][1] + d[1] * t];
-                points.push((if k == n { i + 1 } else { i }, p, self.at(p, way, foot)));
+                let at = [w[0][0] + d[0] * t, w[0][1] + d[1] * t];
+                let deck = self.at(at, way, foot);
+                let (height, on) = deck.unwrap_or_default();
+                points.push((Point { vertex: if k == n { i + 1 } else { i }, at, height, on, outside: outside(at) }, deck.is_some()));
             }
-        }
-        if !points.iter().any(|(_, _, h)| h.is_some_and(|h| h > 0.0)) {
-            return None;
         }
         // the parent's lines end sooner past the tile's edge than the tile's own: there the road
         // stays as high as where they end
-        let outside = |[x, y]: [f64; 2]| x < 0.0 || y < 0.0 || x > self.size_m || y > self.size_m;
         for i in 1..points.len() {
-            if points[i].2.is_none() && outside(points[i].1) {
-                points[i].2 = points[i - 1].2;
+            if !points[i].1 && points[i].0.outside && points[i - 1].1 {
+                (points[i].0.height, points[i].1) = (points[i - 1].0.height, true);
             }
         }
         for i in (0..points.len().saturating_sub(1)).rev() {
-            if points[i].2.is_none() && outside(points[i].1) {
-                points[i].2 = points[i + 1].2;
+            if !points[i].1 && points[i].0.outside && points[i + 1].1 {
+                (points[i].0.height, points[i].1) = (points[i + 1].0.height, true);
             }
         }
-        Some(points.into_iter().map(|(i, [x, y], h)| (i, [x, y, h.unwrap_or(0.0)])).collect())
+        points.into_iter().map(|p| p.0).collect()
     }
 }
 
@@ -182,8 +212,8 @@ mod tests {
     /// The Öresund bridge: a walkway on the deck of its railway, right under the road.
     #[test]
     fn a_road_takes_its_own_bridge_s_height_not_the_walkway_s_under_it() {
-        let line = |y: f64, h: f64, foot: bool| Deck { points: vec![[0.0, y, h], [100.0, y, h]], low: [0.0, y], high: [100.0, y], foot };
-        let decks = Decks { lines: vec![line(50.0, 6.0, true), line(51.0, 24.0, false)], size_m: 100.0 };
+        let line = |y: f64, h: f64, foot: bool| Deck { points: vec![[0.0, y, h], [100.0, y, h]], on: None, low: [0.0, y], high: [100.0, y], foot };
+        let decks = Decks { lines: vec![line(50.0, 6.0, true), line(51.0, 24.0, false)], size_m: 100.0, spans: Spans::default() };
         // (past the tile's edge it stays up)
         let path = [[-20.0, 50.0], [100.0, 50.0]];
         let at = |foot| decks.heights(&path, foot).unwrap().iter().map(|(_, p)| p[2]).collect::<Vec<_>>();

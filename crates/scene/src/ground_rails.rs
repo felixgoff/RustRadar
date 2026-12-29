@@ -68,7 +68,7 @@ use glam::DVec2;
 use rustradar_core::mvt::{self, GeomType};
 use serde_json::Value;
 
-use crate::bridges::{self, Lines, Properties, Structures, bridge_parts, omt_deck, orm_deck};
+use crate::bridges::{self, BridgeLine, Lines, Properties, Structures, bridge_parts, omt_deck, orm_deck};
 use crate::camera::lng_lat_to_world;
 use crate::geom::densify::GLOBE_RESOLUTION_DEG;
 use crate::geom::earcut::earcut;
@@ -79,6 +79,7 @@ pub use crate::ground::{NONE, PLATFORM_M, PLATFORM_MAX_DISTANCE_M, PLATFORM_ZOOM
 use crate::ground::{area_paint, line_of, on_rails};
 use crate::lod::Lod;
 use crate::tess::buildings::binary_polygons;
+use crate::tess::ground::explicit;
 use crate::track::{TrackBuilder, TrackMesh, gauge_of};
 pub use crate::tess::vector::Cancelled;
 use crate::tiles::{TileIndex, TilesetOptions};
@@ -354,6 +355,16 @@ impl Passes {
                         self.structures.push(&path, js_max(line.width, line.edge_width()), on_rails(p), m);
                     }
                 });
+                let mut on = parts.on.into_iter();
+                each_path(&parts.standing, |p, path| {
+                    let line = line_of(p);
+                    let points = path.iter().map(|q| ([q[0], q[1]], on.next().flatten())).collect();
+                    if line.paint[3] != 0 || line.edge_paint[3] != 0 {
+                        let paints = [(explicit(line.edge_paint), line.edge_width()), (explicit(line.paint), line.width)];
+                        self.structures.standing.lines.push(BridgeLine { points, paints, width: js_max(line.width, line.edge_width()), rail: on_rails(p) });
+                    }
+                });
+                self.structures.standing.spans = parts.spans;
             }
         }
         Ok(())

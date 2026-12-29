@@ -66,7 +66,7 @@ use glam::DVec2;
 use rustradar_core::mvt::{self, GeomType, Line as Points};
 use serde_json::Value;
 
-use crate::bridges::{self, Lines, Properties, Structures, bridge_parts, sgl_bridge_parts};
+use crate::bridges::{self, BridgeLine, Lines, Properties, Structures, bridge_parts, sgl_bridge_parts};
 use crate::camera::lng_lat_to_world;
 use crate::geom::densify::GLOBE_RESOLUTION_DEG;
 use crate::geom::earcut::earcut;
@@ -467,15 +467,26 @@ impl Builder {
         };
         each_path(&parts.ground, |p, path| self.ground_line(p, &path, PathType::Open));
         let m = bridges::metres_per_unit(index);
+        // a tram's rails in the street ride on their road's deck
+        let width = |p: &Properties, line: &Line| if on_rails(p) { 0.0 } else { js_max(line.width, line.edge_width()) };
         each_path(&parts.raised, |p, path| {
             let line: Line = line_of(p);
             push_painted(&mut self.bridge_edges, &path, line.edge_paint, line.edge_width(), PathType::Open);
             push_painted(&mut self.bridge_lines, &path, line.paint, line.width, PathType::Open);
-            // a tram's rails in the street ride on their road's deck
-            if !on_rails(p) && (line.paint[3] != 0 || line.edge_paint[3] != 0) {
-                self.structures.push(&path, js_max(line.width, line.edge_width()), false, m);
+            if line.paint[3] != 0 || line.edge_paint[3] != 0 {
+                self.structures.push(&path, width(p, &line), false, m);
             }
         });
+        let mut on = parts.on.into_iter();
+        each_path(&parts.standing, |p, path| {
+            let line = line_of(p);
+            let points = path.iter().map(|q| ([q[0], q[1]], on.next().flatten())).collect();
+            if line.paint[3] != 0 || line.edge_paint[3] != 0 {
+                let paints = [(explicit(line.edge_paint), line.edge_width()), (explicit(line.paint), line.width)];
+                self.structures.standing.lines.push(BridgeLine { points, paints, width: width(p, &line), rail: false });
+            }
+        });
+        self.structures.standing.spans = parts.spans;
     }
 }
 
@@ -843,6 +854,48 @@ mod tests {
         let globe = tessellate(Z14, &bytes, &GROUND_LAYERS, false, &never).expect("not cancelled");
         assert_eq!(runs(&globe.lines), [([255, 255, 255, 32], 9.0), ([255, 255, 255, 32], 8.0), ([255, 255, 255, 39], 2.2)]);
         assert!(globe.bridge_lines.is_empty() && globe.structures.is_empty() && globe.lines.iter().all(|s| s.start[2] == 0.0));
+    }
+
+    /// On the 3D terrain a road of Streets GL's (zoom 16, its bridges out of the tile over it) stands as the
+    /// same road further off, on the bridge and up to it; on level ground as high as without the terrain.
+    #[test]
+    fn a_zoom_16_road_stands_on_the_deck_it_has_at_zoom_14() {
+        let road = |from: i64, to: i64, bridge: &[(&'static str, V)]| line(&[&[("class", V::S("primary"))], bridge].concat(), &[&[(from, 1536), (to, 1536)]]);
+        let over = encode(&[("transportation", vec![road(600, 1100, &[]), road(1100, 1900, &[("brunnel", V::S("bridge"))]), road(1900, 2400, &[])])]);
+        let own = encode(&[("highways", vec![line(&[("type", V::S("path")), ("pathType", V::S("primary"))], &[&[(-384, 2048), (4480, 2048)]])])]);
+        let bytes = crate::sgl_bridges::with_bridges(own, &over);
+        let near = TileIndex { x: Z14.x * 4 + 1, y: Z14.y * 4 + 1, z: 16 };
+        // the painted line on `ground` and off the terrain: its pieces' places across the zoom 14 tile, units,
+        // each with its height
+        let lines = |tile: TileIndex, bytes: &[u8], layers: &[&str], ground: &dyn Fn(f64) -> f64| {
+            let t = tessellate(tile, bytes, layers, true, &never).expect("not cancelled");
+            let k = f64::from(1u32 << (tile.z - Z14.z));
+            let across = |u: f64| ((f64::from(tile.x) + u) / k - f64::from(Z14.x)) * 4096.0;
+            let standing = &t.structures.standing;
+            let decks = standing.spans.on(|[u, _]| ground(u * 4096.0));
+            let (_, [_, stood]) = standing.on(tile, &decks, &|[u, _]| ground(across(u)));
+            [stood, t.bridge_lines].map(|l| l.iter().map(|s| [s.start, s.end].map(|p| [across(f64::from(p[0])), f64::from(p[2])])).collect::<Vec<_>>())
+        };
+        // a bank 30 m up and one 20 m up, both falling away by 5 m in the last 10 m before the bridge
+        let ground = |x: f64| {
+            let out = f64::max(1100.0 - x, x - 1900.0) * crate::bridges::metres_per_unit(bridges_index(Z14)) / 4096.0;
+            if out < 0.0 { 0.0 } else { (if x < 1500.0 { 30.0 } else { 20.0 }) - (5.0 - out / 2.0).max(0.0) }
+        };
+        let [far, _] = lines(Z14, &over, &GROUND_LAYERS, &ground);
+        let [close, _] = lines(near, &bytes, &SGL_GROUND_LAYERS, &ground);
+        let height = |of: &[[[f64; 2]; 2]], x: f64| of.iter().find(|[a, b]| (a[0]..=b[0]).contains(&x)).map(|[a, b]| a[1] + (b[1] - a[1]) * (x - a[0]) / (b[0] - a[0]));
+        for (of, what) in [(&far, "zoom 14"), (&close, "zoom 16")] {
+            // (6 m out, where the ground is 2 m lower, at the ends and half way)
+            for (x, want) in [(1080.0, 30.0), (1100.0, 30.0), (1500.0, 25.0), (1900.0, 20.0), (1920.0, 20.0)] {
+                assert!(height(of, x).is_some_and(|h| (h - want).abs() < 0.05), "{what} at {x}: {:?}", height(of, x));
+            }
+        }
+        let [level, flat] = lines(near, &bytes, &SGL_GROUND_LAYERS, &|_| 7.0);
+        let up: Vec<[f64; 2]> = flat.iter().flatten().copied().filter(|p| p[1] > 0.0).collect();
+        // (off the terrain it is straight between the points of the other tile's bridge)
+        let apart = |&[x, h]: &[f64; 2]| height(&level, x).map_or(f64::INFINITY, |on| (on - 7.0 - h).abs());
+        assert!(up.len() > 50 && up.iter().map(apart).fold(0.0, f64::max) < 0.05, "{:?}", up.iter().map(apart).fold(0.0, f64::max));
+        assert!(level.iter().flatten().all(|p| (1100.0 - 0.1..1900.1).contains(&p[0])));
     }
 
     /// Streets GL's layers: fields with their rows, crop and shade in their colour, gardens as
